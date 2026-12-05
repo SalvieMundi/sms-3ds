@@ -48,7 +48,7 @@ GC_ABI="-fno-short-enums -fsigned-char"
 # SAMPLE=1: see build_game_lib.sh; sms-pc-port's units only (the @3ds ones hold the hooks), less
 # the audio, which runs on its own thread. SMS3DS_SAMPLE doubles the host threads' stacks
 # (os_thread.cpp, patch 0029): every instrumented frame is bigger.
-INSTR=""; [ -n "${SAMPLE:-}" ] && INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h -DSMS3DS_SAMPLE=1"
+INSTR=""; [ -n "${SAMPLE:-}" ] && INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h,.inc -DSMS3DS_SAMPLE=1"
 # SAMPLE_ONLY (build_game_lib.sh): the game's units alone are instrumented; their threads still get
 # the bigger stacks.
 [ -z "$INSTR" ] && [ -n "${SAMPLE_ONLY:-}" ] && INSTR="-DSMS3DS_SAMPLE=1"

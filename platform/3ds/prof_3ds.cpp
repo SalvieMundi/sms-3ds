@@ -773,6 +773,15 @@ const GameStep kStdSteps[kGsN] = {
     {"this build, every check run, the name cache checked, native J3D verified (not for timing)", 2, 0, 0, 0, 0, 1, 0,
      3, 1, 0, 2, 2, -1, -1, -1, kRoleChecks, 0, 0, 0, 2},
 };
+// autorun.txt profile_steps = rank (main.cpp, SMS3DS_ProfRankSteps): the game-logic objects (hit
+// check, movement, calc-anim, last-tick) ranked by their own time (reportLogicRank), between a
+// warm-up and a normal window for the frame's time without the objects' timers (they cost some 10 ms).
+enum { kRankN = 3 };
+const GameStep kRankSteps[kRankN] = {
+    kStdSteps[kGsWarm],
+    {"the game-logic objects ranked (objects timed)", 1, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, kRoleRank, 0, 0, 0, -1},
+    kStdSteps[kGsN1],
+};
 // autorun.txt profile_steps = gpu (main.cpp, SMS3DS_ProfGpuSteps): the GPU's ceilings instead, each
 // between normal windows (on hardware; Azahar's GPU costs nothing): no draws (what the GPU does
 // whatever is drawn: copies, clears, presenting), pixels cut to 8x8, the textures outside VRAM
@@ -2512,6 +2521,12 @@ extern "C" void SMS3DS_ProfCacheSteps(void) {
 	s_steps = kCacheSteps;
 	s_stepN = kCacheN;
 	s_stepVerify = kCacheN - 1;
+}
+// autorun.txt profile_steps = rank (main.cpp): the game-logic objects ranked (kRankSteps; no checks).
+extern "C" void SMS3DS_ProfRankSteps(void) {
+	s_steps = kRankSteps;
+	s_stepN = kRankN;
+	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = reverts (main.cpp): parts of this build put back one at a time (kRvSteps).
 extern "C" void SMS3DS_ProfRevertSteps(void) {

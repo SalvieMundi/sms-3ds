@@ -85,6 +85,9 @@ int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
 // lite: the lite setting off and on in turn; liteplus: more trims on top of it). It may also give
 // lite (on), as settings.txt does.
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
+// autorun.txt profile_auto_full = on: profile_auto starts the whole profile run (its CPU part samples
+// the game thread by function in a SAMPLE=1 build) rather than the low touch's run.
+static int s_profAutoFull;
 // lite = plus: Bianco Hills' draw distance (lite_stage_draw_distance). In Azahar at its spawn view, of
 // ~90K vertices a frame 20000 leaves out ~31K (mostly behind the hills nearby), 15000 ~43K, 25000 ~21K;
 // 10000 and less showed in wide views.
@@ -752,6 +755,7 @@ extern "C" void GX3DS_StartZoneSampler(void);  // gx3ds_backend.cpp: autorun.txt
 extern "C" void SMS3DS_ProfGpuSteps(void);      // prof_3ds.cpp: autorun.txt profile_steps = gpu
 extern "C" void SMS3DS_ProfRevertSteps(void);   // ... profile_steps = reverts
 extern "C" void SMS3DS_ProfCacheSteps(void);    // ... profile_steps = cache
+extern "C" void SMS3DS_ProfRankSteps(void);     // ... profile_steps = rank
 extern "C" void SMS3DS_ProfFixedSteps(void);    // ... profile_steps = fixed
 extern "C" void SMS3DS_ProfTradeSteps(void);    // ... profile_steps = trades
 extern "C" void SMS3DS_ProfLiteSteps(void);     // ... profile_steps = lite
@@ -1109,6 +1113,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "gpu") == 0) SMS3DS_ProfGpuSteps();
 			if (strcmp(v, "reverts") == 0) SMS3DS_ProfRevertSteps();
 			if (strcmp(v, "cache") == 0) SMS3DS_ProfCacheSteps();
+			if (strcmp(v, "rank") == 0) SMS3DS_ProfRankSteps();
 			if (strcmp(v, "fixed") == 0) SMS3DS_ProfFixedSteps();
 			if (strcmp(v, "trades") == 0) SMS3DS_ProfTradeSteps();
 			if (strcmp(v, "lite") == 0) SMS3DS_ProfLiteSteps();
@@ -1118,6 +1123,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "contention") == 0) SMS3DS_ProfContentionSteps();
 		}
 		if (setting_value(kAutoPath, "profile_auto_quit", v, sizeof v)) s_profAutoQuit = strcmp(v, "on") == 0;
+		if (setting_value(kAutoPath, "profile_auto_full", v, sizeof v)) s_profAutoFull = strcmp(v, "on") == 0;
 		if (SMS3DS_DemoStage >= 0 || s_profAuto > 0 || s_quitAfter > 0)
 			fprintf(stderr,
 			        "[3ds] autorun.txt: boot stage %d-%d, movies %s, the low touch's run after %d s of free play%s, "
@@ -1125,7 +1131,9 @@ static void* game_thread(void*)
 			        SMS3DS_DemoStage, SMS3DS_DemoScenario, getenv("SMS_SKIP_MOVIES") ? "skipped" : "played", s_profAuto,
 			        s_profAutoQuit ? " (then quit)" : "", s_quitAfter);
 		fprintf(stderr, "[3ds] the sea: %s (sea_precomputed)\n", SMS3DS_WaveMode ? "worked out once per column and row" : "vertex by vertex");
-		if (setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
+		// autorun.txt may give it too, for an unattended run by object (profile_auto).
+		if (setting_value(kAutoPath, "profile_low_touch", v, sizeof v) ||
+		    setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
 			SMS3DS_ProfSetLowTouch(strcmp(v, "objects") == 0 ? 5 : 4);
 		fprintf(stderr, "[3ds] J3D drawn natively: %s, in %s, %s (native_j3d, native_j3d_buffers, native_j3d_packages)\n",
 		        nativeJ3D == 1 ? "on" : nativeJ3D == 2 ? "check" : nativeJ3D == 3 ? "verify" : "off", bufs,
@@ -1724,8 +1732,12 @@ int main()
 					autoSecs = freePlay ? autoSecs + 1 : 0;
 					if (autoSecs >= (unsigned)s_profAuto) {
 						autoStarted = true;
-						fprintf(stderr, "[3ds] autorun: the low touch's run starts after %u s of gameplay\n", autoSecs);
-						SMS3DS_ProfRequestGame();
+						fprintf(stderr, "[3ds] autorun: the %s run starts after %u s of gameplay\n",
+						        s_profAutoFull ? "whole profile" : "low touch's", autoSecs);
+						if (s_profAutoFull)
+							SMS3DS_ProfRequest();
+						else
+							SMS3DS_ProfRequestGame();
 					}
 				} else if (s_profAutoQuit && SMS3DS_ProfRunsDone) {  // also after a run started by touch
 					fprintf(stderr, "[3ds] autorun: the run is done, quitting\n");
