@@ -37,6 +37,18 @@ static uint32_t s_vringBytes = 3584u << 10;
 
 static int s_ready, s_failed, s_in_frame;
 void pica_set_big_ring(int on) { if (!s_ready) s_vringBytes = (on ? 5120u : 3584u) << 10; }
+/* The part of the EFB texture the game draws into (settings.txt render_size), from its first column
+ * and its EFB-bottom row: the texture keeps its power-of-two size, and fewer pixels drawn is less
+ * GPU fill, at the cost of finer detail and of coarser screen copies (the water's, the goop's). */
+static uint16_t s_efbW = EFB_TEX_W, s_efbH = EFB_TEX_H;
+static int s_aspect43; /* settings.txt aspect = 4:3: the picture pillarboxed rather than stretched to 5:3 */
+void pica_set_render_size(int w, int h)
+{
+	if (s_ready) return;
+	s_efbW = (uint16_t)(w < 64 ? 64 : w > EFB_TEX_W ? EFB_TEX_W : w);
+	s_efbH = (uint16_t)(h < 64 ? 64 : h > EFB_TEX_H ? EFB_TEX_H : h);
+}
+void pica_set_aspect_43(int on) { if (!s_ready) s_aspect43 = on; }
 static C3D_RenderTarget* s_top;
 static C3D_RenderTarget* s_efb;
 static C3D_Tex s_efbTex;
@@ -261,7 +273,9 @@ int pica_init(void)
 
 	/* EFB pixels (y down). Depth: z = -(GameCube depth), so the default depth map (-z/w) stores
 	 * the GameCube's own depth and its compare modes carry over. */
-	Mtx_OrthoTilt(&s_projTop, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
+	/* 4:3: the EFB's width onto the middle 320 of the screen's 400 columns (40 black on each side). */
+	const float side = s_aspect43 ? PICA_EFB_WIDTH * (40.0f / 320.0f) : 0.0f;
+	Mtx_OrthoTilt(&s_projTop, -side, (float)PICA_EFB_WIDTH + side, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
 	Mtx_Ortho(&s_projEfb, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
 	C3D_Mtx* m[2] = {&s_projTop, &s_projEfb};
 	for (int i = 0; i < 2; i++) {
@@ -288,9 +302,9 @@ int pica_init(void)
 		s_queue = q->entries && q->maxEntries == 32 && q->numEntries <= q->maxEntries ? q : NULL;
 		if (!s_queue) fprintf(stderr, "[pica] citro3d queue not as expected: no mid-frame GPU submission\n");
 	}
-	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn into a %dx%d texture -> top screen 400x240, "
-	        "rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, EFB_TEX_W, EFB_TEX_H, (unsigned)(VTX_RING_BYTES >> 10),
-	        IDX_RING_BYTES >> 10);
+	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn at %ux%u (render_size) in a %dx%d texture -> top screen "
+	        "400x240 %s (aspect), rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, s_efbW, s_efbH, EFB_TEX_W, EFB_TEX_H,
+	        s_aspect43 ? "4:3, pillarboxed" : "stretched", (unsigned)(VTX_RING_BYTES >> 10), IDX_RING_BYTES >> 10);
 	return 1;
 fail:
 	s_failed = 1;
@@ -1210,7 +1224,9 @@ void pica_request_shot(int id)
 static void shot_save(int id)
 {
 	const C3D_Tex* t = &s_efbTex;
-	const int w = t->width, h = t->height;
+	/* The drawn part only (render_size): the first columns, and the rows ending at the texture's
+	 * last row in memory (the EFB's bottom). */
+	const int tw = t->width, w = s_efbW, h = s_efbH, row0 = t->height - s_efbH;
 	char path[48];
 	snprintf(path, sizeof path, "sdmc:/sms/shot-%d.ppm", id);
 	FILE* f = fopen(path, "wb");
@@ -1219,11 +1235,11 @@ static void shot_save(int id)
 	const uint8_t* src = (const uint8_t*)t->data;
 	uint8_t* row = (uint8_t*)malloc((size_t)w * 3);
 	for (int y = 0; row && y < h; y++) {
-		const int r = y;
+		const int r = row0 + y;
 		for (int x = 0; x < w; x++) {
 			const int ix = x & 7, iy = r & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint8_t* p = src + (((size_t)(r >> 3) * (w >> 3) + (x >> 3)) * 64 + m) * 4; /* A B G R */
+			const uint8_t* p = src + (((size_t)(r >> 3) * (tw >> 3) + (x >> 3)) * 64 + m) * 4; /* A B G R */
 			row[x * 3] = p[3];
 			row[x * 3 + 1] = p[2];
 			row[x * 3 + 2] = p[1];
@@ -1332,11 +1348,12 @@ static void draw_on(C3D_RenderTarget* t)
 	s_fx[FX_TARGET]++;
 	if (!s_ovl) {
 		C3D_FrameDrawOn(t);
-		return;
+	} else {
+		t->used = true;
+		C3D_SetFrameBuf(&t->frameBuf);
+		C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
 	}
-	t->used = true;
-	C3D_SetFrameBuf(&t->frameBuf);
-	C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
+	if (t == s_efb && (s_efbW != EFB_TEX_W || s_efbH != EFB_TEX_H)) C3D_SetViewport(0, 0, s_efbW, s_efbH);
 }
 
 static void frame_end(void)
@@ -2011,10 +2028,13 @@ static void apply_state(const PicaState* st, uint32_t same)
 		} else if (st->scissor) {
 			/* The EFB texture holds the EFB with its bottom row first (pica_efb_uv); scissor
 			 * coordinates are its pixels. */
-			u32 l = st->sc_x0 * EFB_TEX_W / PICA_EFB_WIDTH, r = (st->sc_x1 * EFB_TEX_W + PICA_EFB_WIDTH - 1) / PICA_EFB_WIDTH;
-			u32 b = (PICA_EFB_HEIGHT - st->sc_y1) * EFB_TEX_H / PICA_EFB_HEIGHT;
-			u32 t = ((PICA_EFB_HEIGHT - st->sc_y0) * EFB_TEX_H + PICA_EFB_HEIGHT - 1) / PICA_EFB_HEIGHT;
+			u32 l = st->sc_x0 * s_efbW / PICA_EFB_WIDTH, r = (st->sc_x1 * s_efbW + PICA_EFB_WIDTH - 1) / PICA_EFB_WIDTH;
+			u32 b = (PICA_EFB_HEIGHT - st->sc_y1) * s_efbH / PICA_EFB_HEIGHT;
+			u32 t = ((PICA_EFB_HEIGHT - st->sc_y0) * s_efbH + PICA_EFB_HEIGHT - 1) / PICA_EFB_HEIGHT;
 			C3D_SetScissor(GPU_SCISSOR_NORMAL, l, b, r, t);
+		} else if (s_efbW != EFB_TEX_W || s_efbH != EFB_TEX_H) {
+			/* Kept to the drawn part: the texels around it are read by filtering at its edges. */
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, s_efbW, s_efbH);
 		} else {
 			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 		}
@@ -2121,8 +2141,8 @@ static void flush_rings(void)
 
 void pica_efb_uv(float x, float y, float* s, float* t)
 {
-	*s = x * (1.0f / PICA_EFB_WIDTH);
-	*t = 1.0f - y * (1.0f / PICA_EFB_HEIGHT);
+	*s = x * ((float)s_efbW / (PICA_EFB_WIDTH * EFB_TEX_W));
+	*t = (1.0f - y * (1.0f / PICA_EFB_HEIGHT)) * ((float)s_efbH / EFB_TEX_H);
 }
 
 static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
@@ -2177,14 +2197,14 @@ static uint32_t near_pow2(float v, uint32_t max)
 void pica_copy_tex_layout(float x, float y, float w, float h, int half, int exact, float yscale, uint16_t* tw,
                           uint16_t* th, float win[4])
 {
-	const float kx = (float)EFB_TEX_W / PICA_EFB_WIDTH, ky = (float)EFB_TEX_H / PICA_EFB_HEIGHT / yscale;
+	const float kx = (float)s_efbW / PICA_EFB_WIDTH, ky = (float)s_efbH / PICA_EFB_HEIGHT / yscale;
 	if (exact) {
 		/* The rectangle's EFB texels as they are, in a window of the EFB texture of power-of-two
 		 * sides: drawn back into the EFB and copied again, it comes back unchanged. */
 		int tx0 = (int)(x * kx), ty0 = (int)(y * ky);
 		int tx1 = (int)ceilf((x + w) * kx), ty1 = (int)ceilf((y + h) * ky);
-		tx1 = tx1 > EFB_TEX_W ? EFB_TEX_W : tx1;
-		ty1 = ty1 > EFB_TEX_H ? EFB_TEX_H : ty1;
+		tx1 = tx1 > s_efbW ? s_efbW : tx1;
+		ty1 = ty1 > s_efbH ? s_efbH : ty1;
 		uint32_t pw = 8, ph = 8;
 		while ((int)pw < tx1 - tx0 && pw < EFB_TEX_W) pw <<= 1;
 		while ((int)ph < ty1 - ty0 && ph < EFB_TEX_H) ph <<= 1;
@@ -2418,7 +2438,8 @@ void pica_present(void)
 
 	s_endTimed = 1;
 	s_endT = svcGetSystemTick();
-	/* The EFB texture as one quad over the whole top screen. */
+	/* The EFB texture as one quad over the whole top screen (4:3: its middle, the sides cleared). */
+	if (s_aspect43) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0x000000FF, 0);
 	draw_on(s_top);
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;

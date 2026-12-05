@@ -90,6 +90,9 @@ The ones a player may want:
 - `etc1_textures = on`: compressed textures as ETC1, so more of them fit in the GPU's memory
   (faster in Bianco Hills and Delfino Plaza; a little colour loss, about a second more per stage
   load).
+- `aspect`: the picture on the top screen: `stretch` (the default) stretches the GameCube's 4:3
+  over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
+  widens the 3D view to fill the screen unstretched (the HUD stays stretched).
 - `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if

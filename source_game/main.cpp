@@ -604,6 +604,15 @@ static const char kDefaultSettings[] =
     "# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.\n"
     "shine_shadow_shells = 1\n"
     "\n"
+    "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
+    "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
+    "# stretching it (wide: more of the world at the sides; the HUD stays stretched).\n"
+    "# aspect = stretch\n"
+    "# The pixels the game draws, at most 512x256 (the default). Fewer are less work for the GPU,\n"
+    "# but less detail, and screen copies (the water's, FLUDD's) come out coarser. 1:1 with the\n"
+    "# screen: 320x240 with aspect = 4:3, 400x240 stretched.\n"
+    "# render_size = 512x256\n"
+    "\n"
     "# Small mipmapped textures drawn with their smaller levels, as the GameCube does (on), or\n"
     "# at full size everywhere (off). On is faster and shimmers less in the distance.\n"
     "mipmaps = on\n"
@@ -758,6 +767,8 @@ extern "C" void GX3DS_SetDrawStateCheck(int on);  // ... draws taking the last d
 extern "C" int GXPC_Detail;  // patch 0027: the GX thread's command timing, as in profile runs
 extern "C" void GXPC_SetStateBlockCompiled(int on);  // patch 0039 (gx_state_block_compiled)
 extern "C" void pica_set_heap_flush(int on);  // pica_draw.c (heap_flush)
+extern "C" void pica_set_render_size(int w, int h);  // pica_draw.c (render_size)
+extern "C" void pica_set_aspect_43(int on);          // pica_draw.c (aspect)
 extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt profile_low_touch)
 // Sound on the 3DS's DSP (platform/3ds/audio_3ds.cpp; settings.txt audio, audio_cycle): 1 on,
 // 0 off, 2 software mixer, 3 silent.
@@ -1533,6 +1544,26 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "vram_hog_kb", v, sizeof v)) pica_set_vram_hog_kb((uint32_t)atoi(v));
 	}
 	printf("GPU self-test... ");
+	// The picture's size and shape are fixed when the renderer starts, which the GPU test below does.
+	// autorun.txt can give them too, to compare them without editing settings.txt.
+	{
+		static const char kSet[] = SMS_DIR "/settings.txt", kAuto[] = SMS_DIR "/autorun.txt";
+		char v[32];
+		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v)) {
+			pica_set_aspect_43(strcmp(v, "4:3") == 0);
+			// wide: the game camera's width widened to the screen's 5:3 (sms-pc-port's widescreen, 1.25
+			// times the 4:3 width), so the stretch that shows the frame on the screen restores its shape.
+			// Only the camera: the HUD and other 2D stay stretched as with aspect = stretch.
+			if (strcmp(v, "wide") == 0)
+				setenv("SMS_WIDESCREEN", "5:3", 1);
+			else
+				setenv("SMS_WIDESCREEN", "off", 1);  // settings.txt's own widescreen would not fit the screen
+		}
+		int rw = 0, rh = 0;
+		if ((setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v)) &&
+		    sscanf(v, "%dx%d", &rw, &rh) == 2)
+			pica_set_render_size(rw, rh);
+	}
 	const bool gpuOk = pica_selftest() != 0;
 	printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
 	// Touching the screen at launch times what a vertex costs the GPU under different vertex
