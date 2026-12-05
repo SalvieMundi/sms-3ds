@@ -1535,6 +1535,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	if (la8) {
 		uploadI8(ptr, w, h, e.tex, pw, ph);
+		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
+		for (uint32_t i = 0; i < w * h; i++) sum += ptr[i];
+		const uint32_t avg = uint32_t(sum / (uint64_t(w) * h));
+		s_texAvg[e.tex] = avg * 0x01010101u;
 		e.dataHash = dh;
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
@@ -1552,7 +1556,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		src = s_scaleBuf.data();
 	}
-	if (s_tracing || s_traceArm) {  // average colour, for the draw trace
+	{  // average colour: the trace's, and the stand-in when the TEV fallback reads a texture as one
 		uint64_t sum[4] = {0, 0, 0, 0};
 		const size_t px = size_t(pw) * ph;
 		for (size_t i = 0; i < px; i++)
