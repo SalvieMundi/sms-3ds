@@ -1131,6 +1131,7 @@ static void etcApply() {
 	}
 }
 static std::unordered_map<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
+static std::unordered_map<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
 
 // EFB copies: each destination address the game copies the EFB to gets a texture holding a
 // window of the EFB around the source rectangle of its latest copy (platform/3ds/pica,
@@ -1536,9 +1537,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (la8) {
 		uploadI8(ptr, w, h, e.tex, pw, ph);
 		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
-		for (uint32_t i = 0; i < w * h; i++) sum += ptr[i];
+		uint8_t lo = 255;
+		for (uint32_t i = 0; i < w * h; i++) {
+			sum += ptr[i];
+			lo = ptr[i] < lo ? ptr[i] : lo;
+		}
 		const uint32_t avg = uint32_t(sum / (uint64_t(w) * h));
 		s_texAvg[e.tex] = avg * 0x01010101u;
+		s_texMinA[e.tex] = lo;
 		e.dataHash = dh;
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
@@ -1558,9 +1564,13 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	{  // average colour: the trace's, and the stand-in when the TEV fallback reads a texture as one
 		uint64_t sum[4] = {0, 0, 0, 0};
+		uint8_t lo = 255;
 		const size_t px = size_t(pw) * ph;
-		for (size_t i = 0; i < px; i++)
+		for (size_t i = 0; i < px; i++) {
 			for (int c = 0; c < 4; c++) sum[c] += src[i * 4 + c];
+			lo = src[i * 4 + 3] < lo ? src[i * 4 + 3] : lo;
+		}
+		s_texMinA[e.tex] = lo;
 		s_texAvg[e.tex] = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 |
 		                  uint32_t(sum[3] / px);
 	}
@@ -2137,6 +2147,7 @@ struct TevSetup {
 	int16_t pairConst[kMaxPairs][4];  // a pair read as a constant (pairWhite): its rgba (white, or its average)
 	uint32_t pairTexels[kMaxPairs];   // texture size of each pair (0: none or an EFB copy)
 	uint8_t pairFmt[kMaxPairs];       // its GX texture format
+	uint8_t pairMinA[kMaxPairs];      // its lowest texel alpha (0: none, or not known)
 	int nUnits;              // set by the translation
 	int unitPair[PICA_MAX_TEX];
 	int16_t symErrOld, symErrNew;  // tevSymImprove's checks (-1: none): the translation's error, the compiled one's
@@ -2809,6 +2820,66 @@ static void resetTev(PicaState& st, TevSetup& t) {
 	st.buf_color = 0;
 	st.nstages = 0;
 	t.nUnits = 0;
+}
+
+static int konstScalar(uint32_t kc);
+
+// A mask's step that is the same everywhere, folded: a stage compares a texture's alpha with a
+// konst (REG = TA > K ? 1 : 0), which with K 255 is 0 everywhere and with K below the texture's
+// lowest alpha 1. The stage becomes that constant, and pairs left unread are marked in unread:
+// the mask itself, and a texture every stage weights by the side that is then 0 (lerp(tex, x, REG)
+// with REG 1, lerp(x, tex, REG) with REG 0), its alpha, if read, replaced by the next stage's.
+// Mario's goop and the Piantas' (Bianco Hills): four textures, two of them unread while the goop
+// is all on or all off. False (t unchanged) when there is no such step.
+static bool foldConstantStep(TevSetup& t, bool unread[kMaxPairs]) {
+	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
+		const uint32_t ce = t.colorEnv[s0];
+		const int pm = t.stagePair[s0];
+		if (((ce >> 16) & 3) != 3 || (ce >> 18) & 1 || pm < 0) continue;  // compare, greater than
+		if ((ce & 0xFFFF) != 0x9ECF) continue;                             // texa > konst ? one : zero
+		if (t.swap[(t.alphaEnv[s0] >> 2) & 3] != 0xE4) continue;          // texa: the texture's own alpha
+		const int k = konstScalar(t.ksel[s0] & 31);
+		if (k < 0) continue;
+		const int v = k >= 255 ? 0 : t.pairMinA[pm] > k ? 1 : -1;
+		if (v < 0) continue;
+		const uint32_t reg = (ce >> 22) & 3, regIn = reg ? 2 * reg : 0;
+		t.colorEnv[s0] = reg << 22 | 0x08FFF0 | (v ? 0xC : 0xF);  // REG = one or zero
+		bool any = false;
+		for (int p = 0; p < t.nPairs; p++) {
+			bool seen = false, ok = true, regLive = false;
+			for (uint32_t s = 0; s < t.numStages && ok; s++) {
+				const uint32_t c = t.colorEnv[s], a = t.alphaEnv[s];
+				if (t.stagePair[s] == p) {
+					seen = true;
+					const uint32_t ia = (c >> 12) & 15, ib = (c >> 8) & 15, ic = (c >> 4) & 15, id = c & 15;
+					const bool texA = ia == 8 || ia == 9, texB = ib == 8 || ib == 9;
+					if (id == 8 || id == 9 || ic == 8 || ic == 9 || ((c >> 16) & 3) == 3) ok = false;
+					else if (texA || texB) ok = regLive && ic == regIn && !(texA && texB) && (texA ? v == 1 : v == 0);
+					const uint32_t aa = (a >> 13) & 7, ab = (a >> 10) & 7, ac = (a >> 7) & 7, ad = (a >> 4) & 7;
+					if (ok && (aa == 4 || ab == 4 || ac == 4 || ad == 4)) {  // its alpha: overwritten next
+						const uint32_t dst = (a >> 22) & 3;
+						if (s + 1 >= t.numStages) {
+							ok = false;
+						} else {
+							const uint32_t c2 = t.colorEnv[s + 1], a2 = t.alphaEnv[s + 1];
+							bool readsDst = ((a2 >> 22) & 3) != dst;
+							for (int i = 0; i < 4; i++) {
+								readsDst |= ((a2 >> (4 + 3 * i)) & 7) == dst;
+								readsDst |= ((c2 >> (4 * i)) & 15) == 2 * dst + 1;
+							}
+							if (readsDst) ok = false;
+						}
+					}
+				}
+				if (((c >> 22) & 3) == reg) regLive = s == s0;  // the step's register, from s0 until written over
+			}
+			unread[p] = seen && ok;
+			any |= unread[p];
+		}
+		if (any) return true;
+		t.colorEnv[s0] = ce;
+	}
+	return false;
 }
 
 // translateTev, and when the setup cannot be expressed, approximations of it, in order: scale
@@ -4714,6 +4785,30 @@ static void drawTriangles() {
 					auto a = s_texAvg.find(ptex[p]);
 					if (a != s_texAvg.end())
 						for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((a->second >> (24 - 8 * i)) & 0xFF);
+					auto m = s_texMinA.find(ptex[p]);
+					if (m != s_texMinA.end()) tev.pairMinA[p] = m->second;
+				}
+			}
+			// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
+			// textures it leaves unread left out, when what remains translates exactly; before any
+			// special case or fallback counts textures.
+			bool unread[kMaxPairs] = {};
+			TevSetup folded = tev;
+			if (foldConstantStep(folded, unread)) {
+				bool w[kMaxPairs];
+				for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || unread[p];
+				PicaState trial = st;
+				resetTev(trial, folded);
+				TevSetup t2 = folded;
+				if (translateTev(t2, w, trial)) {
+					tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
+					           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
+					tev = folded;
+					for (int p = 0; p < tev.nPairs; p++)
+						if (unread[p]) {
+							ptex[p] = nullptr;
+							pwhite[p] = true;
+						}
 				}
 			}
 		}
