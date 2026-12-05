@@ -608,12 +608,12 @@ static const char kDefaultSettings[] =
     "\n"
     "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
     "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
-    "# stretching it (wide: more of the world at the sides; the HUD stays stretched).\n"
-    "# aspect = stretch\n"
-    "# The pixels the game draws, at most 512x256 (the default). Fewer are less work for the GPU,\n"
-    "# but less detail, and screen copies (the water's, FLUDD's) come out coarser. 1:1 with the\n"
-    "# screen: 320x240 with aspect = 4:3, 400x240 stretched.\n"
-    "# render_size = 512x256\n"
+    "# stretching it (wide, the default: more of the world at the sides; the HUD stays stretched).\n"
+    "aspect = wide\n"
+    "# The pixels the game draws, at most 512x256. Fewer are less work for the GPU, but less\n"
+    "# detail, and screen copies (the water's, FLUDD's) come out coarser. 400x240 (the default) is\n"
+    "# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.\n"
+    "render_size = 400x240\n"
     "\n"
     "# Small mipmapped textures drawn with their smaller levels, as the GameCube does (on), or\n"
     "# at full size everywhere (off). On is faster and shimmers less in the distance.\n"
@@ -1694,8 +1694,10 @@ int main()
 	{
 		const char* const kSet = s_settingsPath;
 		static const char kAuto[] = SMS_DIR "/autorun.txt";
+		// Without a setting: wide at 400x240, the screen's own shape and pixels.
 		char v[32];
-		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v)) {
+		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v) ||
+		    (snprintf(v, sizeof v, "wide"), true)) {
 			pica_set_aspect_43(strcmp(v, "4:3") == 0);
 			// wide: the game camera's width widened to the screen's 5:3 (sms-pc-port's widescreen, 1.25
 			// times the 4:3 width), so the stretch that shows the frame on the screen restores its shape.
@@ -1705,10 +1707,10 @@ int main()
 			else
 				setenv("SMS_WIDESCREEN", "off", 1);  // settings.txt's own widescreen would not fit the screen
 		}
-		int rw = 0, rh = 0;
-		if ((setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v)) &&
-		    sscanf(v, "%dx%d", &rw, &rh) == 2)
-			pica_set_render_size(rw, rh);
+		int rw = 400, rh = 240;
+		if (setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v))
+			sscanf(v, "%dx%d", &rw, &rh);
+		pica_set_render_size(rw, rh);
 	}
 	// autorun.txt glyph_dump = on (testing): the 3DS button glyphs into sdmc:/sms/glyphs.ppm.
 	{
