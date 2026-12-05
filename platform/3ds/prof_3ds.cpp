@@ -68,6 +68,16 @@
 // other cores' L2 traffic and space cost it far more than memory bandwidth); the whole-linear-heap
 // flush at each frame's end (pica_set_heap_flush) 0.6. GPU tests other than 0 leave the EFB
 // copies' readbacks out, and the goop map's copies (pica_gpu_test_seen).
+// New 3DS, Bianco Hills standing still, aspect wide, render_size 400x240 (2026-12-05; profile_steps
+// = gxcost, contention and readback): the game thread's GX
+// writes muted at the API took its work 40.3 -> 35.6 ms, at the pipe 41.4 -> 33.0, while the GX
+// steps stayed and the movement list, which makes no GX calls, went 14 -> 7.7: the calls cost
+// little, the other cores and the GPU slow the game's own code. By GPU test: the EFB copies'
+// readbacks left out -1.8 ms of game thread (render thread -5.3, GPU -8.4), vertices fetched and
+// shaded with nothing rasterised -2.6, positions only at 8x8 -2.5, no draws -7.1 (the draws' vertex
+// and index fetch from main memory). The readbacks fetching only the tiles they sample
+// (profile_steps = readback) saved the GPU 3.4-4.0 ms, the render thread 0.7-1.0 and the game
+// thread 0.6-0.7 against the whole texture.
 // Each part skips kSettle frames first: the GPU runs up to two frames behind the game thread.
 // Sampling, in builds made with SAMPLE=1 (scripts/build_game_lib.sh, build_platform_lib.sh,
 // build_gx_lib.sh), or SAMPLE_ONLY for the game's own units alone: the game's, the platform
@@ -104,6 +114,7 @@ int pica_heap_flush(void);
 // (pica_draw.c), no polling before the game and GX threads sleep (gx3ds_backend.cpp), the voices
 // decoded in ndsp's thread (audio_3ds.cpp).
 void pica_set_readback_late(int on);
+void pica_set_readback_full(int on);  // pica_draw.c: the readbacks fetch their whole texture
 void pica_set_gpucmd_libctru(int on);
 void pica_set_draw_same_off(int on);
 void GX3DS_SetGamePoll(int on);
@@ -753,6 +764,7 @@ struct GameStep {
 	int farCull;   // GXPC_CullFar: draws wholly farther than this left out (0: none)
 	int lite;      // the lite setting: 0 as set, 1 off, 2 on (profile_steps = lite)
 	int litePlus;  // kLp*: more trims on top of it (profile_steps = liteplus)
+	int rbFull;    // the EFB copies' readbacks fetch their whole texture, as before (profile_steps = readback)
 };
 // A window's role: normal (or the batch off), the batch on, a ceiling (compared with the normal
 // windows either side), a warm-up (not compared: the first window's render-thread time ran high),
@@ -838,6 +850,20 @@ const GameStep kContentionSteps[kContentionN] = {
     SMS3DS_STEP("GPU: positions only, pixels cut to 8x8", 6, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
     SMS3DS_STEP("GPU: no draws (its fixed work)", 3, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+};
+#undef SMS3DS_STEP
+// autorun.txt profile_steps = readback (main.cpp, SMS3DS_ProfReadbackSteps): the EFB copies'
+// readbacks fetching only the tiles they sample (this build) against the whole texture, in turn.
+#define SMS3DS_STEP(name, full, role) \
+	{name, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, full}
+enum { kReadbackN = 6 };
+const GameStep kReadbackSteps[kReadbackN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("readbacks fetch the whole texture (as before)", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("readbacks fetch the whole texture (as before)", 1, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
 };
 #undef SMS3DS_STEP
@@ -1043,7 +1069,8 @@ enum { kStepMax2 = kGpuN > kGsN ? kGpuN : kGsN, kStepMax3 = kRvN > kStepMax2 ? k
        kStepMax8 = kLitePlusN > kStepMax7 ? kLitePlusN : kStepMax7,
        kStepMax9 = kLightingN > kStepMax8 ? kLightingN : kStepMax8,
        kStepMax10 = kGxCostN > kStepMax9 ? kGxCostN : kStepMax9,
-       kGameStepMax = kContentionN > kStepMax10 ? kContentionN : kStepMax10 };
+       kStepMax11 = kContentionN > kStepMax10 ? kContentionN : kStepMax10,
+       kGameStepMax = kReadbackN > kStepMax11 ? kReadbackN : kStepMax11 };
 static_assert(kGameStepMax <= 32, "s_gameSkips");
 // The run's steps: the standard ones, or the GPU's ceilings.
 const GameStep* s_steps = kStdSteps;
@@ -1110,6 +1137,7 @@ void setGameStep(int k) {
 	SMS3DS_NameCache = g && g->nameCache >= 0 ? g->nameCache : s_nameCacheSaved;
 	const int rv = g ? g->revert : 0;
 	pica_set_readback_late(!(rv & kRvReadback));
+	pica_set_readback_full(g ? g->rbFull : 0);
 	GX3DS_SetGamePoll(!(rv & kRvPolls));
 	GX3DS_SetGxPoll(rv & kRvPolls ? 0 : s_gxPollSaved);
 	SMS3DS_AudioFeedHere(rv & kRvFeeder);
@@ -2490,6 +2518,13 @@ extern "C" void SMS3DS_ProfGxCostSteps(void) {
 extern "C" void SMS3DS_ProfContentionSteps(void) {
 	s_steps = kContentionSteps;
 	s_stepN = kContentionN;
+	s_stepVerify = -1;
+}
+// autorun.txt profile_steps = readback (main.cpp): the readbacks' partial fetch against the whole
+// texture (kReadbackSteps). No verify step.
+extern "C" void SMS3DS_ProfReadbackSteps(void) {
+	s_steps = kReadbackSteps;
+	s_stepN = kReadbackN;
 	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = lighting (main.cpp): GX lighting's cost (kLightingSteps).
