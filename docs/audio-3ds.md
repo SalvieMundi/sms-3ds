@@ -474,3 +474,23 @@ the same path in both, within noise), and JAudio cost 5.2-6.1 ms a frame on the 
 game's sound code made about 3,000 calls a frame through the lock hooks. Fixed by `thp_mix` (above);
 the `[audio]` line now says why the blocks are with the audio thread (`for a movie's sound`, `for a
 stream`).
+
+Run 2 (build 2026-12-05 09:15 UTC, New 3DS, Bianco Hills standing still, `aspect = wide`,
+`render_size = 400x240`, the standard profile run): the blocks stayed on core 2 all through play (none
+for the audio thread), and the sound was clean by ear in both modes. No gain:
+
+| | `game` | `core2` |
+| --- | --- | --- |
+| frame | 40.8 / 41.0 ms | 40.7 / 40.9 ms |
+| game thread's work | 40.4 / 40.6 ms | 40.3 / 40.5 ms |
+| movement list | 11.5 / 11.6 ms | 13.9 / 14.1 ms |
+| last-tick list | 5.8 ms | 3.5 ms |
+| JAudio's blocks | 5.45 ms/frame (game's core) | 6.71 ms/frame (core 2) |
+| the game's sound code waiting for turns | | 1.94 ms/frame |
+
+What core 2 takes off the game's core (in the last-tick list, where the audio thread got its turns) comes
+back in the movement list: the actors' sound calls (rolling, footsteps, animation sounds) wait for the
+lock while a block holds it, and the blocks are slower on core 2, which the render thread shares (27 ms of
+a 41 ms frame there). The default stays `game`. Gaining from (a) would need the game's sound code to wait
+far less (a finer lock, or queueing its calls for the next turn), which changes the one guarantee the lock
+gives: not worth a few ms.
