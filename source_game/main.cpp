@@ -673,15 +673,23 @@ static const char kDefaultSettings[] =
     "# GameCube's arithmetic (on), or drawn as translated (off).\n"
     "tev_compiler = on\n"
     "\n"
-    "# Indirect texturing (one texture moving another's lookup: Shadow Mario's colours, water),\n"
-    "# which the 3DS cannot do per pixel, taken at each vertex: on, shadow_mario (his material\n"
-    "# only: the rest drawn without it, faster) or off (none: the GPU path, fastest).\n"
-    "indirect_texturing = on\n"
-    "\n"
-    "# How finely those draws are split for it, in pixels of the GameCube's 640x448 screen a piece\n"
-    "# spans at least: smaller follows the GameCube's per-pixel offsets more closely (the heat haze's\n"
-    "# shimmer) and costs more vertices.\n"
-    "indirect_detail = 8\n"
+    "# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;\n"
+    "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
+    "# faster). Shadow Mario's colours:\n"
+    "indirect_shadow_mario = on\n"
+    "# The heat haze's shimmer (with heat_haze on):\n"
+    "indirect_heat_haze = on\n"
+    "# Water's ripples (off by default: their draws then take the CPU path, which transforms and\n"
+    "# lights their many vertices on the CPU; about 30 ms a frame in Bianco Hills in Azahar):\n"
+    "indirect_water = off\n"
+    "# How finely the heat haze and water are split for it: pieces of at least this many pixels of\n"
+    "# the GameCube's 640x448 screen (4, 8, 16, 32, 64 or 128: smaller is closer to the GameCube and\n"
+    "# costs more), and at most this many vertices a frame added by it (past them, offset at the\n"
+    "# draws' own vertices only).\n"
+    "indirect_heat_haze_piece = 8\n"
+    "indirect_heat_haze_vertices = 6000\n"
+    "indirect_water_piece = 32\n"
+    "indirect_water_vertices = 4000\n"
     "\n"
     "# Draws with projective texgens (the sea's and Bowser's hot tub's lookups of the screen) on the\n"
     "# GPU path through a second shader (on), or on the CPU path (off). Not working yet: its first\n"
@@ -740,8 +748,10 @@ extern "C" void GX3DS_SetMips(int on);
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
-extern "C" void GX3DS_SetIndirect(int mode);    // gx3ds_backend.cpp: settings.txt indirect_texturing
-extern "C" void GX3DS_SetIndirectDetail(int px);  // gx3ds_backend.cpp: settings.txt indirect_detail
+// gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
+// indirect_water_piece, indirect_water_vertices
+extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
+extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices);  // kind 1 heat haze, 2 water
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
 #ifndef SMS3DS_STATE_BLOCKS_DEFAULT
@@ -1173,18 +1183,27 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] materials the translation gets wrong: %s (tev_compiler)\n",
 			        tevc ? "compiled through their algebra" : "drawn as translated");
 		}
-		// indirect_texturing: on (the default), shadow_mario (his material only) or off.
+		// Indirect texturing by kind (on by default), and the water's split.
 		{
-			int mode = 1;
-			if (setting_value(kAutoPath, "indirect_texturing", v, sizeof v) ||
-			    setting_value(kSettingsPath, "indirect_texturing", v, sizeof v))
-				mode = strcmp(v, "off") == 0 ? 0 : strcmp(v, "shadow_mario") == 0 ? 2 : 1;
-			GX3DS_SetIndirect(mode);
-			if (setting_value(kAutoPath, "indirect_detail", v, sizeof v) ||
-			    setting_value(kSettingsPath, "indirect_detail", v, sizeof v))
-				GX3DS_SetIndirectDetail(atoi(v));
-			fprintf(stderr, "[3ds] indirect texturing: %s (indirect_texturing)\n",
-			        mode == 0 ? "off" : mode == 2 ? "Shadow Mario's material only, per vertex" : "per vertex");
+			auto on = [&](const char* key) {
+				return !((setting_value(kAutoPath, key, v, sizeof v) || setting_value(kSettingsPath, key, v, sizeof v)) &&
+				         strcmp(v, "off") == 0);
+			};
+			auto num = [&](const char* key, int def) {
+				return setting_value(kAutoPath, key, v, sizeof v) || setting_value(kSettingsPath, key, v, sizeof v) ? atoi(v)
+				                                                                                                     : def;
+			};
+			const bool sm = on("indirect_shadow_mario"), haze = on("indirect_heat_haze");
+			const bool water = (setting_value(kAutoPath, "indirect_water", v, sizeof v) ||
+			                    setting_value(kSettingsPath, "indirect_water", v, sizeof v)) &&
+			                   strcmp(v, "on") == 0;
+			const int hp = num("indirect_heat_haze_piece", 8), hv = num("indirect_heat_haze_vertices", 6000);
+			const int wp = num("indirect_water_piece", 32), wv = num("indirect_water_vertices", 4000);
+			GX3DS_SetIndirect(sm, haze, water);
+			GX3DS_SetIndirectSplit(1, hp, hv);
+			GX3DS_SetIndirectSplit(2, wp, wv);
+			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (pieces of %d px, %d vertices a frame), "
+			        "water %s (%d px, %d vertices)\n", sm ? "on" : "off", haze ? "on" : "off", hp, hv, water ? "on" : "off", wp, wv);
 		}
 		// gpu_projective = on: draws with projective texgens (the screen-copy lookups of the sea and of
 		// Bowser's hot tub's water) on the GPU path, through shaders/gx_proj.v.pica. Not working yet:

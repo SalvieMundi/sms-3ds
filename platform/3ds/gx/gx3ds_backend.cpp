@@ -4721,9 +4721,26 @@ static void flattenSpans() {
 // texel of another texture through a 2x3 matrix (water, Shadow Mario's colours); the PICA has
 // no dependent reads, so the offset is taken at each vertex (the CPU path) and interpolated:
 // right where the indirect texture is smooth across a triangle, coarser where it is not.
-// settings.txt indirect_texturing: 1 on, 2 Shadow Mario's material only, 0 off.
-static int s_indirectMode = 1;
-extern "C" void GX3DS_SetIndirect(int mode) { s_indirectMode = mode >= 0 && mode <= 2 ? mode : 1; }
+// Each kind has its own setting (settings.txt indirect_shadow_mario, indirect_heat_haze,
+// indirect_water); off, a kind is drawn without its offsets, on the GPU path.
+enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
+static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
+// Each kind's split: pieces of at least s_indPiece EFB pixels of the part on screen, and at most
+// s_indCap vertices a frame added by it (settings.txt indirect_heat_haze_piece and _vertices,
+// indirect_water_piece and _vertices; Shadow Mario's fixed). Water's follows screen size only (its
+// indirect textures repeat many times across a surface), the others' also one indirect texel a piece.
+static float s_indPiece[IND_KINDS] = {8.f, 8.f, 32.f};
+static uint32_t s_indCap[IND_KINDS] = {24000, 6000, 4000}, s_indUsed[IND_KINDS], s_indFrame;
+extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water) {
+	s_indOn[IND_SHADOW_MARIO] = shadowMario != 0, s_indOn[IND_HEAT_HAZE] = heatHaze != 0, s_indOn[IND_WATER] = water != 0;
+}
+extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices) {
+	if (kind < 0 || kind >= IND_KINDS) return;
+	int p = 4;
+	while (p < piecePx && p < 128) p *= 2;  // a power of 2, 4..128
+	s_indPiece[kind] = float(p);
+	s_indCap[kind] = uint32_t(maxVertices < 0 ? 0 : maxVertices);
+}
 
 struct IndUnit {
 	bool on;
@@ -4746,35 +4763,57 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr || findEfbCopy(ptr)) return nullptr;
+	// Kept across frames (a stage's few indirect textures, drawn many times a frame); the data is
+	// hashed again once a frame, decoded again only when it changed.
 	struct Entry {
 		const uint8_t* ptr;
-		uint32_t frame, img0, tlut;
+		uint32_t frame, img0, tlut, used;
+		uint64_t hash;
 		std::vector<uint8_t> rgba;
 	};
-	static Entry cache[4];
-	static int next;
-	for (Entry& e : cache)
-		if (e.ptr == ptr && e.frame == s_rFrames && e.img0 == img0 && e.tlut == tlutReg) return e.rgba.data();
-	Entry& e = cache[next++ & 3];
+	static Entry cache[16];
+	static uint32_t clock;
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
 	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
-	e.rgba.resize(size_t(w) * h * 4);
-	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, e.rgba.data());
-	e.ptr = ptr, e.frame = s_rFrames, e.img0 = img0, e.tlut = tlutReg;
-	return e.rgba.data();
+	Entry* e = nullptr;
+	for (Entry& c : cache)
+		if (c.ptr == ptr && c.img0 == img0 && c.tlut == tlutReg) e = &c;
+	if (e && e->frame == s_rFrames) {
+		e->used = ++clock;
+		return e->rgba.data();
+	}
+	uint64_t hash = hashBytes(ptr, texLevelBytes(fmt, w, h));
+	if (tlut) hash ^= hashBytes(tlut, fmt == 10 ? 2 * 16384 : fmt == 9 ? 2 * 256 : 2 * 16) * 31;
+	if (e && e->hash == hash) {
+		e->frame = s_rFrames, e->used = ++clock;
+		return e->rgba.data();
+	}
+	if (!e) {  // the least recently used
+		e = &cache[0];
+		for (Entry& c : cache)
+			if (c.used < e->used) e = &c;
+	}
+	e->rgba.resize(size_t(w) * h * 4);
+	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, e->rgba.data());
+	e->ptr = ptr, e->frame = s_rFrames, e->img0 = img0, e->tlut = tlutReg, e->hash = hash, e->used = ++clock;
+	return e->rgba.data();
 }
 
 // Shadow Mario's material: two stages, a halftone between two colours whose lookup the
-// indirect stage moves (settings.txt indirect_texturing = shadow_mario).
+// indirect stage moves (settings.txt indirect_shadow_mario).
 static bool isShadowMarioSetup(const TevSetup& t) {
 	return t.numStages == 2 && t.colorEnv[0] == 0x08248F && t.colorEnv[1] == 0x08608A;
 }
 
 // Which units an indirect stage offsets, and how; false when none (or the setting leaves it out).
-static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], IndUnit ind[PICA_MAX_TEX]) {
+// The heat haze: one stage reading a copy of the screen, moved by the indirect stage.
+static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
+                         IndUnit ind[PICA_MAX_TEX], IndKind& kind) {
 	for (int u = 0; u < PICA_MAX_TEX; u++) ind[u].on = false;
 	const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7;
-	if (!numInd || !s_indirectMode || (s_indirectMode == 2 && !isShadowMarioSetup(tev))) return false;
+	if (!numInd) return false;
+	kind = isShadowMarioSetup(tev) ? IND_SHADOW_MARIO : tev.numStages == 1 && ucopy[0] ? IND_HEAT_HAZE : IND_WATER;
+	if (!s_indOn[kind]) return false;
 	bool any = false;
 	for (uint32_t s = 0; s < tev.numStages; s++) {
 		const uint32_t cmd = rs.bp[0x10 + s];
@@ -4827,16 +4866,15 @@ static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot) 
 
 // Indirect draws subdivided: GX takes the offset per pixel, this per vertex, so each triangle is
 // split L x L (L from its edges' length in indirect texels, one texel a piece, but no piece under
-// indirect_detail EFB pixels of the part on screen, at most 16, and fewer when the draw would pass
-// kIndMaxVerts), every attribute of
+// the kind's piece size in EFB pixels of the part on screen (water: by screen size alone); at most
+// 16, and fewer when the draw would pass its budget, the kind's vertices left for the frame), every
+// attribute of
 // the new vertices interpolated with the same weights before the divide (exact on the triangle's
 // plane), and the offset added at every vertex. Writes the draw into the ring (or the trace's
 // buffers when it is full) and points out and oidx there; false when it is not drawn.
 static uint32_t s_indOutVtx, s_indOutIdx;
-static float s_indPiecePx = 8.f;  // settings.txt indirect_detail: EFB pixels a piece spans at least
-extern "C" void GX3DS_SetIndirectDetail(int px) { s_indPiecePx = float(px < 1 ? 1 : px > 64 ? 64 : px); }
 static const uint32_t kIndMaxVerts = 24000;
-static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], bool proj0, uint32_t n, uint32_t nidx, const float* crd,
+static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool proj0, uint32_t n, uint32_t nidx, const float* crd,
                          PicaVtx*& out, uint16_t*& oidx, bool& submit) {
 	const PicaVtx* in = out;
 	const uint16_t* iidx = oidx;
@@ -4877,14 +4915,21 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], bool proj0, uint32_t n
 			tl = std::max(tl, sqrtf((ax - bx) * (ax - bx) + (ay - by) * (ay - by)));
 			pl = std::max(pl, sqrtf((sx[e] - sx[f]) * (sx[e] - sx[f]) + (sy[e] - sy[f]) * (sy[e] - sy[f])));
 		}
-		int L = front ? int(ceilf(std::min(tl, pl / s_indPiecePx))) : 1;
+		const float byScreen = pl / s_indPiece[kind];
+		int L = !front ? 1 : int(ceilf(kind == IND_WATER ? byScreen : std::min(tl, byScreen)));
 		L = L < 1 ? 1 : L > 16 ? 16 : L;
 		level[t] = uint8_t(L);
 		total += uint64_t(L + 1) * (L + 2) / 2;
 	}
-	// Over budget: every level scaled down alike.
-	if (total > kIndMaxVerts) {
-		const float k = sqrtf(float(kIndMaxVerts) / float(total));
+	// Over budget (the draw's, and the water's for the frame): every level scaled down alike.
+	if (s_indFrame != s_rFrames) {
+		s_indFrame = s_rFrames;
+		for (uint32_t& u : s_indUsed) u = 0;
+	}
+	const uint32_t left = s_indCap[kind] > s_indUsed[kind] ? s_indCap[kind] - s_indUsed[kind] : 0;
+	const uint32_t budget = std::min(kIndMaxVerts, n + left);  // its own vertices always, and what the frame has left
+	if (total > budget) {
+		const float k = sqrtf(float(budget) / float(total));
 		total = 0;
 		for (uint32_t t = 0; t < ntri; t++) {
 			int L = int(float(level[t]) * k);
@@ -4892,6 +4937,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], bool proj0, uint32_t n
 			total += uint64_t(level[t] + 1) * (level[t] + 2) / 2;
 		}
 	}
+	s_indUsed[kind] += total > n ? uint32_t(total) - n : 0;
 	uint64_t totalIdx = 0;
 	for (uint32_t t = 0; t < ntri; t++) totalIdx += 3ull * level[t] * level[t];
 	if (total > 0xFFFF) return false;
@@ -5292,7 +5338,8 @@ static void drawTriangles() {
 		}
 	}
 	IndUnit ind[PICA_MAX_TEX];
-	const bool indirect = !debug && planIndirect(tev, utex, ind);
+	IndKind indKind = IND_WATER;
+	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
 	if (indirect) gpuFail(FB_INDIRECT, n);
 	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
 	s_cpuBatches++;
@@ -5468,7 +5515,7 @@ static void drawTriangles() {
 	}
 	memcpy(oidx, r_idx, size_t(nidx) * 2);
 	if (indirect) {
-		if (!indSubdivide(ind, st.proj0, n, nidx, s_indCrd.data(), out, oidx, submit)) return;
+		if (!indSubdivide(ind, indKind, st.proj0, n, nidx, s_indCrd.data(), out, oidx, submit)) return;
 		n = s_indOutVtx;  // the subdivided draw's
 		nidx = s_indOutIdx;
 	}
