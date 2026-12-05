@@ -767,6 +767,7 @@ extern "C" void SMS3DS_ProfLitePlusSteps(void);  // ... profile_steps = liteplus
 extern "C" void SMS3DS_ProfLightingSteps(void);  // ... profile_steps = lighting
 extern "C" void SMS3DS_ProfGxCostSteps(void);    // ... profile_steps = gxcost
 extern "C" void SMS3DS_ProfContentionSteps(void);  // ... profile_steps = contention
+extern "C" void SMS3DS_ProfReadbackSteps(void);  // ... profile_steps = readback
 extern "C" void GX3DS_SetGxPoll(int on);        // gx3ds_backend.cpp: settings.txt gx_poll
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
 extern "C" void GX3DS_SetDrawStateCheck(int on);  // ... draws taking the last draw's setup checked
@@ -1121,6 +1122,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "lighting") == 0) SMS3DS_ProfLightingSteps();
 			if (strcmp(v, "gxcost") == 0) SMS3DS_ProfGxCostSteps();
 			if (strcmp(v, "contention") == 0) SMS3DS_ProfContentionSteps();
+			if (strcmp(v, "readback") == 0) SMS3DS_ProfReadbackSteps();
 		}
 		if (setting_value(kAutoPath, "profile_auto_quit", v, sizeof v)) s_profAutoQuit = strcmp(v, "on") == 0;
 		if (setting_value(kAutoPath, "profile_auto_full", v, sizeof v)) s_profAutoFull = strcmp(v, "on") == 0;

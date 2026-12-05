@@ -2492,8 +2492,12 @@ typedef struct {
 	float x, y, w, h; /* the source rectangle, EFB pixels */
 	float wx, wy, ww, wh; /* the texture's EFB window (its latest copy's) */
 	uint8_t* buf;
+	/* The part of the texture fetched into buf (readback_region): 8x8 tiles from column tc0 and row
+	 * tr0, ncols across and nrows down, buf's tile rows ncols * 256 bytes apart. */
+	uint16_t tc0, tr0, ncols, nrows;
 } Readback;
 #define MAX_READBACK 8
+#define RB_MAX_W 1024 /* GX copies are at most 1024 wide */
 /* Asked for this frame, queued with the frame the GPU runs, arrived (to convert) */
 static Readback s_rbCur[MAX_READBACK], s_rbRun[MAX_READBACK], s_rbArrived[MAX_READBACK];
 static int s_nrbCur, s_nrbRun, s_nrbArrived;
@@ -2534,6 +2538,42 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->buf = NULL;
 }
 
+/* The source texel column (row) the readback samples for destination column x (row y): the
+ * same arithmetic as readback_rows and readback_rows_z24. */
+static int rb_u(const Readback* r, int x)
+{
+	const int u = (int)((r->x + (x + 0.5f) * (r->w / r->dw) - r->wx) * (r->tw / r->ww));
+	return u < 0 ? 0 : u > r->tw - 1 ? r->tw - 1 : u;
+}
+static int rb_v(const Readback* r, int y)
+{
+	const int v = (int)((r->y + (y + 0.5f) * (r->h / r->dh) - r->wy) * (r->th / r->wh));
+	return v < 0 ? 0 : v > r->th - 1 ? r->th - 1 : v;
+}
+/* Only the tiles the readback samples are fetched: an exact copy's texture is a power of two
+ * around its EFB rectangle, which with a reduced render size is a part of it (Bianco Hills' goop
+ * map, 256x256 at 400x240: about 160x137 of the 256x256 texture's texels), and the fetch's
+ * size is what the GPU transfers, the render thread invalidates and the convert reads from. The
+ * sampled columns and rows are monotonic in x and y, so the ends bound them. */
+static int s_rbFull; /* the whole texture fetched, as before (pica_set_readback_full: profiling) */
+void pica_set_readback_full(int on) { s_rbFull = on; }
+static void readback_region(Readback* r)
+{
+	r->tc0 = 0;
+	r->tr0 = 0;
+	r->ncols = (uint16_t)(r->tw / 8);
+	r->nrows = (uint16_t)(r->th / 8);
+	if (r->chan == 6 || s_rbFull) return; /* a depth copy: the whole texture */
+	const int u0 = rb_u(r, 0), u1 = rb_u(r, (r->dw < RB_MAX_W ? r->dw : RB_MAX_W) - 1);
+	const int v0 = rb_v(r, 0), v1 = rb_v(r, r->dh - 1);
+	const int c0 = (u0 < u1 ? u0 : u1) >> 3, c1 = (u0 < u1 ? u1 : u0) >> 3;
+	const int r0 = (v0 < v1 ? v0 : v1) >> 3, r1 = (v0 < v1 ? v1 : v0) >> 3;
+	r->tc0 = (uint16_t)c0;
+	r->tr0 = (uint16_t)r0;
+	r->ncols = (uint16_t)(c1 - c0 + 1);
+	r->nrows = (uint16_t)(r1 - r0 + 1);
+}
+
 static void readback_queue(void)
 {
 	/* A GPU test (pixels cut to 8x8, the GX writes muted, ...): the copies hold nothing real, so
@@ -2545,7 +2585,9 @@ static void readback_queue(void)
 	}
 	for (int i = 0; i < s_nrbCur; i++) {
 		Readback* r = &s_rbCur[i];
-		const uint32_t size = (uint32_t)r->tw * r->th * 4;
+		readback_region(r);
+		const uint32_t texRow = (uint32_t)r->tw * 32, width = (uint32_t)r->ncols * 256;
+		const uint32_t size = width * r->nrows;
 		LIN_LOCK();
 		r->buf = (uint8_t*)linearAlloc(size);
 		LIN_UNLOCK();
@@ -2553,7 +2595,11 @@ static void readback_queue(void)
 		/* Without the whole-heap flush, lines the CPU left dirty here could be written back over
 		 * what the GPU copies in. */
 		if (!s_heapFlush) cache_invalidate(r->buf, size);
-		GX_TextureCopy((u32*)r->tex->tex.data, 0, (u32*)r->buf, 0, size, 8);
+		/* The tile rows' sampled columns, each row's rest skipped (the transfer's dimensions count
+		 * 16 bytes: a row's width, then the gap after it). */
+		const uint8_t* src = (const uint8_t*)r->tex->tex.data + r->tr0 * texRow + r->tc0 * 256u;
+		GX_TextureCopy((u32*)src, GX_BUFFER_DIM(width >> 4, (texRow - width) >> 4), (u32*)r->buf,
+		               GX_BUFFER_DIM(width >> 4, 0), size, 8);
 	}
 	memcpy(s_rbRun, s_rbCur, sizeof(Readback) * (size_t)s_nrbCur);
 	s_nrbRun = s_nrbCur;
@@ -2582,7 +2628,6 @@ static void rb_dump(const char* tag, const Readback* r)
 }
 
 /* Each destination column's byte within a row of the copy texture's 8x8 tiles (readback_rows). */
-#define RB_MAX_W 1024 /* GX copies are at most 1024 wide */
 static uint32_t s_rbCol[RB_MAX_W];
 
 /* Writes a readback's texels into the game's memory, in GX's one-byte tiled layout (8x4 texels
@@ -2597,7 +2642,7 @@ static void readback_rows(const Readback* r)
 	static const int byteOf[4] = {3, 2, 1, 0}; /* RGBA8 texels are stored A, B, G, R */
 	const int lum = r->chan > 3;
 	const int dw = r->dw < RB_MAX_W ? r->dw : RB_MAX_W, dh = r->dh, tw = r->tw, th = r->th;
-	const uint32_t rowBytes = (uint32_t)tw * 8 * 4, tileRow = (uint32_t)r->tilesPerRow * 32;
+	const uint32_t rowBytes = (uint32_t)r->ncols * 256, tileRow = (uint32_t)r->tilesPerRow * 32;
 	const uint32_t chanByte = lum ? 0 : (uint32_t)byteOf[r->chan];
 	const float sx = r->w / r->dw, sy = r->h / r->dh;
 	const float ku = tw / r->ww, kv = th / r->wh;
@@ -2605,7 +2650,7 @@ static void readback_rows(const Readback* r)
 		int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
 		u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
 		const int ux = u & 7;
-		s_rbCol[x] = ((uint32_t)(u >> 3) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4 + chanByte;
+		s_rbCol[x] = ((uint32_t)((u >> 3) - r->tc0) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4 + chanByte;
 	}
 	int lastV = -1;
 	const uint8_t* lastRow = NULL;
@@ -2620,7 +2665,7 @@ static void readback_rows(const Readback* r)
 			continue;
 		}
 		const int vy = v & 7;
-		const uint8_t* trow = r->buf + (uint32_t)(v >> 3) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
+		const uint8_t* trow = r->buf + (uint32_t)((v >> 3) - r->tr0) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
 		if (lum) {
 			for (; x < dw; x++) {
 				const uint8_t* px = trow + s_rbCol[x];
@@ -2685,7 +2730,7 @@ static void readback_finish(void)
 		Readback* r = &s_rbArrived[i];
 		if (!r->buf) continue;
 		end_mark(PICA_END_RB_CONVERT);
-		cache_invalidate(r->buf, (uint32_t)r->th * r->tw * 4);
+		cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
 		end_mark(PICA_END_RB_INVAL);
 		if (r->chan == 6) {  /* a depth copy */
 			readback_rows_z24(r);
