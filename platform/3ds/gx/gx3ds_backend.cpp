@@ -3755,11 +3755,45 @@ static void alphaTestCompute(PicaState& st, uint32_t r) {
 	}
 }
 
+// Colour channel c's lit red and green (0-1) at a vertex (view-space position vp, matrix pm), as
+// the TEV would get them: the material (register or vertex colour) times GX's lighting.
+static void gxLighting(uint32_t cctrl, uint32_t actrl, uint32_t amb, uint32_t aamb, const float* p, const float* n,
+                       const uint8_t* ambVtx, const uint8_t* aambVtx, float out[4]);
+static void chanLitRG(int c, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const float vp[3], uint32_t pm,
+                      float out[2]) {
+	const uint32_t cctrl = rs.xfReg[XFR_COLOR0CTRL + c], mat = rs.xfReg[XFR_MAT0 + c];
+	const bool hasClr = (fmt & (VF_CLR0 << c)) != 0;
+	const uint8_t matRGB[2] = {uint8_t(mat >> 24), uint8_t(mat >> 16)};
+	const uint8_t* src = (cctrl & 1) && hasClr ? v + L.clr[c] : matRGB;
+	float f[4] = {1.f, 1.f, 1.f, 1.f};
+	if ((cctrl >> 1) & 1) {
+		float vn[3];
+		const float* np = nullptr;
+		if (fmt & VF_NRM) {
+			float nrm[3];
+			memcpy(nrm, v + L.nrm, 12);
+			const float* nm = xfMtx(kXfNrm + pm * 3);
+			vn[0] = nm[0] * nrm[0] + nm[1] * nrm[1] + nm[2] * nrm[2];
+			vn[1] = nm[3] * nrm[0] + nm[4] * nrm[1] + nm[5] * nrm[2];
+			vn[2] = nm[6] * nrm[0] + nm[7] * nrm[1] + nm[8] * nrm[2];
+			const float len = sqrtf(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]);
+			for (int k = 0; k < 3; k++) vn[k] = len > 0.f ? vn[k] / len : 0.f;
+			np = vn;
+		}
+		gxLighting(cctrl, 0, rs.xfReg[XFR_AMB0 + c], 0, vp, np, hasClr ? v + L.clr[c] : nullptr, nullptr, f);
+	}
+	for (int k = 0; k < 2; k++) {
+		const float x = src[k] * f[k] / 255.f;
+		out[k] = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+	}
+}
+
 // Texture coordinate `coord` of a vertex: texgen (XF 0x1040 + coord) with its texture matrix,
 // and the dual-texture post matrix when enabled, as sms-pc-port's vertex shader computes it.
 // q: a projective coordinate is left undivided, (s q, t q), and q stored there (1 for others).
+// chanRG: colour channels 0 and 1's lit red and green (0-1), for colour texgens (null: none).
 static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const uint8_t defTex[8],
-                     float& u, float& w, float* q = nullptr) {
+                     float& u, float& w, float* q = nullptr, const float (*chanRG)[2] = nullptr) {
 	const uint32_t tg = rs.xfReg[XFR_TEXGEN + coord];
 	const uint32_t proj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
 	float sv[4] = {0, 0, 1, 1};
@@ -3771,7 +3805,14 @@ static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_
 		memcpy(sv, v + L.tex[row - 5], 8);
 	}
 	if (form == 0 && row < 5) sv[2] = 1.0f;  // AB11
-	if (type != 0) {  // emboss and colour texgens: not supported, pass the source through
+	// Colour texgens (types 2 and 3: channel 0 or 1's lit colour, the cel-shading ramps' lookup):
+	// (red, green), no texture matrix, as Dolphin's vertex shader makes them.
+	if ((type == 2 || type == 3) && chanRG) {
+		u = chanRG[type - 2][0];
+		w = chanRG[type - 2][1];
+		return;
+	}
+	if (type != 0) {  // emboss texgens: not supported, pass the source through
 		u = sv[0];
 		w = sv[1];
 		return;
@@ -4138,6 +4179,11 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		// texcoord0w, divided per pixel; units 1 and 2's are divided per vertex, by one q row.
 		const bool projQ = proj && type == 0;
 		if (projQ && !pica_gx_projective()) return gpuFail(FB_TEXGEN_PROJ, n);
+		// A colour texgen: the shader's lit colour (W[2u+1].y) is the channel's whose rgb it computes.
+		if (type == 2 || type == 3) {
+			if (int(type - 2) != ch) return gpuFail(FB_TEXGEN_TYPE, n);
+			u.W[2 * un + 1][1] = 1;
+		}
 
 		float* w0 = u.W[2 * un];
 		if (row == 0) {
@@ -4156,12 +4202,12 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		} else if (type == 0) {
 			return gpuFail(FB_TEXGEN_SRC, n);  // a constant through the texture matrix: not expressible here
 		}
-		// (Emboss and colour texgens with any other source: the CPU path passes its default (0, 0)
-		// through, as zero weights do here.)
+		// (Emboss texgens with any other source: the CPU path passes its default (0, 0) through, as
+		// zero weights do here.)
 		float R[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}};  // s, t, q
 		if (type != 0) {
-			// Emboss and colour texgens: the CPU path passes the source's (s, t) through (texCoord), so
-			// does this, with no texture or post matrix.
+			// Emboss and colour texgens: the source's (s, t), with no texture or post matrix (texCoord;
+			// a colour texgen's source is the channel's lit red and green).
 			const float id[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
 			memcpy(R, id, sizeof id);
 			goto efbRect;
@@ -4797,6 +4843,11 @@ static void drawTriangles() {
 	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
 	uint8_t dbg[3] = {0, 0, 0};
 	if (debug) debugColor(hasMtx ? r_verts[L.mtx] : defPm, r_verts, r_stride, nidx, dbg);
+	uint32_t srtgChan = 0;  // colour channels the units' colour texgens read
+	for (int u = 0; u < PICA_MAX_TEX; u++) {
+		const uint32_t type = utex[u] ? (rs.xfReg[XFR_TEXGEN + ucoord[u]] >> 4) & 7 : 0;
+		if (type == 2 || type == 3) srtgChan |= 1u << (type - 2);
+	}
 
 	for (uint32_t i = 0; i < n; i++) {
 		const uint8_t* v = r_verts + size_t(i) * r_stride;
@@ -4829,6 +4880,12 @@ static void drawTriangles() {
 		o.w = cw;
 
 		float q0 = 1.f;
+		float chanRG[2][2] = {{0, 0}, {0, 0}};  // for colour texgens
+		for (int c = 0; c < 2; c++)
+			if (srtgChan & (1u << c)) {
+				const float vp[3] = {vx, vy, vz};
+				chanLitRG(c, v, L, r_fmt, vp, pm, chanRG[c]);
+			}
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			float* tc = o.tc[u];
 			if (!utex[u]) {
@@ -4836,7 +4893,7 @@ static void drawTriangles() {
 				continue;
 			}
 			float q = 1.f;
-			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr);
+			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr, chanRG);
 			if (const EfbCopy* c = ucopy[u]) {  // through the copy's source rectangle into its texture's window
 				float as, bs, at, bt;
 				copyMap(c, as, bs, at, bt);
