@@ -3656,8 +3656,11 @@ static void translateFourTex(TevSetup& t, PicaState& st) {
 	enum : uint16_t { OPC_ALPHA = 2 };
 	const int pr[4] = {t.stagePair[0], t.stagePair[1], t.stagePair[2], t.stagePair[3]};  // mask, TA, TB, ramp
 	// K 255: the step is never set (no mask texel is above it), TA is not shown and reading it as
-	// its average is exact (Bianco Hills' piranha plants, all TB).
-	const int drop = konstScalar(t.ksel[0] & 31) >= 255 ? 1 : s_fourTexDrop;
+	// its average is exact (Bianco Hills' piranha plants, all TB). The see-through variant (the
+	// plants) below 255, while being cleaned, drops the ramp instead: both textures stay, its goop
+	// swirled and the plant showing through, which looked best there, and the ramp's average alpha
+	// passes the alpha test as all its texels do. Mario's material keeps s_fourTexDrop (TB).
+	const int drop = konstScalar(t.ksel[0] & 31) >= 255 ? 1 : fourTexAlpha(t) == 1 ? 3 : s_fourTexDrop;
 	uint8_t src[4];
 	t.nUnits = 0;
 	uint32_t bufColor = 0;
