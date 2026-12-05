@@ -3647,15 +3647,18 @@ static bool isFourTexSetup(const TevSetup& t) {
 }
 
 static void translateFourTex(TevSetup& t, PicaState& st) {
-	tevLogOnce("four textures: one read as its average, the specular left out", uint32_t(s_fourTexDrop), t.numStages,
-	           t.colorEnv[0], t.alphaEnv[0]);
+	tevLogOnce("four textures: one read as its average, the specular left out", 0, t.numStages, t.colorEnv[0],
+	           t.alphaEnv[0]);
 	enum : uint16_t { OPC_ALPHA = 2 };
 	const int pr[4] = {t.stagePair[0], t.stagePair[1], t.stagePair[2], t.stagePair[3]};  // mask, TA, TB, ramp
+	// K 255: the step is never set (no mask texel is above it), TA is not shown and reading it as
+	// its average is exact (Bianco Hills' piranha plants, all TB).
+	const int drop = konstScalar(t.ksel[0] & 31) >= 255 ? 1 : s_fourTexDrop;
 	uint8_t src[4];
 	t.nUnits = 0;
 	uint32_t bufColor = 0;
 	for (int i = 0; i < 4; i++) {
-		if (i == s_fourTexDrop) {
+		if (i == drop) {
 			src[i] = SRC_BUFFER;
 			for (int c = 0; c < 4; c++) bufColor |= uint32_t(clampByte(t.pairConst[pr[i]][c])) << (8 * c);
 		} else {
