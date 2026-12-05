@@ -3613,14 +3613,26 @@ static int konstScalar(uint32_t kc) {  // a konst selector's value when it is on
 	return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
 }
 
+// The material's alpha: 0, channel 1's (its alpha stages all zero but the last, RASA); 1, the
+// ramp's alpha times two konsts (TD.a k3a in stage 3, times k4a in stage 4: a see-through part);
+// -1 another.
+static int fourTexAlpha(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };
+	const uint32_t a0 = low(t.alphaEnv[0]), a1 = low(t.alphaEnv[1]), a2 = low(t.alphaEnv[2]), a3 = low(t.alphaEnv[3]),
+	               a4 = low(t.alphaEnv[4]);
+	if (a0 == 0x08FFF0 && a1 == 0x08FFF0 && a2 == 0x08FFF0 && a3 == 0x00FFF0 && a4 == 0x00FFD0) return 0;
+	if (a0 == 0x08FFF0 && a1 == 0x08F370 && a2 == 0x08E370 && a3 == 0x00E370 && a4 == 0x00F870 &&
+	    konstScalar((t.ksel[3] >> 5) & 31) >= 0 && konstScalar((t.ksel[4] >> 5) & 31) >= 0)
+		return 1;
+	return -1;
+}
+
 static bool isFourTexSetup(const TevSetup& t) {
 	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
 	if (t.numStages != 5 || t.colorEnv[0] != 0xDB9ECF || t.colorEnv[1] != 0x08F86F || t.colorEnv[2] != 0x088F60 ||
 	    t.colorEnv[3] != 0x8A8AE2 || t.colorEnv[4] != 0x0A4AE0)
 		return false;
-	for (int s = 0; s < 4; s++)
-		if (low(t.alphaEnv[s]) != (s < 3 ? 0x08FFF0u : 0x00FFF0u)) return false;
-	if (low(t.alphaEnv[4]) != 0x00FFD0) return false;
+	if (fourTexAlpha(t) < 0) return false;
 	int pr[4];
 	for (int s = 0; s < 4; s++) {
 		pr[s] = t.stagePair[s];
@@ -3689,16 +3701,24 @@ static void translateFourTex(TevSetup& t, PicaState& st) {
 	s2.func_alpha = FN_ADD;
 	s2.scale_alpha = 2;
 	s2.color = keep * 0x010101u;
-	// 3: P = step ? TA : TB.
+	// 3: P = step ? TA : TB; (the alpha of a see-through part: TD.a k3a k4a).
 	PicaTevStage& s3 = stage(3);
 	s3.src_rgb = uint16_t(src[1] | src[2] << 4 | SRC_PREVIOUS << 8);
 	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
 	s3.func_rgb = FN_INTERPOLATE;
-	// 4: P + that - 1/2, clamped; the alpha channel 1's.
+	const bool rampAlpha = fourTexAlpha(t) == 1;
+	if (rampAlpha) {
+		auto kf = [](int k) { return k + (k >> 7); };  // GX's lerp factor, / 256
+		const int ka = kf(konstScalar((t.ksel[3] >> 5) & 31)) * kf(konstScalar((t.ksel[4] >> 5) & 31)) * 255 / 65536;
+		s3.src_alpha = uint16_t(src[3] | SRC_CONSTANT << 4);
+		s3.func_alpha = FN_MODULATE;
+		s3.color = uint32_t(ka) << 24;
+	}
+	// 4: P + that - 1/2, clamped; the alpha: channel 1's, or stage 3's.
 	PicaTevStage& s4 = stage(4);
 	s4.src_rgb = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
 	s4.func_rgb = FN_ADD_SIGNED;
-	s4.src_alpha = aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s4.src_alpha = rampAlpha ? SRC_PREVIOUS : aVtx ? SRC_PRIMARY : SRC_CONSTANT;
 	s4.color = aConst << 24;
 	st.nstages = 5;
 	st.buf_rgb = uint8_t(1u << 2);
