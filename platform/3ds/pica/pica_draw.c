@@ -2495,6 +2495,8 @@ typedef struct {
 	/* The part of the texture fetched into buf (readback_region): 8x8 tiles from column tc0 and row
 	 * tr0, ncols across and nrows down, buf's tile rows ncols * 256 bytes apart. */
 	uint16_t tc0, tr0, ncols, nrows;
+	volatile uint32_t* done; /* set to doneVal once written (pica_efb_readback_flag), else NULL */
+	uint32_t doneVal;
 } Readback;
 #define MAX_READBACK 8
 #define RB_MAX_W 1024 /* GX copies are at most 1024 wide */
@@ -2536,6 +2538,19 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->ww = t->ww;
 	r->wh = t->wh;
 	r->buf = NULL;
+	r->done = NULL;
+	r->doneVal = 0;
+}
+void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
+                            float w, float h, volatile uint32_t* done, uint32_t doneVal)
+{
+	const int n = s_nrbCur;
+	pica_efb_readback(t, dest, dw, dh, tilesPerRow, chan, x, y, w, h);
+	for (int i = 0; i < s_nrbCur; i++)
+		if (s_rbCur[i].dest == (uint8_t*)dest && (i >= n || s_rbCur[i].tex == t)) {
+			s_rbCur[i].done = done;
+			s_rbCur[i].doneVal = doneVal;
+		}
 }
 
 /* The source texel column (row) the readback samples for destination column x (row y): the
@@ -2734,6 +2749,10 @@ static void readback_finish(void)
 		end_mark(PICA_END_RB_INVAL);
 		if (r->chan == 6) {  /* a depth copy */
 			readback_rows_z24(r);
+			if (r->done) {
+				__dmb();
+				*r->done = r->doneVal;
+			}
 			LIN_LOCK();
 			linearFree(r->buf);
 			LIN_UNLOCK();
@@ -2743,7 +2762,7 @@ static void readback_finish(void)
 		}
 		const uint32_t bytes = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
 		uint32_t before = 0, after = 0, maxv = 0;
-		const int logIt = s_rbDone % 150 == 0;
+		const int logIt = s_rbDone % 150 == 0 && !r->done; /* (not the GX peeks' small windows) */
 		if (logIt)
 			for (uint32_t k = 0; k < bytes; k++) before += r->dest[k] > 100;
 		if (s_rbDone == 0) rb_dump("cpu", r);
@@ -2765,6 +2784,10 @@ static void readback_finish(void)
 			fprintf(stderr, "[pica] readback %u: %p %ux%u chan %u, texels over 100: %lu before, %lu after (max %lu)\n",
 			        (unsigned)s_rbDone, (void*)r->dest, r->dw, r->dh, r->chan, (unsigned long)before,
 			        (unsigned long)after, (unsigned long)maxv);
+		}
+		if (r->done) {
+			__dmb();
+			*r->done = r->doneVal;
 		}
 		LIN_LOCK();
 		linearFree(r->buf);

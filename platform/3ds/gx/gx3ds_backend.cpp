@@ -4853,7 +4853,7 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -5379,6 +5379,7 @@ static void renderDraw(const RecHdr* h) {
 }
 
 static void renderCopy(const CopyRec* c);
+static void renderPeek(const uint8_t* body);
 
 // Native J3D (sms-pc-port patch 0035, gx_fifo.cpp; docs/native-j3d.md stage 1). GX thread: a
 // material's image, the XF words a shape loads, and the native flag of the batches that follow,
@@ -5507,6 +5508,7 @@ static void renderDrain() {
 		case RC_STATE: renderState(body); break;
 		case RC_DRAW: renderDraw(h); break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;
+		case RC_PEEK: renderPeek(body); break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
@@ -6506,6 +6508,101 @@ static bool streamCopyList(const void* list, uint32_t n) {
 	return hit;
 }
 
+static void peekQueue(uint16_t token);  // the EFB peeks' snapshots (below)
+// EFB peeks (GXPeekZ, GXPeekARGB). The game peeks from draw-sync callbacks, at points of the frame
+// its tokens mark: the sun's glare reads the depth at 17 points over the sun after the opaque scene
+// (TSunModel::getZBufValue, token 0x7D: 0xFFFFFF where nothing was drawn, so the sun shows there),
+// and Mario's occlusion probe reads the alpha at his screen position after a cube drawn there with
+// destination alpha 0x10 (TMario::drawSyncCallback: 0x10 in view, else hidden, which draws his
+// silhouette through what hides him). Here the GX thread passes a token long before the GPU draws
+// that point, so the EFB cannot be read in the callback. Instead, a callback's peeks are noted (the
+// token and the points' box), and from then on when the GX thread passes that token, a window of
+// the EFB around those points (depth, or colour's alpha) is copied at that place in the frame and
+// read back (pica_efb_readback_flag, two frames later); a peek answers from the newest window that
+// has arrived and holds its point: a value two to three frames old, as from a GPU that far behind.
+// Until one has (the first frames, or a point outside it), the old answers: depth 0 (the sun
+// hidden) and alpha 0x10 (Mario in view). Colour peeks give the alpha only (red, green, blue 0):
+// the one caller reads nothing else.
+static const int kPeekKinds = 2, kPeekSlots = 4, kPeekMax = 128, kPeekMargin = 16;  // kinds: 0 alpha, 1 depth
+struct PeekSlot {
+	volatile uint32_t done;  // the seq it holds once written (render thread)
+	volatile uint32_t seq;
+	volatile int16_t x, y, w, h;  // EFB pixels
+	uint8_t* buf;                 // GX tiles: A8 (8x4), Z24X8 (4x4, 64 bytes)
+};
+alignas(32) static uint8_t s_peekBufA[kPeekSlots][kPeekMax * kPeekMax], s_peekBufZ[kPeekSlots][kPeekMax * kPeekMax * 4];
+static PeekSlot s_peekSlot[kPeekKinds][kPeekSlots] = {
+    {{0, 0, 0, 0, 0, 0, s_peekBufA[0]}, {0, 0, 0, 0, 0, 0, s_peekBufA[1]}, {0, 0, 0, 0, 0, 0, s_peekBufA[2]}, {0, 0, 0, 0, 0, 0, s_peekBufA[3]}},
+    {{0, 0, 0, 0, 0, 0, s_peekBufZ[0]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[1]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[2]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[3]}}};
+static std::atomic<uint32_t> s_peekWantToken[kPeekKinds] = {{0x10000u}, {0x10000u}};  // none: 0x10000
+static std::atomic<uint64_t> s_peekWantBox[kPeekKinds];  // x0, y0, x1, y1 (16 bits each)
+static uint32_t s_peekSeq[kPeekKinds];   // GX thread: snapshots queued
+static uint16_t s_peekToken;             // game thread: the token whose callback runs
+static uint32_t s_peekCall, s_peekBoxCall[kPeekKinds];  // game thread: callbacks so far; the box's callback
+static int s_peekBox[kPeekKinds][4];
+static uint32_t s_peekAsked[kPeekKinds], s_peekHit[kPeekKinds];
+struct PeekRec {
+	uint8_t kind, slot;
+	uint16_t token;
+	uint32_t seq;
+	int16_t x, y, w, h;
+};
+
+// Game thread: the point noted for the next frames' snapshots, and the value from the newest one.
+static bool peekRead(int kind, int x, int y, uint32_t* out) {
+	if (!s_pmInToken) return false;  // (not from a callback: no token to snapshot at)
+	s_peekAsked[kind]++;
+	int* b = s_peekBox[kind];
+	if (s_peekBoxCall[kind] != s_peekCall || s_peekWantToken[kind].load(std::memory_order_relaxed) != s_peekToken) {
+		s_peekBoxCall[kind] = s_peekCall;
+		b[0] = b[2] = x, b[1] = b[3] = y;
+		s_peekWantToken[kind].store(s_peekToken, std::memory_order_relaxed);
+	} else {
+		b[0] = std::min(b[0], x), b[1] = std::min(b[1], y), b[2] = std::max(b[2], x), b[3] = std::max(b[3], y);
+	}
+	s_peekWantBox[kind].store(uint64_t(uint16_t(b[0])) | uint64_t(uint16_t(b[1])) << 16 | uint64_t(uint16_t(b[2])) << 32 |
+	                              uint64_t(uint16_t(b[3])) << 48,
+	                          std::memory_order_release);
+	const PeekSlot* best = nullptr;
+	uint32_t bestSeq = 0;
+	for (const PeekSlot& sl : s_peekSlot[kind]) {
+		const uint32_t d = sl.done;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (!d || d != sl.seq || d <= bestSeq) continue;
+		if (x < sl.x || y < sl.y || x >= sl.x + sl.w || y >= sl.y + sl.h) continue;
+		best = &sl;
+		bestSeq = d;
+	}
+	if (!best) return false;
+	const int u = x - best->x, v = y - best->y;
+	uint32_t val;
+	if (kind == 1) {
+		const uint8_t* t = best->buf + (uint32_t(v >> 2) * uint32_t((best->w + 3) / 4) + uint32_t(u >> 2)) * 64 +
+		                   uint32_t(v & 3) * 8 + uint32_t(u & 3) * 2;
+		val = uint32_t(t[1]) << 16 | uint32_t(t[32]) << 8 | t[33];
+	} else {
+		val = uint32_t(best->buf[(uint32_t(v >> 2) * uint32_t((best->w + 7) / 8) + uint32_t(u >> 3)) * 32 +
+		                         uint32_t(v & 3) * 8 + uint32_t(u & 7)]) << 24;
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (best->done != bestSeq) return false;  // reused meanwhile
+	if (++s_peekHit[kind] % 1000 == 1)
+		fprintf(stderr, "[gx3ds] EFB peeks (%s): %lu of %lu answered from a snapshot\n", kind ? "depth" : "alpha",
+		        (unsigned long)s_peekHit[kind], (unsigned long)s_peekAsked[kind]);
+	*out = val;
+	return true;
+}
+
+uint32_t peekColor(int x, int y) {
+	uint32_t v;
+	return peekRead(0, x, y, &v) ? v : 0x10000000u;
+}
+uint32_t peekZ(int x, int y) {
+	uint32_t v;
+	return peekRead(1, x, y, &v) ? v : 0;
+}
+
+
 // Draw-sync tokens, GX thread -> game thread.
 static const uint32_t kTokens = 256;
 static uint16_t s_tok[kTokens];
@@ -6518,6 +6615,7 @@ static void streamToken(uint16_t t) {
 		if (!s_tokDropped++) fprintf(stderr, "[gx3ds] draw-sync tokens not taken by the game: dropped\n");
 		return;
 	}
+	peekQueue(t);
 	s_tok[h % kTokens] = t;
 	s_tokMetric[h % kTokens] = s_pmCount + 4 * s_pmTris;
 	s_pmActive = false;  // a count runs from its clear to the token its read waits for
@@ -6532,6 +6630,8 @@ static void streamTokenPoll() {
 		const uint16_t token = s_tok[t % kTokens];
 		s_pmTokenValue = s_tokMetric[t % kTokens];
 		s_tokTail.store(t + 1, std::memory_order_release);
+		s_peekToken = token;
+		s_peekCall++;
 		if (!drawSyncCallback) continue;
 		GXPC_DrawSyncCalls++;
 		const uint64_t t0 = svcGetSystemTick();
@@ -6829,6 +6929,84 @@ void executeCopy(uint32_t ctrl) {
 	}
 }
 
+// GX thread, at a token: the EFB windows the peeks of its callback want (peekRead), queued here
+// in the frame, after the draws before the token.
+static void peekQueue(uint16_t token) {
+	if (!s_ready) return;
+	for (int k = 0; k < kPeekKinds; k++) {
+		if (s_peekWantToken[k].load(std::memory_order_relaxed) != token) continue;
+		const uint64_t b = s_peekWantBox[k].load(std::memory_order_acquire);
+		const int x0 = int(b & 0xFFFF), y0 = int((b >> 16) & 0xFFFF), x1 = int((b >> 32) & 0xFFFF), y1 = int(b >> 48);
+		if (x1 < x0 || y1 < y0) continue;
+		// The box and a margin (the points move between frames), in 8-pixel steps, at most kPeekMax
+		// across (centred on the box when it is wider).
+		auto span = [](int lo, int hi, int* o, int* n) {
+			int w = std::min(kPeekMax, (hi - lo + 1 + 2 * kPeekMargin + 7) & ~7);
+			int a = (lo + hi + 1) / 2 - w / 2;
+			a = std::max(0, std::min(a, 1023 - w + 1));
+			*o = a;
+			*n = w;
+		};
+		int x, y, w, h;
+		span(x0, x1, &x, &w);
+		span(y0, y1, &y, &h);
+		const uint32_t seq = ++s_peekSeq[k];
+		PeekSlot& sl = s_peekSlot[k][seq % kPeekSlots];
+		sl.done = 0;
+		std::atomic_thread_fence(std::memory_order_release);
+		sl.seq = seq;
+		sl.x = int16_t(x), sl.y = int16_t(y), sl.w = int16_t(w), sl.h = int16_t(h);
+		flushBatch();
+		rcInit();
+		emitState();
+		const uint32_t size = uint32_t(sizeof(RecHdr) + sizeof(PeekRec) + 7) & ~7u;
+		uint8_t* p = rcReserve(size);
+		RecHdr* hd = reinterpret_cast<RecHdr*>(p);
+		hd->type = RC_PEEK;
+		hd->size = size;
+		PeekRec* r = reinterpret_cast<PeekRec*>(p + sizeof(RecHdr));
+		r->kind = uint8_t(k);
+		r->slot = uint8_t(seq % kPeekSlots);
+		r->token = token;
+		r->seq = seq;
+		r->x = int16_t(x), r->y = int16_t(y), r->w = int16_t(w), r->h = int16_t(h);
+		rcCommit(size);
+	}
+}
+
+// Render side: the window copied (depth as is, colour with its alpha in all four channels) and
+// read back into the slot.
+static void renderPeek(const uint8_t* body) {
+	const PeekRec* r = reinterpret_cast<const PeekRec*>(body);
+	static PicaTex* tex[kPeekKinds];
+	static bool said[kPeekKinds];
+	const float rx = r->x, ry = r->y, rw = r->w, rh = r->h, rowScale = efbRowScale();
+	uint16_t tw, th;
+	float win[4];
+	pica_copy_tex_layout(rx, ry, rw, rh, 0, 1, rowScale, &tw, &th, win);
+	PicaTex*& t = tex[r->kind];
+	if (t && !pica_copy_tex_fits(t, tw, th, 0)) {
+		pica_tex_free(t);
+		t = nullptr;
+	}
+	if (!t) t = pica_copy_tex_create(tw, th, 0);
+	if (!t) return;
+	PeekSlot& sl = s_peekSlot[r->kind][r->slot];
+	if (r->kind == 1) {
+		pica_efb_depth_copy_to(t, win, rowScale);
+		pica_efb_readback_flag(t, sl.buf, r->w, r->h, (r->w + 3) / 4, 6, rx, ry, rw, rh, &sl.done, r->seq);
+	} else {
+		const bool noAlpha = (rs.bp[BP_PE_CONTROL] & 7) != 1;  // EFB alpha reads as 1 without it
+		pica_efb_copy_to_ch(t, noAlpha, 3, win, rowScale);
+		pica_efb_readback_flag(t, sl.buf, r->w, r->h, (r->w + 7) / 8, 3, rx, ry, rw, rh, &sl.done, r->seq);
+	}
+	if (!said[r->kind]) {
+		said[r->kind] = true;
+		fprintf(stderr, "[gx3ds] EFB peeks: token %u reads the %s, from a %dx%d window at %d,%d copied there\n",
+		        unsigned(r->token), r->kind ? "depth" : "alpha", r->w, r->h, r->x, r->y);
+	}
+}
+
 // Render side.
 static void renderCopy(const CopyRec* cr) {
 	const uint32_t ctrl = cr->ctrl;
@@ -7052,13 +7230,6 @@ void textureInvalidateAll() {}
 void textureInvalidateRange(const void*, uint32_t) {}
 void textureCpuWrote(const void*, uint32_t) {}
 unsigned efbCopyLookup(const void*, int*, int*) { return 0; }
-// GXPeekARGB: the EFB is not read back here. Its one caller is Mario's occlusion probe
-// (TMario::drawSyncCallback), which takes alpha 0x10 at his screen position for "in view" and
-// anything else for "hidden": with 0 he was hidden every frame, so the silhouette mode stayed on and
-// drew every nearby actor's and item's "?" marker through the ground (TQuestionManager, depth
-// GREATER). Reported in view until the EFB can be peeked (no silhouette behind walls meanwhile).
-uint32_t peekColor(int, int) { return 0x10000000u; }
-uint32_t peekZ(int, int) { return 0; }
 // Pixel metrics (GXClearPixMetric, GXReadPixMetric): pixMetricCount below; the read is what that
 // counted (with each draw-sync token: pixMetricToken).
 void pixMetricClear() {

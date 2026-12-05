@@ -163,6 +163,10 @@ void pica_efb_uv(float x, float y, float* s, float* t);
  * tilesPerRow of them a row). */
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h);
+/* The same, and *done set to doneVal once dest is written (the GX peeks: EFB values the game reads
+ * back, gx3ds_backend.cpp peekZ / peekColor). */
+void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
+                            float w, float h, volatile uint32_t* done, uint32_t doneVal);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
