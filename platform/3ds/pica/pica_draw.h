@@ -314,6 +314,7 @@ int pica_gpu_test_seen(void);     /* a test may have touched the frame being dra
  * picture's shape on the top screen (aspect: 0 stretched to 5:3, 1 4:3 pillarboxed). */
 void pica_set_render_size(int w, int h);
 void pica_set_aspect_43(int on);
+float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */
 int pica_heap_flush(void);
 /* Non-zero: the draws that follow are scissored to 8x8 pixels (per-object GPU cost). */

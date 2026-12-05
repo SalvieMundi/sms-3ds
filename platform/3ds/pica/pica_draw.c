@@ -49,6 +49,9 @@ void pica_set_render_size(int w, int h)
 	s_efbH = (uint16_t)(h < 64 ? 64 : h > EFB_TEX_H ? EFB_TEX_H : h);
 }
 void pica_set_aspect_43(int on) { if (!s_ready) s_aspect43 = on; }
+/* How much wider than tall one EFB pixel shows on the top screen: the 640x448 EFB over 400 (or, 4:3,
+ * 320) of the screen's columns and its 240 rows. 2D drawn to look round on it divides its width by this. */
+float pica_efb_pixel_aspect(void) { return (s_aspect43 ? 320.0f : 400.0f) / PICA_EFB_WIDTH * PICA_EFB_HEIGHT / 240.0f; }
 static C3D_RenderTarget* s_top;
 static C3D_RenderTarget* s_efb;
 static C3D_Tex s_efbTex;
