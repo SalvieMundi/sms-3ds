@@ -3589,6 +3589,123 @@ static void translateCoinSpec(TevSetup& t, PicaState& st) {
 	st.buf_color = c1;
 }
 
+// The characters' and FLUDD's material (Mario's, in every stage): four textures and both colour
+// channels. As GX computes it:
+//   step = [TM.a > K] (a GR16 compare of the mask with a konst), P = step ? TA : TB,
+//   L = clamp(C0 + lerp(TD, RAS0, k3) - 128) (TD the shading ramp, a colour texgen's lookup),
+//   out = clamp(P + lerp(L, SPEC, k4) - 128) (SPEC channel 1's specular).
+// PICA has three texture units and one colour per vertex: one texture is read as its average
+// (s_fourTexDrop: 0 the mask, 1 TA, 2 TB, 3 the ramp) and SPEC as 0 (the highlights left out).
+// TB by default: on Mario TA is his colours and TB what the mask lets through below K (konst,
+// set by the game: the goop on him, as it looks), so only goop patches lose their pattern; the
+// mask's average scrambled his colours, TA's whitened him, and the ramp's lost the cel shading.
+// The rest is exact: the step from saturating stages in the alpha lanes, L in the colour lanes,
+// the dropped texture's average from the combiner buffer's colour (read before stage 4).
+static int s_fourTexDrop = 2;
+extern "C" void GX3DS_SetFourTexDrop(int which) { s_fourTexDrop = which >= 0 && which <= 3 ? which : 2; }
+
+static int konstScalar(uint32_t kc) {  // a konst selector's value when it is one value for r, g, b (else -1)
+	static const int k8[8] = {255, 223, 191, 159, 127, 95, 63, 31};
+	if (kc < 8) return k8[kc];
+	if (kc < 16) return -1;
+	const uint32_t i = kc & 3, comp = (kc - 16) >> 2;  // r, g, b, a
+	const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
+	return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
+}
+
+static bool isFourTexSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 5 || t.colorEnv[0] != 0xDB9ECF || t.colorEnv[1] != 0x08F86F || t.colorEnv[2] != 0x088F60 ||
+	    t.colorEnv[3] != 0x8A8AE2 || t.colorEnv[4] != 0x0A4AE0)
+		return false;
+	for (int s = 0; s < 4; s++)
+		if (low(t.alphaEnv[s]) != (s < 3 ? 0x08FFF0u : 0x00FFF0u)) return false;
+	if (low(t.alphaEnv[4]) != 0x00FFD0) return false;
+	int pr[4];
+	for (int s = 0; s < 4; s++) {
+		pr[s] = t.stagePair[s];
+		if (pr[s] < 0) return false;
+		for (int k = 0; k < s; k++)
+			if (pr[k] == pr[s]) return false;  // four different textures (else the general translation fits)
+	}
+	if (((t.order[3] >> 7) & 7) != 0 || ((t.order[4] >> 7) & 7) != 1 || t.rasRgbChan != 0) return false;
+	for (int s = 0; s < 5; s++)
+		if (t.swap[t.alphaEnv[s] & 3] != 0xE4 || t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;
+	return konstScalar(t.ksel[0] & 31) >= 0 && konstScalar(t.ksel[3] & 31) >= 0 && konstScalar(t.ksel[4] & 31) >= 0;
+}
+
+static void translateFourTex(TevSetup& t, PicaState& st) {
+	tevLogOnce("four textures: one read as its average, the specular left out", uint32_t(s_fourTexDrop), t.numStages,
+	           t.colorEnv[0], t.alphaEnv[0]);
+	enum : uint16_t { OPC_ALPHA = 2 };
+	const int pr[4] = {t.stagePair[0], t.stagePair[1], t.stagePair[2], t.stagePair[3]};  // mask, TA, TB, ramp
+	uint8_t src[4];
+	t.nUnits = 0;
+	uint32_t bufColor = 0;
+	for (int i = 0; i < 4; i++) {
+		if (i == s_fourTexDrop) {
+			src[i] = SRC_BUFFER;
+			for (int c = 0; c < 4; c++) bufColor |= uint32_t(clampByte(t.pairConst[pr[i]][c])) << (8 * c);
+		} else {
+			src[i] = uint8_t(SRC_TEX0 + t.nUnits);
+			t.unitPair[t.nUnits++] = pr[i];
+		}
+	}
+	const int K = konstScalar(t.ksel[0] & 31), k3 = konstScalar(t.ksel[3] & 31), k4 = konstScalar(t.ksel[4] & 31);
+	const uint32_t k3c = uint32_t(k3 + (k3 >> 7)) * 255 / 256;  // GX's lerp factor (c + c>>7) / 256, in PICA's / 255
+	const uint32_t keep = uint32_t(256 - (k4 + (k4 >> 7))) * 255 / 256;  // lerp(L, 0, k4) = L (256 - k4') / 256
+	uint32_t c0 = 0;
+	for (int c = 0; c < 3; c++) c0 |= uint32_t(clampByte(tevRegComp(1, c))) << (8 * c);
+	const bool aVtx = t.rasAChan == 1 && t.aVarying[1];
+	const uint32_t aConst = uint32_t(clampByte(t.rasConst[1][3]));
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = ps.src_alpha = SRC_PREVIOUS;
+		ps.func_rgb = ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: lerp(TD, RAS0, k3); (TM.a - K) * 4.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_PRIMARY | src[3] << 4 | SRC_CONSTANT << 8);
+	s0.func_rgb = FN_INTERPOLATE;
+	s0.src_alpha = uint16_t(src[0] | SRC_CONSTANT << 4);
+	s0.func_alpha = FN_SUBTRACT;
+	s0.scale_alpha = 2;
+	s0.color = k3c * 0x010101u | uint32_t(K) << 24;
+	// 1: L = C0 + that - 1/2, clamped; * 8.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_ADD_SIGNED;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_alpha = FN_ADD;
+	s1.scale_alpha = 2;
+	s1.color = c0;
+	// 2: L (256 - k4') / 256 (kept in the buffer for stage 4); step = (TM.a - K) * 256, saturated.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s2.func_rgb = FN_MODULATE;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	s2.scale_alpha = 2;
+	s2.color = keep * 0x010101u;
+	// 3: P = step ? TA : TB.
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(src[1] | src[2] << 4 | SRC_PREVIOUS << 8);
+	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s3.func_rgb = FN_INTERPOLATE;
+	// 4: P + that - 1/2, clamped; the alpha channel 1's.
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
+	s4.func_rgb = FN_ADD_SIGNED;
+	s4.src_alpha = aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s4.color = aConst << 24;
+	st.nstages = 5;
+	st.buf_rgb = uint8_t(1u << 2);
+	st.buf_alpha = 0;
+	st.buf_color = bufColor;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -4622,6 +4739,9 @@ static void drawTriangles() {
 			translateStamp(tev, st);
 		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateSeaWrap(tev, st);
+		} else if (isFourTexSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]] &&
+		           ptex[tev.stagePair[3]]) {
+			translateFourTex(tev, st);
 		} else if (isCoinSpecSetup(tev)) {
 			translateCoinSpec(tev, st);
 		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {

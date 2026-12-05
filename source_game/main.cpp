@@ -167,6 +167,7 @@ extern "C" unsigned SMS3DS_ProfRunsDone;  // prof_3ds.cpp: profile runs finished
 void pica_request_stop(void);
 void GX3DS_SetVerboseLog(int on);
 void GX3DS_SetSkipTev(unsigned id, unsigned to);  // gx3ds_backend.cpp: autorun.txt skip_tev (debugging)
+void GX3DS_SetFourTexDrop(int which);  // gx3ds_backend.cpp: autorun.txt tev4_drop (testing)
 void GX3DS_NewStage(void);  // gx3ds_backend.cpp: a new stage loads (the renderer's caches of the last go)
 void SMS3DS_LiteStage(int stage);  // prof_3ds.cpp: the stage that loads (its draw distance with lite on)
 extern volatile uint64_t GX3DS_MainBusyTicks;  // gx3ds_backend.cpp: the [perf] "status screen" share
@@ -1189,6 +1190,9 @@ static void* game_thread(void*)
 		}
 		// skip_tev = N or N-M: draws of the renderer log's TEV setups #N (to #M) left out (with
 		// renderer_log; debugging)
+		// tev4_drop = 0-3: which texture of the four-texture character material is read as its
+		// average (0 the mask, 1 and 2 the two it chooses between, 3 the shading ramp; testing)
+		if (setting_value(kAutoPath, "tev4_drop", v, sizeof v)) GX3DS_SetFourTexDrop(atoi(v));
 		if (setting_value(kAutoPath, "skip_tev", v, sizeof v)) {
 			unsigned a = 0, b = 0;
 			if (sscanf(v, "%u-%u", &a, &b) < 2) b = a;
