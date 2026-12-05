@@ -673,6 +673,11 @@ static const char kDefaultSettings[] =
     "# GameCube's arithmetic (on), or drawn as translated (off).\n"
     "tev_compiler = on\n"
     "\n"
+    "# Indirect texturing (one texture moving another's lookup: Shadow Mario's colours, water),\n"
+    "# which the 3DS cannot do per pixel, taken at each vertex: on, shadow_mario (his material\n"
+    "# only: the rest drawn without it, faster) or off (none: the GPU path, fastest).\n"
+    "indirect_texturing = on\n"
+    "\n"
     "# Draws with projective texgens (the sea's and Bowser's hot tub's lookups of the screen) on the\n"
     "# GPU path through a second shader (on), or on the CPU path (off). Not working yet: its first\n"
     "# try locked a New 3DS's GPU up at the title screen, and the title's sky still comes out black.\n"
@@ -730,6 +735,7 @@ extern "C" void GX3DS_SetMips(int on);
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
+extern "C" void GX3DS_SetIndirect(int mode);    // gx3ds_backend.cpp: settings.txt indirect_texturing
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
 #ifndef SMS3DS_STATE_BLOCKS_DEFAULT
@@ -1160,6 +1166,16 @@ static void* game_thread(void*)
 			GX3DS_SetTevCompiler(tevc);
 			fprintf(stderr, "[3ds] materials the translation gets wrong: %s (tev_compiler)\n",
 			        tevc ? "compiled through their algebra" : "drawn as translated");
+		}
+		// indirect_texturing: on (the default), shadow_mario (his material only) or off.
+		{
+			int mode = 1;
+			if (setting_value(kAutoPath, "indirect_texturing", v, sizeof v) ||
+			    setting_value(kSettingsPath, "indirect_texturing", v, sizeof v))
+				mode = strcmp(v, "off") == 0 ? 0 : strcmp(v, "shadow_mario") == 0 ? 2 : 1;
+			GX3DS_SetIndirect(mode);
+			fprintf(stderr, "[3ds] indirect texturing: %s (indirect_texturing)\n",
+			        mode == 0 ? "off" : mode == 2 ? "Shadow Mario's material only, per vertex" : "per vertex");
 		}
 		// gpu_projective = on: draws with projective texgens (the screen-copy lookups of the sea and of
 		// Bowser's hot tub's water) on the GPU path, through shaders/gx_proj.v.pica. Not working yet:
