@@ -90,6 +90,10 @@ The ones a player may want:
 - `etc1_textures = on`: compressed textures as ETC1, so more of them fit in the GPU's memory
   (faster in Bianco Hills and Delfino Plaza; a little colour loss, about a second more per stage
   load).
+- `texture_16bit`: `cmpr` (the default) keeps every texture's colours exact but the compressed
+  (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
+  (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
+  less memory, banding in smooth colours).
 - `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
   over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
   widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).

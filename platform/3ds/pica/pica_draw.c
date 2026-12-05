@@ -707,9 +707,10 @@ static void tex_flush(PicaTex* t)
 uint64_t etc1_encode_tex(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int alpha);
 static uint32_t s_etcCount, s_etcBytes, s_etcEncodes;
 static uint64_t s_etcTicks, s_etcErr, s_etcTexels;
+static inline int is_etc(int fmt) { return fmt == PICA_TF_ETC1 || fmt == PICA_TF_ETC1A4; }
 static void etc_count(const PicaTex* t, int sign)
 {
-	if (t->fmt < PICA_TF_ETC1) return;
+	if (!is_etc(t->fmt)) return;
 	s_etcCount += (uint32_t)sign;
 	s_etcBytes += (uint32_t)sign * t->bytes;
 }
@@ -763,9 +764,9 @@ static PicaTex* tex_create(uint32_t w, uint32_t h, GPU_TEXCOLOR fmt, uint32_t bp
 PicaTex* pica_tex_create(uint32_t w, uint32_t h) { return tex_create(w, h, GPU_RGBA8, 4); }
 PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt)
 {
-	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4};
-	static const uint8_t kBpp[] = {4, 2, 2, 2, 2, 1, 0, 1};
-	if (fmt < 0 || fmt > PICA_TF_ETC1A4) fmt = PICA_TF_RGBA8;
+	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8};
+	static const uint8_t kBpp[] = {4, 2, 2, 2, 2, 1, 0, 1, 3};
+	if (fmt < 0 || fmt > PICA_TF_RGB8) fmt = PICA_TF_RGBA8;
 	PicaTex* t = tex_create(w, h, kGpu[fmt], kBpp[fmt]);
 	if (t) t->fmt = fmt;
 	if (t) etc_count(t, 1);
@@ -824,6 +825,11 @@ static void tex_swizzle_small(void* dst, uint32_t w, uint32_t h, const uint8_t* 
 				break;
 			case PICA_TF_RGBA4: d16[i] = (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4); break;
 			case PICA_TF_LA8: d16[i] = (uint16_t)(p[0] << 8 | p[3]); break;
+			case PICA_TF_RGB8: /* bytes blue, green, red */
+				d8[3 * i] = p[2];
+				d8[3 * i + 1] = p[1];
+				d8[3 * i + 2] = p[0];
+				break;
 			default: d8[i] = p[0]; break; /* L8 */
 			}
 		}
@@ -833,7 +839,7 @@ static void tex_swizzle_small(void* dst, uint32_t w, uint32_t h, const uint8_t* 
 void pica_tex_upload(PicaTex* t, const uint8_t* rgba)
 {
 	if (!t) return;
-	if (t->fmt >= PICA_TF_ETC1)
+	if (is_etc(t->fmt))
 		etc_encode(t->tex.data, t->tex.width, t->tex.height, rgba, t->fmt);
 	else if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)t->tex.data, t->tex.width, t->tex.height, rgba);
@@ -868,9 +874,9 @@ void pica_worker_wait(void)
 
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt)
 {
-	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4};
+	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8};
 	if (!pica_init() || levels < 1) return NULL;
-	if (fmt < 0 || fmt > PICA_TF_ETC1A4) fmt = PICA_TF_RGBA8;
+	if (fmt < 0 || fmt > PICA_TF_RGB8) fmt = PICA_TF_RGBA8;
 	PicaTex* t = (PicaTex*)calloc(1, sizeof *t);
 	if (!t) return NULL;
 	const bool ok = tex_init(&t->tex, w, h, levels - 1, kGpu[fmt]);
@@ -891,7 +897,7 @@ void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba)
 {
 	if (!t || level > t->tex.maxLevel) return;
 	void* dst = C3D_Tex2DGetImagePtr(&t->tex, level, NULL);
-	if (t->fmt >= PICA_TF_ETC1)
+	if (is_etc(t->fmt))
 		etc_encode(dst, t->tex.width >> level, t->tex.height >> level, rgba, t->fmt);
 	else if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)dst, t->tex.width >> level, t->tex.height >> level, rgba);
@@ -934,7 +940,7 @@ uint32_t pica_tex_check(PicaTex* t, const uint8_t* rgba, const void* raw, uint32
 	}
 	if (raw)
 		memcpy(s_exp, raw, n);
-	else if (t->fmt >= PICA_TF_ETC1)
+	else if (is_etc(t->fmt))
 		(void)etc1_encode_tex(s_exp, w, h, rgba, t->fmt == PICA_TF_ETC1A4);
 	else if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)s_exp, w, h, rgba);
