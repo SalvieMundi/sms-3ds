@@ -51,6 +51,8 @@ static bool s_ready;
 static bool s_mipsOn = true;
 extern "C" void GX3DS_SetMips(int on) { s_mipsOn = on != 0; }
 static bool s_etc1On;  // settings.txt etc1_textures (textureForMap)
+static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
+extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
 extern "C" void GX3DS_SetEtc1(int on) { s_etc1On = on != 0; }
 // The ETC1 worker's queues (etcWorker: s_etcIn, then s_etcOut) and whether it runs: 1, or -1 when
 // none could start (the encodes then run in place, as before).
@@ -1282,22 +1284,45 @@ static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, u
 // grey, 565 when opaque, 5551 when alpha is only 0 or 255), or with no loss beyond the GX data's
 // own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
 // RGBA8 when nothing smaller fits.
+// The smallest PICA format that holds every texel of the RGBA8 decode exactly: the GPU widens 4-,
+// 5- and 6-bit channels by repeating their bits (as GX does), so a texel fits a narrower format when
+// each channel is such a widened value (RGB565 and RGB5A3 decodes fit 16 bits; CMPR's blends and
+// RGBA8 mostly do not). Opaque ones that fit no 16-bit format take RGB8 (24 bits). With
+// texture_16bit (s_tex16) on, as the port drew them before: colour in 16 bits whatever it holds
+// (RGB565 opaque, RGBA5551 with alpha 0 or 255, RGBA4 for RGB5A3 and its palettes), with banding;
+// with cmpr (the default) only CMPR textures so: their blended colours (a third and two thirds of
+// the way between each block's two RGB565 ones) are off by at most 4 of 255, and exact they took
+// 2.4 MB more in Delfino Plaza (Azahar), 7.8 -> 5.4 MB of linear memory free.
 static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tlutFmt) {
-	bool grey = true, opaque = true, alpha1 = true;
+	const bool in16 = s_tex16 == 2 || (s_tex16 == 1 && fmt == 14);
+	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16;
+	auto w5 = [](uint8_t v) { return uint8_t((v & 0xF8) | v >> 5) == v; };
 	for (size_t i = 0; i < n; i++, px += 4) {
-		const uint8_t a = px[3];
+		const uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
 		if (a != 255) {
 			opaque = false;
 			if (a != 0) alpha1 = false;
 		}
-		if (px[0] != px[1] || px[1] != px[2]) grey = false;
-		if (!grey && !opaque && !alpha1) break;
+		if (r != g || g != b) grey = false;
+		if (fit5551 || fit565) {
+			const bool rb = w5(r) && w5(b);
+			fit565 = fit565 && rb && uint8_t((g & 0xFC) | g >> 6) == g;
+			fit5551 = fit5551 && rb && w5(g);
+		}
+		fit4 = fit4 && r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0;
+		if (!grey && !opaque && !alpha1 && !fit4) break;
 	}
 	if (grey) return opaque ? PICA_TF_L8 : PICA_TF_LA8;
-	if (opaque) return PICA_TF_RGB565;
-	if (alpha1) return PICA_TF_RGBA5551;
-	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
-	if (fmt == 5 || (ci && tlutFmt == 2)) return PICA_TF_RGBA4;
+	if (in16) {
+		if (opaque) return PICA_TF_RGB565;
+		if (alpha1) return PICA_TF_RGBA5551;
+		const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
+		if (fmt == 5 || (ci && tlutFmt == 2)) return PICA_TF_RGBA4;
+		return PICA_TF_RGBA8;
+	}
+	if (opaque) return fit565 ? PICA_TF_RGB565 : fit5551 ? PICA_TF_RGBA5551 : fit4 ? PICA_TF_RGBA4 : PICA_TF_RGB8;
+	if (alpha1 && fit5551) return PICA_TF_RGBA5551;
+	if (fit4) return PICA_TF_RGBA4;
 	return PICA_TF_RGBA8;
 }
 
@@ -1305,7 +1330,7 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 // and the ones drawn most (draws a frame, with their size): which ones a VRAM copy would help.
 // Render thread (perfFrameEnd).
 static void texInventory(double frames) {
-	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4"};
+	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4", "RGB8"};
 	const int kFmts = int(sizeof kFmt / sizeof kFmt[0]);  // (PICA_TF_*: the ETC1 two overran a table of six, crash dump 48)
 	struct Row {
 		uint32_t w, h, kb, gxFmt;
@@ -1313,7 +1338,7 @@ static void texInventory(double frames) {
 		double draws;
 	};
 	std::vector<Row> rows;
-	double kb[8][2] = {}, n[8][2] = {}, kept = 0, keptKB = 0;
+	double kb[9][2] = {}, n[9][2] = {}, kept = 0, keptKB = 0;
 	static_assert(sizeof kb / sizeof kb[0] == sizeof kFmt / sizeof kFmt[0], "a row per PICA_TF_* format");
 	for (auto& kv : s_texCache) {
 		TexEntry& e = kv.second;
@@ -1485,7 +1510,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		// VRAM, at a second lossy step. Not for data rewritten lately (each upload is an encode). On
 		// the worker when it has room, the plain format until its encode is in; in place without one.
 		if (s_etc1On && fmt == 14 && (!e.tex || s_rFrames - e.uploadFrame > 300)) {
-			etcAlpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_L8);
+			etcAlpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_RGB8 || tf == PICA_TF_L8);
 			if (dh && levels == 1 && etcRoom()) etcLater = true;
 			else if (s_etcWorker < 0) tf = etcAlpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
 		}

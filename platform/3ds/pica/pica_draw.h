@@ -89,7 +89,8 @@ PicaTex* pica_tex_create(uint32_t w, uint32_t h);
 void pica_tex_upload(PicaTex* t, const uint8_t* rgba);
 /* The same in a smaller texel format (pica_tex_upload still takes RGBA8 and packs it): half or a
  * quarter of the memory and of the GPU's texture reads. */
-enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4 };
+enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4,
+       PICA_TF_RGB8 /* 24 bits, opaque */ };
 /* ETC1 textures (PICA_TF_ETC1, ETC1A4: encoded from RGBA8 on upload): how many there are, their
  * KB, the encodes so far, the milliseconds they took and their colour error as PSNR (dB). */
 void pica_etc1_stats(uint32_t* count, uint32_t* kb, uint32_t* encodes, float* ms, float* db);

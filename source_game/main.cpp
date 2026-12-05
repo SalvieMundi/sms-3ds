@@ -619,6 +619,13 @@ static const char kDefaultSettings[] =
     "# at full size everywhere (off). On is faster and shimmers less in the distance.\n"
     "mipmaps = on\n"
     "\n"
+    "# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with\n"
+    "# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones\n"
+    "# (cmpr, the default: the colours between each block's two are off by at most 4 of 255, the rest\n"
+    "# exact, for ~0.2 MB more in Delfino Plaza), or none (off: every texel exact, in 24 or 32 bits\n"
+    "# where 16 do not hold it: ~2.4 MB more there).\n"
+    "texture_16bit = cmpr\n"
+    "\n"
     "# The game's GX state resets written as precomputed blocks (on), with the same result as its\n"
     "# own calls (off), which cost several ms a frame. Off is for comparing the two.\n"
     "gx_state_blocks = on\n"
@@ -719,6 +726,7 @@ static const char kDefaultSettings[] =
 #define SMS3DS_ETC1_DEFAULT 0
 #endif
 extern "C" void GX3DS_SetMips(int on);
+extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
@@ -1051,6 +1059,11 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = strcmp(v, "off") != 0;
 		GX3DS_SetMips(mips);
 		fprintf(stderr, "[3ds] small mipmapped textures: %s (mipmaps)\n", mips ? "with their mip levels" : "level 0 only");
+		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
+		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
+		GX3DS_SetTex16(tex16);
+		fprintf(stderr, "[3ds] textures: %s (texture_16bit)\n",
+		        tex16 == 2 ? "16 bits a texel where they have colour" : tex16 ? "CMPR in 16 bits, the rest exactly" : "in formats that hold them exactly");
 		int blocks = SMS3DS_STATE_BLOCKS_DEFAULT;
 		if (setting_value(kSettingsPath, "gx_state_blocks", v, sizeof v)) blocks = strcmp(v, "off") != 0;
 		GXPC_SetStateBlocks(blocks);
