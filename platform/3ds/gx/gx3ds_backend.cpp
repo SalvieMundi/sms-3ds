@@ -1535,6 +1535,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	if (la8) {
 		uploadI8(ptr, w, h, e.tex, pw, ph);
+		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
+		for (uint32_t i = 0; i < w * h; i++) sum += ptr[i];
+		const uint32_t avg = uint32_t(sum / (uint64_t(w) * h));
+		s_texAvg[e.tex] = avg * 0x01010101u;
 		e.dataHash = dh;
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
@@ -1552,7 +1556,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		src = s_scaleBuf.data();
 	}
-	if (s_tracing || s_traceArm) {  // average colour, for the draw trace
+	{  // average colour: the trace's, and the stand-in when the TEV fallback reads a texture as one
 		uint64_t sum[4] = {0, 0, 0, 0};
 		const size_t px = size_t(pw) * ph;
 		for (size_t i = 0; i < px; i++)
@@ -3589,6 +3593,149 @@ static void translateCoinSpec(TevSetup& t, PicaState& st) {
 	st.buf_color = c1;
 }
 
+// The characters' and FLUDD's material (Mario's, in every stage): four textures and both colour
+// channels. As GX computes it:
+//   step = [TM.a > K] (a GR16 compare of the mask with a konst), P = step ? TA : TB,
+//   L = clamp(C0 + lerp(TD, RAS0, k3) - 128) (TD the shading ramp, a colour texgen's lookup),
+//   out = clamp(P + lerp(L, SPEC, k4) - 128) (SPEC channel 1's specular).
+// PICA has three texture units and one colour per vertex: one texture is read as its average
+// (s_fourTexDrop: 0 the mask, 1 TA, 2 TB, 3 the ramp) and SPEC as 0 (the highlights left out).
+// TB by default: on Mario TA is his colours and TB what the mask lets through below K (konst,
+// set by the game: the goop on him, as it looks), so only goop patches lose their pattern; the
+// mask's average scrambled his colours, TA's whitened him, and the ramp's lost the cel shading.
+// The rest is exact: the step from saturating stages in the alpha lanes, L in the colour lanes,
+// the dropped texture's average from the combiner buffer's colour (read before stage 4).
+static int s_fourTexDrop = 2;
+extern "C" void GX3DS_SetFourTexDrop(int which) { s_fourTexDrop = which >= 0 && which <= 3 ? which : 2; }
+
+static int konstScalar(uint32_t kc) {  // a konst selector's value when it is one value for r, g, b (else -1)
+	static const int k8[8] = {255, 223, 191, 159, 127, 95, 63, 31};
+	if (kc < 8) return k8[kc];
+	if (kc < 16) return -1;
+	const uint32_t i = kc & 3, comp = (kc - 16) >> 2;  // r, g, b, a
+	const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
+	return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
+}
+
+// The material's alpha: 0, channel 1's (its alpha stages all zero but the last, RASA); 1, the
+// ramp's alpha times two konsts (TD.a k3a in stage 3, times k4a in stage 4: a see-through part);
+// -1 another.
+static int fourTexAlpha(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };
+	const uint32_t a0 = low(t.alphaEnv[0]), a1 = low(t.alphaEnv[1]), a2 = low(t.alphaEnv[2]), a3 = low(t.alphaEnv[3]),
+	               a4 = low(t.alphaEnv[4]);
+	if (a0 == 0x08FFF0 && a1 == 0x08FFF0 && a2 == 0x08FFF0 && a3 == 0x00FFF0 && a4 == 0x00FFD0) return 0;
+	if (a0 == 0x08FFF0 && a1 == 0x08F370 && a2 == 0x08E370 && a3 == 0x00E370 && a4 == 0x00F870 &&
+	    konstScalar((t.ksel[3] >> 5) & 31) >= 0 && konstScalar((t.ksel[4] >> 5) & 31) >= 0)
+		return 1;
+	return -1;
+}
+
+static bool isFourTexSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 5 || t.colorEnv[0] != 0xDB9ECF || t.colorEnv[1] != 0x08F86F || t.colorEnv[2] != 0x088F60 ||
+	    t.colorEnv[3] != 0x8A8AE2 || t.colorEnv[4] != 0x0A4AE0)
+		return false;
+	if (fourTexAlpha(t) < 0) return false;
+	int pr[4];
+	for (int s = 0; s < 4; s++) {
+		pr[s] = t.stagePair[s];
+		if (pr[s] < 0) return false;
+		for (int k = 0; k < s; k++)
+			if (pr[k] == pr[s]) return false;  // four different textures (else the general translation fits)
+	}
+	if (((t.order[3] >> 7) & 7) != 0 || ((t.order[4] >> 7) & 7) != 1 || t.rasRgbChan != 0) return false;
+	for (int s = 0; s < 5; s++)
+		if (t.swap[t.alphaEnv[s] & 3] != 0xE4 || t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;
+	return konstScalar(t.ksel[0] & 31) >= 0 && konstScalar(t.ksel[3] & 31) >= 0 && konstScalar(t.ksel[4] & 31) >= 0;
+}
+
+static void translateFourTex(TevSetup& t, PicaState& st) {
+	tevLogOnce("four textures: one read as its average, the specular left out", 0, t.numStages, t.colorEnv[0],
+	           t.alphaEnv[0]);
+	enum : uint16_t { OPC_ALPHA = 2 };
+	const int pr[4] = {t.stagePair[0], t.stagePair[1], t.stagePair[2], t.stagePair[3]};  // mask, TA, TB, ramp
+	// K 255: the step is never set (no mask texel is above it), TA is not shown and reading it as
+	// its average is exact (Bianco Hills' piranha plants, all TB). The see-through variant (the
+	// plants) below 255, while being cleaned, drops the ramp instead: both textures stay, its goop
+	// swirled and the plant showing through, which looked best there, and the ramp's average alpha
+	// passes the alpha test as all its texels do. Mario's material keeps s_fourTexDrop (TB).
+	const int drop = konstScalar(t.ksel[0] & 31) >= 255 ? 1 : fourTexAlpha(t) == 1 ? 3 : s_fourTexDrop;
+	uint8_t src[4];
+	t.nUnits = 0;
+	uint32_t bufColor = 0;
+	for (int i = 0; i < 4; i++) {
+		if (i == drop) {
+			src[i] = SRC_BUFFER;
+			for (int c = 0; c < 4; c++) bufColor |= uint32_t(clampByte(t.pairConst[pr[i]][c])) << (8 * c);
+		} else {
+			src[i] = uint8_t(SRC_TEX0 + t.nUnits);
+			t.unitPair[t.nUnits++] = pr[i];
+		}
+	}
+	const int K = konstScalar(t.ksel[0] & 31), k3 = konstScalar(t.ksel[3] & 31), k4 = konstScalar(t.ksel[4] & 31);
+	const uint32_t k3c = uint32_t(k3 + (k3 >> 7)) * 255 / 256;  // GX's lerp factor (c + c>>7) / 256, in PICA's / 255
+	const uint32_t keep = uint32_t(256 - (k4 + (k4 >> 7))) * 255 / 256;  // lerp(L, 0, k4) = L (256 - k4') / 256
+	uint32_t c0 = 0;
+	for (int c = 0; c < 3; c++) c0 |= uint32_t(clampByte(tevRegComp(1, c))) << (8 * c);
+	const bool aVtx = t.rasAChan == 1 && t.aVarying[1];
+	const uint32_t aConst = uint32_t(clampByte(t.rasConst[1][3]));
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = ps.src_alpha = SRC_PREVIOUS;
+		ps.func_rgb = ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: lerp(TD, RAS0, k3); (TM.a - K) * 4.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_PRIMARY | src[3] << 4 | SRC_CONSTANT << 8);
+	s0.func_rgb = FN_INTERPOLATE;
+	s0.src_alpha = uint16_t(src[0] | SRC_CONSTANT << 4);
+	s0.func_alpha = FN_SUBTRACT;
+	s0.scale_alpha = 2;
+	s0.color = k3c * 0x010101u | uint32_t(K) << 24;
+	// 1: L = C0 + that - 1/2, clamped; * 8.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_ADD_SIGNED;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_alpha = FN_ADD;
+	s1.scale_alpha = 2;
+	s1.color = c0;
+	// 2: L (256 - k4') / 256 (kept in the buffer for stage 4); step = (TM.a - K) * 256, saturated.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s2.func_rgb = FN_MODULATE;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	s2.scale_alpha = 2;
+	s2.color = keep * 0x010101u;
+	// 3: P = step ? TA : TB; (the alpha of a see-through part: TD.a k3a k4a).
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(src[1] | src[2] << 4 | SRC_PREVIOUS << 8);
+	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s3.func_rgb = FN_INTERPOLATE;
+	const bool rampAlpha = fourTexAlpha(t) == 1;
+	if (rampAlpha) {
+		auto kf = [](int k) { return k + (k >> 7); };  // GX's lerp factor, / 256
+		const int ka = kf(konstScalar((t.ksel[3] >> 5) & 31)) * kf(konstScalar((t.ksel[4] >> 5) & 31)) * 255 / 65536;
+		s3.src_alpha = uint16_t(src[3] | SRC_CONSTANT << 4);
+		s3.func_alpha = FN_MODULATE;
+		s3.color = uint32_t(ka) << 24;
+	}
+	// 4: P + that - 1/2, clamped; the alpha: channel 1's, or stage 3's.
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
+	s4.func_rgb = FN_ADD_SIGNED;
+	s4.src_alpha = rampAlpha ? SRC_PREVIOUS : aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s4.color = aConst << 24;
+	st.nstages = 5;
+	st.buf_rgb = uint8_t(1u << 2);
+	st.buf_alpha = 0;
+	st.buf_color = bufColor;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -3755,11 +3902,45 @@ static void alphaTestCompute(PicaState& st, uint32_t r) {
 	}
 }
 
+// Colour channel c's lit red and green (0-1) at a vertex (view-space position vp, matrix pm), as
+// the TEV would get them: the material (register or vertex colour) times GX's lighting.
+static void gxLighting(uint32_t cctrl, uint32_t actrl, uint32_t amb, uint32_t aamb, const float* p, const float* n,
+                       const uint8_t* ambVtx, const uint8_t* aambVtx, float out[4]);
+static void chanLitRG(int c, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const float vp[3], uint32_t pm,
+                      float out[2]) {
+	const uint32_t cctrl = rs.xfReg[XFR_COLOR0CTRL + c], mat = rs.xfReg[XFR_MAT0 + c];
+	const bool hasClr = (fmt & (VF_CLR0 << c)) != 0;
+	const uint8_t matRGB[2] = {uint8_t(mat >> 24), uint8_t(mat >> 16)};
+	const uint8_t* src = (cctrl & 1) && hasClr ? v + L.clr[c] : matRGB;
+	float f[4] = {1.f, 1.f, 1.f, 1.f};
+	if ((cctrl >> 1) & 1) {
+		float vn[3];
+		const float* np = nullptr;
+		if (fmt & VF_NRM) {
+			float nrm[3];
+			memcpy(nrm, v + L.nrm, 12);
+			const float* nm = xfMtx(kXfNrm + pm * 3);
+			vn[0] = nm[0] * nrm[0] + nm[1] * nrm[1] + nm[2] * nrm[2];
+			vn[1] = nm[3] * nrm[0] + nm[4] * nrm[1] + nm[5] * nrm[2];
+			vn[2] = nm[6] * nrm[0] + nm[7] * nrm[1] + nm[8] * nrm[2];
+			const float len = sqrtf(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]);
+			for (int k = 0; k < 3; k++) vn[k] = len > 0.f ? vn[k] / len : 0.f;
+			np = vn;
+		}
+		gxLighting(cctrl, 0, rs.xfReg[XFR_AMB0 + c], 0, vp, np, hasClr ? v + L.clr[c] : nullptr, nullptr, f);
+	}
+	for (int k = 0; k < 2; k++) {
+		const float x = src[k] * f[k] / 255.f;
+		out[k] = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+	}
+}
+
 // Texture coordinate `coord` of a vertex: texgen (XF 0x1040 + coord) with its texture matrix,
 // and the dual-texture post matrix when enabled, as sms-pc-port's vertex shader computes it.
 // q: a projective coordinate is left undivided, (s q, t q), and q stored there (1 for others).
+// chanRG: colour channels 0 and 1's lit red and green (0-1), for colour texgens (null: none).
 static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const uint8_t defTex[8],
-                     float& u, float& w, float* q = nullptr) {
+                     float& u, float& w, float* q = nullptr, const float (*chanRG)[2] = nullptr) {
 	const uint32_t tg = rs.xfReg[XFR_TEXGEN + coord];
 	const uint32_t proj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
 	float sv[4] = {0, 0, 1, 1};
@@ -3771,7 +3952,14 @@ static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_
 		memcpy(sv, v + L.tex[row - 5], 8);
 	}
 	if (form == 0 && row < 5) sv[2] = 1.0f;  // AB11
-	if (type != 0) {  // emboss and colour texgens: not supported, pass the source through
+	// Colour texgens (types 2 and 3: channel 0 or 1's lit colour, the cel-shading ramps' lookup):
+	// (red, green), no texture matrix, as Dolphin's vertex shader makes them.
+	if ((type == 2 || type == 3) && chanRG) {
+		u = chanRG[type - 2][0];
+		w = chanRG[type - 2][1];
+		return;
+	}
+	if (type != 0) {  // emboss texgens: not supported, pass the source through
 		u = sv[0];
 		w = sv[1];
 		return;
@@ -4138,6 +4326,11 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		// texcoord0w, divided per pixel; units 1 and 2's are divided per vertex, by one q row.
 		const bool projQ = proj && type == 0;
 		if (projQ && !pica_gx_projective()) return gpuFail(FB_TEXGEN_PROJ, n);
+		// A colour texgen: the shader's lit colour (W[2u+1].y) is the channel's whose rgb it computes.
+		if (type == 2 || type == 3) {
+			if (int(type - 2) != ch) return gpuFail(FB_TEXGEN_TYPE, n);
+			u.W[2 * un + 1][1] = 1;
+		}
 
 		float* w0 = u.W[2 * un];
 		if (row == 0) {
@@ -4156,12 +4349,12 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		} else if (type == 0) {
 			return gpuFail(FB_TEXGEN_SRC, n);  // a constant through the texture matrix: not expressible here
 		}
-		// (Emboss and colour texgens with any other source: the CPU path passes its default (0, 0)
-		// through, as zero weights do here.)
+		// (Emboss texgens with any other source: the CPU path passes its default (0, 0) through, as
+		// zero weights do here.)
 		float R[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}};  // s, t, q
 		if (type != 0) {
-			// Emboss and colour texgens: the CPU path passes the source's (s, t) through (texCoord), so
-			// does this, with no texture or post matrix.
+			// Emboss and colour texgens: the source's (s, t), with no texture or post matrix (texCoord;
+			// a colour texgen's source is the channel's lit red and green).
 			const float id[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
 			memcpy(R, id, sizeof id);
 			goto efbRect;
@@ -4576,6 +4769,9 @@ static void drawTriangles() {
 			translateStamp(tev, st);
 		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateSeaWrap(tev, st);
+		} else if (isFourTexSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]] &&
+		           ptex[tev.stagePair[3]]) {
+			translateFourTex(tev, st);
 		} else if (isCoinSpecSetup(tev)) {
 			translateCoinSpec(tev, st);
 		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
@@ -4797,6 +4993,11 @@ static void drawTriangles() {
 	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
 	uint8_t dbg[3] = {0, 0, 0};
 	if (debug) debugColor(hasMtx ? r_verts[L.mtx] : defPm, r_verts, r_stride, nidx, dbg);
+	uint32_t srtgChan = 0;  // colour channels the units' colour texgens read
+	for (int u = 0; u < PICA_MAX_TEX; u++) {
+		const uint32_t type = utex[u] ? (rs.xfReg[XFR_TEXGEN + ucoord[u]] >> 4) & 7 : 0;
+		if (type == 2 || type == 3) srtgChan |= 1u << (type - 2);
+	}
 
 	for (uint32_t i = 0; i < n; i++) {
 		const uint8_t* v = r_verts + size_t(i) * r_stride;
@@ -4829,6 +5030,12 @@ static void drawTriangles() {
 		o.w = cw;
 
 		float q0 = 1.f;
+		float chanRG[2][2] = {{0, 0}, {0, 0}};  // for colour texgens
+		for (int c = 0; c < 2; c++)
+			if (srtgChan & (1u << c)) {
+				const float vp[3] = {vx, vy, vz};
+				chanLitRG(c, v, L, r_fmt, vp, pm, chanRG[c]);
+			}
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			float* tc = o.tc[u];
 			if (!utex[u]) {
@@ -4836,7 +5043,7 @@ static void drawTriangles() {
 				continue;
 			}
 			float q = 1.f;
-			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr);
+			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr, chanRG);
 			if (const EfbCopy* c = ucopy[u]) {  // through the copy's source rectangle into its texture's window
 				float as, bs, at, bt;
 				copyMap(c, as, bs, at, bt);
