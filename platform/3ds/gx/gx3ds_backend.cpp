@@ -3864,6 +3864,16 @@ static unsigned tevDump(const TevSetup& t, const PicaState& st, bool ok, PicaTex
 		        (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1,
 		        pcopy[p] ? " EFB copy" : ptex[p] ? "" : " MISSING", unit);
 	}
+	// Indirect texturing (not drawn: the PICA has no dependent texture reads): each stage's
+	// command, the indirect stages' maps, coords and scales, and the three matrices.
+	if (const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7) {
+		fprintf(out, "[tevdump]   indirect: %u stages, iref %06x ss %06x %06x, cmd", numInd, rs.bp[0x27] & 0xFFFFFF,
+		        rs.bp[0x25] & 0xFFFFFF, rs.bp[0x26] & 0xFFFFFF);
+		for (uint32_t s = 0; s < t.numStages; s++) fprintf(out, " %06x", rs.bp[0x10 + s] & 0xFFFFFF);
+		fprintf(out, ", mtx");
+		for (int m = 0; m < 9; m++) fprintf(out, " %06x", rs.bp[0x06 + m] & 0xFFFFFF);
+		fprintf(out, "\n");
+	}
 	fprintf(out, "[tevdump]   regs");
 	for (int r = 0; r < 4; r++)
 		fprintf(out, " %06x:%06x", rs.bp[BP_TEV_REG + 2 * r] & 0xFFFFFF, rs.bp[BP_TEV_REG + 2 * r + 1] & 0xFFFFFF);
