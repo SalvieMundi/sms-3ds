@@ -1398,11 +1398,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
 	// PICA's 8x8, the levels the GPU may pick. Uploaded with them when level 0 is blank (the sea's
 	// distant waves in sea.bmd, seen only through the smaller levels), and (s_mipsOn) when it has 3
-	// levels or more and is at most 128x256: a tiled texture seen far off at level 0 thrashes the
+	// levels or more and is at most 256x256: a tiled texture seen far off at level 0 thrashes the
 	// GPU's texture cache (Delfino Plaza's wave.bti, 128x256 I4 with 5 levels: ~11 ms of GPU a frame
-	// with the sea in view, drawn twice for its two alpha ranges) and shimmers. The bigger ones
-	// (map.bmd's 128x1024 with 2 levels) stay at one: mip textures are RGBA8, and linear memory runs
-	// short in the bigger stages (Delfino Plaza's 39 mipmapped textures would take 4.5 MB).
+	// with the sea in view, drawn twice for its two alpha ranges) and shimmers, and some levels are
+	// not averages of level 0 (the file select sea's sparkle, 256x256 I4: level 0 two-thirds 0, the
+	// smaller levels about 100 everywhere, so without them its plane draws white to the horizon;
+	// translateSeaWrap). The bigger ones (map.bmd's 128x1024 with 2 levels) stay at one: mip
+	// textures are RGBA8, and linear memory runs short in the bigger stages (Delfino Plaza's 39
+	// mipmapped textures would take 4.5 MB).
 	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, map)], mode1 = rs.bp[bpTexReg(BP_TX_MODE1, map)];
 	int mipLevels = 1;
 	if (((mode0 >> 5) & 3) != 0 && fmt != 1 && fmt <= 6 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
@@ -1454,7 +1457,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
-		if (blank || (s_mipsOn && mipLevels >= 3 && w * h <= 128u * 256u)) levels = mipLevels;
+		if (blank || (s_mipsOn && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
@@ -3316,6 +3319,100 @@ static void translateStamp(TevSetup& t, PicaState& st) {
 	st.buf_color = 0;
 }
 
+// The file select's sea (a plane in its stage's model, over the sea's own colour): alpha
+// ((RASA + T1A * T0A) * 2), unclamped, then times RASA, with RASA 255. GX keeps the 510 + Lx of
+// stage 1 (Lx = 2 T0A T1A, the lerp at scale 2) in an 11-bit register and stage 2 reads it as c
+// through its low 8 bits (as Dolphin's TEV, verified against it): W = Lx - 2, or 254 + Lx for Lx
+// 0-1. The sparkle texture is mostly 0, so the plane is white where it is 0 at level 0 (near the
+// shore, in streaks) and clear where its smaller levels average it above 0 (out to the horizon).
+// PICA stages clamp, so the general translation draws it white everywhere (or as 2 Lx, clear
+// everywhere); here the wrap is a step built from saturating stages:
+//   Lx; m = [Lx >= 2] from 256 (Lx - 1); W = m ? Lx - 2 : Lx + 254; alpha = W * RASA.
+// Colour: (RASC + C1 * C0) * 2, clamped (C0 from stage 0), exact.
+static bool isSeaWrapSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 3 || t.colorEnv[0] != 0x08FFF2 || low(t.alphaEnv[0]) != 0x08FFC0 || t.colorEnv[1] != 0x18F40A ||
+	    low(t.alphaEnv[1]) != 0x10F050 || (t.colorEnv[2] & 0xFFFFFF) != 0x00FFF0 || low(t.alphaEnv[2]) != 0x00F470)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0) return false;
+	// The rasterized colour: channel 0 in stages 1-2, unswizzled, its alpha the material's 255.
+	for (int s = 1; s <= 2; s++)
+		if (((t.order[s] >> 7) & 7) != 0 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	return !t.aVarying[0] && t.rasConst[0][3] == 255;
+}
+
+static void translateSeaWrap(TevSetup& t, PicaState& st) {
+	const bool one = t.stagePair[0] == t.stagePair[1];
+	t.nUnits = one ? 1 : 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	const uint8_t tex0 = SRC_TEX0, tex1 = one ? SRC_TEX0 : SRC_TEX0 + 1;
+	enum : uint16_t { OPC_ALPHA = 2, OPA_RED = 2 };
+	// C1 * C0 at stage 1's scale 2, as GX rounds it (C0 clamped by stage 0, C1 read as 8 bits).
+	auto reg = [](int r, int comp) {  // comp 0-2: r, g, b
+		const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
+		return sext11(comp == 0 ? ra & 0x7FF : comp == 1 ? (bg >> 12) & 0x7FF : bg & 0x7FF);
+	};
+	uint32_t k = 0;
+	for (int c = 0; c < 3; c++) {
+		const int c0 = clampByte(reg(1, c)), c1 = reg(2, c) & 255;
+		k |= uint32_t(clampByte((c1 * (c0 + (c0 >> 7)) * 2 + 128) >> 8)) << (8 * c);
+	}
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		return ps;
+	};
+	// 0: Lx = 2 T0A T1A in both halves (the alpha kept in the buffer for stage 2).
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(tex0 | tex1 << 4);
+	s0.op_rgb = uint16_t(OPC_ALPHA | OPC_ALPHA << 4);
+	s0.src_alpha = uint16_t(tex0 | tex1 << 4);
+	s0.func_rgb = s0.func_alpha = FN_MODULATE;
+	s0.scale_rgb = s0.scale_alpha = 1;
+	// 1: (Lx - 1) * 4; Lx + 254 (kept in the buffer for stage 4).
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_SUBTRACT;
+	s1.scale_rgb = 2;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_alpha = FN_ADD;
+	s1.color = 0x010101u | 254u << 24;
+	// 2: (Lx - 1) * 32; Lx - 2 (Lx from the buffer).
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_rgb = FN_ADD;
+	s2.scale_rgb = 2;
+	s2.src_alpha = uint16_t(SRC_BUFFER | SRC_CONSTANT << 4);
+	s2.func_alpha = FN_SUBTRACT;
+	s2.color = 2u << 24;
+	// 3: m = (Lx - 1) * 256, saturated: 0 for Lx 0-1, 1 from 2.
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s3.func_rgb = FN_ADD;
+	s3.scale_rgb = 2;
+	s3.src_alpha = SRC_PREVIOUS;
+	s3.func_alpha = FN_REPLACE;
+	// 4: W = m ? Lx - 2 : Lx + 254; colour RASC * 2.
+	PicaTevStage& s4 = stage(4);
+	s4.src_alpha = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4 | SRC_PREVIOUS << 8);
+	s4.op_alpha = uint16_t(OPA_RED << 8);
+	s4.func_alpha = FN_INTERPOLATE;
+	s4.src_rgb = uint16_t(SRC_PRIMARY | SRC_PRIMARY << 4);
+	s4.func_rgb = FN_ADD;
+	// 5: alpha W * RASA; colour + C1 * C0.
+	PicaTevStage& s5 = stage(5);
+	s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s5.func_rgb = FN_ADD;
+	s5.color = k;
+	s5.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+	s5.func_alpha = FN_MODULATE;
+	st.nstages = 6;
+	st.buf_rgb = 0;
+	st.buf_alpha = uint8_t(1u << 0 | 1u << 1);
+	st.buf_color = 0;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -4301,6 +4398,8 @@ static void drawTriangles() {
 			translateThp(tev, st);
 		} else if (isStampSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[2]]) {
 			translateStamp(tev, st);
+		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateSeaWrap(tev, st);
 		} else {
 			translated = translateTevFallback(tev, pwhite, st);
 			if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
