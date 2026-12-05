@@ -3438,6 +3438,62 @@ static void translateSeaWrap(TevSetup& t, PicaState& st) {
 	st.buf_color = 0;
 }
 
+// Bianco Hills' ground sparkle (two scrolling I4 textures over the paths, added to the screen at
+// source alpha): GX wraps it twice, colour C = (8 T1 ((2 T0) & 255)) & 255 (stage 2 unclamped,
+// the output masked to 8 bits, as Dolphin's TEV) and alpha A = RASA ((255 + T1 T0 RASA) & 255).
+// PICA stages clamp, so the general translation adds C and A at 255: the paths came out white.
+// Wraps of a product cannot be built from PICA's stages; this draws C A as
+// clamp(T0 + T1 - 1) RASA^3 at alpha 1: within about 10/255 of GX's on the stage's own texture
+// (texels 51-136, where GX adds a faint flicker of at most 30), and about 20 on brighter ones
+// (where GX's glints are, T0 >= 136 and T1 high).
+static bool isGroundGlintSetup(const TevSetup& t, const PicaState& st) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 3 || t.colorEnv[0] != 0x10FFF8 || low(t.alphaEnv[0]) != 0x00F2F0 || t.colorEnv[1] != 0x20F80F ||
+	    low(t.alphaEnv[1]) != 0x00F010 || t.colorEnv[2] != 0x10FFF0 || low(t.alphaEnv[2]) != 0x08F470)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0) return false;
+	// Added at source alpha (GX blend src alpha, dst one), so only the product C A shows.
+	if (!st.blend || st.blend_eq != 0 || st.blend_src != 6 || st.blend_dst != 1) return false;
+	// The rasterized alpha: channel 0's, unswizzled (stages 0 and 2); textures unswizzled.
+	for (int s : {0, 2})
+		if (((t.order[s] >> 7) & 7) != 0 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	for (int s : {0, 1})
+		if (t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;
+	return (rs.bp[BP_TEV_REG + 2] >> 12 & 0x7FF) == 255;  // A0, the 255 that stage 1 wraps
+}
+
+static void translateGroundGlint(TevSetup& t, PicaState& st) {
+	tevLogOnce("ground sparkle: GX's 8-bit wraps approximated", 0, t.numStages, t.colorEnv[0], t.alphaEnv[0]);
+	t.nUnits = 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	enum : uint16_t { OPC_ONE_MINUS = 1, OPC_ALPHA = 2 };
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_alpha = SRC_PREVIOUS;
+		ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: (1 - T0) + (1 - T1), saturated; alpha 1.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_TEX0 | (SRC_TEX0 + 1) << 4);
+	s0.op_rgb = uint16_t(OPC_ONE_MINUS | OPC_ONE_MINUS << 4);
+	s0.func_rgb = FN_ADD;
+	s0.src_alpha = SRC_CONSTANT;
+	s0.color = 0xFFu << 24;
+	// 1-3: clamp(T0 + T1 - 1) RASA^3.
+	for (int i = 1; i <= 3; i++) {
+		PicaTevStage& si = stage(i);
+		si.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+		si.op_rgb = uint16_t((i == 1 ? OPC_ONE_MINUS : 0) | OPC_ALPHA << 4);
+		si.func_rgb = FN_MODULATE;
+	}
+	st.nstages = 4;
+	st.buf_rgb = st.buf_alpha = 0;
+	st.buf_color = 0;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -4425,6 +4481,8 @@ static void drawTriangles() {
 			translateStamp(tev, st);
 		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateSeaWrap(tev, st);
+		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateGroundGlint(tev, st);
 		} else {
 			translated = translateTevFallback(tev, pwhite, st);
 			if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
