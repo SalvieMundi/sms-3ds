@@ -678,6 +678,11 @@ static const char kDefaultSettings[] =
     "# only: the rest drawn without it, faster) or off (none: the GPU path, fastest).\n"
     "indirect_texturing = on\n"
     "\n"
+    "# How finely those draws are split for it, in pixels of the GameCube's 640x448 screen a piece\n"
+    "# spans at least: smaller follows the GameCube's per-pixel offsets more closely (the heat haze's\n"
+    "# shimmer) and costs more vertices.\n"
+    "indirect_detail = 8\n"
+    "\n"
     "# Draws with projective texgens (the sea's and Bowser's hot tub's lookups of the screen) on the\n"
     "# GPU path through a second shader (on), or on the CPU path (off). Not working yet: its first\n"
     "# try locked a New 3DS's GPU up at the title screen, and the title's sky still comes out black.\n"
@@ -736,6 +741,7 @@ extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt text
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 extern "C" void GX3DS_SetIndirect(int mode);    // gx3ds_backend.cpp: settings.txt indirect_texturing
+extern "C" void GX3DS_SetIndirectDetail(int px);  // gx3ds_backend.cpp: settings.txt indirect_detail
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
 #ifndef SMS3DS_STATE_BLOCKS_DEFAULT
@@ -1174,6 +1180,9 @@ static void* game_thread(void*)
 			    setting_value(kSettingsPath, "indirect_texturing", v, sizeof v))
 				mode = strcmp(v, "off") == 0 ? 0 : strcmp(v, "shadow_mario") == 0 ? 2 : 1;
 			GX3DS_SetIndirect(mode);
+			if (setting_value(kAutoPath, "indirect_detail", v, sizeof v) ||
+			    setting_value(kSettingsPath, "indirect_detail", v, sizeof v))
+				GX3DS_SetIndirectDetail(atoi(v));
 			fprintf(stderr, "[3ds] indirect texturing: %s (indirect_texturing)\n",
 			        mode == 0 ? "off" : mode == 2 ? "Shadow Mario's material only, per vertex" : "per vertex");
 		}

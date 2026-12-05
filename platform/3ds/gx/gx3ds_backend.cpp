@@ -3864,14 +3864,19 @@ static unsigned tevDump(const TevSetup& t, const PicaState& st, bool ok, PicaTex
 		        (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1,
 		        pcopy[p] ? " EFB copy" : ptex[p] ? "" : " MISSING", unit);
 	}
-	// Indirect texturing (not drawn: the PICA has no dependent texture reads): each stage's
-	// command, the indirect stages' maps, coords and scales, and the three matrices.
+	// Indirect texturing (drawn per vertex, planIndirect): each stage's command, the indirect
+	// stages' maps, coords and scales, the three matrices and the indirect textures.
 	if (const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7) {
 		fprintf(out, "[tevdump]   indirect: %u stages, iref %06x ss %06x %06x, cmd", numInd, rs.bp[0x27] & 0xFFFFFF,
 		        rs.bp[0x25] & 0xFFFFFF, rs.bp[0x26] & 0xFFFFFF);
 		for (uint32_t s = 0; s < t.numStages; s++) fprintf(out, " %06x", rs.bp[0x10 + s] & 0xFFFFFF);
 		fprintf(out, ", mtx");
 		for (int m = 0; m < 9; m++) fprintf(out, " %06x", rs.bp[0x06 + m] & 0xFFFFFF);
+		for (uint32_t i = 0; i < numInd; i++) {  // each indirect stage's texture
+			const uint32_t map = (rs.bp[0x27] >> (6 * i)) & 7, img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, int(map))];
+			fprintf(out, ", map %u fmt %u %ux%u mode %06x", map, (img0 >> 20) & 15, (img0 & 0x3FF) + 1,
+			        ((img0 >> 10) & 0x3FF) + 1, rs.bp[bpTexReg(BP_TX_MODE0, int(map))] & 0xFFFFFF);
+		}
 		fprintf(out, "\n");
 	}
 	fprintf(out, "[tevdump]   regs");
@@ -4820,6 +4825,150 @@ static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot) 
 	ot = (d.m[1][0] * c[0] + d.m[1][1] * c[1] + d.m[1][2] * c[2]) / d.size[1];
 }
 
+// Indirect draws subdivided: GX takes the offset per pixel, this per vertex, so each triangle is
+// split L x L (L from its edges' length in indirect texels, one texel a piece, but no piece under
+// indirect_detail EFB pixels of the part on screen, at most 16, and fewer when the draw would pass
+// kIndMaxVerts), every attribute of
+// the new vertices interpolated with the same weights before the divide (exact on the triangle's
+// plane), and the offset added at every vertex. Writes the draw into the ring (or the trace's
+// buffers when it is full) and points out and oidx there; false when it is not drawn.
+static uint32_t s_indOutVtx, s_indOutIdx;
+static float s_indPiecePx = 8.f;  // settings.txt indirect_detail: EFB pixels a piece spans at least
+extern "C" void GX3DS_SetIndirectDetail(int px) { s_indPiecePx = float(px < 1 ? 1 : px > 64 ? 64 : px); }
+static const uint32_t kIndMaxVerts = 24000;
+static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], bool proj0, uint32_t n, uint32_t nidx, const float* crd,
+                         PicaVtx*& out, uint16_t*& oidx, bool& submit) {
+	const PicaVtx* in = out;
+	const uint16_t* iidx = oidx;
+	const uint32_t ntri = nidx / 3;
+	static std::vector<uint8_t> level;
+	level.resize(ntri);
+	auto texPos = [&](uint32_t v, float& x, float& y) {  // the first offset unit's indirect texel position
+		x = y = 0.f;
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ind[u].on) {
+				x = crd[(size_t(v) * PICA_MAX_TEX + u) * 2] * ind[u].scale[0] * float(ind[u].w);
+				y = crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1] * ind[u].scale[1] * float(ind[u].h);
+				return;
+			}
+	};
+	uint64_t total = 0;
+	for (uint32_t t = 0; t < ntri; t++) {
+		const uint16_t* tri = iidx + 3 * t;
+		float tl = 0.f, pl = 0.f;
+		bool front = true;
+		// Its corners on screen (EFB pixels), clamped to it: only the part that shows is split, and
+		// none of one wholly off one side.
+		float sx[3], sy[3];
+		int outL = 0, outR = 0, outT = 0, outB = 0;
+		for (int e = 0; e < 3 && front; e++) {
+			if (tri[e] >= n || in[tri[e]].w <= 0.f) { front = false; break; }
+			const float x = in[tri[e]].x / in[tri[e]].w, y = in[tri[e]].y / in[tri[e]].w;
+			outL += x < 0.f, outR += x > float(PICA_EFB_WIDTH), outT += y < 0.f, outB += y > float(PICA_EFB_HEIGHT);
+			sx[e] = x < 0.f ? 0.f : x > float(PICA_EFB_WIDTH) ? float(PICA_EFB_WIDTH) : x;
+			sy[e] = y < 0.f ? 0.f : y > float(PICA_EFB_HEIGHT) ? float(PICA_EFB_HEIGHT) : y;
+		}
+		if (outL == 3 || outR == 3 || outT == 3 || outB == 3) front = false;
+		for (int e = 0; e < 3 && front; e++) {
+			const int f = (e + 1) % 3;
+			float ax, ay, bx, by;
+			texPos(tri[e], ax, ay);
+			texPos(tri[f], bx, by);
+			tl = std::max(tl, sqrtf((ax - bx) * (ax - bx) + (ay - by) * (ay - by)));
+			pl = std::max(pl, sqrtf((sx[e] - sx[f]) * (sx[e] - sx[f]) + (sy[e] - sy[f]) * (sy[e] - sy[f])));
+		}
+		int L = front ? int(ceilf(std::min(tl, pl / s_indPiecePx))) : 1;
+		L = L < 1 ? 1 : L > 16 ? 16 : L;
+		level[t] = uint8_t(L);
+		total += uint64_t(L + 1) * (L + 2) / 2;
+	}
+	// Over budget: every level scaled down alike.
+	if (total > kIndMaxVerts) {
+		const float k = sqrtf(float(kIndMaxVerts) / float(total));
+		total = 0;
+		for (uint32_t t = 0; t < ntri; t++) {
+			int L = int(float(level[t]) * k);
+			level[t] = uint8_t(L < 1 ? 1 : L);
+			total += uint64_t(level[t] + 1) * (level[t] + 2) / 2;
+		}
+	}
+	uint64_t totalIdx = 0;
+	for (uint32_t t = 0; t < ntri; t++) totalIdx += 3ull * level[t] * level[t];
+	if (total > 0xFFFF) return false;
+	static std::vector<PicaVtx> s_traceSubVtx;
+	static std::vector<uint16_t> s_traceSubIdx;
+	PicaVtx* ov;
+	uint16_t* oi;
+	submit = pica_alloc(uint32_t(total), uint32_t(totalIdx), &ov, &oi);
+	if (!submit) {
+		if (!s_tracing) return false;
+		s_traceSubVtx.resize(total);
+		s_traceSubIdx.resize(totalIdx);
+		ov = s_traceSubVtx.data();
+		oi = s_traceSubIdx.data();
+	}
+	uint32_t nv = 0, ni = 0;
+	for (uint32_t t = 0; t < ntri; t++) {
+		const uint16_t* tri = iidx + 3 * t;
+		const int L = level[t];
+		const uint32_t base = nv;
+		const PicaVtx* P[3] = {&in[tri[0] < n ? tri[0] : 0], &in[tri[1] < n ? tri[1] : 0], &in[tri[2] < n ? tri[2] : 0]};
+		const float* C[3] = {crd + size_t(tri[0] < n ? tri[0] : 0) * PICA_MAX_TEX * 2,
+		                     crd + size_t(tri[1] < n ? tri[1] : 0) * PICA_MAX_TEX * 2,
+		                     crd + size_t(tri[2] < n ? tri[2] : 0) * PICA_MAX_TEX * 2};
+		for (int j = 0; j <= L; j++)
+			for (int i = 0; i + j <= L; i++) {  // vertex (i, j): weights (L - i - j, i, j) / L
+				const float wb = float(i) / float(L), wc = float(j) / float(L), wa = 1.f - wb - wc;
+				PicaVtx& o = ov[nv++];
+				o.x = wa * P[0]->x + wb * P[1]->x + wc * P[2]->x;
+				o.y = wa * P[0]->y + wb * P[1]->y + wc * P[2]->y;
+				o.z = wa * P[0]->z + wb * P[1]->z + wc * P[2]->z;
+				o.w = wa * P[0]->w + wb * P[1]->w + wc * P[2]->w;
+				for (int u = 0; u < PICA_MAX_TEX; u++)
+					for (int c = 0; c < 2; c++) o.tc[u][c] = wa * P[0]->tc[u][c] + wb * P[1]->tc[u][c] + wc * P[2]->tc[u][c];
+				for (int c = 0; c < 4; c++)
+					o.rgba[c] = uint8_t(wa * P[0]->rgba[c] + wb * P[1]->rgba[c] + wc * P[2]->rgba[c] + 0.5f);
+				for (int u = 0; u < PICA_MAX_TEX; u++) {
+					if (!ind[u].on) continue;
+					const float s = wa * C[0][u * 2] + wb * C[1][u * 2] + wc * C[2][u * 2];
+					const float tt = wa * C[0][u * 2 + 1] + wb * C[1][u * 2 + 1] + wc * C[2][u * 2 + 1];
+					float os, ot;
+					indOffset(ind[u], s, tt, os, ot);
+					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
+					o.tc[u][0] += os * q;
+					o.tc[u][1] += ot * q;
+				}
+			}
+		auto at = [&](int i, int j) {  // row j holds L + 1 - j vertices
+			uint32_t k = 0;
+			for (int r = 0; r < j; r++) k += uint32_t(L + 1 - r);
+			return uint16_t(base + k + uint32_t(i));
+		};
+		for (int j = 0; j < L; j++)
+			for (int i = 0; i + j < L; i++) {
+				oi[ni++] = at(i, j), oi[ni++] = at(i + 1, j), oi[ni++] = at(i, j + 1);
+				if (i + j < L - 1) oi[ni++] = at(i + 1, j), oi[ni++] = at(i + 1, j + 1), oi[ni++] = at(i, j + 1);
+			}
+	}
+	if (s_tracing) {
+		int lo = 99, hi = 0;
+		float tmax = 0.f;
+		for (uint32_t t = 0; t < ntri; t++) lo = std::min(lo, int(level[t])), hi = std::max(hi, int(level[t]));
+		for (uint32_t v = 0; v < n; v++) {
+			float x, y;
+			texPos(v, x, y);
+			tmax = std::max(tmax, std::max(fabsf(x), fabsf(y)));
+		}
+		fprintf(tf(), "[trace]   indirect: %u triangles split %d..%d, %u vertices (from %u); indirect texels up to %.0f\n",
+		        unsigned(ntri), lo, hi, unsigned(nv), unsigned(n), double(tmax));
+	}
+	out = ov;
+	oidx = oi;
+	s_indOutVtx = nv;
+	s_indOutIdx = ni;
+	return true;
+}
+
 static void drawTriangles() {
 	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
 	if (((rs.bp[BP_GENMODE] >> 14) & 3) == 3) return;  // every face culled
@@ -5168,7 +5317,20 @@ static void drawTriangles() {
 	uint16_t* oidx;
 	// A traced frame draws everything on this path; when the ring is full, its draws still go to
 	// the trace (transformed into a heap buffer), they are just not drawn.
-	const bool submit = pica_alloc(n, nidx, &out, &oidx);
+	// Indirect draws: transformed into scratch, then subdivided into the ring (indSubdivide).
+	static std::vector<PicaVtx> s_indVtx;
+	static std::vector<uint16_t> s_indIdx;
+	static std::vector<float> s_indCrd;  // per vertex and unit: the indirect stage's (s, t)
+	bool submit = true;
+	if (indirect) {
+		s_indVtx.resize(n);
+		s_indIdx.resize(nidx);
+		s_indCrd.resize(size_t(n) * PICA_MAX_TEX * 2);
+		out = s_indVtx.data();
+		oidx = s_indIdx.data();
+	} else {
+		submit = pica_alloc(n, nidx, &out, &oidx);
+	}
 	static std::vector<PicaVtx> s_traceVtx;
 	static std::vector<uint16_t> s_traceIdx;
 	if (!submit) {
@@ -5266,12 +5428,9 @@ static void drawTriangles() {
 				tc[0] = tc[0] * as + bs * q;
 				tc[1] = tc[1] * at + bt * q;
 			}
-			if (indirect && ind[u].on) {  // the indirect offset at this vertex (times q: before the divide)
-				float is, it, os, ot;
-				texCoord(ind[u].coord, v, L, r_fmt, defTex, is, it, nullptr, chanRG);
-				indOffset(ind[u], is, it, os, ot);
-				tc[0] += os * q;
-				tc[1] += ot * q;
+			if (indirect && ind[u].on) {  // the indirect stage's coordinates here (offsets: indSubdivide)
+				float* ic = &s_indCrd[(size_t(i) * PICA_MAX_TEX + u) * 2];
+				texCoord(ind[u].coord, v, L, r_fmt, defTex, ic[0], ic[1], nullptr, chanRG);
 			}
 			if (u == 0) q0 = q;
 		}
@@ -5308,6 +5467,11 @@ static void drawTriangles() {
 		o.rgba[3] = clamp255((alphaFromVtx ? v[L.clr[cha] + 3] : matRGBA[3]) * f[3]);
 	}
 	memcpy(oidx, r_idx, size_t(nidx) * 2);
+	if (indirect) {
+		if (!indSubdivide(ind, st.proj0, n, nidx, s_indCrd.data(), out, oidx, submit)) return;
+		n = s_indOutVtx;  // the subdivided draw's
+		nidx = s_indOutIdx;
+	}
 
 	if (s_tracing) {
 		float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f, w0 = 1e9f, w1 = -1e9f;
