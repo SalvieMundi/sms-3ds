@@ -579,9 +579,9 @@ static const char kDefaultSettings[] =
     "# often, which the 3DS cannot keep up with.\n"
     "frame_rate = 30\n"
     "\n"
-    "# The heat-wave shimmer in sunny places (a screen copy and a full-screen pass each frame):\n"
-    "# on or off. Off on the 3DS for speed.\n"
-    "heat_haze = off\n"
+    "# The heat-wave shimmer in sunny places, as the game draws it (on), or left out (off: faster,\n"
+    "# saving a screen copy and a full-screen pass each frame there).\n"
+    "heat_haze = on\n"
     "\n"
     "# Skip the game's movies: on or off.\n"
     "skip_movies = off\n"
@@ -591,10 +591,9 @@ static const char kDefaultSettings[] =
     "# (the game's sound driver runs and nothing plays, to measure). on and software need\n"
     "# sdmc:/3ds/dspfirm.cdc (made once by the DSP1 homebrew); without it the game runs without sound.\n"
     "audio = on\n"
-    "# JAudio updates each voice every N subframes of 2.5 ms: 2 (the default: about half the work, the\n"
-    "# same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway) or 1 (the\n"
-    "# game's own).\n"
-    "audio_update_interval = 2\n"
+    "# JAudio updates each voice every N subframes of 2.5 ms: 1 (the game's own) or 2 (about half the\n"
+    "# work, the same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway).\n"
+    "audio_update_interval = 1\n"
     "# Where JAudio's sequencer and voice updates run: game (JAudio's own audio thread, taking turns\n"
     "# with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart\n"
     "# from it by a lock, as the GameCube kept them apart by interrupts).\n"
@@ -605,7 +604,7 @@ static const char kDefaultSettings[] =
     "\n"
     "# Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5). Each costs\n"
     "# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.\n"
-    "shine_shadow_shells = 1\n"
+    "shine_shadow_shells = 0\n"
     "\n"
     "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
     "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
@@ -783,19 +782,21 @@ extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt
 #ifndef SMS3DS_AUDIO_DEFAULT
 #define SMS3DS_AUDIO_DEFAULT 1
 #endif
-// Subframes between JAudio's updates of each voice (settings.txt audio_update_interval; the game's own
-// is 1). 2 halves most of that work in Delfino Plaza (0.5-0.6 ms a frame) and sounded the same.
+// Subframes between JAudio's updates of each voice (settings.txt audio_update_interval): the game's
+// own, 1, unless settings.txt asks for 2, which halves most of that work in Delfino Plaza (0.5-0.6 ms
+// a frame) and sounded the same.
 #ifndef SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT
-#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 2
+#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 1
 #endif
 extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
 extern "C" void SMS3DS_AudioSetUpdateInterval(int subframes);
 extern "C" void SMS3DS_AudioSetThread(int core2);
 extern "C" void SMS3DS_AudioExit(void);
 
-// Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them).
+// Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
+// game draws it).
 #ifndef SMS3DS_SHINE_SHELLS_DEFAULT
-#define SMS3DS_SHINE_SHELLS_DEFAULT 1
+#define SMS3DS_SHINE_SHELLS_DEFAULT 0
 #endif
 extern "C" {
 int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
@@ -880,9 +881,7 @@ static void* game_thread(void*)
 	// per second of play and halved the speed of a game that already cannot keep up. (An
 	// environment variable wins over settings.txt, so it is only set when the file has none.)
 	if (!setting_given(kSettingsPath, "frame_rate")) setenv("SMS_FRAME_RATE", "30", 0);
-	// No heat-wave shimmer unless settings.txt asks for it: a screen copy and a full-screen
-	// distortion pass every frame in the sunny stages (Delfino Airstrip and Plaza among them).
-	if (!setting_given(kSettingsPath, "heat_haze")) setenv("SMS_HEAT_HAZE", "0", 0);
+	// The heat-wave shimmer is the game's own unless settings.txt turns it off (heat_haze = off).
 	// Sound on the 3DS's DSP unless settings.txt says otherwise (audio = off, software or silent).
 	// With audio = off, or when the DSP cannot be used (no sdmc:/3ds/dspfirm.cdc), MSound gets an
 	// empty sound configuration and the AI DMA stays idle (sms-pc-port's noaudio.cpp,
