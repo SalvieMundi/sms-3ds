@@ -2213,6 +2213,11 @@ struct TevLoc {
 };
 
 static inline int sext11(uint32_t v) { return int(v << 21) >> 21; }
+// TEV register r (0 PREV, 1-3 C0-C2) component comp (0-2: r, g, b; 3: a), as signed 11 bits.
+static inline int tevRegComp(int r, int comp) {
+	const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
+	return sext11(comp == 0 ? ra & 0x7FF : comp == 1 ? (bg >> 12) & 0x7FF : comp == 2 ? bg & 0x7FF : (ra >> 12) & 0x7FF);
+}
 
 static inline uint8_t clampByte(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
@@ -3494,6 +3499,96 @@ static void translateGroundGlint(TevSetup& t, PicaState& st) {
 	st.buf_color = 0;
 }
 
+// The coins' gold (no texture; channel 1 is their specular highlight, S): stage 0 makes
+// (2 S + 128) 4 unclamped and stage 1 reads it as c through its low 8 bits (as Dolphin's TEV), so
+// w = (8 S) & 255 below S 64 and 255 from there; the colour is S + lerp(C1, C0, w), clamped: for
+// the yellow coins the dark gold C1 away from the highlight, two bands of the yellow C0 into it,
+// then C0 + S (the blue coins likewise in blue). PICA
+// stages clamp, so the general translation drew w as 255, solid yellow. Here w is built from
+// saturating stages in the alpha lanes (the alpha is the channel's, kept for the last stage):
+//   a = 8 S; b = 8 (S - 32); s = [S >= 32] from 256 (S - 31); w = a (1 - s) + b.
+static bool isCoinSpecSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 2 || t.colorEnv[0] != 0x21FAEA || low(t.alphaEnv[0]) != 0x08FFD0 || t.colorEnv[1] != 0x08420A ||
+	    low(t.alphaEnv[1]) != 0x00FF80 || (t.ksel[0] & 31) != 0)
+		return false;
+	for (int s = 0; s < 2; s++)
+		if (((t.order[s] >> 7) & 7) != 1 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	if (t.rasRgbChan != 1 || !t.rgbVarying[1]) return false;
+	for (int c = 0; c < 3; c++)  // C0 and C1, the lerp's ends, in 0-255 (C1 is read through its low 8 bits)
+		if (tevRegComp(1, c) < 0 || tevRegComp(1, c) > 255 || tevRegComp(2, c) < 0 || tevRegComp(2, c) > 255)
+			return false;
+	return true;
+}
+
+static void translateCoinSpec(TevSetup& t, PicaState& st) {
+	t.nUnits = 0;
+	enum : uint16_t { OPC_ALPHA = 2, OPA_RED = 2, OPA_ONE_MINUS_RED = 3 };
+	uint32_t c0 = 0, c1 = 0;
+	for (int c = 0; c < 3; c++) {
+		c0 |= uint32_t(tevRegComp(1, c)) << (8 * c);
+		c1 |= uint32_t(tevRegComp(2, c)) << (8 * c);
+	}
+	// The alpha: stage 1's, the channel's (RASA), from the vertex colour or the material.
+	const bool aVtx = t.rasAChan == 1 && t.aVarying[1];
+	const uint32_t aConst = uint32_t(clampByte(t.rasConst[1][3]));
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = ps.src_alpha = SRC_PREVIOUS;
+		ps.func_rgb = ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: (S - 31) * 4; a = 8 S (kept in the buffer for stage 3).
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_PRIMARY | SRC_CONSTANT << 4);
+	s0.func_rgb = FN_SUBTRACT;
+	s0.scale_rgb = 2;
+	s0.src_alpha = uint16_t(SRC_PRIMARY | SRC_PRIMARY << 4);
+	s0.op_alpha = uint16_t(OPA_RED | OPA_RED << 4);
+	s0.func_alpha = FN_ADD;
+	s0.scale_alpha = 2;
+	s0.color = 0x1F1F1Fu;
+	// 1: (S - 31) * 32; (S - 32) * 4.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_rgb = FN_ADD;
+	s1.scale_rgb = 2;
+	s1.src_alpha = uint16_t(SRC_PRIMARY | SRC_CONSTANT << 4);
+	s1.op_alpha = uint16_t(OPA_RED);
+	s1.func_alpha = FN_SUBTRACT;
+	s1.scale_alpha = 2;
+	s1.color = 32u << 24;
+	// 2: s = (S - 31) * 256, saturated; b = (S - 32) * 8.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_rgb = FN_ADD;
+	s2.scale_rgb = 2;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	// 3: w = a (1 - s) + b.
+	PicaTevStage& s3 = stage(3);
+	s3.src_alpha = uint16_t(SRC_BUFFER | SRC_PREVIOUS << 4 | SRC_PREVIOUS << 8);
+	s3.op_alpha = uint16_t(OPA_ONE_MINUS_RED << 4);
+	s3.func_alpha = FN_MULTIPLY_ADD;
+	// 4: lerp(C1, C0, w), C1 the buffer's colour (its rgb never updated).
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_CONSTANT | SRC_BUFFER << 4 | SRC_PREVIOUS << 8);
+	s4.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s4.func_rgb = FN_INTERPOLATE;
+	s4.color = c0;
+	// 5: + S; the alpha RASA.
+	PicaTevStage& s5 = stage(5);
+	s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+	s5.func_rgb = FN_ADD;
+	s5.src_alpha = aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s5.color = aConst << 24;
+	st.nstages = 6;
+	st.buf_rgb = 0;
+	st.buf_alpha = uint8_t(1u << 0);
+	st.buf_color = c1;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -4481,6 +4576,8 @@ static void drawTriangles() {
 			translateStamp(tev, st);
 		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateSeaWrap(tev, st);
+		} else if (isCoinSpecSetup(tev)) {
+			translateCoinSpec(tev, st);
 		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateGroundGlint(tev, st);
 		} else {
