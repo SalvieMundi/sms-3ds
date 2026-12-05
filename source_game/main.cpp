@@ -752,6 +752,7 @@ extern "C" void GX3DS_StartZoneSampler(void);  // gx3ds_backend.cpp: autorun.txt
 extern "C" void SMS3DS_ProfGpuSteps(void);      // prof_3ds.cpp: autorun.txt profile_steps = gpu
 extern "C" void SMS3DS_ProfRevertSteps(void);   // ... profile_steps = reverts
 extern "C" void SMS3DS_ProfCacheSteps(void);    // ... profile_steps = cache
+extern "C" void SMS3DS_ProfRankSteps(void);     // ... profile_steps = rank
 extern "C" void SMS3DS_ProfFixedSteps(void);    // ... profile_steps = fixed
 extern "C" void SMS3DS_ProfTradeSteps(void);    // ... profile_steps = trades
 extern "C" void SMS3DS_ProfLiteSteps(void);     // ... profile_steps = lite
@@ -1107,6 +1108,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "gpu") == 0) SMS3DS_ProfGpuSteps();
 			if (strcmp(v, "reverts") == 0) SMS3DS_ProfRevertSteps();
 			if (strcmp(v, "cache") == 0) SMS3DS_ProfCacheSteps();
+			if (strcmp(v, "rank") == 0) SMS3DS_ProfRankSteps();
 			if (strcmp(v, "fixed") == 0) SMS3DS_ProfFixedSteps();
 			if (strcmp(v, "trades") == 0) SMS3DS_ProfTradeSteps();
 			if (strcmp(v, "lite") == 0) SMS3DS_ProfLiteSteps();
@@ -1121,7 +1123,9 @@ static void* game_thread(void*)
 			        SMS3DS_DemoStage, SMS3DS_DemoScenario, getenv("SMS_SKIP_MOVIES") ? "skipped" : "played", s_profAuto,
 			        s_profAutoQuit ? " (then quit)" : "", s_quitAfter);
 		fprintf(stderr, "[3ds] the sea: %s (sea_precomputed)\n", SMS3DS_WaveMode ? "worked out once per column and row" : "vertex by vertex");
-		if (setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
+		// autorun.txt may give it too, for an unattended run by object (profile_auto).
+		if (setting_value(kAutoPath, "profile_low_touch", v, sizeof v) ||
+		    setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
 			SMS3DS_ProfSetLowTouch(strcmp(v, "objects") == 0 ? 5 : 4);
 		fprintf(stderr, "[3ds] J3D drawn natively: %s, in %s, %s (native_j3d, native_j3d_buffers, native_j3d_packages)\n",
 		        nativeJ3D == 1 ? "on" : nativeJ3D == 2 ? "check" : nativeJ3D == 3 ? "verify" : "off", bufs,
