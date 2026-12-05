@@ -310,6 +310,10 @@ int pica_cycle_gpu_test(void);
 int pica_gpu_test(void);
 void pica_set_gpu_test(int mode);  /* 0 normal, else a test (pica_draw.c, s_gpuTest: 1-9) */
 int pica_gpu_test_seen(void);     /* a test may have touched the frame being drawn: keep map copies */
+/* Before pica_init: the pixels the game draws (settings.txt render_size, at most 512x256) and the
+ * picture's shape on the top screen (aspect: 0 stretched to 5:3, 1 4:3 pillarboxed). */
+void pica_set_render_size(int w, int h);
+void pica_set_aspect_43(int on);
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */
 int pica_heap_flush(void);
 /* Non-zero: the draws that follow are scissored to 8x8 pixels (per-object GPU cost). */
