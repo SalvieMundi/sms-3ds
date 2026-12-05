@@ -794,6 +794,24 @@ const GameStep kGpuSteps[kGpuN] = {
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
+// autorun.txt profile_steps = gxcost (main.cpp, SMS3DS_ProfGxCostSteps): what the game thread's GX
+// writes cost it, each ceiling between normal windows: muted at the API (GXPC_SetMute 1: the
+// calls keep only the API's copy, so the game thread pays for neither the write filter nor the
+// encoding, and nothing reaches the other cores), and at the pipe (2: the API runs in full and only
+// the bytes are dropped, so the game thread still pays for its calls while the GX thread, the
+// render thread and the GPU sit idle). Normal less API-muted is the most making the GX calls
+// cheaper could save; pipe-muted less API-muted is what the calls themselves cost.
+#define SMS3DS_STEP(name, mute, role) {name, 2, 0, 0, mute, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1}
+enum { kGxCostN = 6 };
+const GameStep kGxCostSteps[kGxCostN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GX writes muted at the API (its GX calls cost nothing)", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GX writes muted at the pipe (calls made, nothing drawn)", 2, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+};
+#undef SMS3DS_STEP
 // autorun.txt profile_steps = reverts (main.cpp, SMS3DS_ProfRevertSteps): what of build 39a2f81 made
 // the New 3DS's GPU slower (39 -> 42 ms a frame in Delfino Plaza, with the same draws and state),
 // each part put back as it was before it for one window, between normal windows: the readbacks
@@ -994,7 +1012,8 @@ enum { kStepMax2 = kGpuN > kGsN ? kGpuN : kGsN, kStepMax3 = kRvN > kStepMax2 ? k
        kStepMax4 = kCacheN > kStepMax3 ? kCacheN : kStepMax3, kStepMax5 = kFixedN > kStepMax4 ? kFixedN : kStepMax4,
        kStepMax6 = kTradeN > kStepMax5 ? kTradeN : kStepMax5, kStepMax7 = kLiteN > kStepMax6 ? kLiteN : kStepMax6,
        kStepMax8 = kLitePlusN > kStepMax7 ? kLitePlusN : kStepMax7,
-       kGameStepMax = kLightingN > kStepMax8 ? kLightingN : kStepMax8 };
+       kStepMax9 = kLightingN > kStepMax8 ? kLightingN : kStepMax8,
+       kGameStepMax = kGxCostN > kStepMax9 ? kGxCostN : kStepMax9 };
 static_assert(kGameStepMax <= 32, "s_gameSkips");
 // The run's steps: the standard ones, or the GPU's ceilings.
 const GameStep* s_steps = kStdSteps;
@@ -2428,6 +2447,13 @@ extern "C" void SMS3DS_ProfLitePlusSteps(void) {
 	s_steps = kLitePlusSteps;
 	s_stepN = kLitePlusN;
 	s_stepVerify = kLitePlusN - 1;
+}
+// autorun.txt profile_steps = gxcost (main.cpp): what the game thread's GX writes cost it (kGxCostSteps).
+// No verify step: s_stepVerify -1.
+extern "C" void SMS3DS_ProfGxCostSteps(void) {
+	s_steps = kGxCostSteps;
+	s_stepN = kGxCostN;
+	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = lighting (main.cpp): GX lighting's cost (kLightingSteps).
 extern "C" void SMS3DS_ProfLightingSteps(void) {
