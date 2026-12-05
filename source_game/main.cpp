@@ -85,6 +85,9 @@ int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
 // lite: the lite setting off and on in turn; liteplus: more trims on top of it). It may also give
 // lite (on), as settings.txt does.
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
+// autorun.txt profile_auto_full = on: profile_auto starts the whole profile run (its CPU part samples
+// the game thread by function in a SAMPLE=1 build) rather than the low touch's run.
+static int s_profAutoFull;
 // lite = plus: Bianco Hills' draw distance (lite_stage_draw_distance). In Azahar at its spawn view, of
 // ~90K vertices a frame 20000 leaves out ~31K (mostly behind the hills nearby), 15000 ~43K, 25000 ~21K;
 // 10000 and less showed in wide views.
@@ -1116,6 +1119,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "lighting") == 0) SMS3DS_ProfLightingSteps();
 		}
 		if (setting_value(kAutoPath, "profile_auto_quit", v, sizeof v)) s_profAutoQuit = strcmp(v, "on") == 0;
+		if (setting_value(kAutoPath, "profile_auto_full", v, sizeof v)) s_profAutoFull = strcmp(v, "on") == 0;
 		if (SMS3DS_DemoStage >= 0 || s_profAuto > 0 || s_quitAfter > 0)
 			fprintf(stderr,
 			        "[3ds] autorun.txt: boot stage %d-%d, movies %s, the low touch's run after %d s of free play%s, "
@@ -1724,8 +1728,12 @@ int main()
 					autoSecs = freePlay ? autoSecs + 1 : 0;
 					if (autoSecs >= (unsigned)s_profAuto) {
 						autoStarted = true;
-						fprintf(stderr, "[3ds] autorun: the low touch's run starts after %u s of gameplay\n", autoSecs);
-						SMS3DS_ProfRequestGame();
+						fprintf(stderr, "[3ds] autorun: the %s run starts after %u s of gameplay\n",
+						        s_profAutoFull ? "whole profile" : "low touch's", autoSecs);
+						if (s_profAutoFull)
+							SMS3DS_ProfRequest();
+						else
+							SMS3DS_ProfRequestGame();
 					}
 				} else if (s_profAutoQuit && SMS3DS_ProfRunsDone) {  // also after a run started by touch
 					fprintf(stderr, "[3ds] autorun: the run is done, quitting\n");
