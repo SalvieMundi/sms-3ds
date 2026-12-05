@@ -831,6 +831,142 @@ static bool setting_value(const char* path, const char* name, char* out, size_t 
 	return found;
 }
 
+// Where settings are read from: settings.txt, or with an autorun.txt its copy with the run's values
+// in (settings_for_run).
+static const char* s_settingsPath = SMS_DIR "/settings.txt";
+
+// The name of a "name = value" line (also "# name = ..." when commented is true) into key: false
+// when the line is not one.
+static bool line_key(const char* line, bool commented, char* key, size_t keySize)
+{
+	const char* p = line;
+	while (*p == ' ' || *p == '\t') p++;
+	if (commented && *p == '#') {
+		p++;
+		while (*p == ' ' || *p == '\t') p++;
+	}
+	size_t k = 0;
+	while (((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_') && k + 1 < keySize) key[k++] = *p++;
+	key[k] = 0;
+	while (*p == ' ' || *p == '\t') p++;
+	return k > 0 && *p == '=';
+}
+// Whether `key` is a setting: settings.txt or the defaults (kDefaultSettings) name it, set or
+// commented out.
+static bool setting_known(const char* key, const char* settingsText)
+{
+	char k[48];
+	const char* texts[2] = {settingsText, kDefaultSettings};
+	for (const char* text : texts)
+		for (const char* l = text; l && *l;) {
+			if (line_key(l, true, k, sizeof k) && strcmp(k, key) == 0) return true;
+			const char* nl = strchr(l, '\n');
+			l = nl ? nl + 1 : nullptr;
+		}
+	return false;
+}
+// autorun.txt's values for settings (test runs: scripts/local/run.sh, console.sh): with an
+// autorun.txt, settings.txt is copied to settings-run.txt with each setting autorun.txt also gives
+// set to autorun.txt's value (added when settings.txt leaves it out), and everything that reads
+// settings reads the copy: main.cpp's own settings and sms-pc-port's (SMS_SETTINGS,
+// port_runtime.cpp). So a run tests with chosen settings (the quality trades left out, say)
+// whatever the SD card's settings.txt says, without changing it. Keys only autorun.txt knows
+// (boot_stage, shots, ...) stay out of the copy. Without an autorun.txt the copy is deleted and
+// settings.txt is read.
+static void settings_for_run(void)
+{
+	static const char kFile[] = SMS_DIR "/settings.txt", kRun[] = SMS_DIR "/settings-run.txt",
+	                  kAuto[] = SMS_DIR "/autorun.txt";
+	if (FILE* f = fopen(kFile, "r")) {  // settings.txt with the 3DS's defaults when there is none
+		fclose(f);
+	} else if ((f = fopen(kFile, "w"))) {
+		fputs(kDefaultSettings, f);
+		fclose(f);
+		fprintf(stderr, "[3ds] wrote %s with the 3DS defaults\n", kFile);
+	}
+	FILE* a = fopen(kAuto, "r");
+	if (!a) {
+		remove(kRun);
+		return;
+	}
+	struct Override {
+		char key[48], value[96];
+		bool used;
+	};
+	static Override ov[64];
+	int nov = 0;
+	char line[256];
+	while (nov < 64 && fgets(line, sizeof line, a)) {
+		Override& o = ov[nov];
+		if (!line_key(line, false, o.key, sizeof o.key)) continue;
+		const char* v = strchr(line, '=') + 1;
+		while (*v == ' ' || *v == '\t') v++;
+		size_t k = 0;
+		while (v[k] && v[k] != '\n' && v[k] != '\r' && v[k] != '#' && k + 1 < sizeof o.value) {
+			o.value[k] = v[k];
+			k++;
+		}
+		while (k > 0 && (o.value[k - 1] == ' ' || o.value[k - 1] == '\t')) k--;
+		o.value[k] = 0;
+		bool dup = false;  // the first of a key counts, as setting_value reads it
+		for (int i = 0; i < nov && !dup; i++) dup = strcmp(ov[i].key, o.key) == 0;
+		if (k && !dup) {
+			o.used = false;
+			nov++;
+		}
+	}
+	fclose(a);
+	// settings.txt whole, then the copy: its lines with the run's values put in, the rest added.
+	static char text[16 << 10];
+	size_t len = 0;
+	if (FILE* f = fopen(kFile, "r")) {
+		len = fread(text, 1, sizeof text - 1, f);
+		fclose(f);
+	}
+	text[len] = 0;
+	FILE* out = fopen(kRun, "w");
+	if (!out) return;
+	char key[48];
+	for (const char* l = text; *l;) {
+		const char* nl = strchr(l, '\n');
+		const size_t n = nl ? size_t(nl - l + 1) : strlen(l);
+		int hit = -1;
+		if (line_key(l, false, key, sizeof key))
+			for (int i = 0; i < nov && hit < 0; i++)
+				if (!ov[i].used && strcmp(ov[i].key, key) == 0) hit = i;
+		if (hit >= 0) {
+			fprintf(out, "%s = %s\n", ov[hit].key, ov[hit].value);
+			ov[hit].used = true;
+		} else {
+			fwrite(l, 1, n, out);
+		}
+		l += n;
+	}
+	if (len && text[len - 1] != '\n') fputc('\n', out);
+	static char given[1024];
+	size_t ng = 0;
+	given[0] = 0;
+	int applied = 0;
+	for (int i = 0; i < nov; i++) {
+		if (!ov[i].used && setting_known(ov[i].key, text)) {
+			fprintf(out, "%s = %s\n", ov[i].key, ov[i].value);
+			ov[i].used = true;
+		}
+		if (!ov[i].used || ng + 1 >= sizeof given) continue;
+		const int w = snprintf(given + ng, sizeof given - ng, "%s%s = %s", applied ? ", " : "", ov[i].key, ov[i].value);
+		applied++;
+		if (w > 0) ng = ng + size_t(w) < sizeof given ? ng + size_t(w) : sizeof given - 1;
+	}
+	fclose(out);
+	if (!applied) {
+		remove(kRun);
+		return;
+	}
+	s_settingsPath = kRun;
+	setenv("SMS_SETTINGS", kRun, 1);
+	fprintf(stderr, "[3ds] autorun.txt gives %d settings, read from %s: %s\n", applied, kRun, given);
+}
+
 // Whether settings.txt gives `name` a value (a line "name = value").
 static bool setting_given(const char* path, const char* name)
 {
@@ -865,16 +1001,10 @@ static void* game_thread(void*)
 	mkdir(SMS_DIR, 0777);
 	chdir(SMS_DIR "/");
 	setenv("SMS_SAVE_DIR", SMS_DIR "/card-a", 0);
-	static const char kSettingsPath[] = SMS_DIR "/settings.txt";
+	// settings.txt, or its copy with autorun.txt's values (settings_for_run, at launch, which also
+	// writes settings.txt with the 3DS's defaults when there is none, so they can be seen and changed).
+	const char* const kSettingsPath = s_settingsPath;
 	setenv("SMS_SETTINGS", kSettingsPath, 0);
-	// settings.txt with the 3DS's defaults when there is none, so they can be seen and changed.
-	if (FILE* f = fopen(kSettingsPath, "r")) {
-		fclose(f);
-	} else if ((f = fopen(kSettingsPath, "w"))) {
-		fputs(kDefaultSettings, f);
-		fclose(f);
-		fprintf(stderr, "[3ds] wrote %s with the 3DS defaults\n", kSettingsPath);
-	}
 	// Gameplay at the game's own 30 fps unless settings.txt says otherwise. sms-pc-port defaults
 	// to 60, which runs the game's logic twice as often: on a New 3DS that doubled the CPU work
 	// per second of play and halved the speed of a game that already cannot keep up. (An
@@ -1374,6 +1504,7 @@ int main()
 	// last second (Luma's crash dump has the rest).
 	static char logBuf[64 << 10];
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
+	settings_for_run();
 
 	bool isNew = false;
 	APT_CheckNew3DS(&isNew);
@@ -1390,21 +1521,21 @@ int main()
 	{
 		char v[8];
 		s_debugInput = (setting_value(SMS_DIR "/autorun.txt", "debug_input", v, sizeof v) ||
-		                setting_value(SMS_DIR "/settings.txt", "debug_input", v, sizeof v)) &&
+		                setting_value(s_settingsPath, "debug_input", v, sizeof v)) &&
 		               strcmp(v, "on") == 0;
 	}
 	fprintf(stderr, "[3ds] debug input: %s (debug_input)\n",
 	        s_debugInput ? "on (the touch screen, L+SELECT, buttons held at launch)" : "off");
 	{
 		char v[8];
-		pad3ds_soft_r = setting_value(SMS_DIR "/settings.txt", "r_press", v, sizeof v) && strcmp(v, "soft") == 0;
+		pad3ds_soft_r = setting_value(s_settingsPath, "r_press", v, sizeof v) && strcmp(v, "soft") == 0;
 	}
 	fprintf(stderr, "[3ds] R: %s press (r_press; SELECT switches)\n", pad3ds_soft_r ? "soft" : "hard");
 	{
 		char v[12];
 		pad3ds_zr_opposite =
-		    setting_value(SMS_DIR "/settings.txt", "zr_press", v, sizeof v) && strcmp(v, "opposite") == 0;
-		if (setting_value(SMS_DIR "/settings.txt", "stick_deadzone", v, sizeof v)) {
+		    setting_value(s_settingsPath, "zr_press", v, sizeof v) && strcmp(v, "opposite") == 0;
+		if (setting_value(s_settingsPath, "stick_deadzone", v, sizeof v)) {
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
@@ -1562,7 +1693,8 @@ int main()
 	// The picture's size and shape are fixed when the renderer starts, which the GPU test below does.
 	// autorun.txt can give them too, to compare them without editing settings.txt.
 	{
-		static const char kSet[] = SMS_DIR "/settings.txt", kAuto[] = SMS_DIR "/autorun.txt";
+		const char* const kSet = s_settingsPath;
+		static const char kAuto[] = SMS_DIR "/autorun.txt";
 		char v[32];
 		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v)) {
 			pica_set_aspect_43(strcmp(v, "4:3") == 0);
