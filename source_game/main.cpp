@@ -769,6 +769,7 @@ extern "C" void GXPC_SetStateBlockCompiled(int on);  // patch 0039 (gx_state_blo
 extern "C" void pica_set_heap_flush(int on);  // pica_draw.c (heap_flush)
 extern "C" void pica_set_render_size(int w, int h);  // pica_draw.c (render_size)
 extern "C" void pica_set_aspect_43(int on);          // pica_draw.c (aspect)
+extern "C" void SMS3DS_DumpButtonGlyphs(const char* path);  // prompts_3ds.cpp (autorun glyph_dump)
 extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt profile_low_touch)
 // Sound on the 3DS's DSP (platform/3ds/audio_3ds.cpp; settings.txt audio, audio_cycle): 1 on,
 // 0 off, 2 software mixer, 3 silent.
@@ -1563,6 +1564,12 @@ int main()
 		if ((setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v)) &&
 		    sscanf(v, "%dx%d", &rw, &rh) == 2)
 			pica_set_render_size(rw, rh);
+	}
+	// autorun.txt glyph_dump = on (testing): the 3DS button glyphs into sdmc:/sms/glyphs.ppm.
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "glyph_dump", v, sizeof v) && strcmp(v, "on") == 0)
+			SMS3DS_DumpButtonGlyphs(SMS_DIR "/glyphs.ppm");
 	}
 	const bool gpuOk = pica_selftest() != 0;
 	printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
