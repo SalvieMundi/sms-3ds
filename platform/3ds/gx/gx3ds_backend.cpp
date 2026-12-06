@@ -5979,6 +5979,11 @@ static std::atomic<int> s_rSleeping{0}, s_gSleeping{0};
 static bool s_rtWanted = true;
 static int s_rtCore = -1;                             // the render thread's core; -1: none
 static uint32_t s_gFrames;                            // display copies queued
+// For the movie decoder (thp_3ds.cpp): the frame being recorded, and the frames the render side
+// has finished. GXDrawDone does not wait for the render side, so a THP texture set the player
+// frees after it (THPPlayerDrawDone) may still be read by this frame's draws.
+extern "C" uint32_t GX3DS_FrameRecording(void) { return s_gFrames + 1; }
+extern "C" uint32_t GX3DS_FramesRendered(void) { return s_rDone.load(); }
 static bool s_bNative;                                // the open batch's draws are native J3D ones (j3dBatchNative)
 // Registers written since the last state record (game side).
 static uint32_t s_dBp[8], s_dXm[4], s_dTlut[32];  // BP registers, 16-word XF memory blocks, 512-byte TLUT blocks
