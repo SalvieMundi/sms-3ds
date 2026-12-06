@@ -879,9 +879,14 @@ static void mapPassEnd(bool miss) {
 // is drawn squeezed into the EFB's rows (the goop maps, 512 rows tall in Pianta Village and on
 // Delfino Airstrip, drawn in a 512x512 viewport and copied back texel for texel: the GameCube's
 // EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way. A map pass
-// has its own scale (pica_efb_map_pass).
+// has its own scale (pica_efb_map_pass). Only when the scissor reaches past the EFB too: the
+// screen wipes (hx_wiper.c) set a 640x480 viewport with the scissor at the EFB's 448 rows, and
+// their last 32 rows fall off the bottom as on the console (squeezed, they left the bottom 18
+// rows of the screen uncovered).
 static float efbRowScale() {
 	if (s_mapOn) return 1.0f;
+	const int scissorBottom = int(rs.bp[BP_SCISSOR_BR] & 0x7FF) - 342 + 1;
+	if (scissorBottom <= PICA_EFB_HEIGHT + 2) return 1.0f;
 	const float bottom = xff(XFR_VIEWPORT + 4) - 342.0f + fabsf(xff(XFR_VIEWPORT + 1));
 	return bottom > PICA_EFB_HEIGHT + 2.0f ? bottom / float(PICA_EFB_HEIGHT) : 1.0f;
 }
