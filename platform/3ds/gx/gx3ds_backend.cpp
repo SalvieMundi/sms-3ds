@@ -48,8 +48,8 @@ static Stats s_frame;  // the frame in progress
 static bool s_ready;
 // Small mipmapped textures uploaded with their mip levels (the texture cache; GX3DS_SetMips,
 // settings.txt mipmaps).
-static bool s_mipsOn = true;
-extern "C" void GX3DS_SetMips(int on) { s_mipsOn = on != 0; }
+static int s_mips = 2;  // 0 level 0 only, 1 small ones (3+ levels, at most 256x256), 2 all
+extern "C" void GX3DS_SetMips(int mode) { s_mips = mode; }
 static bool s_etc1On;  // settings.txt etc1_textures (textureForMap)
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
@@ -1422,16 +1422,16 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 	}
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
-	// PICA's 8x8, the levels the GPU may pick. Uploaded with them when level 0 is blank (the sea's
-	// distant waves in sea.bmd, seen only through the smaller levels), and (s_mipsOn) when it has 3
-	// levels or more and is at most 256x256: a tiled texture seen far off at level 0 thrashes the
-	// GPU's texture cache (Delfino Plaza's wave.bti, 128x256 I4 with 5 levels: ~11 ms of GPU a frame
-	// with the sea in view, drawn twice for its two alpha ranges) and shimmers, and some levels are
-	// not averages of level 0 (the file select sea's sparkle, 256x256 I4: level 0 two-thirds 0, the
-	// smaller levels about 100 everywhere, so without them its plane draws white to the horizon;
-	// translateSeaWrap). The bigger ones (map.bmd's 128x1024 with 2 levels) stay at one: mip
-	// textures are RGBA8, and linear memory runs short in the bigger stages (Delfino Plaza's 39
-	// mipmapped textures would take 4.5 MB).
+	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
+	// mipmaps = all). Without them a tiled texture seen far off at level 0 thrashes the GPU's texture
+	// cache (Delfino Plaza's wave.bti, 128x256 I4 with 5 levels: ~11 ms of GPU a frame with the sea
+	// in view) and shimmers, and some levels are not averages of level 0 (the file select sea's
+	// sparkle, 256x256 I4: level 0 two-thirds 0, the smaller levels about 100 everywhere, so without
+	// them its plane draws white to the horizon; translateSeaWrap). Once mip textures were RGBA8 and
+	// only the small ones fitted (s_mips 1: 3 levels or more, at most 256x256); now in the smallest
+	// format that holds them, all of them cost Delfino Plaza, Bianco Hills, Noki Bay and
+	// Gelato Beach at most 4 KB of linear memory and no frame time in Azahar. Level 0 blank (the sea's
+	// distant waves in sea.bmd, seen only through the smaller levels): always with its levels.
 	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, map)], mode1 = rs.bp[bpTexReg(BP_TX_MODE1, map)];
 	int mipLevels = 1;
 	if (((mode0 >> 5) & 3) != 0 && fmt != 1 && fmt <= 6 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
@@ -1483,7 +1483,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
-		if (blank || (s_mipsOn && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
+		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode

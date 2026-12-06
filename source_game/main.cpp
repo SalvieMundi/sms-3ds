@@ -616,9 +616,10 @@ static const char kDefaultSettings[] =
     "# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.\n"
     "render_size = 400x240\n"
     "\n"
-    "# Small mipmapped textures drawn with their smaller levels, as the GameCube does (on), or\n"
-    "# at full size everywhere (off). On is faster and shimmers less in the distance.\n"
-    "mipmaps = on\n"
+    "# Mipmapped textures drawn with their smaller levels, as the GameCube does (all), only the\n"
+    "# small ones (small: at most 256x256 with 3 levels or more, a little less memory), or at full\n"
+    "# size everywhere (off: shimmers in the distance, and slower).\n"
+    "mipmaps = all\n"
     "\n"
     "# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with\n"
     "# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones\n"
@@ -743,14 +744,15 @@ static const char kDefaultSettings[] =
     "# profile run.\n"
     "profile_low_touch = steps\n";
 
-// Small mipmapped textures with their mip levels (GX3DS_SetMips; settings.txt mipmaps).
+// Mipmapped textures with their mip levels: 2 all, 1 the small ones, 0 none (GX3DS_SetMips;
+// settings.txt mipmaps).
 #ifndef SMS3DS_MIPS_DEFAULT
-#define SMS3DS_MIPS_DEFAULT 1
+#define SMS3DS_MIPS_DEFAULT 2
 #endif
 #ifndef SMS3DS_ETC1_DEFAULT  // etc1_textures when settings.txt does not say (Makefile ETC1=1: on)
 #define SMS3DS_ETC1_DEFAULT 0
 #endif
-extern "C" void GX3DS_SetMips(int on);
+extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
@@ -1087,9 +1089,9 @@ static void* game_thread(void*)
 		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5)\n",
 		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s");
 		int mips = SMS3DS_MIPS_DEFAULT;
-		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = strcmp(v, "off") != 0;
+		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
-		fprintf(stderr, "[3ds] small mipmapped textures: %s (mipmaps)\n", mips ? "with their mip levels" : "level 0 only");
+		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
 		GX3DS_SetTex16(tex16);
