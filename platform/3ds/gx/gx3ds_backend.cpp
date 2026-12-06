@@ -2475,7 +2475,9 @@ static bool translateTev(TevSetup& t, const bool pairWhite[kMaxPairs], PicaState
 		// (255 + lerp) * 2, unclamped, read only through its low 8 bits: on the console 510 + 2 lerp
 		// wraps to 2 lerp - 2, which water surfaces rely on (the file select's sea and Bianco Hills'
 		// river compute their alpha as (1 + a) * 2 for 2a). PICA stages clamp it to 1, which washes
-		// the water out white; drawn as 2 lerp (exact for lerp 1-128). d: the stage's d input.
+		// the water out white; drawn as 2 lerp (exact for lerp 1-128). The same at scale 1, 255 +
+		// lerp wrapping to lerp - 1, is how FLUDD's tank gets its half alpha (drawn as lerp, for
+		// lerp 1-255; opaque before). d: the stage's d input.
 		auto rasIs255 = [&](int comp) {  // the vertex colour input is 255 for the whole draw
 			if (chan > 1) return false;
 			const int sw[4] = {int(rasSwap & 3), int((rasSwap >> 2) & 3), int((rasSwap >> 4) & 3), int((rasSwap >> 6) & 3)};
@@ -2487,11 +2489,20 @@ static bool translateTev(TevSetup& t, const bool pairWhite[kMaxPairs], PicaState
 		};
 		auto wrapD = [&](uint32_t env, int ch, TevSrc d) {
 			const uint32_t dArg = ch == CH_A ? (env >> 4) & 7 : env & 15;
-			if ((env >> 16 & 0x3F) != 0x10 || (dReadAfter[s] >> (2 * ((env >> 22) & 3) + ch) & 1)) return d;
+			const uint32_t mode = env >> 16 & 0x3F;  // bias, subtract, clamp, scale: only 0 and scale 2
+			if ((mode != 0x10 && mode != 0) || (dReadAfter[s] >> (2 * ((env >> 22) & 3) + ch) & 1)) return d;
+			if (mode == 0) {  // a lerp that is always 0 leaves 255 unwrapped (a plain pass of d)
+				const int n = ch == CH_A ? 1 : 3;
+				const TevSrc a = ch == CH_A ? alphaIn((env >> 13) & 7) : colorIn((env >> 12) & 15);
+				const TevSrc b = ch == CH_A ? alphaIn((env >> 10) & 7) : colorIn((env >> 8) & 15);
+				const TevSrc c = ch == CH_A ? alphaIn((env >> 7) & 7) : colorIn((env >> 4) & 15);
+				if ((tsAll(a, n, 0) && (tsAll(b, n, 0) || tsAll(c, n, 0))) || (tsAll(b, n, 0) && tsAll(c, n, 255)))
+					return d;
+			}
 			const bool is255 = tsAll(d, ch == CH_A ? 1 : 3, 255) ||
 			                   (ch == CH_A ? dArg == 5 && rasIs255(3) : (dArg == 10 && rasIs255(4)) || (dArg == 11 && rasIs255(3)));
 			if (!is255) return d;
-			tevLogOnce("(255 + x) * 2 wraps: drawn as 2x", s, N, ce, ae);
+			tevLogOnce(mode ? "(255 + x) * 2 wraps: drawn as 2x" : "255 + x wraps: drawn as x", s, N, ce, ae);
 			return tsConst1(0);
 		};
 
