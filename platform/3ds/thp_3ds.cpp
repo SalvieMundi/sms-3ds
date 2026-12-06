@@ -7,6 +7,12 @@
 // interrupt source wakes the decode thread, which then tells the GX layer the frame's textures
 // changed (decomp patch 0010 keeps the decoder itself away from the GX layer).
 //
+// The player frees the texture set a frame was drawn from once GXDrawDone returns
+// (THPPlayerDrawDone); here GXDrawDone does not wait for the render thread, which may not yet have
+// read that set when the next decode starts writing it (frames torn with one a few frames later:
+// the flicker in Bianco Hills' Petey Piranha movie). The worker first waits for the render side
+// to finish the frame being recorded when the decode was asked for.
+//
 // Within a frame the work is split again (THP3DS_DecodeRows): the worker reads the bit stream
 // one MCU row at a time while a helper on core 1 turns the rows already read into pixels.
 #include <3ds.h>
@@ -26,6 +32,8 @@ void THP3DS_DecodeWaitIdle(void);
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow);
 void THP3DS_HuffRow(s16* blocks);
 void THP3DS_IdctRow(const s16* blocks, u32 row);
+uint32_t GX3DS_FrameRecording(void);
+uint32_t GX3DS_FramesRendered(void);
 int OSDisableInterrupts(void);
 int OSRestoreInterrupts(int level);
 void OSSleepThread(OSThreadQueue3ds* queue);
@@ -40,6 +48,7 @@ namespace {
 
 struct Job {
 	void *file, *y, *u, *v, *work;
+	uint32_t frame;  // the render side's frame to wait for before writing the planes
 };
 
 Job s_job;
@@ -60,6 +69,8 @@ std::atomic<u32> s_read(0), s_built(0);  // rows read from the bit stream / turn
 LightEvent s_rowRead, s_rowBuilt, s_helperGo;
 int s_helper;  // 0 not started, 1 running, -1 none (rows decoded in place)
 uint64_t s_waitTicks, s_helperTicks;  // worker waiting for a free slot; helper busy
+uint64_t s_renderWaitTicks;           // worker waiting for the render side to leave the planes
+uint32_t s_renderWaits;               // decodes that had to wait for it (each a torn frame before)
 
 void helper(void*) {
 	for (;;) {
@@ -95,6 +106,11 @@ bool startHelper() {
 void worker(void*) {
 	for (;;) {
 		LightEvent_Wait(&s_go);
+		// Signed difference (the counters wrap); 100 ms at most, should frames stop being drawn.
+		const uint64_t w0 = svcGetSystemTick();
+		if (int32_t(GX3DS_FramesRendered() - s_job.frame) < 0) s_renderWaits++;
+		for (int i = 0; i < 100 && int32_t(GX3DS_FramesRendered() - s_job.frame) < 0; i++) svcSleepThread(1000000);
+		s_renderWaitTicks += svcGetSystemTick() - w0;
 		const uint64_t t0 = svcGetSystemTick();
 		s_result = __real_THPVideoDecode(s_job.file, s_job.y, s_job.u, s_job.v, s_job.work);
 		s_ticks += svcGetSystemTick() - t0;
@@ -165,7 +181,7 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 	if (s_state < 0) {
 		result = __real_THPVideoDecode(file, tileY, tileU, tileV, work);
 	} else {
-		s_job = {file, tileY, tileU, tileV, work};
+		s_job = {file, tileY, tileU, tileV, work, GX3DS_FrameRecording()};
 		s_busy.store(1);
 		LightEvent_Signal(&s_go);
 		const int level = OSDisableInterrupts();
@@ -185,10 +201,12 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		const double ms = 150.0 * (SYSCLOCK_ARM11 / 1000.0);
 		fprintf(stderr,
 		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, waiting for core 1 %.1f; "
-		        "pixels on core 1 %.1f; %.1f frames decoded per second\n",
+		        "pixels on core 1 %.1f; %.1f frames decoded per second; %u waited %.1f ms/frame for the "
+		        "render side to finish with their planes\n",
 		        s_ticks / ms, (s_ticks - s_waitTicks) / ms, s_waitTicks / ms, s_helperTicks / ms,
-		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick));
-		s_ticks = s_waitTicks = s_helperTicks = 0;
+		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms);
+		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = 0;
+		s_renderWaits = 0;
 		s_logTick = now;
 	}
 	return result;
