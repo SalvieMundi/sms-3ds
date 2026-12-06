@@ -2567,12 +2567,16 @@ typedef struct {
 	volatile uint32_t* done; /* set to doneVal once written (pica_efb_readback_flag), else NULL */
 	uint32_t doneVal;
 } Readback;
-#define MAX_READBACK 8
+/* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
+ * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
+ * the goop drew cleaned (from the copies) while the game, reading memory, still found it there:
+ * Mario slipped and the goop still spawned enemies. */
+#define MAX_READBACK 32
 #define RB_MAX_W 1024 /* GX copies are at most 1024 wide */
 /* Asked for this frame, queued with the frame the GPU runs, arrived (to convert) */
 static Readback s_rbCur[MAX_READBACK], s_rbRun[MAX_READBACK], s_rbArrived[MAX_READBACK];
 static int s_nrbCur, s_nrbRun, s_nrbArrived;
-static uint32_t s_rbDone, s_rbSkipped;
+static uint32_t s_rbDone, s_rbSkipped, s_rbFull_said;
 
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h)
@@ -2587,7 +2591,10 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	for (int i = 0; i < s_nrbCur; i++)
 		if (s_rbCur[i].dest == dest) r = &s_rbCur[i];
 	if (!r) {
-		if (s_nrbCur == MAX_READBACK) return;
+		if (s_nrbCur == MAX_READBACK) {
+			if (!s_rbFull_said++) fprintf(stderr, "[pica] more than %d EFB copy readbacks in a frame: the rest skipped\n", MAX_READBACK);
+			return;
+		}
 		r = &s_rbCur[s_nrbCur++];
 	}
 	r->tex = t;
