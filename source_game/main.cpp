@@ -621,6 +621,11 @@ static const char kDefaultSettings[] =
     "# size everywhere (off: shimmers in the distance, and slower).\n"
     "mipmaps = all\n"
     "\n"
+    "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
+    "# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did\n"
+    "# before).\n"
+    "map_passes = full\n"
+    "\n"
     "# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with\n"
     "# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones\n"
     "# (cmpr, the default: the colours between each block's two are off by at most 4 of 255, the rest\n"
@@ -753,6 +758,7 @@ static const char kDefaultSettings[] =
 #define SMS3DS_ETC1_DEFAULT 0
 #endif
 extern "C" void GX3DS_SetMips(int mode);
+extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
@@ -1092,6 +1098,10 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
 		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
+		bool mapFull = true;
+		if (setting_value(kSettingsPath, "map_passes", v, sizeof v)) mapFull = strcmp(v, "screen") != 0;
+		GX3DS_SetMapPasses(mapFull);
+		fprintf(stderr, "[3ds] goop maps drawn %s (map_passes)\n", mapFull ? "at their own resolution" : "at render_size's scale");
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
 		GX3DS_SetTex16(tex16);

@@ -383,6 +383,8 @@ static uint32_t arenaResets();
 static uint32_t arenaFullCount();
 static void arenaFrameEnd(bool force = false);
 static int debugColorMode();  // SELECT's mode: 0 material, 1 debug colours, 2 opaque
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped);  // (map passes, below)
+static void mapPassDraw();  // a draw starts or ends a map pass (below)
 static bool renderThreaded();    // the render thread runs (else records are drawn as they are queued)
 static uint64_t gameWaitTicks(); // the profiler window's game-thread wait for the render thread
 static void renderThreadPerf(double frames);
@@ -707,6 +709,11 @@ static void perfFrameEnd() {
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
 			        (unsigned long)pica_vram_evicted(), (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			uint32_t mapN, mapMiss, mapSkip;
+			mapPassStats(&mapN, &mapMiss, &mapSkip);
+			if (mapN || mapMiss || mapSkip)
+				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
+				        "map copies left out\n", (unsigned long)mapN, (unsigned long)mapMiss, (unsigned long)mapSkip);
 			uint32_t eN, eKB, eEnc;
 			float eMs, eDb;
 			pica_etc1_stats(&eN, &eKB, &eEnc, &eMs, &eDb);
@@ -835,11 +842,46 @@ static inline float xff(int r) {
 	return f;
 }
 
+// Map passes (pica_efb_map_pass). Each frame the game draws a goop map into the EFB (filled, its
+// last copy drawn back, the frame's stamps), copies it as one byte a texel and the CPU reads it
+// back: at render_size's scale (400x240: a 256x256 map on 160x137 texels) the map was kept coarser
+// than the game's, so the goop was blockier, and where Mario stands in it and what the counters
+// count went by that grain. Such a pass is drawn texel for texel at the EFB texture's top instead
+// (512x256: Pianta Village's 512x512 map gets every column and half its rows).
+// Which draws make one is known only at its copy: a draw whose scissor is the rectangle of the
+// one-byte copy at the same place in the last frame's copies starts one, and that copy ends it.
+// Anything else first (another scissor, another copy, a peek, the frame's end) ends it too, its
+// draws left at the texture's top: one frame wrong, counted in s_mapMiss.
+struct MapCopySeen {
+	int x, y, w, h;
+	bool exact;
+};
+static const uint32_t kMapCopies = 24;
+static MapCopySeen s_mapPrev[kMapCopies], s_mapCur[kMapCopies];
+static uint32_t s_mapPrevN, s_mapCurN;
+static bool s_mapOn;
+static int s_mapX0, s_mapY0, s_mapX1, s_mapY1;
+static uint32_t s_mapPasses, s_mapMiss, s_mapSkipped;
+static bool s_mapPassesOn = true;  // settings.txt map_passes (GX3DS_SetMapPasses)
+extern "C" void GX3DS_SetMapPasses(int on) { s_mapPassesOn = on != 0; }
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped) {
+	*passes = s_mapPasses;
+	*missed = s_mapMiss;
+	*skipped = s_mapSkipped;
+}
+static void mapPassEnd(bool miss) {
+	if (!s_mapOn) return;
+	s_mapOn = false;
+	pica_efb_map_pass(0.f, 0.f);
+	if (miss) s_mapMiss++;
+}
 // GX rows per EFB row: 1, except in a pass whose viewport reaches past the EFB's last row, which
 // is drawn squeezed into the EFB's rows (the goop maps, 512 rows tall in Pianta Village and on
 // Delfino Airstrip, drawn in a 512x512 viewport and copied back texel for texel: the GameCube's
-// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way.
+// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way. A map pass
+// has its own scale (pica_efb_map_pass).
 static float efbRowScale() {
+	if (s_mapOn) return 1.0f;
 	const float bottom = xff(XFR_VIEWPORT + 4) - 342.0f + fabsf(xff(XFR_VIEWPORT + 1));
 	return bottom > PICA_EFB_HEIGHT + 2.0f ? bottom / float(PICA_EFB_HEIGHT) : 1.0f;
 }
@@ -891,8 +933,10 @@ static void currentPicaState(PicaState& st) {
 		int top = int(float(int(tl & 0x7FF) - 342) / rows), left = int((tl >> 12) & 0x7FF) - 342;
 		int bottom = int(ceilf(float(int(br & 0x7FF) - 342 + 1) / rows)), right = int((br >> 12) & 0x7FF) - 342 + 1;
 		auto clampi = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
-		left = clampi(left, PICA_EFB_WIDTH), right = clampi(right, PICA_EFB_WIDTH);
-		top = clampi(top, PICA_EFB_HEIGHT), bottom = clampi(bottom, PICA_EFB_HEIGHT);
+		// (a map pass may reach past the EFB: 512 rows, texel for texel)
+		const int hiX = s_mapOn ? 1024 : PICA_EFB_WIDTH, hiY = s_mapOn ? 1024 : PICA_EFB_HEIGHT;
+		left = clampi(left, hiX), right = clampi(right, hiX);
+		top = clampi(top, hiY), bottom = clampi(bottom, hiY);
 		if (right < left) right = left;
 		if (bottom < top) bottom = top;
 		st.scissor = !(left == 0 && top == 0 && right == PICA_EFB_WIDTH && bottom >= PICA_EFB_HEIGHT);
@@ -6379,6 +6423,7 @@ static std::atomic<bool> s_dropDraws{false};
 static void renderDraw(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
+	mapPassDraw();
 	if (memcmp(rs.kreg, d->kreg, sizeof rs.kreg) != 0 || memcmp(rs.texImage, d->texImage, sizeof rs.texImage) != 0 ||
 	    rs.copyDest != d->copyDest) {
 		memcpy(rs.kreg, d->kreg, sizeof rs.kreg);
@@ -6409,6 +6454,24 @@ static void renderDraw(const RecHdr* h) {
 
 static void renderCopy(const CopyRec* c);
 static void renderPeek(const uint8_t* body);
+// A draw starts a map pass, or ends one it is not part of (see s_mapOn).
+static void mapPassDraw() {
+	if (!s_mapPassesOn) return;
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	const int y0 = int(tl & 0x7FF) - 342, x0 = int((tl >> 12) & 0x7FF) - 342;
+	const int y1 = int(br & 0x7FF) - 342 + 1, x1 = int((br >> 12) & 0x7FF) - 342 + 1;
+	if (s_mapOn) {
+		if (x0 != s_mapX0 || y0 != s_mapY0 || x1 != s_mapX1 || y1 != s_mapY1) mapPassEnd(true);
+		return;
+	}
+	if (s_mapCurN >= s_mapPrevN) return;
+	const MapCopySeen& p = s_mapPrev[s_mapCurN];
+	if (!p.exact || p.x != x0 || p.y != y0 || p.x + p.w != x1 || p.y + p.h != y1) return;
+	s_mapOn = true;
+	s_mapX0 = x0, s_mapY0 = y0, s_mapX1 = x1, s_mapY1 = y1;
+	s_mapPasses++;
+	pica_efb_map_pass(float(x1), float(y1));
+}
 
 // Native J3D (sms-pc-port patch 0035, gx_fifo.cpp; docs/native-j3d.md stage 1). GX thread: a
 // material's image, the XF words a shape loads, and the native flag of the batches that follow,
@@ -6587,6 +6650,123 @@ static void renderMain(void*) {
 	}
 }
 
+// The pixels a counter draw other than one quad passes (TPollutionCounterObj: an object's model
+// textured into its goop map by its own coordinates, drawn from above at a pixel a map texel; the
+// count tells whether the object is clean, which raises Bianco Hills' ramp to the bridge): its
+// triangles rasterised at pixel centres (GX's top-left rule) with the GX thread's matrices, and
+// the map texel under each (nearest) tested. Texgens other than a plain matrix one count 0, as
+// every such draw did before.
+template <class Pass>
+static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, Pass&& passes) {
+	const uint32_t tg = g.xfReg[XFR_TEXGEN + coord];
+	const uint32_t tproj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
+	if (type != 0 || (g.xfReg[XFR_DUALTEX] & 1) || !(row == 0 || (row >= 5 && row <= 12))) return 0;
+	if (row >= 5 && !(s_bfmt & (VF_TEX0 << (row - 5)))) return 0;
+	const VtxFmtLayout& L = vtxFmtLayout(s_bfmt);
+	const uint8_t* base = s_bArena ? s_bArena : s_vdata.data();
+	auto f = [](uint32_t x) {
+		float v;
+		memcpy(&v, &x, 4);
+		return v;
+	};
+	const float p0 = f(g.xfReg[XFR_PROJ]), p1 = f(g.xfReg[XFR_PROJ + 1]), p2 = f(g.xfReg[XFR_PROJ + 2]),
+	            p3 = f(g.xfReg[XFR_PROJ + 3]);
+	const bool ortho = g.xfReg[XFR_PROJ + 6] & 1;
+	const float vsx = f(g.xfReg[XFR_VIEWPORT]), vsy = f(g.xfReg[XFR_VIEWPORT + 1]);
+	const float vcx = f(g.xfReg[XFR_VIEWPORT + 3]) - 342.0f, vcy = f(g.xfReg[XFR_VIEWPORT + 4]) - 342.0f;
+	const uint32_t matA = g.xfReg[XFR_MATIDX_A], matB = g.xfReg[XFR_MATIDX_B];
+	const uint32_t defTm = coord < 4 ? (matA >> (6 + 6 * coord)) & 63 : (matB >> (6 * (coord - 4))) & 63;
+	const uint32_t mode0 = g.bp[bpTexReg(BP_TX_MODE0, map)];
+	const uint32_t wrapS = mode0 & 3, wrapT = (mode0 >> 2) & 3;
+	struct SV {
+		float x, y, iw, u, v;  // screen position, 1/w, texel coordinates over w
+	};
+	auto vert = [&](uint32_t i) {
+		const uint8_t* v = base + size_t(i) * L.stride;
+		float p[3];
+		memcpy(p, v, 12);
+		const uint32_t pm = (s_bfmt & VF_MTX) ? v[L.mtx] : (matA & 63);
+		const float* m = reinterpret_cast<const float*>(&g.xfMem[pm * 4]);
+		const float vx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+		const float vy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+		const float vz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
+		float cx, cy, cw;
+		if (ortho) cx = p0 * vx + p1, cy = p2 * vy + p3, cw = 1.0f;
+		else cx = p0 * vx + p1 * vz, cy = p2 * vy + p3 * vz, cw = -vz;
+		SV o;
+		o.iw = cw != 0.0f ? 1.0f / cw : 0.0f;
+		o.x = vsx * cx * o.iw + vcx;
+		o.y = vsy * cy * o.iw + vcy;
+		float sv[4] = {0, 0, 1, 1};
+		if (row == 0) memcpy(sv, p, 12);
+		else memcpy(sv, v + L.tex[row - 5], 8);
+		if (form == 0 && row < 5) sv[2] = 1.0f;
+		const uint32_t tm = (s_bfmt & VF_MTX) ? v[L.mtx + 1 + coord] : defTm;
+		const float* t = reinterpret_cast<const float*>(&g.xfMem[tm * 4]);
+		float s0 = t[0] * sv[0] + t[1] * sv[1] + t[2] * sv[2] + t[3] * sv[3];
+		float t0 = t[4] * sv[0] + t[5] * sv[1] + t[6] * sv[2] + t[7] * sv[3];
+		if (tproj) {
+			const float q = t[8] * sv[0] + t[9] * sv[1] + t[10] * sv[2] + t[11] * sv[3];
+			if (q != 0.0f) s0 /= q, t0 /= q;
+		}
+		o.u = s0 * float(w) * o.iw;
+		o.v = t0 * float(h) * o.iw;
+		return o;
+	};
+	auto texel = [&](int x, int y) -> int {
+		auto wrap = [](int c, int n, uint32_t mode) {
+			if (mode == 1) return ((c % n) + n) % n;
+			if (mode == 2) {
+				const int p = ((c % (2 * n)) + 2 * n) % (2 * n);
+				return p < n ? p : 2 * n - 1 - p;
+			}
+			return c < 0 ? 0 : c >= n ? n - 1 : c;
+		};
+		x = wrap(x, int(w), wrapS), y = wrap(y, int(h), wrapT);
+		if (fmt == 1) {  // I8: 8x4 tiles of 32 bytes
+			return mem[(uint32_t(y) / 4 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 4) * 8 + x % 8];
+		}
+		const uint8_t b = mem[(uint32_t(y) / 8 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 8) * 4 + (x % 8) / 2];
+		return (x & 1) ? b & 15 : b >> 4;  // I4: 8x8 tiles
+	};
+	uint32_t count = 0;
+	auto tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+		SV a = vert(i0), b = vert(i1), c = vert(i2);
+		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+		if (area == 0.0f || !(a.iw > 0.0f && b.iw > 0.0f && c.iw > 0.0f)) return;
+		if (area < 0.0f) std::swap(b, c), area = -area;
+		const float ia = 1.0f / area;
+		int x0 = int(floorf(std::min({a.x, b.x, c.x}))), x1 = int(ceilf(std::max({a.x, b.x, c.x})));
+		int y0 = int(floorf(std::min({a.y, b.y, c.y}))), y1 = int(ceilf(std::max({a.y, b.y, c.y})));
+		x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, 1023), y1 = std::min(y1, 1023);
+		// Edge (p, q) of a triangle wound this way: a pixel centre on it counts on a top or left edge.
+		auto topLeft = [](const SV& p, const SV& q) { return (p.y == q.y && q.x < p.x) || q.y > p.y; };
+		const bool tl0 = topLeft(b, c), tl1 = topLeft(c, a), tl2 = topLeft(a, b);
+		for (int y = y0; y < y1; y++) {
+			const float py = float(y) + 0.5f;
+			for (int x = x0; x < x1; x++) {
+				const float px = float(x) + 0.5f;
+				const float e0 = (c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x);
+				const float e1 = (a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x);
+				const float e2 = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+				if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) continue;
+				if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2)) continue;
+				const float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
+				const float iw = l0 * a.iw + l1 * b.iw + l2 * c.iw;
+				const float u = (l0 * a.u + l1 * b.u + l2 * c.u) / iw, v = (l0 * a.v + l1 * b.v + l2 * c.v) / iw;
+				if (passes(texel(int(floorf(u)), int(floorf(v))))) count++;
+			}
+		}
+	};
+	if (s_bArena) {
+		for (const IdxSpan& sp : s_bSpans)
+			for (uint32_t k = 0; k + 2 < sp.n; k += 3) tri(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
+	} else {
+		for (size_t k = 0; k + 2 < s_idx.size(); k += 3) tri(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
+	}
+	return count;
+}
+
 // Pixel metrics. The goop counters (TPollutionCounterLayer::drawPollutionLayer) draw each goop map
 // over its own size with an alpha test and read how many pixels passed; the game takes 4 off per
 // polygon it drew, so a read is the pixels passed plus 4 a triangle (as on the GameCube, and in
@@ -6598,15 +6778,18 @@ static void renderMain(void*) {
 // (Sirena Beach's scrubbing episode ended as its timer started) and the unsigned checks as never
 // clean (Noki Bay's goop-sealed rock).
 static void pixMetricCount() {
-	const uint32_t tris = uint32_t(s_idx.size() / 3);
+	// (a resident batch's indices are in its spans: counted as 0 triangles, a counter the game then
+	// took 4 a polygon off went below 0, read as never clean)
+	const uint32_t tris = uint32_t((s_idx.size() + s_bSpanIdx) / 3);
 	s_pmTris += tris;
-	if (s_bArena || s_bclass != PRIM_TRIS || s_bcount != 4 || tris != 2) return;
+	if (s_bclass != PRIM_TRIS || !tris) return;
+	const bool quad = !s_bArena && s_bcount == 4 && tris == 2;
 	const uint32_t n = ((g.bp[BP_GENMODE] >> 10) & 15) + 1;
 	if (n > 4 || ((g.bp[BP_GENMODE] >> 16) & 7) != 0) return;
 	TevSymIn in;
 	memset(&in, 0, sizeof in);
 	in.numStages = int(n);
-	int map = -1;
+	int map = -1, mapCoord = 0;
 	for (uint32_t s = 0; s < n; s++) {
 		in.ce[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
 		in.ae[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
@@ -6618,6 +6801,7 @@ static void pixMetricCount() {
 			const int m = int(in.order[s] & 7);
 			if (map >= 0 && m != map) return;  // one map only
 			map = m;
+			mapCoord = int((in.order[s] >> 3) & 7);
 			in.stagePair[s] = 0;
 		}
 	}
@@ -6653,28 +6837,30 @@ static void pixMetricCount() {
 	// (a word at a time: goop maps are mostly clean, and a zero word is four clean texels)
 	static uint32_t hist[256];
 	memset(hist, 0, sizeof hist);
-	const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
-	uint32_t zeroWords = 0, i = 0;
-	if ((uintptr_t(mem) & 3) == 0) {
-		const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
-		for (; i + 4 <= bytes; i += 4) {
-			const uint32_t x = wp[i >> 2];
-			if (!x) {
-				zeroWords++;
-				continue;
-			}
-			for (int k = 0; k < 4; k++) {
-				const uint8_t b = uint8_t(x >> (8 * k));
-				if (fmt == 1) hist[b]++;
-				else hist[b >> 4]++, hist[b & 15]++;
+	if (quad) {
+		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
+		uint32_t zeroWords = 0, i = 0;
+		if ((uintptr_t(mem) & 3) == 0) {
+			const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
+			for (; i + 4 <= bytes; i += 4) {
+				const uint32_t x = wp[i >> 2];
+				if (!x) {
+					zeroWords++;
+					continue;
+				}
+				for (int k = 0; k < 4; k++) {
+					const uint8_t b = uint8_t(x >> (8 * k));
+					if (fmt == 1) hist[b]++;
+					else hist[b >> 4]++, hist[b & 15]++;
+				}
 			}
 		}
+		for (; i < bytes; i++) {
+			if (fmt == 1) hist[mem[i]]++;
+			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
+		}
+		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	}
-	for (; i < bytes; i++) {
-		if (fmt == 1) hist[mem[i]]++;
-		else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
-	}
-	hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
 	uint64_t key = 1469598103934665603ull;
 	auto mix = [&](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
@@ -6709,9 +6895,7 @@ static void pixMetricCount() {
 	t->used = ++s_tableClock;
 	const uint32_t ref0 = ac & 0xFF, ref1 = (ac >> 8) & 0xFF, c0 = (ac >> 16) & 7, c1 = (ac >> 19) & 7, op = (ac >> 22) & 3;
 	const int prim[4] = {in.rasConst[0][0], in.rasConst[0][1], in.rasConst[0][2], in.rasConst[0][3]};
-	uint32_t count = 0;
-	for (int v = 0; v < (fmt == 0 ? 16 : 256); v++) {
-		if (!hist[v]) continue;
+	auto passes = [&](int v) {
 		if (!t->pass[v]) {
 			const int tv = fmt == 0 ? v * 17 : v;
 			const int tex[1][4] = {{tv, tv, tv, tv}};
@@ -6720,7 +6904,14 @@ static void pixMetricCount() {
 			const bool p = op == 0 ? (p0 && p1) : op == 1 ? (p0 || p1) : op == 2 ? (p0 != p1) : (p0 == p1);
 			t->pass[v] = p ? 2 : 1;
 		}
-		if (t->pass[v] == 2) count += hist[v];
+		return t->pass[v] == 2;
+	};
+	uint32_t count = 0;
+	if (quad) {
+		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
+			if (hist[v] && passes(v)) count += hist[v];
+	} else {
+		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, passes);
 	}
 	s_pmCount += count;
 	if (s_verbose) {  // each map's count about every 5 s
@@ -8007,6 +8198,7 @@ static void peekQueue(uint16_t token) {
 // read back into the slot.
 static void renderPeek(const uint8_t* body) {
 	const PeekRec* r = reinterpret_cast<const PeekRec*>(body);
+	mapPassEnd(true);
 	static PicaTex* tex[kPeekKinds];
 	static bool said[kPeekKinds];
 	const float rx = r->x, ry = r->y, rw = r->w, rh = r->h, rowScale = efbRowScale();
@@ -8079,9 +8271,30 @@ static void renderCopy(const CopyRec* cr) {
 	bool disp = (ctrl >> 14) & 1;  // copy to the external frame buffer: the frame is done
 	bool clear = (ctrl >> 11) & 1;
 	bool leftOut = false;  // a colour copy, and its clear, left out (GX3DS_SetSkipColourCopies)
+	bool skipMap = false;  // a map's copy left out, its clear kept (see s_mapSkipped)
+	if (disp) mapPassEnd(true);  // a map pass the frame ended without its copy
 	if (!disp) {
 		s_texCopies++;
 		s_afterTexCopy = true;
+		{  // this copy, for the next frame's map passes; a map pass not ended by it ends here
+			const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
+			const uint32_t f = ((ctrl >> 3) & 1) << 3 | ((ctrl >> 4) & 7);
+			const MapCopySeen m{int(tl & 0x3FF), int((tl >> 10) & 0x3FF), int(wh & 0x3FF) + 1, int((wh >> 10) & 0x3FF) + 1,
+			                    f == 1 || (f >= 7 && f <= 10)};
+			if (s_mapOn && (!m.exact || m.x != s_mapX0 || m.y != s_mapY0 || m.x + m.w != s_mapX1 || m.y + m.h != s_mapY1))
+				mapPassEnd(true);
+			const MapCopySeen* p = s_mapCurN < s_mapPrevN ? &s_mapPrev[s_mapCurN] : nullptr;
+			const bool predicted = p && p->exact && p->x == m.x && p->y == m.y && p->w == m.w && p->h == m.h;
+			// A map's copy that came where none was the frame before (a stage's first frame): its pass
+			// was drawn at render_size's scale, and read back it would leave the map that coarse for
+			// good (each frame draws the last copy back). Left out: the map stays as it was in memory,
+			// which this frame's draws then read, and only this frame's stamps are lost. (Predicted but
+			// not drawn as one, its scissor not the copy's rectangle: copied as before.)
+			skipMap = s_mapPassesOn && m.exact && !s_mapOn && !predicted;
+			if (skipMap) s_mapSkipped++;
+			if (s_mapCurN < kMapCopies) s_mapCur[s_mapCurN] = m;
+			s_mapCurN++;
+		}
 		const void* d = rs.copyDest;
 		// BP 0x49: top-left (x, y), 0x4A: size - 1 (w, h), in EFB pixels.
 		const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
@@ -8098,6 +8311,11 @@ static void renderCopy(const CopyRec* cr) {
 		pica_copy_tex_layout(rx, ry, rw, rh, half, exact, rowScale, &tw, &th, win);
 		const int rgb565 = cfmt == 4;  // RGB565: no alpha to keep
 		EfbCopy* c = d ? findEfbCopy(d) : nullptr;
+		if (skipMap && c) {  // draws read the map's memory instead
+			pica_tex_free(c->tex);
+			s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+			c = nullptr;
+		}
 		// Another size or format than its last copy: a new texture. Not for a copy that is not a map
 		// while its texture has the format and at least half the size: that holds the copy's window
 		// as well (finer or coarser), and making the texture again each time the size changed, with
@@ -8117,7 +8335,7 @@ static void renderCopy(const CopyRec* cr) {
 				}
 			}
 		}
-		if (d && !c) {
+		if (d && !c && !skipMap) {
 			// The least recently sampled copy other than a map (exact) first, else any (-1: none).
 			auto victim = [&](bool mapsToo) {
 				int v = -1;
@@ -8234,6 +8452,13 @@ static void renderCopy(const CopyRec* cr) {
 			pica_clear_rect(float(tl & 0x3FF), float((tl >> 10) & 0x3FF) / rows, float((wh & 0x3FF) + 1),
 			                float(((wh >> 10) & 0x3FF) + 1) / rows, rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
 		}
+	}
+	mapPassEnd(false);  // its copy (and clear) done
+	if (disp) {  // this frame's copies, for the next frame's map passes
+		const uint32_t n = std::min(s_mapCurN, kMapCopies);
+		memcpy(s_mapPrev, s_mapCur, n * sizeof s_mapCur[0]);
+		s_mapPrevN = n;
+		s_mapCurN = 0;
 	}
 	if (disp) {
 		s_rFrames++;
