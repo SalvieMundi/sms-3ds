@@ -51,6 +51,14 @@ decomp (C++, matching GMSE01)  ->  GC SDK API (GX, DVD, PAD, AX, OS, CARD)
 - **GPU**: PICA200 has 6 texenv stages (GX: 16), 3 texture units (GX: 8 tex gens), no
   geometry shaders for GX-style indexed vertex formats, ETC1 as the only compressed format
   (GX uses CMPR/S3TC-like). Texture conversion at load time is mandatory.
+- **GX fog is not drawn.** The PICA's fog reads a 128-entry table by the depth buffer's z, and GX
+  fog lives in the last thousandth of z (the port's depth buffer holds GX's own z), so a table
+  cannot follow it; per-pixel fog would need a free texture coordinate (the GPU path's shaders use
+  all three) or the fragment-lighting unit. A survey of each stage's first episode found the game
+  turning fog on almost everywhere, but with settings that start at or beyond the far plane
+  (magenta, the game's "fog off" in effect), and one fog that shows: Gelato Beach's white, tinting
+  distant Piantas by 5-10%. Left out until there is headroom; a draw's fog registers show in the
+  trace (`trace_at`).
 - **Resolution**: 400x240 top screen vs 640x480 (SMS native). Render at 400x240 or letterbox.
 - **Endianness / pointers**: the decomp expects big-endian data and 32-bit pointers. ARM11
   is 32-bit little-endian, which helps pointers; the pc-port's handling of big-endian game
