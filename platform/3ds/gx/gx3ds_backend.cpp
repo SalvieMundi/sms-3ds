@@ -6650,6 +6650,123 @@ static void renderMain(void*) {
 	}
 }
 
+// The pixels a counter draw other than one quad passes (TPollutionCounterObj: an object's model
+// textured into its goop map by its own coordinates, drawn from above at a pixel a map texel; the
+// count tells whether the object is clean, which raises Bianco Hills' ramp to the bridge): its
+// triangles rasterised at pixel centres (GX's top-left rule) with the GX thread's matrices, and
+// the map texel under each (nearest) tested. Texgens other than a plain matrix one count 0, as
+// every such draw did before.
+template <class Pass>
+static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, Pass&& passes) {
+	const uint32_t tg = g.xfReg[XFR_TEXGEN + coord];
+	const uint32_t tproj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
+	if (type != 0 || (g.xfReg[XFR_DUALTEX] & 1) || !(row == 0 || (row >= 5 && row <= 12))) return 0;
+	if (row >= 5 && !(s_bfmt & (VF_TEX0 << (row - 5)))) return 0;
+	const VtxFmtLayout& L = vtxFmtLayout(s_bfmt);
+	const uint8_t* base = s_bArena ? s_bArena : s_vdata.data();
+	auto f = [](uint32_t x) {
+		float v;
+		memcpy(&v, &x, 4);
+		return v;
+	};
+	const float p0 = f(g.xfReg[XFR_PROJ]), p1 = f(g.xfReg[XFR_PROJ + 1]), p2 = f(g.xfReg[XFR_PROJ + 2]),
+	            p3 = f(g.xfReg[XFR_PROJ + 3]);
+	const bool ortho = g.xfReg[XFR_PROJ + 6] & 1;
+	const float vsx = f(g.xfReg[XFR_VIEWPORT]), vsy = f(g.xfReg[XFR_VIEWPORT + 1]);
+	const float vcx = f(g.xfReg[XFR_VIEWPORT + 3]) - 342.0f, vcy = f(g.xfReg[XFR_VIEWPORT + 4]) - 342.0f;
+	const uint32_t matA = g.xfReg[XFR_MATIDX_A], matB = g.xfReg[XFR_MATIDX_B];
+	const uint32_t defTm = coord < 4 ? (matA >> (6 + 6 * coord)) & 63 : (matB >> (6 * (coord - 4))) & 63;
+	const uint32_t mode0 = g.bp[bpTexReg(BP_TX_MODE0, map)];
+	const uint32_t wrapS = mode0 & 3, wrapT = (mode0 >> 2) & 3;
+	struct SV {
+		float x, y, iw, u, v;  // screen position, 1/w, texel coordinates over w
+	};
+	auto vert = [&](uint32_t i) {
+		const uint8_t* v = base + size_t(i) * L.stride;
+		float p[3];
+		memcpy(p, v, 12);
+		const uint32_t pm = (s_bfmt & VF_MTX) ? v[L.mtx] : (matA & 63);
+		const float* m = reinterpret_cast<const float*>(&g.xfMem[pm * 4]);
+		const float vx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+		const float vy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+		const float vz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
+		float cx, cy, cw;
+		if (ortho) cx = p0 * vx + p1, cy = p2 * vy + p3, cw = 1.0f;
+		else cx = p0 * vx + p1 * vz, cy = p2 * vy + p3 * vz, cw = -vz;
+		SV o;
+		o.iw = cw != 0.0f ? 1.0f / cw : 0.0f;
+		o.x = vsx * cx * o.iw + vcx;
+		o.y = vsy * cy * o.iw + vcy;
+		float sv[4] = {0, 0, 1, 1};
+		if (row == 0) memcpy(sv, p, 12);
+		else memcpy(sv, v + L.tex[row - 5], 8);
+		if (form == 0 && row < 5) sv[2] = 1.0f;
+		const uint32_t tm = (s_bfmt & VF_MTX) ? v[L.mtx + 1 + coord] : defTm;
+		const float* t = reinterpret_cast<const float*>(&g.xfMem[tm * 4]);
+		float s0 = t[0] * sv[0] + t[1] * sv[1] + t[2] * sv[2] + t[3] * sv[3];
+		float t0 = t[4] * sv[0] + t[5] * sv[1] + t[6] * sv[2] + t[7] * sv[3];
+		if (tproj) {
+			const float q = t[8] * sv[0] + t[9] * sv[1] + t[10] * sv[2] + t[11] * sv[3];
+			if (q != 0.0f) s0 /= q, t0 /= q;
+		}
+		o.u = s0 * float(w) * o.iw;
+		o.v = t0 * float(h) * o.iw;
+		return o;
+	};
+	auto texel = [&](int x, int y) -> int {
+		auto wrap = [](int c, int n, uint32_t mode) {
+			if (mode == 1) return ((c % n) + n) % n;
+			if (mode == 2) {
+				const int p = ((c % (2 * n)) + 2 * n) % (2 * n);
+				return p < n ? p : 2 * n - 1 - p;
+			}
+			return c < 0 ? 0 : c >= n ? n - 1 : c;
+		};
+		x = wrap(x, int(w), wrapS), y = wrap(y, int(h), wrapT);
+		if (fmt == 1) {  // I8: 8x4 tiles of 32 bytes
+			return mem[(uint32_t(y) / 4 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 4) * 8 + x % 8];
+		}
+		const uint8_t b = mem[(uint32_t(y) / 8 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 8) * 4 + (x % 8) / 2];
+		return (x & 1) ? b & 15 : b >> 4;  // I4: 8x8 tiles
+	};
+	uint32_t count = 0;
+	auto tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+		SV a = vert(i0), b = vert(i1), c = vert(i2);
+		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+		if (area == 0.0f || !(a.iw > 0.0f && b.iw > 0.0f && c.iw > 0.0f)) return;
+		if (area < 0.0f) std::swap(b, c), area = -area;
+		const float ia = 1.0f / area;
+		int x0 = int(floorf(std::min({a.x, b.x, c.x}))), x1 = int(ceilf(std::max({a.x, b.x, c.x})));
+		int y0 = int(floorf(std::min({a.y, b.y, c.y}))), y1 = int(ceilf(std::max({a.y, b.y, c.y})));
+		x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, 1023), y1 = std::min(y1, 1023);
+		// Edge (p, q) of a triangle wound this way: a pixel centre on it counts on a top or left edge.
+		auto topLeft = [](const SV& p, const SV& q) { return (p.y == q.y && q.x < p.x) || q.y > p.y; };
+		const bool tl0 = topLeft(b, c), tl1 = topLeft(c, a), tl2 = topLeft(a, b);
+		for (int y = y0; y < y1; y++) {
+			const float py = float(y) + 0.5f;
+			for (int x = x0; x < x1; x++) {
+				const float px = float(x) + 0.5f;
+				const float e0 = (c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x);
+				const float e1 = (a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x);
+				const float e2 = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+				if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) continue;
+				if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2)) continue;
+				const float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
+				const float iw = l0 * a.iw + l1 * b.iw + l2 * c.iw;
+				const float u = (l0 * a.u + l1 * b.u + l2 * c.u) / iw, v = (l0 * a.v + l1 * b.v + l2 * c.v) / iw;
+				if (passes(texel(int(floorf(u)), int(floorf(v))))) count++;
+			}
+		}
+	};
+	if (s_bArena) {
+		for (const IdxSpan& sp : s_bSpans)
+			for (uint32_t k = 0; k + 2 < sp.n; k += 3) tri(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
+	} else {
+		for (size_t k = 0; k + 2 < s_idx.size(); k += 3) tri(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
+	}
+	return count;
+}
+
 // Pixel metrics. The goop counters (TPollutionCounterLayer::drawPollutionLayer) draw each goop map
 // over its own size with an alpha test and read how many pixels passed; the game takes 4 off per
 // polygon it drew, so a read is the pixels passed plus 4 a triangle (as on the GameCube, and in
@@ -6661,15 +6778,18 @@ static void renderMain(void*) {
 // (Sirena Beach's scrubbing episode ended as its timer started) and the unsigned checks as never
 // clean (Noki Bay's goop-sealed rock).
 static void pixMetricCount() {
-	const uint32_t tris = uint32_t(s_idx.size() / 3);
+	// (a resident batch's indices are in its spans: counted as 0 triangles, a counter the game then
+	// took 4 a polygon off went below 0, read as never clean)
+	const uint32_t tris = uint32_t((s_idx.size() + s_bSpanIdx) / 3);
 	s_pmTris += tris;
-	if (s_bArena || s_bclass != PRIM_TRIS || s_bcount != 4 || tris != 2) return;
+	if (s_bclass != PRIM_TRIS || !tris) return;
+	const bool quad = !s_bArena && s_bcount == 4 && tris == 2;
 	const uint32_t n = ((g.bp[BP_GENMODE] >> 10) & 15) + 1;
 	if (n > 4 || ((g.bp[BP_GENMODE] >> 16) & 7) != 0) return;
 	TevSymIn in;
 	memset(&in, 0, sizeof in);
 	in.numStages = int(n);
-	int map = -1;
+	int map = -1, mapCoord = 0;
 	for (uint32_t s = 0; s < n; s++) {
 		in.ce[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
 		in.ae[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
@@ -6681,6 +6801,7 @@ static void pixMetricCount() {
 			const int m = int(in.order[s] & 7);
 			if (map >= 0 && m != map) return;  // one map only
 			map = m;
+			mapCoord = int((in.order[s] >> 3) & 7);
 			in.stagePair[s] = 0;
 		}
 	}
@@ -6716,28 +6837,30 @@ static void pixMetricCount() {
 	// (a word at a time: goop maps are mostly clean, and a zero word is four clean texels)
 	static uint32_t hist[256];
 	memset(hist, 0, sizeof hist);
-	const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
-	uint32_t zeroWords = 0, i = 0;
-	if ((uintptr_t(mem) & 3) == 0) {
-		const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
-		for (; i + 4 <= bytes; i += 4) {
-			const uint32_t x = wp[i >> 2];
-			if (!x) {
-				zeroWords++;
-				continue;
-			}
-			for (int k = 0; k < 4; k++) {
-				const uint8_t b = uint8_t(x >> (8 * k));
-				if (fmt == 1) hist[b]++;
-				else hist[b >> 4]++, hist[b & 15]++;
+	if (quad) {
+		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
+		uint32_t zeroWords = 0, i = 0;
+		if ((uintptr_t(mem) & 3) == 0) {
+			const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
+			for (; i + 4 <= bytes; i += 4) {
+				const uint32_t x = wp[i >> 2];
+				if (!x) {
+					zeroWords++;
+					continue;
+				}
+				for (int k = 0; k < 4; k++) {
+					const uint8_t b = uint8_t(x >> (8 * k));
+					if (fmt == 1) hist[b]++;
+					else hist[b >> 4]++, hist[b & 15]++;
+				}
 			}
 		}
+		for (; i < bytes; i++) {
+			if (fmt == 1) hist[mem[i]]++;
+			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
+		}
+		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	}
-	for (; i < bytes; i++) {
-		if (fmt == 1) hist[mem[i]]++;
-		else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
-	}
-	hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
 	uint64_t key = 1469598103934665603ull;
 	auto mix = [&](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
@@ -6772,9 +6895,7 @@ static void pixMetricCount() {
 	t->used = ++s_tableClock;
 	const uint32_t ref0 = ac & 0xFF, ref1 = (ac >> 8) & 0xFF, c0 = (ac >> 16) & 7, c1 = (ac >> 19) & 7, op = (ac >> 22) & 3;
 	const int prim[4] = {in.rasConst[0][0], in.rasConst[0][1], in.rasConst[0][2], in.rasConst[0][3]};
-	uint32_t count = 0;
-	for (int v = 0; v < (fmt == 0 ? 16 : 256); v++) {
-		if (!hist[v]) continue;
+	auto passes = [&](int v) {
 		if (!t->pass[v]) {
 			const int tv = fmt == 0 ? v * 17 : v;
 			const int tex[1][4] = {{tv, tv, tv, tv}};
@@ -6783,7 +6904,14 @@ static void pixMetricCount() {
 			const bool p = op == 0 ? (p0 && p1) : op == 1 ? (p0 || p1) : op == 2 ? (p0 != p1) : (p0 == p1);
 			t->pass[v] = p ? 2 : 1;
 		}
-		if (t->pass[v] == 2) count += hist[v];
+		return t->pass[v] == 2;
+	};
+	uint32_t count = 0;
+	if (quad) {
+		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
+			if (hist[v] && passes(v)) count += hist[v];
+	} else {
+		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, passes);
 	}
 	s_pmCount += count;
 	if (s_verbose) {  // each map's count about every 5 s
