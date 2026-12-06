@@ -907,11 +907,6 @@ static void currentPicaState(PicaState& st) {
 	st.depth_test = z & 1;
 	st.depth_func = kTestFunc[(z >> 1) & 7];
 	st.depth_write = (z & 1) && ((z >> 4) & 1);
-	// A perspective surface tested (less / lequal) but not written lies on what is under it (the
-	// sea over the seabed, decals): moved toward the camera a little, as it fights in distant bands
-	// with the PICA's coarser float24 depth otherwise.
-	if ((z & 1) && !((z >> 4) & 1) && (((z >> 1) & 7) == 1 || ((z >> 1) & 7) == 3) && !(rs.xfReg[XFR_PROJ + 6] & 1))
-		st.depth_bias = 1;
 	// Culling (BP 0x00 bits 14-15, hardware encoding: 1 back, 2 front, 3 all). GX front faces are
 	// clockwise on screen: clockwise in the PICA's y-up clip space, where its front is
 	// counter-clockwise.
@@ -4666,7 +4661,6 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
-	const float kInvZ = 1.0f / 16777215.0f;
 	float C[4][4];
 	if (!ortho) {
 		const float c[4][4] = {{p0, 0, p1, 0}, {0, p2, p3, 0}, {0, 0, p4, p5}, {0, 0, -1, 0}};
@@ -4679,7 +4673,8 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	for (int k = 0; k < 4; k++) {
 		O[0][k] = vsx * C[0][k] + vcx * C[3][k];
 		O[1][k] = vsy * C[1][k] + vcy * C[3][k];
-		O[2][k] = (vsz * C[2][k] + vcz * C[3][k]) * kInvZ;
+		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
+		O[2][k] = float((double(vsz) * C[2][k] + double(vcz) * C[3][k]) / 16777215.0 - C[3][k]);
 		O[3][k] = C[3][k];
 	}
 	pica_gx_projection(O, &u);
@@ -5633,7 +5628,6 @@ static void drawTriangles() {
 	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
-	const float kInvZ = 1.0f / 16777215.0f;
 	const bool noClip = rs.xfReg[0x05] != 0;
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
@@ -5684,10 +5678,11 @@ static void drawTriangles() {
 		PicaVtx& o = out[i];
 		o.x = vcx * cw + vsx * cx;
 		o.y = vcy * cw + vsy * cy;
-		o.z = (vcz * cw + vsz * cz) * kInvZ;
+		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
+		o.z = float((double(vcz) * cw + double(vsz) * cz) / 16777215.0 - cw);
 		// GX clipping off (XF 0x1005): nothing is clipped by depth, it is clamped. The PICA always
 		// clips, so keep the depth inside its range (skies sit on or past the far plane).
-		if (noClip && cw > 0.f) o.z = o.z < 0.f ? 0.f : o.z > cw ? cw : o.z;
+		if (noClip && cw > 0.f) o.z = o.z < -cw ? -cw : o.z > 0.f ? 0.f : o.z;
 		o.w = cw;
 
 		float q0 = 1.f;
@@ -5764,7 +5759,7 @@ static void drawTriangles() {
 			if (o.w != o.w || o.x != o.x || o.y != o.y) nan++;
 			w0 = o.w < w0 ? o.w : w0, w1 = o.w > w1 ? o.w : w1;
 			if (o.w <= 0.f) continue;
-			const float x = o.x / o.w, y = o.y / o.w, z = o.z / o.w;
+			const float x = o.x / o.w, y = o.y / o.w, z = o.z / o.w + 1.f;  // GameCube depth
 			x0 = x < x0 ? x : x0, x1 = x > x1 ? x : x1, y0 = y < y0 ? y : y0, y1 = y > y1 ? y : y1;
 			z0 = z < z0 ? z : z0, z1 = z > z1 ? z : z1;
 		}
@@ -5873,7 +5868,7 @@ static void drawTriangles() {
 				float pos[3] = {0.f, 0.f, 0.f};  // (a vertex an indirect draw added, past the game's: none)
 				if (i < r_count) memcpy(pos, v, 12);
 				fprintf(tf(), " [%u screen %.3f %.3f %.6f w %.3f | pos %.4f %.4f %.4f pm %u | tc0 %.6f %.6f q %.6f]", unsigned(i), o.x / o.w,
-				        o.y / o.w, o.z / o.w, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx && i < r_count ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1],
+				        o.y / o.w, o.z / o.w + 1.f, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx && i < r_count ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1],
 				        o.tc[2][0]);
 			}
 			fprintf(tf(), "\n");
