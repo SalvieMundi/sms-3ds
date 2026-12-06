@@ -53,6 +53,8 @@ extern "C" void GX3DS_SetMips(int mode) { s_mips = mode; }
 static bool s_etc1On;  // settings.txt etc1_textures (textureForMap)
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
+static bool s_tex4 = true;  // settings.txt texture_4bit (smallTexFormat): L4 for 4-bit grey (I4 too)
+extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
 extern "C" void GX3DS_SetEtc1(int on) { s_etc1On = on != 0; }
 // The ETC1 worker's queues (etcWorker: s_etcIn, then s_etcOut) and whether it runs: 1, or -1 when
 // none could start (the encodes then run in place, as before).
@@ -1288,22 +1290,23 @@ static void evictTextures() {
 	}
 }
 
-// GX I8 (8x4 tiles of 8-bit intensity) straight into a PICA LA8 texture of pw x ph (nearest
+// GX I8 (8x4 tiles of 8-bit intensity) straight into a PICA I8 texture of pw x ph (nearest
 // resample), one pass, no RGBA step: the PICA's tiles are 8x8 in Morton order with rows from the
-// image's bottom (as pica_tex_upload stores them). L = A = I is how GX samples I8 (I, I, I, I).
+// image's bottom (as pica_tex_upload stores them). GX samples I8 as (I, I, I, I).
 static inline uint32_t morton8(uint32_t x, uint32_t y) {
 	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
 }
 
-static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, uint32_t pw, uint32_t ph);
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph);
 static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph) {
-	uint16_t* dst = static_cast<uint16_t*>(pica_tex_data(t));
+	uint8_t* dst = static_cast<uint8_t*>(pica_tex_data(t));
 	if (!dst) return;
-	i8ToLa8(src, w, h, dst, pw, ph);
+	i8ToL8(src, w, h, dst, pw, ph);
 	pica_tex_written(t);
 }
-// An I8 texture as LA8 (I, I) in the PICA's layout, resampled (nearest) to pw x ph.
-static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, uint32_t pw, uint32_t ph) {
+// An I8 texture as PICA_TF_I8 (I in L8; the combiner reads its alpha from red) in the PICA's
+// layout, resampled (nearest) to pw x ph.
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph) {
 	const uint32_t tileCols = (w + 7) / 8;
 	static std::vector<uint32_t> colSrc, colDst;  // per output column: source offset within a tile row, destination
 	colSrc.resize(pw);
@@ -1316,18 +1319,15 @@ static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, u
 	for (uint32_t ry = 0; ry < ph; ry++) {
 		const uint32_t sy = (ph - 1 - ry) * h / ph;  // stored row ry holds image row ph - 1 - ry
 		const uint8_t* srow = src + size_t(sy >> 2) * tileCols * 32 + (sy & 3) * 8;
-		uint16_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
+		uint8_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
 		const uint32_t my = ry & 7;
-		for (uint32_t x = 0; x < pw; x++) {
-			const uint16_t i = srow[colSrc[x]];
-			drow[colDst[x] + morton8(x & 7, my)] = uint16_t(i | i << 8);
-		}
+		for (uint32_t x = 0; x < pw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
 	}
 }
 
-// The smallest PICA texel format that holds decoded RGBA8 texels as they are (L8 and LA8 when
-// grey, 565 when opaque, 5551 when alpha is only 0 or 255), or with no loss beyond the GX data's
-// own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
+// The smallest PICA texel format that holds decoded RGBA8 texels as they are (I8 when grey with
+// alpha the same, L8 and LA8 when grey, 565 when opaque, 5551 when alpha is only 0 or 255), or
+// with no loss beyond the GX data's own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
 // RGBA8 when nothing smaller fits.
 // The smallest PICA format that holds every texel of the RGBA8 decode exactly: the GPU widens 4-,
 // 5- and 6-bit channels by repeating their bits (as GX does), so a texel fits a narrower format when
@@ -1340,7 +1340,7 @@ static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, u
 // 2.4 MB more in Delfino Plaza (Azahar), 7.8 -> 5.4 MB of linear memory free.
 static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tlutFmt) {
 	const bool in16 = s_tex16 == 2 || (s_tex16 == 1 && fmt == 14);
-	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16;
+	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, intensity = true, grey4 = true;
 	auto w5 = [](uint8_t v) { return uint8_t((v & 0xF8) | v >> 5) == v; };
 	for (size_t i = 0; i < n; i++, px += 4) {
 		const uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
@@ -1349,6 +1349,8 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 			if (a != 0) alpha1 = false;
 		}
 		if (r != g || g != b) grey = false;
+		if (a != r) intensity = false;
+		if (grey4 && (r % 17 || a % 17)) grey4 = false;
 		if (fit5551 || fit565) {
 			const bool rb = w5(r) && w5(b);
 			fit565 = fit565 && rb && uint8_t((g & 0xFC) | g >> 6) == g;
@@ -1357,6 +1359,14 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 		fit4 = fit4 && r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0;
 		if (!grey && !opaque && !alpha1 && !fit4) break;
 	}
+	// Grey in 4-bit steps (as GX's I4 and IA4 decode): L4 when opaque, intensity (alpha the same as
+	// grey: I4) as L4 with alpha read from red (pica_draw.c's set_stage), with its own alpha LA4.
+	// L4 (and I4 with it) only with texture_4bit on: pica_draw.c keeps L4 textures out of VRAM,
+	// which a New 3DS's GPU hangs on, so they help less there. Otherwise L8 and I8 (alpha from
+	// red), LA8.
+	if (grey && grey4 && s_tex4 && (opaque || intensity)) return opaque ? PICA_TF_L4 : PICA_TF_I4;
+	if (grey && intensity && !opaque) return PICA_TF_I8;
+	if (grey && grey4 && !opaque) return PICA_TF_LA4;
 	if (grey) return opaque ? PICA_TF_L8 : PICA_TF_LA8;
 	if (in16) {
 		if (opaque) return PICA_TF_RGB565;
@@ -1375,7 +1385,7 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 // and the ones drawn most (draws a frame, with their size): which ones a VRAM copy would help.
 // Render thread (perfFrameEnd).
 static void texInventory(double frames) {
-	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4", "RGB8"};
+	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4", "RGB8", "LA4", "L4", "I8", "I4"};
 	const int kFmts = int(sizeof kFmt / sizeof kFmt[0]);  // (PICA_TF_*: the ETC1 two overran a table of six, crash dump 48)
 	struct Row {
 		uint32_t w, h, kb, gxFmt;
@@ -1383,7 +1393,7 @@ static void texInventory(double frames) {
 		double draws;
 	};
 	std::vector<Row> rows;
-	double kb[9][2] = {}, n[9][2] = {}, kept = 0, keptKB = 0;
+	double kb[13][2] = {}, n[13][2] = {}, kept = 0, keptKB = 0;
 	static_assert(sizeof kb / sizeof kb[0] == sizeof kFmt / sizeof kFmt[0], "a row per PICA_TF_* format");
 	for (auto& kv : s_texCache) {
 		TexEntry& e = kv.second;
@@ -1522,7 +1532,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
 
 	const uint32_t pw = pow2Side(w), ph = pow2Side(h);
-	const bool la8 = fmt == 1;  // I8: decoded straight into an LA8 texture (I, I), as GX samples it
+	const bool i8Direct = fmt == 1;  // I8: decoded straight into an I8 texture (I, alpha read from red)
 	int levels = 1;
 	if (mipLevels > 1) {
 		bool blank = true;
@@ -1536,7 +1546,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	int tf = PICA_TF_RGBA8;
 	size_t levelOff[16] = {0};
 	bool etcLater = false, etcAlpha = false;  // its ETC1 encode on the worker (etcQueue, after the upload)
-	if (!la8) {
+	if (!i8Direct) {
 		size_t total = 0;
 		for (int l = 0; l < levels; l++) {
 			levelOff[l] = total;
@@ -1555,12 +1565,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		// VRAM, at a second lossy step. Not for data rewritten lately (each upload is an encode). On
 		// the worker when it has room, the plain format until its encode is in; in place without one.
 		if (s_etc1On && fmt == 14 && (!e.tex || s_rFrames - e.uploadFrame > 300)) {
-			etcAlpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_RGB8 || tf == PICA_TF_L8);
+			etcAlpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_RGB8 || tf == PICA_TF_L8 || tf == PICA_TF_L4);
 			if (dh && levels == 1 && etcRoom()) etcLater = true;
 			else if (s_etcWorker < 0) tf = etcAlpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
 		}
 	} else {
-		tf = PICA_TF_LA8;
+		tf = PICA_TF_I8;
 	}
 	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf)) {
 		s_texBytes -= pica_tex_bytes(e.tex);
@@ -1570,7 +1580,6 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!e.tex) {
 		e.levels = levels;
 		e.tex = levels > 1 ? pica_tex_create_mip(pw, ph, levels, 0.f, tf)
-		        : la8      ? pica_tex_create_la8(pw, ph)
 		                   : pica_tex_create_fmt(pw, ph, tf);
 		if (!e.tex) {
 			s_texCache.erase(key);
@@ -1578,7 +1587,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		s_texBytes += pica_tex_bytes(e.tex);
 	}
-	if (la8) {
+	if (i8Direct) {
 		uploadI8(ptr, w, h, e.tex, pw, ph);
 		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
 		uint8_t lo = 255;
@@ -1664,12 +1673,12 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 		                                                                         : "DATA CHANGED since upload";
 	const uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	static std::vector<uint8_t> rgba, scaled;
-	static std::vector<uint16_t> la8;
+	static std::vector<uint8_t> i8;
 	uint32_t diff, bytes, first;
-	if (fmt == 1 && pica_tex_format(t) == PICA_TF_LA8) {
-		la8.assign(size_t(pw) * ph, 0);
-		i8ToLa8(ptr, w, h, la8.data(), pw, ph);
-		diff = pica_tex_check(t, nullptr, la8.data(), &bytes, &first);
+	if (fmt == 1 && pica_tex_format(t) == PICA_TF_I8) {
+		i8.assign(size_t(pw) * ph, 0);
+		i8ToL8(ptr, w, h, i8.data(), pw, ph);
+		diff = pica_tex_check(t, nullptr, i8.data(), &bytes, &first);
 	} else {
 		rgba.resize(size_t(w) * h * 4);
 		decodeTexture(ptr, fmt, w, h, tlut, key.tlutFmt, rgba.data());

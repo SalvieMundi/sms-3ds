@@ -90,7 +90,12 @@ void pica_tex_upload(PicaTex* t, const uint8_t* rgba);
 /* The same in a smaller texel format (pica_tex_upload still takes RGBA8 and packs it): half or a
  * quarter of the memory and of the GPU's texture reads. */
 enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4,
-       PICA_TF_RGB8 /* 24 bits, opaque */ };
+       /* L4 and I4 get no VRAM copy (vram_try: the GPU hangs reading them from VRAM) */
+       PICA_TF_RGB8 /* 24 bits, opaque */, PICA_TF_LA4 /* 4-bit grey and 4-bit alpha */,
+       PICA_TF_L4 /* 4-bit grey, opaque: half a byte a texel */,
+       /* intensity (grey, alpha the same as grey: GX's I8 and I4): stored as L8 and L4, and the
+        * combiner stages read a unit's alpha from its red while one is bound (set_stage) */
+       PICA_TF_I8, PICA_TF_I4 };
 /* ETC1 textures (PICA_TF_ETC1, ETC1A4: encoded from RGBA8 on upload): how many there are, their
  * KB, the encodes so far, the milliseconds they took and their colour error as PSNR (dB). */
 void pica_etc1_stats(uint32_t* count, uint32_t* kb, uint32_t* encodes, float* ms, float* db);
@@ -116,10 +121,9 @@ void pica_tex_free(PicaTex* t);
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt);  /* fmt: PICA_TF_* */
 void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba);
 int pica_tex_where(const PicaTex* t);  /* 1 its VRAM copy is drawn, 2 kept in FCRAM (rewritten often), 0 FCRAM */
-/* LA8 textures (16 bits per texel), written directly: pica_tex_data is the texture's memory in the
- * PICA's tiled layout (8x8 tiles, Morton order, rows from the image's bottom); pica_tex_written
- * makes the writes visible to the GPU. */
-PicaTex* pica_tex_create_la8(uint32_t w, uint32_t h);
+/* Textures written directly (as PICA_TF_I8 by the GX back end): pica_tex_data is the texture's
+ * memory in the PICA's tiled layout (8x8 tiles, Morton order, rows from the image's bottom);
+ * pica_tex_written makes the writes visible to the GPU. */
 void* pica_tex_data(PicaTex* t);
 void pica_tex_written(PicaTex* t);
 uint32_t pica_tex_bytes(const PicaTex* t);
