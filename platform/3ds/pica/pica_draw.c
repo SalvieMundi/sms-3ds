@@ -122,6 +122,9 @@ static uint32_t s_ringPeak, s_ringPeakNow; /* vertex ring bytes used: most in a 
 #define MAX_VIEW_COPIES 4
 static PicaTex* s_frameCopies[MAX_VIEW_COPIES];
 static PicaTex* s_lastFrameCopies[MAX_VIEW_COPIES];
+static uint8_t* s_pool; /* the textures' VRAM (pool_init, with the textures below) */
+static uint32_t s_poolSize, s_poolUsed;
+static void pool_init(void);
 static int s_nFrameCopies, s_nLastFrameCopies, s_view;
 
 static uint32_t s_clear_rgba = 0x000000FF, s_clear_depth = 0; /* stored: 1 - GameCube depth */
@@ -291,6 +294,7 @@ int pica_init(void)
 		while (kb + 256 <= s_vramHogKB && vramAlloc(256u << 10)) kb += 256;
 		fprintf(stderr, "[pica] %lu KB of VRAM taken away (vram_hog_kb, testing)\n", (unsigned long)kb);
 	}
+	pool_init();
 	if (s_copyArena && s_copyArenaUnits != COPY_UNITS)
 		fprintf(stderr, "[pica] the EFB-copy textures' arena: %lu KB (copy_arena_kb, testing)\n",
 		        (unsigned long)(s_copyArenaUnits * (COPY_UNIT >> 10)));
@@ -351,9 +355,13 @@ struct PicaTex {
 	C3D_Tex vtex;         /* tex, pointing at the VRAM copy (bound once vready) */
 	uint8_t vready, vpending, dead, noVram;
 	uint8_t copyLinear;             /* EFB copy textures: in linear FCRAM (no VRAM was left) */
+	uint8_t copyPool;               /* EFB copy textures: in the textures' VRAM (pool_copy_alloc) */
 	uint16_t arenaUnit, arenaUnits; /* EFB copy textures: their run in s_copyArena (0 units: own VRAM) */
 	float wx, wy, ww, wh;           /* EFB copy textures: the EFB window (EFB pixels) of their latest copy */
 	uint32_t lastUse, vramUse, vcopyFrame, vtryFrame; /* frame numbers (s_frameNo) */
+	uint32_t heatWin;          /* how often draws bind it (tex_heat): the window heatCur counts in */
+	uint16_t heatCur, heatPrev; /* binds in that window and in the one before */
+	uint32_t vcopyAfter;        /* its copy into VRAM waits for this frame (vram_place) */
 };
 
 /* A texture freed while a frame may still be drawing with it waits for two frame starts. */
@@ -373,6 +381,7 @@ static int s_dead_due = 1; /* a frame has started since release_dead last ran */
 #define VRAM_LATER 64
 static void* s_vlater[2][VRAM_LATER];
 static int s_nvlater[2];
+static void pool_free(void* p);
 
 static void release_dead(void)
 {
@@ -403,7 +412,7 @@ static void release_dead(void)
 	memcpy(s_dead[1], s_dead[0], sizeof(PicaTex*) * (size_t)s_ndead[0]);
 	s_ndead[1] = s_ndead[0];
 	s_ndead[0] = 0;
-	for (int i = 0; i < s_nvlater[1]; i++) vramFree(s_vlater[1][i]);
+	for (int i = 0; i < s_nvlater[1]; i++) pool_free(s_vlater[1][i]);
 	memcpy(s_vlater[1], s_vlater[0], sizeof(void*) * (size_t)s_nvlater[0]);
 	s_nvlater[1] = s_nvlater[0];
 	s_nvlater[0] = 0;
@@ -417,7 +426,7 @@ static void release_dead(void)
  * fit in this frame's queue wait for the next frame start, drawn from FCRAM meanwhile.
  * A texture gets its VRAM copy when a draw first binds it (vram_try), so VRAM holds what the
  * current scene draws with; copies of textures no draw has bound for a while make room
- * (vram_evict), for other textures and for the EFB-copy textures (pica_copy_tex_create). */
+ * (vram_place), for other textures and for the EFB-copy textures (pica_copy_tex_create). */
 /* VRAM kept free for EFB-copy textures that do not fit in the arena (s_copyArena), or for all of
  * them when it could not be made: 8 of them (the back end keeps up to 16, kMaxEfbCopies, most of
  * them small goop maps), one more while a replaced one waits out its two frames, each at most a
@@ -434,10 +443,19 @@ static uint32_t copy_reserve(void)
 	return (!s_copyArena && left > 0 ? (uint32_t)left * COPY_TEX_BYTES : 0) + (64u << 10) + s_copyShort;
 }
 #define VRAM_IDLE 30 /* frames a texture goes unbound before its VRAM copy may go */
+/* Placement by use (vram_place): how often draws bind a texture, counted in windows of VRAM_WIN
+ * frames (the current one and the one before); a texture bound at least VRAM_HOT times in them may
+ * take the place of copies bound less than half as often that have been in VRAM VRAM_STAY frames. */
+#define VRAM_WIN 32
+#define VRAM_HOT 8
+#define VRAM_STAY 90
 #define VRAM_MAX 1024
 static PicaTex* s_vlist[VRAM_MAX]; /* textures with a VRAM copy */
 static int s_nvlist;
-static uint32_t s_vramEvicted, s_vramAnimated;
+static uint32_t s_vramEvicted, s_vramAnimated, s_vramDisplaced;
+static int s_vramPlace = 1; /* 1: VRAM to the textures draws bind most (vram_place); 0: first come, first served */
+void pica_set_vram_placement(int byUse) { s_vramPlace = byUse; }
+uint32_t pica_vram_displaced(void) { return s_vramDisplaced; }
 #define VRAM_PENDING 1024
 static int s_vramTex = 1;
 static uint32_t s_vramTexBytes, s_vramTexCount, s_linTexBytes, s_linTexCount, s_vramCopies;
@@ -452,7 +470,7 @@ void pica_tex_stats(uint32_t* vramKB, uint32_t* vramCount, uint32_t* linKB, uint
 	*vramCount = s_vramTexCount;
 	*linKB = s_linTexBytes >> 10;
 	*linCount = s_linTexCount;
-	*vramFreeKB = (uint32_t)(vramSpaceFree() >> 10);
+	*vramFreeKB = (uint32_t)((vramSpaceFree() + s_poolSize - s_poolUsed) >> 10);
 }
 uint32_t pica_vram_copies(void) { return s_vramCopies; }
 uint32_t pica_vram_evicted(void) { return s_vramEvicted; }
@@ -475,32 +493,211 @@ static bool tex_init(C3D_Tex* tex, uint32_t w, uint32_t h, int maxLevel, GPU_TEX
 	LIN_UNLOCK();
 	return ok;
 }
-/* Frees VRAM copies of textures no draw has bound in VRAM_IDLE frames (and with no copy into
- * them still possibly queued), least recently used first, until `want` bytes are free. */
-static bool vram_evict(uint32_t want, uint32_t minAge)
+/* The textures' VRAM: one block taken at start-up (pool_init), handed out here. libctru's allocator
+ * takes the first gap that fits, so textures evicted wherever they were left VRAM in pieces: in
+ * Bianco Hills 1128 KB free and no 128 KB of it in one piece. Here, a texture that finds no gap
+ * takes the stretch of VRAM whose textures are worth least to give up (pool_window). The EFB-copy
+ * textures that do not fit in their arena take stretches here too, which textures leave alone. */
+#define POOL_ALIGN 128u
+#define POOL_MAX (VRAM_MAX + 128)
+#define POOL_SLACK (64u << 10) /* VRAM left outside the pool, for small EFB copies first */
+typedef struct {
+	uint32_t off, size;
+	PicaTex* t;   /* the texture whose VRAM copy it holds, or the EFB-copy texture; NULL: freed two
+	               * frame starts on (vram_drop_later) */
+	uint8_t copy; /* an EFB-copy texture's memory: never given to a texture */
+} PoolEnt;
+static PoolEnt s_pent[POOL_MAX]; /* by address */
+static int s_npent;
+static uint32_t s_vramGivenToCopies;
+
+static void* pool_put(int at, uint32_t off, uint32_t size, PicaTex* t, int copy);
+/* Free VRAM at start-up is in pieces (one in each 3 MB bank): the pool spans them, the memory between
+ * them held by entries nothing gives up. */
+static void pool_init(void)
 {
-	while (vramSpaceFree() < want) {
-		int best = -1;
-		uint32_t bestAge = 0;
-		for (int i = 0; i < s_nvlist; i++) {
-			const PicaTex* t = s_vlist[i];
-			const uint32_t age = s_frameNo - t->vramUse; /* frames since a draw last bound the VRAM copy */
-			if (age >= minAge && s_frameNo - t->vcopyFrame > 2 && !t->vpending && age > bestAge) {
-				best = i;
-				bestAge = age;
-			}
-		}
-		if (best < 0) return false;
-		vram_drop(s_vlist[best]);
-		s_vramEvicted++;
+	uint8_t* part[4];
+	uint32_t size[4];
+	int n = 0;
+	while (n < 4 && vramSpaceFree() > POOL_SLACK + (64u << 10)) {
+		uint32_t want = ((uint32_t)vramSpaceFree() - POOL_SLACK) & ~(POOL_ALIGN - 1);
+		for (; want >= (64u << 10); want -= 32u << 10)
+			if ((part[n] = (uint8_t*)vramAlloc(want))) break;
+		if (want < (64u << 10)) break;
+		size[n++] = want;
 	}
-	return true;
+	if (!n) return;
+	for (int i = 1; i < n; i++) /* by address */
+		for (int j = i; j > 0 && part[j] < part[j - 1]; j--) {
+			uint8_t* p = part[j];
+			const uint32_t z = size[j];
+			part[j] = part[j - 1];
+			size[j] = size[j - 1];
+			part[j - 1] = p;
+			size[j - 1] = z;
+		}
+	s_pool = part[0];
+	s_poolSize = (uint32_t)(part[n - 1] + size[n - 1] - s_pool);
+	uint32_t kb = 0;
+	for (int i = 0; i < n; i++) {
+		kb += size[i] >> 10;
+		if (i) pool_put(s_npent, (uint32_t)(part[i - 1] + size[i - 1] - s_pool), (uint32_t)(part[i] - part[i - 1] - size[i - 1]), NULL, 1);
+	}
+	fprintf(stderr, "[pica] texture VRAM: %lu KB in %d pieces (%lu KB left outside)\n", (unsigned long)kb, n,
+	        (unsigned long)(vramSpaceFree() >> 10));
+}
+static uint32_t pool_end(int i) { return s_pent[i].off + s_pent[i].size; }
+static uint32_t pool_round(uint32_t bytes) { return (bytes + POOL_ALIGN - 1) & ~(POOL_ALIGN - 1); }
+static void* pool_put(int at, uint32_t off, uint32_t size, PicaTex* t, int copy)
+{
+	if (s_npent >= POOL_MAX) return NULL;
+	memmove(&s_pent[at + 1], &s_pent[at], sizeof(PoolEnt) * (size_t)(s_npent - at));
+	s_pent[at] = (PoolEnt){off, size, t, (uint8_t)copy};
+	s_npent++;
+	s_poolUsed += size;
+	return s_pool + off;
+}
+/* The first gap of `bytes`. */
+static void* pool_first_fit(uint32_t bytes, PicaTex* t, int copy)
+{
+	const uint32_t size = pool_round(bytes);
+	uint32_t at = 0;
+	for (int i = 0; i <= s_npent; i++) {
+		const uint32_t lim = i < s_npent ? s_pent[i].off : s_poolSize;
+		if (lim - at >= size) return pool_put(i, at, size, t, copy);
+		if (i < s_npent) at = pool_end(i);
+	}
+	return NULL;
+}
+static int pool_find(const void* p)
+{
+	const uint32_t off = (uint32_t)((const uint8_t*)p - s_pool);
+	int lo = 0, hi = s_npent - 1;
+	while (lo <= hi) {
+		const int m = (lo + hi) / 2;
+		if (s_pent[m].off == off) return m;
+		if (s_pent[m].off < off) lo = m + 1;
+		else hi = m - 1;
+	}
+	return -1;
+}
+/* The entries for the memory between the pool's pieces are never freed. An EFB copy's own memory from
+ * libctru, at the start of that memory, once freed such an entry: textures were then given the EFB-copy
+ * arena's VRAM, and palm leaves and HUD icons drawn blank in Bianco Hills (Azahar). */
+static void pool_free(void* p)
+{
+	const int i = pool_find(p);
+	if (i < 0 || (s_pent[i].copy && !s_pent[i].t)) return;
+	s_poolUsed -= s_pent[i].size;
+	memmove(&s_pent[i], &s_pent[i + 1], sizeof(PoolEnt) * (size_t)(s_npent - i - 1));
+	s_npent--;
+}
+
+static void heat_roll(PicaTex* t)
+{
+	const uint32_t w = s_frameNo / VRAM_WIN;
+	if (t->heatWin == w) return;
+	t->heatPrev = w - t->heatWin == 1 ? t->heatCur : 0;
+	t->heatCur = 0;
+	t->heatWin = w;
+}
+/* Binds by draws in the last one to two windows. */
+static uint32_t tex_heat(PicaTex* t)
+{
+	heat_roll(t);
+	return (uint32_t)t->heatPrev + t->heatCur;
+}
+/* Unbound for VRAM_IDLE frames, and no copy into it that the GPU may still be making. */
+static int vram_idle(const PicaTex* t) { return s_frameNo - t->vramUse >= VRAM_IDLE && s_frameNo - t->vcopyFrame > 2; }
+/* Bound, or copied into, in a frame the GPU may still be drawing. */
+static int vram_recent(const PicaTex* t) { return s_frameNo - t->vramUse < 3 || s_frameNo - t->vcopyFrame <= 2; }
+
+enum { WIN_TEX, WIN_COPY_NOW, WIN_COPY_LATER };
+/* Whether entry e may give way, and what that costs (what its texture is worth to the frame), for:
+ * WIN_TEX, texture `t` worth `h` (0: only idle textures give way); WIN_COPY_NOW, an EFB copy, now
+ * (textures not drawn in a frame the GPU may still be drawing); WIN_COPY_LATER, an EFB copy two
+ * frames on (any texture). */
+static int pool_gives_way(const PoolEnt* e, int why, const PicaTex* t, uint32_t h, uint64_t* cost)
+{
+	PicaTex* v = e->t;
+	if (!v || e->copy || v == t) return 0;
+	if (vram_idle(v)) {
+		*cost = 0;
+		return 1;
+	}
+	if (why == WIN_COPY_NOW && vram_recent(v)) return 0;
+	if (why == WIN_TEX && !(h && s_frameNo - v->vcopyFrame >= VRAM_STAY && !v->vpending && tex_heat(v) * 2 < h)) return 0;
+	*cost = (uint64_t)tex_heat(v) * ((v->bytes >> 10) + 1) + 1;
+	return 1;
+}
+/* The stretch of `bytes` whose entries cost least to give up: entries [*first, *last) go, and the
+ * stretch starts at *start. */
+static int pool_window(uint32_t bytes, int why, const PicaTex* t, uint32_t h, int* first, int* last, uint32_t* start)
+{
+	const uint32_t size = pool_round(bytes);
+	uint64_t best = UINT64_MAX;
+	for (int i = 0; i <= s_npent; i++) {
+		const uint32_t at = i ? pool_end(i - 1) : 0;
+		uint64_t sum = 0;
+		for (int j = i;; j++) {
+			const uint32_t lim = j < s_npent ? s_pent[j].off : s_poolSize;
+			if (lim - at >= size) {
+				if (sum < best) {
+					best = sum;
+					*first = i;
+					*last = j;
+					*start = at;
+				}
+				break;
+			}
+			uint64_t c;
+			if (j >= s_npent || !pool_gives_way(&s_pent[j], why, t, h, &c)) break;
+			sum += c;
+			if (sum >= best) break;
+		}
+		if (best == 0) break;
+	}
+	return best != UINT64_MAX;
+}
+static void vram_drop(PicaTex* t);
+static bool vram_drop_later(PicaTex* t);
+/* VRAM for texture t, which a draw binds: a gap, else the stretch whose textures are worth least to give
+ * up: unbound lately, or (placement by use) bound less than half as often as t and in VRAM VRAM_STAY
+ * frames. Those bound in a frame the GPU may still be drawing go back to FCRAM now, and t's copy into
+ * their place waits two frame starts (vcopyAfter), as freed memory does (release_dead).
+ * First come, first served, the textures of the first frames of a stage held VRAM while the ones
+ * drawn most stayed in FCRAM (Bianco Hills on a New 3DS: a 256x256 drawn 8 times a frame and
+ * 256x1024 ground textures outside, 60-160 textures drawn less often in). */
+static void* vram_place(PicaTex* t)
+{
+	if (s_poolSize - s_poolUsed >= pool_round(t->bytes) + copy_reserve()) {
+		void* p = pool_first_fit(t->bytes, t, 0);
+		if (p) return p;
+	}
+	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_heat(t) : 0;
+	int first, last;
+	uint32_t start;
+	if (s_npent + 1 >= POOL_MAX || !pool_window(t->bytes, WIN_TEX, t, h, &first, &last, &start)) return NULL;
+	bool recent = false;
+	for (int k = last - 1; k >= first; k--) { /* vram_drop moves the entries after it */
+		PicaTex* v = s_pent[k].t;
+		recent = recent || vram_recent(v);
+		if (vram_idle(v)) {
+			s_vramEvicted++;
+		} else {
+			s_vramDisplaced++;
+			v->vtryFrame = s_frameNo; /* it waits VRAM_IDLE frames before asking again */
+		}
+		vram_drop(v);
+	}
+	t->vcopyAfter = recent ? s_frameNo + 2 : 0;
+	return pool_put(first, start, pool_round(t->bytes), t, 0);
 }
 static void vram_copy(PicaTex* t);
 /* A draw binds t: give it a VRAM copy if there is (or can be made) room. */
 static void vram_try(PicaTex* t)
 {
-	if (t->noVram) return;
+	if (t->noVram || !s_pool) return;
 	/* L4 (and I4, stored as L4): drawn from FCRAM only. Read from a VRAM copy, a New 3DS's GPU
 	 * stopped finishing frames, a few frames after such a copy was first drawn: at any alignment
 	 * (128 B or 4 KB), size (8x8 to 256x32), wrap mode or texture unit, nowhere near VRAM's end or
@@ -510,9 +707,7 @@ static void vram_try(PicaTex* t)
 	if (t->vtryFrame && s_frameNo - t->vtryFrame < VRAM_IDLE) return; /* no room lately */
 	t->vtryFrame = s_frameNo;
 	if (s_nvlist >= VRAM_MAX) return;
-	const uint32_t need = t->bytes + copy_reserve() + 4096;
-	if (vramSpaceFree() < need && !vram_evict(need, VRAM_IDLE)) return;
-	void* p = vramAlloc(t->bytes);
+	void* p = vram_place(t);
 	if (!p) return;
 	tex_count(t, -1);
 	t->vram = p;
@@ -522,32 +717,63 @@ static void vram_try(PicaTex* t)
 	t->vtryFrame = 0;
 	vram_copy(t);
 }
-static void vram_drop(PicaTex* t)
+static void vlist_remove(PicaTex* t)
 {
 	for (int i = 0; i < s_nvlist; i++)
 		if (s_vlist[i] == t) {
 			s_vlist[i] = s_vlist[--s_nvlist];
 			break;
 		}
+}
+static void vram_drop(PicaTex* t)
+{
+	vlist_remove(t);
 	if (t->vpending) vram_unpend(t);
 	tex_count(t, -1);
-	vramFree(t->vram);
+	pool_free(t->vram);
 	t->vram = NULL;
 	t->vready = 0;
 	tex_count(t, 1);
 }
-/* For the EFB-copy textures: room for `bytes` more in VRAM, made by evicting the VRAM copies of
- * textures no frame the GPU may still be drawing has bound (3 frames). */
-static void vram_make_room(uint32_t bytes) { vram_evict(bytes + 4096, 3); }
+/* t's draws go back to FCRAM now; its VRAM is freed two frame starts on (release_dead). */
+static bool vram_drop_later(PicaTex* t)
+{
+	if (s_nvlater[0] >= VRAM_LATER) return false;
+	const int i = pool_find(t->vram);
+	if (i >= 0) s_pent[i].t = NULL;
+	vlist_remove(t);
+	if (t->vpending) vram_unpend(t);
+	tex_count(t, -1);
+	s_vlater[0][s_nvlater[0]++] = t->vram;
+	t->vram = NULL;
+	t->vready = 0;
+	tex_count(t, 1);
+	return true;
+}
+/* For an EFB-copy texture: `bytes` of the pool, from a gap or from textures not drawn in a frame the
+ * GPU may still be drawing, the least worth first. */
+static void* pool_copy_alloc(uint32_t bytes, PicaTex* c)
+{
+	void* p = pool_first_fit(bytes, c, 1);
+	int first, last;
+	uint32_t start;
+	if (p || s_npent + 1 >= POOL_MAX || !pool_window(bytes, WIN_COPY_NOW, NULL, 0, &first, &last, &start)) return p;
+	for (int k = last - 1; k >= first; k--) {
+		s_vramEvicted++;
+		s_vramGivenToCopies += s_pent[k].t->bytes;
+		vram_drop(s_pent[k].t);
+	}
+	return pool_put(first, start, pool_round(bytes), c, 1);
+}
 
-static uint32_t s_vlaterFrame, s_vramGivenToCopies;
 /* For an EFB copy with no room even then (every texture in VRAM drawn lately): textures give way,
  * whatever their age (they draw from FCRAM meanwhile, and wait VRAM_IDLE frames before trying for
- * VRAM again), the least recently drawn first, until `bytes` and a quarter more (VRAM's gaps) will be
- * free two frames on. A copy can go nowhere else, a texture can: the copy is coarser or lost only
- * until then. Once per 3 frames, so a copy failing each frame meanwhile does not take more, and
- * when no copy has been made since the last time (VRAM's gaps too small), at twice the last wait,
- * up to 10 s: a Bianco Hills test with 3 MB of VRAM taken away gave up 4 MB of textures in 40 s. */
+ * VRAM again), the stretch of `bytes` and a quarter more worth least, freed two frames on. A copy can
+ * go nowhere else, a texture can: the copy is coarser or lost only until then. Once per 3 frames, so a
+ * copy failing each frame meanwhile does not take more, and when no copy has been made since the last
+ * time, at twice the last wait, up to 10 s: a Bianco Hills test with 3 MB of VRAM taken away gave up
+ * 4 MB of textures in 40 s. */
+static uint32_t s_vlaterFrame;
 static uint32_t s_vlaterGap = 3;
 static int s_copyMadeSince;
 static void vram_make_room_later(uint32_t bytes)
@@ -556,31 +782,16 @@ static void vram_make_room_later(uint32_t bytes)
 	if (s_vlaterFrame) s_vlaterGap = s_copyMadeSince ? 3 : s_vlaterGap * 2 > 300 ? 300 : s_vlaterGap * 2;
 	s_vlaterFrame = s_frameNo;
 	s_copyMadeSince = 0;
-	uint32_t freed = 0;
-	while (freed < bytes + bytes / 4 && s_nvlater[0] < VRAM_LATER) {
-		int best = -1;
-		uint32_t bestAge = 0;
-		for (int i = 0; i < s_nvlist; i++) {
-			const uint32_t age = s_frameNo - s_vlist[i]->vramUse;
-			if (best < 0 || age > bestAge) {
-				best = i;
-				bestAge = age;
-			}
-		}
-		if (best < 0) break;
-		PicaTex* t = s_vlist[best];
-		s_vlist[best] = s_vlist[--s_nvlist];
-		if (t->vpending) vram_unpend(t);
-		tex_count(t, -1);
-		s_vlater[0][s_nvlater[0]++] = t->vram;
-		t->vram = NULL;
-		t->vready = 0;
+	int first, last;
+	uint32_t start;
+	if (!pool_window(bytes + bytes / 4, WIN_COPY_LATER, NULL, 0, &first, &last, &start)) return;
+	for (int k = last - 1; k >= first; k--) {
+		PicaTex* t = s_pent[k].t;
+		if (!vram_drop_later(t)) break;
 		t->vtryFrame = s_frameNo;
-		tex_count(t, 1);
-		freed += t->bytes;
+		s_vramGivenToCopies += t->bytes;
 		s_vramEvicted++;
 	}
-	s_vramGivenToCopies += freed;
 }
 uint32_t pica_vram_given_to_copies(void) { return s_vramGivenToCopies; }
 static void vram_unpend(PicaTex* t)
@@ -605,7 +816,7 @@ static void vram_copy(PicaTex* t)
 		s_vramAnimated++;
 		return;
 	}
-	if (s_in_frame && s_ovl && ovl_queue_room()) {
+	if (s_in_frame && s_ovl && ovl_queue_room() && (int32_t)(s_frameNo - t->vcopyAfter) >= 0) {
 		GX_TextureCopy((u32*)t->tex.data, 0, (u32*)t->vram, 0, t->bytes, 8);
 		s_texGen++;
 		t->vready = 1;
@@ -2054,6 +2265,8 @@ static void apply_state(const PicaState* st, uint32_t same)
 		C3D_TexSetFilterMipmap(tex, st->linear[u] & 4 ? GPU_LINEAR : GPU_NEAREST);
 		C3D_TexSetLodBias(tex, st->lod_bias[u] / 256.0f);
 		pt->lastUse = s_frameNo;
+		heat_roll(pt);
+		if (pt->heatCur < 0xFFFF) pt->heatCur++;
 		if (!pt->vram && !pt->rt && s_vramTex && s_ovl && s_in_frame) vram_try(pt);
 		if (pt->vready && !pt->noVram) { /* the VRAM copy is queued ahead of this frame's draws */
 			pt->vramUse = s_frameNo;
@@ -2286,6 +2499,9 @@ static void copy_tex_mem_free(PicaTex* t)
 		linearFree(t->tex.data);
 		LIN_UNLOCK();
 		t->copyLinear = 0;
+	} else if (t->tex.data && t->copyPool) {
+		pool_free(t->tex.data);
+		t->copyPool = 0;
 	} else if (t->tex.data) {
 		vramFree(t->tex.data);
 	}
@@ -2362,10 +2578,7 @@ static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRo
 	const uint32_t bytes = tw * th * (rgb565 ? 2u : 4u);
 	void* mem = copy_arena_alloc(bytes, t);
 	if (!mem) mem = vramAlloc(bytes);
-	if (!mem) {
-		vram_make_room(bytes);
-		mem = vramAlloc(bytes);
-	}
+	if (!mem && (mem = pool_copy_alloc(bytes, t))) t->copyPool = 1;
 	if (!mem) {
 		/* No VRAM left (the arena full, the scene's textures in use). Not linear FCRAM: citro3d makes
 		 * render targets in VRAM only (C3D_RenderTargetCreateFromTex returns none for other memory),

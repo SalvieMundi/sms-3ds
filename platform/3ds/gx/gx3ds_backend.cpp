@@ -706,10 +706,11 @@ static void perfFrameEnd() {
 			pica_tex_stats(&vKB, &vN, &lKB, &lN, &vFree);
 			pica_copy_arena(&aUsed, &aPeak, &aSize);
 			fprintf(stderr, "[perf]   textures: %u with a VRAM copy (%u KB), %u in FCRAM only (%u KB) | VRAM free %u KB | "
-			        "%lu copies into VRAM, %lu evicted, %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
+			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
 			        "%lu KB of texture VRAM given to them so far\n",
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
-			        (unsigned long)pica_vram_evicted(), (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
+			        (unsigned long)(pica_vram_evicted() + pica_vram_displaced()), (unsigned long)pica_vram_displaced(),
+			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
 			uint32_t mapN, mapMiss, mapSkip;
 			mapPassStats(&mapN, &mapMiss, &mapSkip);
@@ -1393,7 +1394,7 @@ static void texInventory(double frames) {
 		double draws;
 	};
 	std::vector<Row> rows;
-	double kb[13][2] = {}, n[13][2] = {}, kept = 0, keptKB = 0;
+	double kb[13][2] = {}, n[13][2] = {}, kept = 0, keptKB = 0, read = 0;
 	static_assert(sizeof kb / sizeof kb[0] == sizeof kFmt / sizeof kFmt[0], "a row per PICA_TF_* format");
 	for (auto& kv : s_texCache) {
 		TexEntry& e = kv.second;
@@ -1411,6 +1412,7 @@ static void texInventory(double frames) {
 		}
 		kb[f][e.levels > 1] += k;
 		n[f][e.levels > 1]++;
+		read += d / frames * k;
 		rows.push_back(Row{kv.first.w, kv.first.h, k, kv.first.fmt, f, e.levels, where, d / frames});
 	}
 	char line[600];
@@ -1420,8 +1422,8 @@ static void texInventory(double frames) {
 			if (n[f][m])
 				at += snprintf(line + at, sizeof line - at, "%s %s%s %.0f (%.0f KB)", at ? "," : "", kFmt[f],
 				               m ? " mipmapped" : "", n[f][m], kb[f][m]);
-	fprintf(stderr, "[perf]   textures drawn from outside VRAM:%s | %.0f of them (%.0f KB) kept out (rewritten often)\n",
-	        at ? line : " none", kept, keptKB);
+	fprintf(stderr, "[perf]   textures drawn from outside VRAM:%s | %.0f of them (%.0f KB) kept out (rewritten often) | "
+	        "draws x size %.0f KB a frame\n", at ? line : " none", kept, keptKB, read);
 	std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.draws * a.kb > b.draws * b.kb; });
 	at = 0;
 	for (size_t i = 0; i < rows.size() && i < 14; i++)
