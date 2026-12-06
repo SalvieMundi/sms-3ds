@@ -1323,9 +1323,9 @@ static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uin
 	}
 }
 
-// The smallest PICA texel format that holds decoded RGBA8 texels as they are (I4/I8 when grey with
-// alpha the same, L4 and LA4 when grey in 4-bit steps, as I4 and IA4 decode; L8 and LA8 when grey, 565 when opaque, 5551 when alpha is only 0 or 255), or with no loss beyond the GX data's
-// own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
+// The smallest PICA texel format that holds decoded RGBA8 texels as they are (I8 when grey with
+// alpha the same, L8 and LA8 when grey, 565 when opaque, 5551 when alpha is only 0 or 255), or
+// with no loss beyond the GX data's own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
 // RGBA8 when nothing smaller fits.
 // The smallest PICA format that holds every texel of the RGBA8 decode exactly: the GPU widens 4-,
 // 5- and 6-bit channels by repeating their bits (as GX does), so a texel fits a narrower format when
@@ -1338,7 +1338,7 @@ static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uin
 // 2.4 MB more in Delfino Plaza (Azahar), 7.8 -> 5.4 MB of linear memory free.
 static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tlutFmt) {
 	const bool in16 = s_tex16 == 2 || (s_tex16 == 1 && fmt == 14);
-	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, grey4 = true, intensity = true;
+	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, intensity = true;
 	auto w5 = [](uint8_t v) { return uint8_t((v & 0xF8) | v >> 5) == v; };
 	for (size_t i = 0; i < n; i++, px += 4) {
 		const uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
@@ -1347,7 +1347,6 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 			if (a != 0) alpha1 = false;
 		}
 		if (r != g || g != b) grey = false;
-		if (grey4 && (r % 17 || a % 17)) grey4 = false;
 		if (a != r) intensity = false;
 		if (fit5551 || fit565) {
 			const bool rb = w5(r) && w5(b);
@@ -1357,11 +1356,11 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 		fit4 = fit4 && r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0;
 		if (!grey && !opaque && !alpha1 && !fit4) break;
 	}
-	// Intensity (alpha the same as grey: GX's I4 and I8) in L4 or L8, alpha read from red
-	// (pica_draw.c's set_stage); opaque grey too. Then grey with its own alpha in LA4 or LA8.
-	if (grey && opaque) return grey4 ? PICA_TF_L4 : PICA_TF_L8;
-	if (grey && intensity) return grey4 ? PICA_TF_I4 : PICA_TF_I8;
-	if (grey && grey4) return PICA_TF_LA4;  // IA4 data: 4 bits a channel
+	// Intensity (alpha the same as grey: GX's I4 and I8) in L8, alpha read from red (pica_draw.c's
+	// set_stage). Not the 4-bit formats (L4, LA4, and I4 as L4), though I4 and IA4 data would fit
+	// them: with them a New 3DS's GPU stopped finishing frames as Pianta Village began drawing
+	// (Azahar drew them right); which of the three is not known yet.
+	if (grey && intensity && !opaque) return PICA_TF_I8;
 	if (grey) return opaque ? PICA_TF_L8 : PICA_TF_LA8;
 	if (in16) {
 		if (opaque) return PICA_TF_RGB565;

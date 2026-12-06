@@ -90,6 +90,8 @@ void pica_tex_upload(PicaTex* t, const uint8_t* rgba);
 /* The same in a smaller texel format (pica_tex_upload still takes RGBA8 and packs it): half or a
  * quarter of the memory and of the GPU's texture reads. */
 enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4,
+       /* LA4, L4 and I4 are not chosen for the game's textures for now: with them a New 3DS's GPU
+        * stopped finishing frames (gx3ds_backend.cpp's smallTexFormat) */
        PICA_TF_RGB8 /* 24 bits, opaque */, PICA_TF_LA4 /* 4-bit grey and 4-bit alpha */,
        PICA_TF_L4 /* 4-bit grey, opaque: half a byte a texel */,
        /* intensity (grey, alpha the same as grey: GX's I8 and I4): stored as L8 and L4, and the
