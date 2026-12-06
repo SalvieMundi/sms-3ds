@@ -210,7 +210,7 @@ static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indice
 static uint32_t r_nspans, r_bmin;  // r_verts the page's first vertex; its vertices from r_bmin are drawn
 static uint64_t s_spanBatches, s_spansDrawn, s_spanCopies;  // render side: resident batches, their spans, those copied
 static bool s_chunkCull = true;             // chunkCull, below
-static uint64_t s_ccIdx[2], s_ccBatches[2];  // render side (chunkCull): indices tested, left out | batches tested, left out whole
+static uint64_t s_ccIdx[2], s_ccBatches[2];
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
 // its first vertex, as before they were stored (the GPU took ~8 ms more a frame drawing them in
 // place on Delfino Plaza; to compare).
@@ -7282,6 +7282,79 @@ static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stri
 // Tipsify (Sander, Nehab and Barczak 2007): the triangles reordered for a FIFO vertex cache of k
 // entries, each keeping its winding. For the [perf] estimate only (runReuse): reordering changes
 // the drawing order, which blended triangles show.
+static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out);
+// Tipsify over a run whose vertices are first numbered in its triangles' spatial order (Morton order of
+// their centres in the run's box). Tipsify goes from a triangle to its neighbours; where it runs out of
+// them it starts again from the lowest-numbered vertex still in use, anywhere in the run as stored,
+// so the chunks off-screen culling tests (chunkCull) spread over the run: renumbered, that vertex is
+// the next one in space. Azahar, per frame, against tipsify alone: Delfino Plaza 94.8K indices left out
+// (70.4K) and 62.7K vertices shaded by a 16-entry cache after culling (74.1K); Bianco Hills 27.0K
+// (25.0K) and 86.7K (87.6K). Cutting the spatial order into groups tipsified apiece culled as well but
+// shaded up to 26% more in Bianco Hills (the cache starting over at each group).
+static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
+                         std::vector<uint32_t>& out) {
+	static std::vector<std::pair<uint32_t, uint32_t>> key;
+	static std::vector<uint32_t> gidx, back, sub;
+	const uint32_t nt = nidx / 3;
+	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+	auto P = [&](uint32_t v, int k) {
+		float q;
+		memcpy(&q, pos + size_t(v) * stride + 4 * k, 4);
+		return q;
+	};
+	for (uint32_t i = 0; i < nt * 3; i++)
+		for (int k = 0; k < 3; k++) {
+			const float q = P(idx[i], k);
+			if (q < lo[k]) lo[k] = q;
+			if (q > hi[k]) hi[k] = q;
+		}
+	for (int k = 0; k < 3; k++)
+		if (!(lo[k] >= -FLT_MAX && hi[k] <= FLT_MAX)) {  // not finite: the order as it is
+			out.assign(idx, idx + nt * 3);
+			return;
+		}
+	auto spread = [](uint32_t x) {  // 10 bits to every third of 30
+		x &= 1023;
+		x = (x | (x << 16)) & 0x030000FF;
+		x = (x | (x << 8)) & 0x0300F00F;
+		x = (x | (x << 4)) & 0x030C30C3;
+		x = (x | (x << 2)) & 0x09249249;
+		return x;
+	};
+	key.resize(nt);
+	for (uint32_t t = 0; t < nt; t++) {
+		uint32_t m = 0;
+		for (int k = 0; k < 3; k++) {
+			const float c = (P(idx[3 * t], k) + P(idx[3 * t + 1], k) + P(idx[3 * t + 2], k)) / 3.f;
+			const float span = hi[k] - lo[k];
+			const uint32_t q = span > 0 ? uint32_t(std::min(1023.f, (c - lo[k]) / span * 1023.f)) : 0;
+			m |= spread(q) << k;
+		}
+		key[t] = {m, t};
+	}
+	std::stable_sort(key.begin(), key.end());
+	out.clear();
+	{
+		gidx.clear();
+		back.clear();
+		static std::vector<uint32_t> num;
+		uint32_t nv = 0;
+		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
+		num.assign(nv, ~0u);
+		for (uint32_t i = 0; i < nt; i++)
+			for (int j = 0; j < 3; j++) {
+				const uint32_t v = idx[3 * key[i].second + j];
+				if (num[v] == ~0u) {
+					num[v] = uint32_t(back.size());
+					back.push_back(v);
+				}
+				gidx.push_back(num[v]);
+			}
+		tipsify(gidx.data(), uint32_t(gidx.size()), uint32_t(back.size()), 16, sub);
+		if (sub.size() != gidx.size()) sub = gidx;
+		for (uint32_t l : sub) out.push_back(back[l]);
+	}
+}
 static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
 	static std::vector<uint32_t> start, adj, live, ctime, dead;
 	static std::vector<uint8_t> done;
@@ -7516,7 +7589,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 		const int why = orderWhy();
 		s_reordWhy[why] += nidx;
 		if (s_reorder && ntri >= 6 && why == 0) {
-			tipsify(merged.data(), ntri, nstored, 16, order);
+			spatialTipsify(merged.data(), ntri, dst, stride, order);
 			if (order.size() == ntri) {
 				memcpy(merged.data(), order.data(), size_t(ntri) * 4);
 				flags |= 1;
