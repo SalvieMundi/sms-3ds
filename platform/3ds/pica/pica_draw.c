@@ -1995,6 +1995,7 @@ static void apply_state(const PicaState* st, uint32_t same)
 		C3D_Tex* tex = &pt->tex;
 		C3D_TexSetWrap(tex, (GPU_TEXTURE_WRAP_PARAM)st->wrap_s[u], (GPU_TEXTURE_WRAP_PARAM)st->wrap_t[u]);
 		C3D_TexSetFilter(tex, st->linear[u] & 1 ? GPU_LINEAR : GPU_NEAREST, st->linear[u] & 2 ? GPU_LINEAR : GPU_NEAREST);
+		C3D_TexSetFilterMipmap(tex, st->linear[u] & 4 ? GPU_LINEAR : GPU_NEAREST);
 		C3D_TexSetLodBias(tex, st->lod_bias[u] / 256.0f);
 		pt->lastUse = s_frameNo;
 		if (!pt->vram && !pt->rt && s_vramTex && s_ovl && s_in_frame) vram_try(pt);
