@@ -4838,9 +4838,26 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
 		d.texels = indTexels(map, d.w, d.h, d.repeat);
 		if (!d.texels) continue;
+		if (s_tracing) {  // the indirect texture's channels: (s, t, u) come from (a, b, g)
+			int lo[4] = {255, 255, 255, 255}, hi[4] = {0, 0, 0, 0};
+			uint64_t sum[4] = {0, 0, 0, 0};
+			for (size_t i = 0; i < size_t(d.w) * d.h; i++)
+				for (int c = 0; c < 4; c++) {
+					const int x = d.texels[i * 4 + c];
+					lo[c] = std::min(lo[c], x), hi[c] = std::max(hi[c], x), sum[c] += uint64_t(x);
+				}
+			const double px = double(d.w) * d.h;
+			fprintf(tf(), "[trace]   indirect map %d %ux%u: r %d..%d (%.0f) g %d..%d (%.0f) b %d..%d (%.0f) a %d..%d (%.0f)\n", map,
+			        unsigned(d.w), unsigned(d.h), lo[0], hi[0], sum[0] / px, lo[1], hi[1], sum[1] / px, lo[2], hi[2],
+			        sum[2] / px, lo[3], hi[3], sum[3] / px);
+		}
 		const uint32_t r0 = rs.bp[0x06 + 3 * (mid - 1)], r1 = rs.bp[0x07 + 3 * (mid - 1)], r2 = rs.bp[0x08 + 3 * (mid - 1)];
 		const int scale = int(((r0 >> 22) & 3) | ((r1 >> 22) & 3) << 2 | ((r2 >> 22) & 3) << 4);
-		const float k = ldexpf(1.f / 1024.f, scale - 17);
+		// Shadow Mario's offsets at an eighth: GX's own size (±64 texels of his 8x8 screen texture, as
+		// Dolphin computes it too) pushes most lookups out to its light rim, where the GameCube (by
+		// Dolphin's screenshots) shows him mostly in the dark base colour. Measured, not derived: the
+		// cause is still unknown; the eighth matched the screenshots' colour spread best of 1/2-1/8.
+		const float k = ldexpf(1.f / 1024.f, scale - 17) * (kind == IND_SHADOW_MARIO ? 0.125f : 1.f);
 		d.m[0][0] = sext11(r0 & 0x7FF) * k, d.m[1][0] = sext11((r0 >> 11) & 0x7FF) * k;
 		d.m[0][1] = sext11(r1 & 0x7FF) * k, d.m[1][1] = sext11((r1 >> 11) & 0x7FF) * k;
 		d.m[0][2] = sext11(r2 & 0x7FF) * k, d.m[1][2] = sext11((r2 >> 11) & 0x7FF) * k;
@@ -4996,7 +5013,40 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 				if (i + j < L - 1) oi[ni++] = at(i + 1, j), oi[ni++] = at(i + 1, j + 1), oi[ni++] = at(i, j + 1);
 			}
 	}
-	if (s_tracing) {
+	if (s_tracing) {  // the original vertices' indirect coordinates and offsets (texels of the unit's texture)
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			if (!ind[u].on) continue;
+			float s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f, sumAbs[2] = {0, 0};
+			int small = 0;
+			for (uint32_t v = 0; v < n; v++) {
+				const float s = crd[(size_t(v) * PICA_MAX_TEX + u) * 2], t = crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1];
+				s0 = std::min(s0, s), s1 = std::max(s1, s), t0 = std::min(t0, t), t1 = std::max(t1, t);
+				float os, ot;
+				indOffset(ind[u], s, t, os, ot);
+				os *= ind[u].size[0], ot *= ind[u].size[1];
+				sumAbs[0] += fabsf(os), sumAbs[1] += fabsf(ot);
+				small += fabsf(os) < 2.f && fabsf(ot) < 2.f;
+			}
+			{  // where the unit's own lookups land, in its texels: before and after the offset
+				float b0[2] = {1e9f, 1e9f}, b1[2] = {-1e9f, -1e9f};
+				int inBase = 0, inOff = 0;
+				for (uint32_t v = 0; v < n; v++) {
+					const float q = u == 0 && proj0 ? in[v].tc[2][0] : 1.f;
+					const float bs = in[v].tc[u][0] / q * ind[u].size[0], bt = in[v].tc[u][1] / q * ind[u].size[1];
+					float os, ot;
+					indOffset(ind[u], crd[(size_t(v) * PICA_MAX_TEX + u) * 2], crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1], os, ot);
+					const float fs = bs + os * ind[u].size[0], ft = bt + ot * ind[u].size[1];
+					b0[0] = std::min(b0[0], bs), b1[0] = std::max(b1[0], bs), b0[1] = std::min(b0[1], bt), b1[1] = std::max(b1[1], bt);
+					inBase += bs >= 0 && bs < ind[u].size[0] && bt >= 0 && bt < ind[u].size[1];
+					inOff += fs >= 0 && fs < ind[u].size[0] && ft >= 0 && ft < ind[u].size[1];
+				}
+				fprintf(tf(), "[trace]   unit %d lookups: base s %.1f..%.1f t %.1f..%.1f texels, inside %d of %u, with offset inside %d\n", u,
+				        double(b0[0]), double(b1[0]), double(b0[1]), double(b1[1]), inBase, unsigned(n), inOff);
+			}
+			fprintf(tf(), "[trace]   indirect unit %d: coords s %.3f..%.3f t %.3f..%.3f, offsets mean |%.1f| |%.1f| texels, %d of %u under 2\n",
+			        u, double(s0), double(s1), double(t0), double(t1), double(sumAbs[0] / float(n)),
+			        double(sumAbs[1] / float(n)), small, unsigned(n));
+		}
 		int lo = 99, hi = 0;
 		float tmax = 0.f;
 		for (uint32_t t = 0; t < ntri; t++) lo = std::min(lo, int(level[t])), hi = std::max(hi, int(level[t]));
