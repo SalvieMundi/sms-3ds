@@ -39,7 +39,8 @@ static int s_ready, s_failed, s_in_frame;
 void pica_set_big_ring(int on) { if (!s_ready) s_vringBytes = (on ? 5120u : 3584u) << 10; }
 /* The part of the EFB texture the game draws into (settings.txt render_size), from its first column
  * and its EFB-bottom row: the texture keeps its power-of-two size, and fewer pixels drawn is less
- * GPU fill, at the cost of finer detail and of coarser screen copies (the water's, the goop's). */
+ * GPU fill, at the cost of finer detail and of coarser screen copies (the water's; map passes keep
+ * the goop's maps at their own resolution: pica_efb_map_pass). */
 static uint16_t s_efbW = EFB_TEX_W, s_efbH = EFB_TEX_H;
 static int s_aspect43; /* settings.txt aspect = 4:3: the picture pillarboxed rather than stretched to 5:3 */
 void pica_set_render_size(int w, int h)
@@ -49,6 +50,15 @@ void pica_set_render_size(int w, int h)
 	s_efbH = (uint16_t)(h < 64 ? 64 : h > EFB_TEX_H ? EFB_TEX_H : h);
 }
 void pica_set_aspect_43(int on) { if (!s_ready) s_aspect43 = on; }
+/* A map pass (pica_efb_map_pass): EFB texels per GX pixel across and down, the GX top row at the
+ * texture's top; 0 outside one. Otherwise the drawn part's scale (render_size) with the GX top row
+ * at its top. efb_kx/ky/top: that mapping, for every conversion from GX pixels to EFB texels. */
+static float s_mapKx, s_mapKy;
+static inline float efb_kx(void) { return s_mapKx > 0.0f ? s_mapKx : (float)s_efbW / PICA_EFB_WIDTH; }
+static inline float efb_ky(void) { return s_mapKy > 0.0f ? s_mapKy : (float)s_efbH / PICA_EFB_HEIGHT; }
+static inline float efb_top(void) { return s_mapKx > 0.0f ? (float)EFB_TEX_H : (float)s_efbH; }
+static inline uint16_t efb_vw(void) { return s_mapKx > 0.0f ? EFB_TEX_W : s_efbW; }
+static inline uint16_t efb_vh(void) { return s_mapKx > 0.0f ? EFB_TEX_H : s_efbH; }
 /* How much wider than tall one EFB pixel shows on the top screen: the 640x448 EFB over 400 (or, 4:3,
  * 320) of the screen's columns and its 240 rows. 2D drawn to look round on it divides its width by this. */
 float pica_efb_pixel_aspect(void) { return (s_aspect43 ? 320.0f : 400.0f) / PICA_EFB_WIDTH * PICA_EFB_HEIGHT / 240.0f; }
@@ -71,6 +81,17 @@ static int s_gxLayoutValid;
 static int s_gxMatricesLoaded;
 static C3D_Mtx s_projTop; /* EFB pixels onto the rotated top screen (the present quad) */
 static C3D_Mtx s_projEfb; /* EFB pixels onto the EFB texture (game draws) */
+/* s_projEfb for the mapping in use: GX pixels over the viewport (efb_vw x efb_vh texels), so that
+ * a GX pixel lands on efb_kx x efb_ky texels, the GX top row on the viewport's top. */
+static C3D_Mtx s_projQuad; /* GX pixels (640x448) over the whole target: EFB copies' quads */
+static void efb_proj_make(void)
+{
+	Mtx_Ortho(&s_projEfb, 0.0f, efb_vw() / efb_kx(), efb_vh() / efb_ky(), 0.0f, 0.0f, 1.0f, true);
+	s_projEfb.r[2].x = 0.0f;
+	s_projEfb.r[2].y = 0.0f;
+	s_projEfb.r[2].z = -1.0f;
+	s_projEfb.r[2].w = 0.0f;
+}
 static C3D_Tex s_efbDepthTex; /* the EFB's depth buffer as an RGBA8 texture (Z copies) */
 
 static uint8_t* s_vring[2];
@@ -279,8 +300,9 @@ int pica_init(void)
 	/* 4:3: the EFB's width onto the middle 320 of the screen's 400 columns (40 black on each side). */
 	const float side = s_aspect43 ? PICA_EFB_WIDTH * (40.0f / 320.0f) : 0.0f;
 	Mtx_OrthoTilt(&s_projTop, -side, (float)PICA_EFB_WIDTH + side, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
-	Mtx_Ortho(&s_projEfb, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
-	C3D_Mtx* m[2] = {&s_projTop, &s_projEfb};
+	efb_proj_make();
+	Mtx_Ortho(&s_projQuad, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
+	C3D_Mtx* m[2] = {&s_projTop, &s_projQuad};
 	for (int i = 0; i < 2; i++) {
 		m[i]->r[2].x = 0.0f;
 		m[i]->r[2].y = 0.0f;
@@ -1362,7 +1384,7 @@ static void draw_on(C3D_RenderTarget* t)
 		C3D_SetFrameBuf(&t->frameBuf);
 		C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
 	}
-	if (t == s_efb && (s_efbW != EFB_TEX_W || s_efbH != EFB_TEX_H)) C3D_SetViewport(0, 0, s_efbW, s_efbH);
+	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) C3D_SetViewport(0, 0, efb_vw(), efb_vh());
 }
 
 static void frame_end(void)
@@ -2037,13 +2059,14 @@ static void apply_state(const PicaState* st, uint32_t same)
 		} else if (st->scissor) {
 			/* The EFB texture holds the EFB with its bottom row first (pica_efb_uv); scissor
 			 * coordinates are its pixels. */
-			u32 l = st->sc_x0 * s_efbW / PICA_EFB_WIDTH, r = (st->sc_x1 * s_efbW + PICA_EFB_WIDTH - 1) / PICA_EFB_WIDTH;
-			u32 b = (PICA_EFB_HEIGHT - st->sc_y1) * s_efbH / PICA_EFB_HEIGHT;
-			u32 t = ((PICA_EFB_HEIGHT - st->sc_y0) * s_efbH + PICA_EFB_HEIGHT - 1) / PICA_EFB_HEIGHT;
+			const float kx = efb_kx(), ky = efb_ky(), top = efb_top();
+			const float fb = top - st->sc_y1 * ky, ft = ceilf(top - st->sc_y0 * ky - 1e-3f);
+			u32 l = (u32)(st->sc_x0 * kx + 1e-3f), r = (u32)ceilf(st->sc_x1 * kx - 1e-3f);
+			u32 b = fb < 0.0f ? 0 : (u32)(fb + 1e-3f), t = ft < 0.0f ? 0 : (u32)ft;
 			C3D_SetScissor(GPU_SCISSOR_NORMAL, l, b, r, t);
-		} else if (s_efbW != EFB_TEX_W || s_efbH != EFB_TEX_H) {
+		} else if (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H) {
 			/* Kept to the drawn part: the texels around it are read by filtering at its edges. */
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, s_efbW, s_efbH);
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, efb_vw(), efb_vh());
 		} else {
 			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 		}
@@ -2148,10 +2171,25 @@ static void flush_rings(void)
 	s_iflushed = s_iused;
 }
 
+void pica_efb_map_pass(float right, float bottom)
+{
+	/* Texel for texel where the texture has room, else as fine as it has. */
+	const float kx = right > 0.0f ? fminf(1.0f, EFB_TEX_W / right) : 0.0f;
+	const float ky = bottom > 0.0f ? fminf(1.0f, EFB_TEX_H / bottom) : 0.0f;
+	if (kx == s_mapKx && ky == s_mapKy) return;
+	s_mapKx = kx > 0.0f && ky > 0.0f ? kx : 0.0f;
+	s_mapKy = kx > 0.0f && ky > 0.0f ? ky : 0.0f;
+	efb_proj_make();
+	if (!s_ready) return;
+	set_cpu_proj(&s_projEfb); /* the CPU path's projection uniform again */
+	s_last_valid = 0;        /* the scissor again */
+	if (s_in_frame) draw_on(s_efb);
+}
+
 void pica_efb_uv(float x, float y, float* s, float* t)
 {
-	*s = x * ((float)s_efbW / (PICA_EFB_WIDTH * EFB_TEX_W));
-	*t = (1.0f - y * (1.0f / PICA_EFB_HEIGHT)) * ((float)s_efbH / EFB_TEX_H);
+	*s = x * efb_kx() * (1.0f / EFB_TEX_W);
+	*t = (efb_top() - y * efb_ky()) * (1.0f / EFB_TEX_H);
 }
 
 static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
@@ -2206,14 +2244,14 @@ static uint32_t near_pow2(float v, uint32_t max)
 void pica_copy_tex_layout(float x, float y, float w, float h, int half, int exact, float yscale, uint16_t* tw,
                           uint16_t* th, float win[4])
 {
-	const float kx = (float)s_efbW / PICA_EFB_WIDTH, ky = (float)s_efbH / PICA_EFB_HEIGHT / yscale;
+	const float kx = efb_kx(), ky = efb_ky() / yscale;
 	if (exact) {
 		/* The rectangle's EFB texels as they are, in a window of the EFB texture of power-of-two
 		 * sides: drawn back into the EFB and copied again, it comes back unchanged. */
 		int tx0 = (int)(x * kx), ty0 = (int)(y * ky);
 		int tx1 = (int)ceilf((x + w) * kx), ty1 = (int)ceilf((y + h) * ky);
-		tx1 = tx1 > s_efbW ? s_efbW : tx1;
-		ty1 = ty1 > s_efbH ? s_efbH : ty1;
+		tx1 = tx1 > efb_vw() ? efb_vw() : tx1;
+		ty1 = ty1 > efb_vh() ? efb_vh() : ty1;
 		uint32_t pw = 8, ph = 8;
 		while ((int)pw < tx1 - tx0 && pw < EFB_TEX_W) pw <<= 1;
 		while ((int)ph < ty1 - ty0 && ph < EFB_TEX_H) ph <<= 1;
@@ -2388,9 +2426,14 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL & ~GPU_WRITE_DEPTH);
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+	/* The quad over the whole target, whatever the game draws' mapping (a map pass's differs; the
+	 * present's own, onto the top screen, stays). */
+	const C3D_Mtx* proj = s_cpuProj;
+	if (proj == &s_projEfb) set_cpu_proj(&s_projQuad);
 	cpu_mode();
 	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
 	C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, idx);
+	set_cpu_proj(proj);
 	s_last_valid = 0;
 }
 

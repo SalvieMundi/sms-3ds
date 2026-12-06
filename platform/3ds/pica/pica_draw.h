@@ -157,6 +157,11 @@ void pica_efb_copy_to_ch(PicaTex* dst, int alpha_one, int chan, const float win[
  * of them). */
 void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale);
 void pica_efb_uv(float x, float y, float* s, float* t);
+/* A map pass over GX pixels (0, 0) to (right, bottom): until called again with 0, 0, they go onto
+ * the EFB texture texel for texel (or as finely as its 512x256 holds them), the GX top row at its
+ * top, rather than at render_size's scale. The draws, scissors, clears and copies in between use
+ * it (a map the game draws back and copies, such as a goop map, kept at its own resolution). */
+void pica_efb_map_pass(float right, float bottom);
 /* Asks for the copy just made into t (an RGBA8 copy texture) to be written to the game's memory
  * at dest (two frames later): dw x dh texels of a one-byte GX format (8x4 tiles, tilesPerRow
  * tiles a row), channel chan (0-3: r, g, b, a; 4: luminance) of the source rectangle (EFB

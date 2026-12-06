@@ -383,6 +383,8 @@ static uint32_t arenaResets();
 static uint32_t arenaFullCount();
 static void arenaFrameEnd(bool force = false);
 static int debugColorMode();  // SELECT's mode: 0 material, 1 debug colours, 2 opaque
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped);  // (map passes, below)
+static void mapPassDraw();  // a draw starts or ends a map pass (below)
 static bool renderThreaded();    // the render thread runs (else records are drawn as they are queued)
 static uint64_t gameWaitTicks(); // the profiler window's game-thread wait for the render thread
 static void renderThreadPerf(double frames);
@@ -707,6 +709,11 @@ static void perfFrameEnd() {
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
 			        (unsigned long)pica_vram_evicted(), (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			uint32_t mapN, mapMiss, mapSkip;
+			mapPassStats(&mapN, &mapMiss, &mapSkip);
+			if (mapN || mapMiss || mapSkip)
+				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
+				        "map copies left out\n", (unsigned long)mapN, (unsigned long)mapMiss, (unsigned long)mapSkip);
 			uint32_t eN, eKB, eEnc;
 			float eMs, eDb;
 			pica_etc1_stats(&eN, &eKB, &eEnc, &eMs, &eDb);
@@ -835,11 +842,46 @@ static inline float xff(int r) {
 	return f;
 }
 
+// Map passes (pica_efb_map_pass). Each frame the game draws a goop map into the EFB (filled, its
+// last copy drawn back, the frame's stamps), copies it as one byte a texel and the CPU reads it
+// back: at render_size's scale (400x240: a 256x256 map on 160x137 texels) the map was kept coarser
+// than the game's, so the goop was blockier, and where Mario stands in it and what the counters
+// count went by that grain. Such a pass is drawn texel for texel at the EFB texture's top instead
+// (512x256: Pianta Village's 512x512 map gets every column and half its rows).
+// Which draws make one is known only at its copy: a draw whose scissor is the rectangle of the
+// one-byte copy at the same place in the last frame's copies starts one, and that copy ends it.
+// Anything else first (another scissor, another copy, a peek, the frame's end) ends it too, its
+// draws left at the texture's top: one frame wrong, counted in s_mapMiss.
+struct MapCopySeen {
+	int x, y, w, h;
+	bool exact;
+};
+static const uint32_t kMapCopies = 24;
+static MapCopySeen s_mapPrev[kMapCopies], s_mapCur[kMapCopies];
+static uint32_t s_mapPrevN, s_mapCurN;
+static bool s_mapOn;
+static int s_mapX0, s_mapY0, s_mapX1, s_mapY1;
+static uint32_t s_mapPasses, s_mapMiss, s_mapSkipped;
+static bool s_mapPassesOn = true;  // settings.txt map_passes (GX3DS_SetMapPasses)
+extern "C" void GX3DS_SetMapPasses(int on) { s_mapPassesOn = on != 0; }
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped) {
+	*passes = s_mapPasses;
+	*missed = s_mapMiss;
+	*skipped = s_mapSkipped;
+}
+static void mapPassEnd(bool miss) {
+	if (!s_mapOn) return;
+	s_mapOn = false;
+	pica_efb_map_pass(0.f, 0.f);
+	if (miss) s_mapMiss++;
+}
 // GX rows per EFB row: 1, except in a pass whose viewport reaches past the EFB's last row, which
 // is drawn squeezed into the EFB's rows (the goop maps, 512 rows tall in Pianta Village and on
 // Delfino Airstrip, drawn in a 512x512 viewport and copied back texel for texel: the GameCube's
-// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way.
+// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way. A map pass
+// has its own scale (pica_efb_map_pass).
 static float efbRowScale() {
+	if (s_mapOn) return 1.0f;
 	const float bottom = xff(XFR_VIEWPORT + 4) - 342.0f + fabsf(xff(XFR_VIEWPORT + 1));
 	return bottom > PICA_EFB_HEIGHT + 2.0f ? bottom / float(PICA_EFB_HEIGHT) : 1.0f;
 }
@@ -891,8 +933,10 @@ static void currentPicaState(PicaState& st) {
 		int top = int(float(int(tl & 0x7FF) - 342) / rows), left = int((tl >> 12) & 0x7FF) - 342;
 		int bottom = int(ceilf(float(int(br & 0x7FF) - 342 + 1) / rows)), right = int((br >> 12) & 0x7FF) - 342 + 1;
 		auto clampi = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
-		left = clampi(left, PICA_EFB_WIDTH), right = clampi(right, PICA_EFB_WIDTH);
-		top = clampi(top, PICA_EFB_HEIGHT), bottom = clampi(bottom, PICA_EFB_HEIGHT);
+		// (a map pass may reach past the EFB: 512 rows, texel for texel)
+		const int hiX = s_mapOn ? 1024 : PICA_EFB_WIDTH, hiY = s_mapOn ? 1024 : PICA_EFB_HEIGHT;
+		left = clampi(left, hiX), right = clampi(right, hiX);
+		top = clampi(top, hiY), bottom = clampi(bottom, hiY);
 		if (right < left) right = left;
 		if (bottom < top) bottom = top;
 		st.scissor = !(left == 0 && top == 0 && right == PICA_EFB_WIDTH && bottom >= PICA_EFB_HEIGHT);
@@ -6379,6 +6423,7 @@ static std::atomic<bool> s_dropDraws{false};
 static void renderDraw(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
+	mapPassDraw();
 	if (memcmp(rs.kreg, d->kreg, sizeof rs.kreg) != 0 || memcmp(rs.texImage, d->texImage, sizeof rs.texImage) != 0 ||
 	    rs.copyDest != d->copyDest) {
 		memcpy(rs.kreg, d->kreg, sizeof rs.kreg);
@@ -6409,6 +6454,24 @@ static void renderDraw(const RecHdr* h) {
 
 static void renderCopy(const CopyRec* c);
 static void renderPeek(const uint8_t* body);
+// A draw starts a map pass, or ends one it is not part of (see s_mapOn).
+static void mapPassDraw() {
+	if (!s_mapPassesOn) return;
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	const int y0 = int(tl & 0x7FF) - 342, x0 = int((tl >> 12) & 0x7FF) - 342;
+	const int y1 = int(br & 0x7FF) - 342 + 1, x1 = int((br >> 12) & 0x7FF) - 342 + 1;
+	if (s_mapOn) {
+		if (x0 != s_mapX0 || y0 != s_mapY0 || x1 != s_mapX1 || y1 != s_mapY1) mapPassEnd(true);
+		return;
+	}
+	if (s_mapCurN >= s_mapPrevN) return;
+	const MapCopySeen& p = s_mapPrev[s_mapCurN];
+	if (!p.exact || p.x != x0 || p.y != y0 || p.x + p.w != x1 || p.y + p.h != y1) return;
+	s_mapOn = true;
+	s_mapX0 = x0, s_mapY0 = y0, s_mapX1 = x1, s_mapY1 = y1;
+	s_mapPasses++;
+	pica_efb_map_pass(float(x1), float(y1));
+}
 
 // Native J3D (sms-pc-port patch 0035, gx_fifo.cpp; docs/native-j3d.md stage 1). GX thread: a
 // material's image, the XF words a shape loads, and the native flag of the batches that follow,
@@ -8007,6 +8070,7 @@ static void peekQueue(uint16_t token) {
 // read back into the slot.
 static void renderPeek(const uint8_t* body) {
 	const PeekRec* r = reinterpret_cast<const PeekRec*>(body);
+	mapPassEnd(true);
 	static PicaTex* tex[kPeekKinds];
 	static bool said[kPeekKinds];
 	const float rx = r->x, ry = r->y, rw = r->w, rh = r->h, rowScale = efbRowScale();
@@ -8079,9 +8143,30 @@ static void renderCopy(const CopyRec* cr) {
 	bool disp = (ctrl >> 14) & 1;  // copy to the external frame buffer: the frame is done
 	bool clear = (ctrl >> 11) & 1;
 	bool leftOut = false;  // a colour copy, and its clear, left out (GX3DS_SetSkipColourCopies)
+	bool skipMap = false;  // a map's copy left out, its clear kept (see s_mapSkipped)
+	if (disp) mapPassEnd(true);  // a map pass the frame ended without its copy
 	if (!disp) {
 		s_texCopies++;
 		s_afterTexCopy = true;
+		{  // this copy, for the next frame's map passes; a map pass not ended by it ends here
+			const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
+			const uint32_t f = ((ctrl >> 3) & 1) << 3 | ((ctrl >> 4) & 7);
+			const MapCopySeen m{int(tl & 0x3FF), int((tl >> 10) & 0x3FF), int(wh & 0x3FF) + 1, int((wh >> 10) & 0x3FF) + 1,
+			                    f == 1 || (f >= 7 && f <= 10)};
+			if (s_mapOn && (!m.exact || m.x != s_mapX0 || m.y != s_mapY0 || m.x + m.w != s_mapX1 || m.y + m.h != s_mapY1))
+				mapPassEnd(true);
+			const MapCopySeen* p = s_mapCurN < s_mapPrevN ? &s_mapPrev[s_mapCurN] : nullptr;
+			const bool predicted = p && p->exact && p->x == m.x && p->y == m.y && p->w == m.w && p->h == m.h;
+			// A map's copy that came where none was the frame before (a stage's first frame): its pass
+			// was drawn at render_size's scale, and read back it would leave the map that coarse for
+			// good (each frame draws the last copy back). Left out: the map stays as it was in memory,
+			// which this frame's draws then read, and only this frame's stamps are lost. (Predicted but
+			// not drawn as one, its scissor not the copy's rectangle: copied as before.)
+			skipMap = s_mapPassesOn && m.exact && !s_mapOn && !predicted;
+			if (skipMap) s_mapSkipped++;
+			if (s_mapCurN < kMapCopies) s_mapCur[s_mapCurN] = m;
+			s_mapCurN++;
+		}
 		const void* d = rs.copyDest;
 		// BP 0x49: top-left (x, y), 0x4A: size - 1 (w, h), in EFB pixels.
 		const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
@@ -8098,6 +8183,11 @@ static void renderCopy(const CopyRec* cr) {
 		pica_copy_tex_layout(rx, ry, rw, rh, half, exact, rowScale, &tw, &th, win);
 		const int rgb565 = cfmt == 4;  // RGB565: no alpha to keep
 		EfbCopy* c = d ? findEfbCopy(d) : nullptr;
+		if (skipMap && c) {  // draws read the map's memory instead
+			pica_tex_free(c->tex);
+			s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+			c = nullptr;
+		}
 		// Another size or format than its last copy: a new texture. Not for a copy that is not a map
 		// while its texture has the format and at least half the size: that holds the copy's window
 		// as well (finer or coarser), and making the texture again each time the size changed, with
@@ -8117,7 +8207,7 @@ static void renderCopy(const CopyRec* cr) {
 				}
 			}
 		}
-		if (d && !c) {
+		if (d && !c && !skipMap) {
 			// The least recently sampled copy other than a map (exact) first, else any (-1: none).
 			auto victim = [&](bool mapsToo) {
 				int v = -1;
@@ -8234,6 +8324,13 @@ static void renderCopy(const CopyRec* cr) {
 			pica_clear_rect(float(tl & 0x3FF), float((tl >> 10) & 0x3FF) / rows, float((wh & 0x3FF) + 1),
 			                float(((wh >> 10) & 0x3FF) + 1) / rows, rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
 		}
+	}
+	mapPassEnd(false);  // its copy (and clear) done
+	if (disp) {  // this frame's copies, for the next frame's map passes
+		const uint32_t n = std::min(s_mapCurN, kMapCopies);
+		memcpy(s_mapPrev, s_mapCur, n * sizeof s_mapCur[0]);
+		s_mapPrevN = n;
+		s_mapCurN = 0;
 	}
 	if (disp) {
 		s_rFrames++;
