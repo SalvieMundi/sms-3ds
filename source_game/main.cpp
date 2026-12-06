@@ -1260,13 +1260,12 @@ static void* game_thread(void*)
 			pica_set_vram_textures(0);
 			fprintf(stderr, "[3ds] autorun.txt: textures in FCRAM only (no VRAM textures)\n");
 		}
-		// autorun.txt vram_placement = first | use | size: VRAM textures first come, first served (as before
-		// pica_draw.c's vram_place), or by tex_worth's rankings, to compare them (testing).
+		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
+		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
 		if (setting_value(kAutoPath, "vram_placement", v, sizeof v)) {
-			const int m = strcmp(v, "first") == 0 ? 0 : strcmp(v, "size") == 0 ? 2 : 1;
+			const int m = strcmp(v, "first") != 0;
 			pica_set_vram_placement(m);
-			fprintf(stderr, "[3ds] autorun.txt: VRAM textures %s (vram_placement)\n",
-			        m == 0 ? "first come, first served" : m == 2 ? "to those drawn most times their size" : "to those drawn most");
+			fprintf(stderr, "[3ds] autorun.txt: VRAM textures %s (vram_placement)\n", m ? "to those drawn most" : "first come, first served");
 		}
 		if (setting_value(kAutoPath, "log_card_delay_ms", v, sizeof v)) {
 			s_logCardDelayMs = (uint32_t)atoi(v);

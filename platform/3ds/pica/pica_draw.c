@@ -453,7 +453,7 @@ static uint32_t copy_reserve(void)
 static PicaTex* s_vlist[VRAM_MAX]; /* textures with a VRAM copy */
 static int s_nvlist;
 static uint32_t s_vramEvicted, s_vramAnimated, s_vramDisplaced;
-static int s_vramPlace = 1; /* vram_place's ranking (tex_worth); 0: first come, first served */
+static int s_vramPlace = 1; /* 1: VRAM to the textures draws bind most (vram_place); 0: first come, first served */
 void pica_set_vram_placement(int byUse) { s_vramPlace = byUse; }
 uint32_t pica_vram_displaced(void) { return s_vramDisplaced; }
 #define VRAM_PENDING 1024
@@ -607,14 +607,6 @@ static uint32_t tex_heat(PicaTex* t)
 	heat_roll(t);
 	return (uint32_t)t->heatPrev + t->heatCur;
 }
-/* What a VRAM copy of t is worth per byte of VRAM: 1, how often draws bind it; 2, that times its size
- * (a texture larger than the GPU's texture cache is fetched again for each pixel it covers, and the
- * large ones are the ground and walls that cover the most). */
-static uint32_t tex_worth(PicaTex* t)
-{
-	const uint32_t h = tex_heat(t);
-	return s_vramPlace == 2 ? h * ((t->bytes >> 10) + 1) : h;
-}
 /* Unbound for VRAM_IDLE frames, and no copy into it that the GPU may still be making. */
 static int vram_idle(const PicaTex* t) { return s_frameNo - t->vramUse >= VRAM_IDLE && s_frameNo - t->vcopyFrame > 2; }
 /* Bound, or copied into, in a frame the GPU may still be drawing. */
@@ -634,8 +626,8 @@ static int pool_gives_way(const PoolEnt* e, int why, const PicaTex* t, uint32_t 
 		return 1;
 	}
 	if (why == WIN_COPY_NOW && vram_recent(v)) return 0;
-	if (why == WIN_TEX && !(h && s_frameNo - v->vcopyFrame >= VRAM_STAY && !v->vpending && tex_worth(v) * 2 < h)) return 0;
-	*cost = (uint64_t)tex_worth(v) * ((v->bytes >> 10) + 1) + 1;
+	if (why == WIN_TEX && !(h && s_frameNo - v->vcopyFrame >= VRAM_STAY && !v->vpending && tex_heat(v) * 2 < h)) return 0;
+	*cost = (uint64_t)tex_heat(v) * ((v->bytes >> 10) + 1) + 1;
 	return 1;
 }
 /* The stretch of `bytes` whose entries cost least to give up: entries [*first, *last) go, and the
@@ -682,7 +674,7 @@ static void* vram_place(PicaTex* t)
 		void* p = pool_first_fit(t->bytes, t, 0);
 		if (p) return p;
 	}
-	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_worth(t) : 0;
+	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_heat(t) : 0;
 	int first, last;
 	uint32_t start;
 	if (s_npent + 1 >= POOL_MAX || !pool_window(t->bytes, WIN_TEX, t, h, &first, &last, &start)) return NULL;
