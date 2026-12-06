@@ -13,6 +13,13 @@
 // the flicker in Bianco Hills' Petey Piranha movie). The worker first waits for the render side
 // to finish the frame being recorded when the decode was asked for.
 //
+// The decode thread runs at priority 20, below the game thread's 16, so on a GameCube it decodes
+// while the game thread sleeps until the next retrace. The port's frame wait does not sleep when a
+// frame runs late (sms-pc-port's port_vi_frame_wait), so in a busy stage the decode thread may
+// never run: the movie in Delfino Plaza's gates stayed on its first frames. With the worker, the
+// decode thread's own time on the game's core is only the hand-over, so it runs above the game
+// thread instead (the decode in place keeps 20).
+//
 // Within a frame the work is split again (THP3DS_DecodeRows): the worker reads the bit stream
 // one MCU row at a time while a helper on core 1 turns the rows already read into pixels.
 #include <3ds.h>
@@ -36,6 +43,9 @@ uint32_t GX3DS_FrameRecording(void);
 uint32_t GX3DS_FramesRendered(void);
 int OSDisableInterrupts(void);
 int OSRestoreInterrupts(int level);
+void* OSGetCurrentThread(void);
+long OSGetThreadPriority(void* thread);
+int OSSetThreadPriority(void* thread, long priority);
 void OSSleepThread(OSThreadQueue3ds* queue);
 void OSWakeupThread(OSThreadQueue3ds* queue);
 void DCFlushRange(void* addr, u32 nBytes);
@@ -181,6 +191,8 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 	if (s_state < 0) {
 		result = __real_THPVideoDecode(file, tileY, tileU, tileV, work);
 	} else {
+		void* self = OSGetCurrentThread();  // each movie makes a new decode thread
+		if (OSGetThreadPriority(self) > 15) OSSetThreadPriority(self, 15);
 		s_job = {file, tileY, tileU, tileV, work, GX3DS_FrameRecording()};
 		s_busy.store(1);
 		LightEvent_Signal(&s_go);
