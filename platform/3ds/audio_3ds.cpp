@@ -45,6 +45,7 @@ int port_audio_out_open(void);
 int port_audio_out_queued(void);
 void port_audio_out_write(const s16* lr, u32 frames);
 void port_os_switch_hook(void* from, void* to);
+void SMS3DS_ProfSwitch(void* from, void* to);
 // JAudio's turns on core 2 (settings.txt audio_thread = core2; sms-pc-port patch 0043, Makefile wraps,
 // scripts/build_game_lib.sh's lock hooks).
 void SMS3DS_AudioSetThread(int core2);
@@ -1725,6 +1726,7 @@ void port_audio_out_write(const s16* lr, u32 frames)
 // os_thread.cpp, at every switch of the emulated CPU.
 void port_os_switch_hook(void* from, void* to)
 {
+	SMS3DS_ProfSwitch(from, to);  // prof_3ds.cpp: other threads' time left out of the game's objects
 	if (s_mode == kOff) return;
 	void* audio = JASystem::AudioThread::jac_audioThread;
 	if (s_parallel && t_lockDepth) LightLock_Unlock(&s_alock);  // switched away inside sound code

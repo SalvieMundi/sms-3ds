@@ -234,6 +234,8 @@ void SMS3DS_ProfPhase(int phase);
 void SMS3DS_ProfObjBegin(const void* vtable, const char* name);
 void SMS3DS_ProfObjEnd(void);
 void SMS3DS_ProfFrame(void);
+void SMS3DS_ProfSwitch(void* from, void* to);
+void* OSGetCurrentThread(void);
 void SMS3DS_ProfRequest(void);
 void SMS3DS_ProfRequestGame(void);
 int SMS3DS_ProfState(void);
@@ -299,9 +301,21 @@ struct Open {
 	Entry* e;
 	uint64_t start, child, b0, childBytes;
 	uint32_t v0, childVerts, p0, childPuts;
+	uint64_t away0, childAway, wait0, childWait;
 };
 Open s_stack[64];
 int s_depth;
+
+// Two kinds of time are left out of the objects they fell in and counted on their own, by phase:
+// - the game thread switched out to another emulated thread (JAudio's audio thread, the movie's
+//   threads), which takes its turns wherever the game thread lets interrupts through (kAwayTag,
+//   "(other emulated threads)"). The sky took 3-6 ms of it in the last-tick list: its model's
+//   entry is where interrupts are first let through there.
+// - the game thread waiting for the GX thread (kWaitTag, "(waiting for the GX thread)"), mostly
+//   for room in the stream's buffers. The HUD, drawn last, took 3 ms of it in Pianta Village.
+void* s_gameThread;
+uint64_t s_awayTicks, s_awayFrom;
+char kAwayTag, kWaitTag;  // their addresses stand in for a vtable
 
 uint64_t s_phaseTicks[PHASES], s_phaseLast, s_phaseBytes[PHASES], s_phaseB0;
 uint32_t s_phasePuts[PHASES], s_phaseP0;
@@ -324,9 +338,10 @@ uint64_t s_calls;
 // Drawing routines timed in profile runs (decomp patches 3ds-0016; from 9 on 3ds-0023, the HUD
 // and the shadows; from 22 on 3ds-0024, the parts of the reset the lights call; from 26 on
 // sms-port patch 0039, the state blocks and their commands' parts; from 30 on 3ds-0025, the HUD's
-// and the particles' parts and the shadows' GX setup), nested ones included: calls, ticks, GX stream bytes. The open ones are a
+// and the particles' parts and the shadows' GX setup; from 49 on 3ds-0030, the sky's; 60 and 61
+// on 3ds-0023, the HUD's updates), nested ones included: calls, ticks, GX stream bytes. The open ones are a
 // stack (they nest, on the game thread).
-enum { kZones = 60 };
+enum { kZones = 62 };
 const char* const kZoneName[kZones] = {"ReInitializeGX", "SMS_DrawInit", "J3DSys::drawInit", "TLightCommon::setLight",
                                        "TLightMario::setLight", "J3DDrawBuffer::draw", "JPAEmitterManager::draw",
                                        "TMapObjWave::draw", "ReInitializeGX + SMS_DrawInit",
@@ -350,7 +365,8 @@ const char* const kZoneName[kZones] = {"ReInitializeGX", "SMS_DrawInit", "J3DSys
                                        "sky calc: joint matrices", "sky calc: envelopes, skin, callback",
                                        "sky: anims out", "sky: viewCalc", "sky view: draw matrices",
                                        "sky view: normals, billboards, bump", "sky view: flushes, shape packets",
-                                       "sky: entry"};
+                                       "sky: entry", "HUD: its update (counters, gauges, appearing)",
+                                       "HUD: the balloon's update"};
 uint64_t s_zoneTicks[kZones], s_zoneBytes[kZones];
 uint32_t s_zoneCalls[kZones];
 struct ZoneOpen {
@@ -1999,7 +2015,7 @@ void SMS3DS_ProfObjBegin(const void* vtable, const char* name) {
 	}
 	Entry* e = lookup(vtable, s_phase, name);
 	if (e && !e->name) e->name = name;
-	s_stack[s_depth++] = {e, now, 0, GX3DS_StreamWritten(), 0, GX3DS_GameVerts, 0, GXPC_StreamPuts, 0};
+	s_stack[s_depth++] = {e, now, 0, GX3DS_StreamWritten(), 0, GX3DS_GameVerts, 0, GXPC_StreamPuts, 0, s_awayTicks, 0, GX3DS_GameWaitTicks(), 0};
 	markObj(e);
 }
 
@@ -2009,7 +2025,8 @@ void SMS3DS_ProfObjEnd(void) {
 	if (s_depth <= 0) return;
 	if (--s_depth >= int(sizeof s_stack / sizeof s_stack[0])) return;
 	const Open& o = s_stack[s_depth];
-	const uint64_t dur = now - o.start;
+	const uint64_t away = s_awayTicks - o.away0, wait = GX3DS_GameWaitTicks() - o.wait0;
+	const uint64_t dur = now - o.start - away - wait;
 	const uint64_t bytes = GX3DS_StreamWritten() - o.b0;
 	const uint32_t puts = GXPC_StreamPuts - o.p0;
 	if (o.e) {
@@ -2018,7 +2035,21 @@ void SMS3DS_ProfObjEnd(void) {
 		o.e->puts += puts > o.childPuts ? puts - o.childPuts : 0;
 		o.e->calls++;
 	}
+	if (away > o.childAway) {
+		if (Entry* a = lookup(&kAwayTag, s_phase, nullptr)) {
+			a->name = "(other emulated threads)";
+			a->ticks += away - o.childAway;
+		}
+	}
+	if (wait > o.childWait) {
+		if (Entry* a = lookup(&kWaitTag, s_phase, nullptr)) {
+			a->name = "(waiting for the GX thread)";
+			a->ticks += wait - o.childWait;
+		}
+	}
 	if (s_depth > 0) {
+		s_stack[s_depth - 1].childWait += wait;
+		s_stack[s_depth - 1].childAway += away;
 		s_stack[s_depth - 1].child += dur;
 		s_stack[s_depth - 1].childBytes += bytes;
 		s_stack[s_depth - 1].childPuts += puts;
@@ -2026,10 +2057,22 @@ void SMS3DS_ProfObjEnd(void) {
 	markObj(s_depth > 0 ? s_stack[s_depth - 1].e : nullptr);  // the draws that follow are the parent's
 }
 
+// At every switch of the emulated CPU (audio_3ds.cpp's port_os_switch_hook).
+void SMS3DS_ProfSwitch(void* from, void* to) {
+	if (!s_gameThread || from == to) return;
+	if (from == s_gameThread) {
+		s_awayFrom = svcGetSystemTick();
+	} else if (to == s_gameThread && s_awayFrom) {
+		s_awayTicks += svcGetSystemTick() - s_awayFrom;
+		s_awayFrom = 0;
+	}
+}
+
 // Called by the game thread at the top of every frame (gameLoop), with no object perform open.
 void SMS3DS_ProfFrame(void) {
 	const uint64_t now = svcGetSystemTick();
 	if (!s_game.tls) s_game.tls = getThreadLocalStorage();  // the sampling hooks record this thread
+	if (!s_gameThread) s_gameThread = OSGetCurrentThread();
 	if (SMS3DS_ProfOn) SMS3DS_ProfPhase(-1);
 	if (s_sampling) {
 		const uint32_t d = s_shadow.depth;
