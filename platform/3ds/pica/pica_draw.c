@@ -790,21 +790,16 @@ static PicaTex* tex_create(uint32_t w, uint32_t h, GPU_TEXCOLOR fmt, uint32_t bp
 PicaTex* pica_tex_create(uint32_t w, uint32_t h) { return tex_create(w, h, GPU_RGBA8, 4); }
 PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt)
 {
-	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8};
-	static const uint8_t kBpp[] = {4, 2, 2, 2, 2, 1, 0, 1, 3};
-	if (fmt < 0 || fmt > PICA_TF_RGB8) fmt = PICA_TF_RGBA8;
+	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8, GPU_LA4, GPU_L4, GPU_L8, GPU_L4};
+	static const uint8_t kBpp[] = {4, 2, 2, 2, 2, 1, 0, 1, 3, 1, 0, 1, 0};
+	if (fmt < 0 || fmt > PICA_TF_I4) fmt = PICA_TF_RGBA8;
 	PicaTex* t = tex_create(w, h, kGpu[fmt], kBpp[fmt]);
 	if (t) t->fmt = fmt;
 	if (t) etc_count(t, 1);
 	return t;
 }
 int pica_tex_format(const PicaTex* t) { return t ? t->fmt : PICA_TF_RGBA8; }
-PicaTex* pica_tex_create_la8(uint32_t w, uint32_t h)
-{
-	PicaTex* t = tex_create(w, h, GPU_LA8, 2);
-	if (t) t->fmt = PICA_TF_LA8;
-	return t;
-}
+static inline int alpha_in_red(const PicaTex* t) { return t && (t->fmt == PICA_TF_I8 || t->fmt == PICA_TF_I4); }
 void* pica_tex_data(PicaTex* t) { return t ? t->tex.data : NULL; }
 void pica_tex_written(PicaTex* t)
 {
@@ -833,7 +828,7 @@ static void tex_swizzle(uint32_t* dst, uint32_t w, uint32_t h, const uint8_t* rg
 	}
 }
 
-/* tex_swizzle for the 16- and 8-bit formats: the same tiling, each texel packed from RGBA8. */
+/* tex_swizzle for the 16-, 8- and 4-bit formats: the same tiling, each texel packed from RGBA8. */
 static void tex_swizzle_small(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int fmt)
 {
 	uint16_t* d16 = (uint16_t*)dst;
@@ -851,12 +846,17 @@ static void tex_swizzle_small(void* dst, uint32_t w, uint32_t h, const uint8_t* 
 				break;
 			case PICA_TF_RGBA4: d16[i] = (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4); break;
 			case PICA_TF_LA8: d16[i] = (uint16_t)(p[0] << 8 | p[3]); break;
+			case PICA_TF_LA4: d8[i] = (uint8_t)((p[0] & 0xF0) | p[3] >> 4); break;
+			case PICA_TF_L4: /* two texels a byte, the first in the low half */
+			case PICA_TF_I4:
+				d8[i >> 1] = (uint8_t)(i & 1 ? (d8[i >> 1] & 0x0F) | (p[0] & 0xF0) : (d8[i >> 1] & 0xF0) | p[0] >> 4);
+				break;
 			case PICA_TF_RGB8: /* bytes blue, green, red */
 				d8[3 * i] = p[2];
 				d8[3 * i + 1] = p[1];
 				d8[3 * i + 2] = p[0];
 				break;
-			default: d8[i] = p[0]; break; /* L8 */
+			default: d8[i] = p[0]; break; /* L8, I8 */
 			}
 		}
 	}
@@ -900,9 +900,9 @@ void pica_worker_wait(void)
 
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt)
 {
-	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8};
+	static const GPU_TEXCOLOR kGpu[] = {GPU_RGBA8, GPU_RGB565, GPU_RGBA5551, GPU_RGBA4, GPU_LA8, GPU_L8, GPU_ETC1, GPU_ETC1A4, GPU_RGB8, GPU_LA4, GPU_L4, GPU_L8, GPU_L4};
 	if (!pica_init() || levels < 1) return NULL;
-	if (fmt < 0 || fmt > PICA_TF_RGB8) fmt = PICA_TF_RGBA8;
+	if (fmt < 0 || fmt > PICA_TF_I4) fmt = PICA_TF_RGBA8;
 	PicaTex* t = (PicaTex*)calloc(1, sizeof *t);
 	if (!t) return NULL;
 	const bool ok = tex_init(&t->tex, w, h, levels - 1, kGpu[fmt]);
@@ -1980,13 +1980,47 @@ static int effect_same(const PicaState* a, const PicaState* b)
 	       a->blend_color == b->blend_color;
 }
 
-static void set_stage(int i, const PicaTevStage* s)
+/* The texture units holding intensity textures (PICA_TF_I8, I4: grey in L8 or L4, so the GPU reads
+ * their alpha as 1): bit u for unit u. */
+static unsigned red_alpha_units(const PicaState* st)
+{
+	unsigned m = 0;
+	for (int u = 0; u < PICA_MAX_TEX && u < 3; u++)
+		if (alpha_in_red(st->tex[u])) m |= 1u << u;
+	return m;
+}
+
+/* A stage's operands (4 bits each, one per source) that read a texture's alpha, for the units in
+ * redA, read its red instead: the same value, as an intensity texture's alpha is its grey.
+ * from/toOne: the operand values for alpha and one minus alpha, and for red and one minus red
+ * (rgb and alpha operands number them differently). */
+static uint16_t red_alpha_ops(uint16_t src, uint16_t op, unsigned redA, unsigned fromA, unsigned fromOneMinusA,
+                              unsigned toR, unsigned toOneMinusR)
+{
+	for (int k = 0; k < 3; k++) {
+		const unsigned unit = ((src >> (4 * k)) & 0xF) - GPU_TEXTURE0;
+		if (unit >= 3 || !(redA & (1u << unit))) continue;
+		const int sh = 4 * k;
+		const unsigned o = (op >> sh) & 0xF;
+		if (o == fromA || o == fromOneMinusA)
+			op = (uint16_t)((op & ~(0xFu << sh)) | ((o == fromA ? toR : toOneMinusR) << sh));
+	}
+	return op;
+}
+
+static void set_stage(int i, const PicaTevStage* s, unsigned redA)
 {
 	C3D_TexEnv* env = C3D_GetTexEnv(i);
 	env->srcRgb = s->src_rgb;
 	env->srcAlpha = s->src_alpha;
 	env->opRgb = s->op_rgb;
 	env->opAlpha = s->op_alpha;
+	if (redA) {
+		env->opRgb = red_alpha_ops(s->src_rgb, s->op_rgb, redA, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA,
+		                           GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_ONE_MINUS_SRC_R);
+		env->opAlpha = red_alpha_ops(s->src_alpha, s->op_alpha, redA, GPU_TEVOP_A_SRC_ALPHA,
+		                             GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_R);
+	}
 	env->funcRgb = s->func_rgb;
 	env->funcAlpha = s->func_alpha;
 	env->scaleRgb = s->scale_rgb;
@@ -2056,9 +2090,11 @@ static void apply_state(const PicaState* st, uint32_t same)
 			C3D_TexEnvBufUpdate(C3D_Both, 0);
 		}
 	} else {
+		const unsigned redA = red_alpha_units(st);
+		const int redChanged = !L || redA != red_alpha_units(L);
 		for (int i = 0; i < n; i++)
-			if (i >= ln || memcmp(&st->stage[i], &L->stage[i], sizeof st->stage[i]) != 0) {
-				set_stage(i, &st->stage[i]);
+			if (redChanged || i >= ln || memcmp(&st->stage[i], &L->stage[i], sizeof st->stage[i]) != 0) {
+				set_stage(i, &st->stage[i], redA);
 				s_stat[ST_STAGE]++;
 			}
 		const int to = L ? (ln > n ? ln : n) : PICA_MAX_STAGES;
