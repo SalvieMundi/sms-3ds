@@ -335,6 +335,9 @@ int pica_heap_flush(void);
 void pica_set_draw_cut(int cut);
 /* Textures in VRAM while space allows (on by default). */
 void pica_set_vram_textures(int on);
+/* VRAM to the textures worth most (vram_place, tex_worth): 1 by binds, 2 by binds times size; 0 first come, first served. */
+void pica_set_vram_placement(int byUse);
+uint32_t pica_vram_placed(void); /* VRAM copies that gave way to textures bound more often */
 /* Checks VRAM texture copies against their originals now and then ([vram] log lines). */
 void pica_set_vram_check(int on);
 /* Unchanged GPU settings skipped piece by piece (on by default); off: a draw whose state differs
