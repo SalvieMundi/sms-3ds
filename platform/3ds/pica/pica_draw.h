@@ -22,7 +22,7 @@ extern "C" {
 #define PICA_MAX_STAGES 6 /* texture combiner stages */
 
 typedef struct {
-	float x, y, z, w;            /* EFB pixels and GameCube depth, homogeneous */
+	float x, y, z, w;            /* EFB pixels and GameCube depth - 1, homogeneous */
 	float tc[PICA_MAX_TEX][2];   /* texture coordinates per unit (normalised; v = 0 is the image's top row) */
 	uint8_t rgba[4];
 } PicaVtx;

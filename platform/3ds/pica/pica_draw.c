@@ -89,7 +89,7 @@ static void efb_proj_make(void)
 	Mtx_Ortho(&s_projEfb, 0.0f, efb_vw() / efb_kx(), efb_vh() / efb_ky(), 0.0f, 0.0f, 1.0f, true);
 	s_projEfb.r[2].x = 0.0f;
 	s_projEfb.r[2].y = 0.0f;
-	s_projEfb.r[2].z = -1.0f;
+	s_projEfb.r[2].z = 1.0f;
 	s_projEfb.r[2].w = 0.0f;
 }
 static C3D_Tex s_efbDepthTex; /* the EFB's depth buffer as an RGBA8 texture (Z copies) */
@@ -124,7 +124,7 @@ static PicaTex* s_frameCopies[MAX_VIEW_COPIES];
 static PicaTex* s_lastFrameCopies[MAX_VIEW_COPIES];
 static int s_nFrameCopies, s_nLastFrameCopies, s_view;
 
-static uint32_t s_clear_rgba = 0x000000FF, s_clear_depth = 0xFFFFFF;
+static uint32_t s_clear_rgba = 0x000000FF, s_clear_depth = 0; /* stored: 1 - GameCube depth */
 static int s_clear_pending = 1;
 
 /* Last state sent, so unchanged state is not re-sent for every batch. */
@@ -295,8 +295,12 @@ int pica_init(void)
 		fprintf(stderr, "[pica] the EFB-copy textures' arena: %lu KB (copy_arena_kb, testing)\n",
 		        (unsigned long)(s_copyArenaUnits * (COPY_UNIT >> 10)));
 
-	/* EFB pixels (y down). Depth: z = -(GameCube depth), so the default depth map (-z/w) stores
-	 * the GameCube's own depth and its compare modes carry over. */
+	/* EFB pixels (y down). Depth: z = (GameCube depth - 1) w (PicaVtx.z, F's third row), and the
+	 * depth map -z/w stores 1 - the GameCube's depth: the compare functions flip (depth_func_rev),
+	 * clears and depth copies complement. The PICA works z out in float24 (16 bits of fraction):
+	 * as the GameCube depth itself, near 1 for all but the nearest things (near plane 10, far
+	 * 300000: 0.999 at 8000 units), a step was some 50 world units there, so the sea came through
+	 * Delfino Plaza's quay; 1 - depth is small there and keeps its precision. */
 	/* 4:3: the EFB's width onto the middle 320 of the screen's 400 columns (40 black on each side). */
 	const float side = s_aspect43 ? PICA_EFB_WIDTH * (40.0f / 320.0f) : 0.0f;
 	Mtx_OrthoTilt(&s_projTop, -side, (float)PICA_EFB_WIDTH + side, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
@@ -306,7 +310,7 @@ int pica_init(void)
 	for (int i = 0; i < 2; i++) {
 		m[i]->r[2].x = 0.0f;
 		m[i]->r[2].y = 0.0f;
-		m[i]->r[2].z = -1.0f;
+		m[i]->r[2].z = 1.0f;
 		m[i]->r[2].w = 0.0f;
 	}
 	C3D_DepthMap(true, -1.0f, 0.0f);
@@ -1954,6 +1958,18 @@ static uint32_t s_boundGen[PICA_MAX_TEX];
 static uint8_t s_boundValid[PICA_MAX_TEX];
 void pica_set_state_skip(int on) { s_skipOff = !on; }
 
+/* The depth buffer holds 1 - GameCube depth (pica_init): nearer is greater. */
+static int depth_func_rev(int f)
+{
+	switch (f) {
+		case GPU_LESS: return GPU_GREATER;
+		case GPU_LEQUAL: return GPU_GEQUAL;
+		case GPU_GREATER: return GPU_LESS;
+		case GPU_GEQUAL: return GPU_LEQUAL;
+		default: return f;
+	}
+}
+
 static int effect_same(const PicaState* a, const PicaState* b)
 {
 	return a->alpha_test == b->alpha_test && a->alpha_func == b->alpha_func && a->alpha_ref == b->alpha_ref &&
@@ -2024,7 +2040,7 @@ static void apply_state(const PicaState* st, uint32_t same)
 	/* Depth is the GameCube's own (-z/w); a decal drawn on the surface under it (the goop layer)
 	 * is moved toward the camera by a few steps of the PICA's float24 depth, which is coarser near
 	 * 1 than the GameCube's 24-bit fixed point and lets the two fight. */
-	if (!L || st->depth_bias != L->depth_bias) C3D_DepthMap(true, -1.0f, st->depth_bias ? -1.0f / 16384.0f : 0.0f);
+	if (!L || st->depth_bias != L->depth_bias) C3D_DepthMap(true, -1.0f, st->depth_bias ? 1.0f / 16384.0f : 0.0f);
 	/* Combiner stages: those that changed, then pass-through for stages the last state used and
 	 * this one does not (the rest are pass-through already). */
 	const int n = st->nstages < PICA_MAX_STAGES ? st->nstages : PICA_MAX_STAGES;
@@ -2075,7 +2091,7 @@ static void apply_state(const PicaState* st, uint32_t same)
 	if (!L || !effect_same(st, L)) {
 		C3D_AlphaTest(st->alpha_test, (GPU_TESTFUNC)st->alpha_func, st->alpha_ref);
 		C3D_CullFace((GPU_CULLMODE)st->cull);
-		C3D_DepthTest(st->depth_test, (GPU_TESTFUNC)st->depth_func,
+		C3D_DepthTest(st->depth_test, (GPU_TESTFUNC)depth_func_rev(st->depth_func),
 		              (GPU_WRITEMASK)((st->write_mask & GPU_WRITE_COLOR) | (st->depth_write ? GPU_WRITE_DEPTH : 0)));
 		if (st->blend) {
 			C3D_AlphaBlend((GPU_BLENDEQUATION)st->blend_eq, (GPU_BLENDEQUATION)st->blend_aeq, (GPU_BLENDFACTOR)st->blend_src,
@@ -2108,7 +2124,7 @@ void pica_draw_triangles(const PicaVtx* verts, const uint16_t* idx, uint32_t nid
 void pica_clear(uint32_t rgba, uint32_t depth24)
 {
 	s_clear_rgba = rgba;
-	s_clear_depth = depth24 & 0xFFFFFF;
+	s_clear_depth = 0xFFFFFF - (depth24 & 0xFFFFFF);
 	if (s_in_frame) {
 		C3D_RenderTargetClear(s_efb, C3D_CLEAR_ALL, s_clear_rgba, s_clear_depth);
 		draw_on(s_efb);
@@ -2133,7 +2149,7 @@ void pica_clear_rect(float x, float y, float w, float h, uint32_t rgba, uint32_t
 	int ok = pica_alloc(4, 6, &v, &idx);
 	s_dropped = keep; /* not a game draw */
 	if (!ok) return;
-	const float z = (float)(depth24 & 0xFFFFFF) / 16777215.0f;
+	const float z = (float)(depth24 & 0xFFFFFF) / 16777215.0f - 1.0f; /* (depth - 1) w, w = 1 */
 	const float cx[4] = {x, x + w, x + w, x}, cy[4] = {y, y, y + h, y + h};
 	for (int i = 0; i < 4; i++) {
 		memset(&v[i], 0, sizeof v[i]);
@@ -2419,6 +2435,9 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 		}
 	} else if (chan == 5) {
 		C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_SRC_R, 0, 0);
+	} else if (src == &s_efbDepthTex) { /* stored 1 - depth: each byte complemented back */
+		C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR, 0, 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, 0, 0);
 	}
 	passthrough_from(1);
 	C3D_TexBind(0, src);
