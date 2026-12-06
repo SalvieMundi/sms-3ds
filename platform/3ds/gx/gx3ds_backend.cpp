@@ -7237,6 +7237,10 @@ extern "C" void GX3DS_SetMergeDuplicates(int on) { s_mergeDup = on != 0; }
 // shaded in Delfino Plaza), when merged and the GX state draws them the same in any order
 // (s_reorder; A held at launch: off).
 extern "C" void GX3DS_SetReorder(int on) { s_reorder = on != 0; }
+// Their vertices numbered in spatial order first (spatialTipsify); off: tipsify alone (autorun.txt
+// triangle_order = tipsify, to compare).
+static bool s_spatialOrder = true;
+extern "C" void GX3DS_SetSpatialOrder(int on) { s_spatialOrder = on != 0; }
 // The current GX state draws a run's triangles the same in any order: depth test and update on with
 // an ordering compare (less or greater, with or without equal), and no blending, logic op or
 // subtraction. (Exactly equal depths still go to the later triangle: coplanar overlaps in one run.)
@@ -7589,7 +7593,8 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 		const int why = orderWhy();
 		s_reordWhy[why] += nidx;
 		if (s_reorder && ntri >= 6 && why == 0) {
-			spatialTipsify(merged.data(), ntri, dst, stride, order);
+			if (s_spatialOrder) spatialTipsify(merged.data(), ntri, dst, stride, order);
+			else tipsify(merged.data(), ntri, nstored, 16, order);
 			if (order.size() == ntri) {
 				memcpy(merged.data(), order.data(), size_t(ntri) * 4);
 				flags |= 1;

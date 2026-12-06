@@ -767,6 +767,7 @@ extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
+extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
@@ -1260,6 +1261,14 @@ static void* game_thread(void*)
 		if (setting_value(kAutoPath, "vram_textures", v, sizeof v) && strcmp(v, "off") == 0) {
 			pica_set_vram_textures(0);
 			fprintf(stderr, "[3ds] autorun.txt: textures in FCRAM only (no VRAM textures)\n");
+		}
+		// autorun.txt triangle_order = tipsify | off: stored runs' triangles reordered by tipsify alone, or
+		// not at all, instead of in spatial order then by tipsify (testing).
+		if (setting_value(kAutoPath, "triangle_order", v, sizeof v)) {
+			if (strcmp(v, "tipsify") == 0) GX3DS_SetSpatialOrder(0);
+			if (strcmp(v, "off") == 0) GX3DS_SetReorder(0);
+			fprintf(stderr, "[3ds] autorun.txt: triangles of stored runs %s (triangle_order)\n",
+			        strcmp(v, "off") == 0 ? "in their own order" : strcmp(v, "tipsify") == 0 ? "reordered by tipsify alone" : "in spatial order, then tipsify");
 		}
 		// autorun.txt chunk_cull = off: batches drawn whole, as before culling within them (testing).
 		if (setting_value(kAutoPath, "chunk_cull", v, sizeof v) && strcmp(v, "off") == 0) {
