@@ -5471,11 +5471,13 @@ static void drawTriangles() {
 			st.tex[u] = utex[u];
 			st.wrap_s[u] = kWrap[mode0 & 3];
 			st.wrap_t[u] = kWrap[(mode0 >> 2) & 3];
-			// GX's two filters: bit 4 when magnified, bits 5-7 when minified (near, linear, near or linear
-			// within a mip level). The magnified one stood for both, so textures the game samples nearest when
-			// minified (Delfino Plaza's roof atlas: near within a level) were blended there.
+			// GX's filters: bit 4 when magnified; bits 5-7 when minified, the mip mode (0 none, 1 nearest
+			// level, 2 between levels) and bit 7 linear within a level (sms-pc-port's kFiltGx). The magnified
+			// one once stood for both, so textures the game samples nearest when minified (Delfino Plaza's
+			// roof atlas) were blended there. Bits 5-7 were then read as the GX API's enum, which put the
+			// game's usual filters (4 linear, 6 trilinear) at nearest within a level.
 			const uint32_t minf = (mode0 >> 5) & 7;
-			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf == 1 || minf == 3 || minf == 5 ? 2 : 0));
+			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
 			st.lod_bias[u] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);  // s2.5 -> 1/256
 			// A perspective draw reading a one-byte map copy is the goop layer on the ground.
 			if (ucopy[u] && (ucopy[u]->fmt == 1 || (ucopy[u]->fmt >= 7 && ucopy[u]->fmt <= 10)) &&
