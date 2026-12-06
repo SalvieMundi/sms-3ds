@@ -633,6 +633,11 @@ static const char kDefaultSettings[] =
     "# where 16 do not hold it: ~2.4 MB more there).\n"
     "texture_16bit = cmpr\n"
     "\n"
+    "# Grey textures in 4-bit steps (the game's I4 data and the like) in 4 bits a texel (on, the\n"
+    "# default: every texel exact, half the memory of 8 bits; the GPU reads them from main memory, as\n"
+    "# it hangs reading them from its own), or in 8 bits (off: they may take a place in GPU memory).\n"
+    "texture_4bit = on\n"
+    "\n"
     "# The game's GX state resets written as precomputed blocks (on), with the same result as its\n"
     "# own calls (off), which cost several ms a frame. Off is for comparing the two.\n"
     "gx_state_blocks = on\n"
@@ -759,6 +764,7 @@ static const char kDefaultSettings[] =
 #endif
 extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
+extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
@@ -1105,6 +1111,10 @@ static void* game_thread(void*)
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
 		GX3DS_SetTex16(tex16);
+		bool tex4 = true;
+		if (setting_value(kSettingsPath, "texture_4bit", v, sizeof v)) tex4 = strcmp(v, "off") != 0;
+		GX3DS_SetTex4(tex4);
+		fprintf(stderr, "[3ds] 4-bit grey textures: %s (texture_4bit)\n", tex4 ? "in 4 bits, from main memory" : "in 8 bits");
 		fprintf(stderr, "[3ds] textures: %s (texture_16bit)\n",
 		        tex16 == 2 ? "16 bits a texel where they have colour" : tex16 ? "CMPR in 16 bits, the rest exactly" : "in formats that hold them exactly");
 		int blocks = SMS3DS_STATE_BLOCKS_DEFAULT;

@@ -94,6 +94,10 @@ The ones a player may want:
   (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
   (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
   less memory, banding in smooth colours).
+- `texture_4bit`: `on` (the default) stores grey textures in 4-bit steps (the game's I4 data and
+  the like) in 4 bits a texel, exact, half the memory; the GPU reads them from main memory, as a
+  New 3DS's GPU hangs reading them from its own. `off` stores them in 8 bits, which may go in the
+  GPU's memory.
 - `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
   over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
   widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).

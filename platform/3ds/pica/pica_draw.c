@@ -501,6 +501,12 @@ static void vram_copy(PicaTex* t);
 static void vram_try(PicaTex* t)
 {
 	if (t->noVram) return;
+	/* L4 (and I4, stored as L4): drawn from FCRAM only. Read from a VRAM copy, a New 3DS's GPU
+	 * stopped finishing frames, a few frames after such a copy was first drawn: at any alignment
+	 * (128 B or 4 KB), size (8x8 to 256x32), wrap mode or texture unit, nowhere near VRAM's end or
+	 * the boundary of its two halves (Pianta Village, 2026-12-06). Azahar draws them right. The
+	 * copy and its binding are those of every other format, so the cause looks like the GPU's. */
+	if (t->tex.fmt == GPU_L4) return;
 	if (t->vtryFrame && s_frameNo - t->vtryFrame < VRAM_IDLE) return; /* no room lately */
 	t->vtryFrame = s_frameNo;
 	if (s_nvlist >= VRAM_MAX) return;

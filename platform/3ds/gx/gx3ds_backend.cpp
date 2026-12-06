@@ -53,6 +53,8 @@ extern "C" void GX3DS_SetMips(int mode) { s_mips = mode; }
 static bool s_etc1On;  // settings.txt etc1_textures (textureForMap)
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
+static bool s_tex4 = true;  // settings.txt texture_4bit (smallTexFormat): L4 for 4-bit grey (I4 too)
+extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
 extern "C" void GX3DS_SetEtc1(int on) { s_etc1On = on != 0; }
 // The ETC1 worker's queues (etcWorker: s_etcIn, then s_etcOut) and whether it runs: 1, or -1 when
 // none could start (the encodes then run in place, as before).
@@ -1338,7 +1340,7 @@ static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uin
 // 2.4 MB more in Delfino Plaza (Azahar), 7.8 -> 5.4 MB of linear memory free.
 static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tlutFmt) {
 	const bool in16 = s_tex16 == 2 || (s_tex16 == 1 && fmt == 14);
-	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, intensity = true;
+	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, intensity = true, grey4 = true;
 	auto w5 = [](uint8_t v) { return uint8_t((v & 0xF8) | v >> 5) == v; };
 	for (size_t i = 0; i < n; i++, px += 4) {
 		const uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
@@ -1348,6 +1350,7 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 		}
 		if (r != g || g != b) grey = false;
 		if (a != r) intensity = false;
+		if (grey4 && (r % 17 || a % 17)) grey4 = false;
 		if (fit5551 || fit565) {
 			const bool rb = w5(r) && w5(b);
 			fit565 = fit565 && rb && uint8_t((g & 0xFC) | g >> 6) == g;
@@ -1356,11 +1359,14 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 		fit4 = fit4 && r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0;
 		if (!grey && !opaque && !alpha1 && !fit4) break;
 	}
-	// Intensity (alpha the same as grey: GX's I4 and I8) in L8, alpha read from red (pica_draw.c's
-	// set_stage). Not the 4-bit formats (L4, LA4, and I4 as L4), though I4 and IA4 data would fit
-	// them: with them a New 3DS's GPU stopped finishing frames as Pianta Village began drawing
-	// (Azahar drew them right); which of the three is not known yet.
+	// Grey in 4-bit steps (as GX's I4 and IA4 decode): L4 when opaque, intensity (alpha the same as
+	// grey: I4) as L4 with alpha read from red (pica_draw.c's set_stage), with its own alpha LA4.
+	// L4 (and I4 with it) only with texture_4bit on: pica_draw.c keeps L4 textures out of VRAM,
+	// which a New 3DS's GPU hangs on, so they help less there. Otherwise L8 and I8 (alpha from
+	// red), LA8.
+	if (grey && grey4 && s_tex4 && (opaque || intensity)) return opaque ? PICA_TF_L4 : PICA_TF_I4;
 	if (grey && intensity && !opaque) return PICA_TF_I8;
+	if (grey && grey4 && !opaque) return PICA_TF_LA4;
 	if (grey) return opaque ? PICA_TF_L8 : PICA_TF_LA8;
 	if (in16) {
 		if (opaque) return PICA_TF_RGB565;
