@@ -5210,6 +5210,7 @@ static void drawTriangles() {
 	if (s_afterTexCopy) s_drawsAfterCopy++;
 	else s_drawsBeforeCopy++;
 	s_drawsCounted++;
+
 	if (s_rsGen == s_rsGenLastDraw) s_drawsSameState++;
 	s_rsGenLastDraw = s_rsGen;
 	const VtxFmtLayout& L = r_layout;
@@ -5792,6 +5793,12 @@ static void drawTriangles() {
 		        w0, w1, nan, n ? out[0].x : 0.f, n ? out[0].y : 0.f, n ? out[0].z : 0.f, n ? out[0].w : 0.f, p0f[0], p0f[1], p0f[2],
 		        hasMtx ? r_verts[L.mtx] : defPm, m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6], m0[7], m0[8], m0[9], m0[10],
 		        m0[11], p0, p1, p2, p3, p4, p5, ortho ? "ortho" : "persp", vsx, vsy, vsz, vcx, vcy, vcz, r_fmt);
+		// GX fog is not drawn (docs/PORTING.md): its registers, for a draw that has it on (the PC port's
+		// gx_render.cpp decodes them).
+		if ((rs.bp[0xF1] >> 21) & 7)
+			fprintf(tf(), "[trace]   fog type %u: %06x %06x %06x %06x colour %06x\n", unsigned((rs.bp[0xF1] >> 21) & 7),
+			        unsigned(rs.bp[0xEE] & 0xFFFFFF), unsigned(rs.bp[0xEF] & 0xFFFFFF), unsigned(rs.bp[0xF0] & 0xFFFFFF),
+			        unsigned(rs.bp[0xF1] & 0xFFFFFF), unsigned(rs.bp[0xF2] & 0xFFFFFF));
 		uint32_t said = 0;
 		for (uint32_t t = 0; s_traceRectOn && t + 2 < nidx && said < 200; t += 3) {
 			// Its extent on screen, clipped against w > 0 as the GPU clips it (its points in front, and
