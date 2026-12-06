@@ -1651,8 +1651,10 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 // For the draw trace: the average colour (and smallest alpha) of map's texture as the game's data
 // decodes now.
 static uint8_t s_traceMinA;
+static uint32_t s_traceMax;  // the highest value of each channel (rgba), for ranges a stage's scale may wrap
 static uint32_t traceTexAvg(int map) {
 	s_traceMinA = 0;
+	s_traceMax = 0;
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* ptr = rs.texImage[map];
@@ -1663,13 +1665,14 @@ static uint32_t traceTexAvg(int map) {
 	buf.resize(size_t(w) * h * 4);
 	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, buf.data());
 	uint64_t sum[4] = {0, 0, 0, 0};
-	uint8_t minA = 255;
+	uint8_t minA = 255, hi[4] = {0, 0, 0, 0};
 	const size_t px = size_t(w) * h;
 	for (size_t i = 0; i < px; i++) {
-		for (int c = 0; c < 4; c++) sum[c] += buf[i * 4 + c];
+		for (int c = 0; c < 4; c++) sum[c] += buf[i * 4 + c], hi[c] = std::max(hi[c], buf[i * 4 + c]);
 		minA = std::min(minA, buf[i * 4 + 3]);
 	}
 	s_traceMinA = minA;
+	s_traceMax = uint32_t(hi[0]) << 24 | uint32_t(hi[1]) << 16 | uint32_t(hi[2]) << 8 | hi[3];
 	return uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 | uint32_t(sum[3] / px);
 }
 
@@ -4746,15 +4749,30 @@ struct IndUnit {
 	bool on;
 	int coord;             // the indirect stage's texture coordinate
 	float scale[2];        // its 2^-n (RAS1_SS)
-	const uint8_t* texels; // the indirect texture, decoded RGBA
+	const uint8_t* texels; // the indirect texture, decoded RGBA, its smaller levels after it (indTexels)
 	uint32_t w, h;
+	int levels;            // levels held: w x h, then halved each to 1 x 1
 	bool repeat[2];        // its wrap (else clamp)
 	float m[2][3];         // texels of the unit's texture per step of (s, t, u)
 	int bias[3];           // -128 on the components the command biases (8-bit offsets)
 	float size[2];         // the unit's texture size, texels
 };
 
-// The indirect texture of map, decoded on the CPU: a few kept per frame.
+// Levels of a w x h texture's chain (each halved, to 1 x 1), and where level k starts, in texels.
+static int indLevels(uint32_t w, uint32_t h) {
+	int n = 1;
+	while (w > 1 || h > 1) w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1, n++;
+	return n;
+}
+static size_t indLevelStart(uint32_t w, uint32_t h, int k, uint32_t& lw, uint32_t& lh) {
+	size_t at = 0;
+	lw = w, lh = h;
+	for (int i = 0; i < k; i++) at += size_t(lw) * lh, lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1;
+	return at;
+}
+
+// The indirect texture of map, decoded on the CPU, with its levels each averaged from the one
+// before (2 x 2 texels): kept across frames.
 static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2]) {
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t mode = rs.bp[bpTexReg(BP_TX_MODE0, map)];
@@ -4793,8 +4811,23 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 		for (Entry& c : cache)
 			if (c.used < e->used) e = &c;
 	}
-	e->rgba.resize(size_t(w) * h * 4);
+	uint32_t lw, lh;
+	const int nl = indLevels(w, h);
+	e->rgba.resize((indLevelStart(w, h, nl, lw, lh)) * 4);
 	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, e->rgba.data());
+	for (int k = 1; k < nl; k++) {
+		uint32_t pw, ph;
+		const uint8_t* src = e->rgba.data() + indLevelStart(w, h, k - 1, pw, ph) * 4;
+		uint8_t* dst = e->rgba.data() + indLevelStart(w, h, k, lw, lh) * 4;
+		for (uint32_t y = 0; y < lh; y++)
+			for (uint32_t x = 0; x < lw; x++)
+				for (int c = 0; c < 4; c++) {
+					const uint32_t x0 = std::min(2 * x, pw - 1), x1 = std::min(2 * x + 1, pw - 1);
+					const uint32_t y0 = std::min(2 * y, ph - 1), y1 = std::min(2 * y + 1, ph - 1);
+					dst[(y * lw + x) * 4 + c] = uint8_t((src[(y0 * pw + x0) * 4 + c] + src[(y0 * pw + x1) * 4 + c] +
+					                                     src[(y1 * pw + x0) * 4 + c] + src[(y1 * pw + x1) * 4 + c] + 2) / 4);
+				}
+	}
 	e->ptr = ptr, e->frame = s_rFrames, e->img0 = img0, e->tlut = tlutReg, e->hash = hash, e->used = ++clock;
 	return e->rgba.data();
 }
@@ -4838,6 +4871,7 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
 		d.texels = indTexels(map, d.w, d.h, d.repeat);
 		if (!d.texels) continue;
+		d.levels = indLevels(d.w, d.h);
 		if (s_tracing) {  // the indirect texture's channels: (s, t, u) come from (a, b, g)
 			int lo[4] = {255, 255, 255, 255}, hi[4] = {0, 0, 0, 0};
 			uint64_t sum[4] = {0, 0, 0, 0};
@@ -4869,14 +4903,28 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 	return any;
 }
 
-// The offset, in the unit's normalised coordinates, at indirect coordinates (s, t).
-static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot) {
-	int x = int(floorf(s * d.scale[0] * float(d.w))), y = int(floorf(t * d.scale[1] * float(d.h)));
-	const int W = int(d.w), H = int(d.h);
-	x = d.repeat[0] ? ((x % W) + W) % W : x < 0 ? 0 : x >= W ? W - 1 : x;
-	y = d.repeat[1] ? ((y % H) + H) % H : y < 0 ? 0 : y >= H ? H - 1 : y;
-	const uint8_t* px = d.texels + (size_t(y) * d.w + size_t(x)) * 4;
-	const float c[3] = {float(px[3] + d.bias[0]), float(px[2] + d.bias[1]), float(px[1] + d.bias[2])};  // a, b, g
+// The offset, in the unit's normalised coordinates, at indirect coordinates (s, t), its texture read
+// bilinear from the level nearest lod (indirect texels a pixel of the draw, as a power of 2, as the
+// GameCube picks it): the GameCube reads it each pixel, filtered, from its levels, so far away its
+// texels average out; read once a piece from the finest level, a piece took whichever texel it
+// landed on, another each frame, and distant water (Noki Bay's) shimmered.
+static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot, float lod = 0.f) {
+	const int k = std::min(d.levels - 1, int(lod + 0.5f));
+	uint32_t lw, lh;
+	const uint8_t* lv = d.texels + indLevelStart(d.w, d.h, k, lw, lh) * 4;
+	const float fx = s * d.scale[0] * float(lw) - 0.5f, fy = t * d.scale[1] * float(lh) - 0.5f;
+	const float x0f = floorf(fx), y0f = floorf(fy), ax = fx - x0f, ay = fy - y0f;
+	const int W = int(lw), H = int(lh);
+	auto wrap = [](int v, int n, bool rep) { return rep ? ((v % n) + n) % n : v < 0 ? 0 : v >= n ? n - 1 : v; };
+	float c[3] = {0.f, 0.f, 0.f};
+	for (int j = 0; j < 2; j++)
+		for (int i = 0; i < 2; i++) {
+			const int x = wrap(int(x0f) + i, W, d.repeat[0]), y = wrap(int(y0f) + j, H, d.repeat[1]);
+			const float wt = (i ? ax : 1.f - ax) * (j ? ay : 1.f - ay);
+			const uint8_t* px = lv + (size_t(y) * lw + size_t(x)) * 4;
+			c[0] += wt * float(px[3]), c[1] += wt * float(px[2]), c[2] += wt * float(px[1]);  // a, b, g
+		}
+	for (int k = 0; k < 3; k++) c[k] += float(d.bias[k]);
 	os = (d.m[0][0] * c[0] + d.m[0][1] * c[1] + d.m[0][2] * c[2]) / d.size[0];
 	ot = (d.m[1][0] * c[0] + d.m[1][1] * c[1] + d.m[1][2] * c[2]) / d.size[1];
 }
@@ -4895,9 +4943,97 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
                          PicaVtx*& out, uint16_t*& oidx, bool& submit) {
 	const PicaVtx* in = out;
 	const uint16_t* iidx = oidx;
+	// Triangles reaching behind the camera or far off the screen clipped first (to a plane just in
+	// front of the camera and to the screen, with a margin), in clip space, where every attribute
+	// is linear, so what shows is unchanged. Left whole, one such triangle took its offsets from its
+	// corners alone, behind the camera, and was never split: Noki Bay's water surface (a fan from
+	// one vertex in front to others far behind) moved as one piece with its vertices and jumped.
+	struct ClipV {
+		PicaVtx v;
+		float c[PICA_MAX_TEX * 2];
+	};
+	static std::vector<PicaVtx> s_clipVtx;
+	static std::vector<float> s_clipCrd;
+	static std::vector<uint16_t> s_clipIdx;
+	{
+		const float G = 64.f, W = float(PICA_EFB_WIDTH), H = float(PICA_EFB_HEIGHT), kNear = 1.f;
+		auto dist = [&](const PicaVtx& v, int pl) {  // >= 0: inside plane pl
+			switch (pl) {
+				case 0: return v.w - kNear;
+				case 1: return v.x + G * v.w;
+				case 2: return (W + G) * v.w - v.x;
+				case 3: return v.y + G * v.w;
+				default: return (H + G) * v.w - v.y;
+			}
+		};
+		bool clip = false;
+		for (uint32_t i = 0; i < nidx && !clip; i++)
+			if (iidx[i] < n)
+				for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[iidx[i]], pl) < 0.f;
+		if (clip) {
+			s_clipVtx.assign(in, in + n);
+			s_clipCrd.assign(crd, crd + size_t(n) * PICA_MAX_TEX * 2);
+			s_clipIdx.clear();
+			auto lerpV = [&](const ClipV& a, const ClipV& b, float f) {
+				ClipV o = a;
+				o.v.x = a.v.x + f * (b.v.x - a.v.x), o.v.y = a.v.y + f * (b.v.y - a.v.y);
+				o.v.z = a.v.z + f * (b.v.z - a.v.z), o.v.w = a.v.w + f * (b.v.w - a.v.w);
+				for (int u = 0; u < PICA_MAX_TEX; u++)
+					for (int k = 0; k < 2; k++) o.v.tc[u][k] = a.v.tc[u][k] + f * (b.v.tc[u][k] - a.v.tc[u][k]);
+				for (int k = 0; k < 4; k++) o.v.rgba[k] = uint8_t(float(a.v.rgba[k]) + f * (float(b.v.rgba[k]) - float(a.v.rgba[k])) + 0.5f);
+				for (int k = 0; k < PICA_MAX_TEX * 2; k++) o.c[k] = a.c[k] + f * (b.c[k] - a.c[k]);
+				return o;
+			};
+			for (uint32_t t = 0; t + 2 < nidx; t += 3) {
+				const uint16_t* tri = iidx + t;
+				if (tri[0] >= n || tri[1] >= n || tri[2] >= n) continue;
+				bool inside = true;
+				for (int k = 0; k < 3 && inside; k++)
+					for (int pl = 0; pl < 5 && inside; pl++) inside = dist(in[tri[k]], pl) >= 0.f;
+				if (inside) {
+					s_clipIdx.insert(s_clipIdx.end(), tri, tri + 3);
+					continue;
+				}
+				ClipV poly[9], next[9];
+				int np = 3;
+				for (int k = 0; k < 3; k++) {
+					poly[k].v = in[tri[k]];
+					memcpy(poly[k].c, crd + size_t(tri[k]) * PICA_MAX_TEX * 2, sizeof poly[k].c);
+				}
+				for (int pl = 0; pl < 5 && np > 0; pl++) {  // Sutherland-Hodgman, one plane at a time
+					int nn = 0;
+					for (int k = 0; k < np; k++) {
+						const ClipV& a = poly[k];
+						const ClipV& b = poly[(k + 1) % np];
+						const float da = dist(a.v, pl), db = dist(b.v, pl);
+						if (da >= 0.f) next[nn++] = a;
+						if ((da >= 0.f) != (db >= 0.f) && nn < 9) next[nn++] = lerpV(a, b, da / (da - db));
+					}
+					np = nn;
+					for (int k = 0; k < np; k++) poly[k] = next[k];
+				}
+				if (np < 3) continue;
+				const size_t base = s_clipVtx.size();
+				if (base + size_t(np) > 0xFFFF) return false;
+				for (int k = 0; k < np; k++) {
+					s_clipVtx.push_back(poly[k].v);
+					s_clipCrd.insert(s_clipCrd.end(), poly[k].c, poly[k].c + PICA_MAX_TEX * 2);
+				}
+				for (int k = 1; k + 1 < np; k++)  // a fan: the polygon is convex
+					s_clipIdx.push_back(uint16_t(base)), s_clipIdx.push_back(uint16_t(base + k)), s_clipIdx.push_back(uint16_t(base + k + 1));
+			}
+			in = s_clipVtx.data();
+			crd = s_clipCrd.data();
+			iidx = s_clipIdx.data();
+			n = uint32_t(s_clipVtx.size());
+			nidx = uint32_t(s_clipIdx.size());
+		}
+	}
 	const uint32_t ntri = nidx / 3;
 	static std::vector<uint8_t> level;
+	static std::vector<float> lods;  // each triangle's level of detail: indirect texels a pixel, as a power of 2
 	level.resize(ntri);
+	lods.resize(ntri);
 	auto texPos = [&](uint32_t v, float& x, float& y) {  // the first offset unit's indirect texel position
 		x = y = 0.f;
 		for (int u = 0; u < PICA_MAX_TEX; u++)
@@ -4932,6 +5068,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 			tl = std::max(tl, sqrtf((ax - bx) * (ax - bx) + (ay - by) * (ay - by)));
 			pl = std::max(pl, sqrtf((sx[e] - sx[f]) * (sx[e] - sx[f]) + (sy[e] - sy[f]) * (sy[e] - sy[f])));
 		}
+		lods[t] = front && pl > 0.f ? log2f(std::max(1.f, tl / pl)) : 0.f;
 		const float byScreen = pl / s_indPiece[kind];
 		int L = !front ? 1 : int(ceilf(kind == IND_WATER ? byScreen : std::min(tl, byScreen)));
 		L = L < 1 ? 1 : L > 16 ? 16 : L;
@@ -4975,6 +5112,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 		const uint16_t* tri = iidx + 3 * t;
 		const int L = level[t];
 		const uint32_t base = nv;
+		const float lod = lods[t];
 		const PicaVtx* P[3] = {&in[tri[0] < n ? tri[0] : 0], &in[tri[1] < n ? tri[1] : 0], &in[tri[2] < n ? tri[2] : 0]};
 		const float* C[3] = {crd + size_t(tri[0] < n ? tri[0] : 0) * PICA_MAX_TEX * 2,
 		                     crd + size_t(tri[1] < n ? tri[1] : 0) * PICA_MAX_TEX * 2,
@@ -4996,7 +5134,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 					const float s = wa * C[0][u * 2] + wb * C[1][u * 2] + wc * C[2][u * 2];
 					const float tt = wa * C[0][u * 2 + 1] + wb * C[1][u * 2 + 1] + wc * C[2][u * 2 + 1];
 					float os, ot;
-					indOffset(ind[u], s, tt, os, ot);
+					indOffset(ind[u], s, tt, os, ot, lod);
 					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
 					o.tc[u][0] += os * q;
 					o.tc[u][1] += ot * q;
@@ -5064,6 +5202,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 	s_indOutIdx = ni;
 	return true;
 }
+
 
 static void drawTriangles() {
 	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
@@ -5601,9 +5740,9 @@ static void drawTriangles() {
 				for (int b = 0; b < 16; b++) snprintf(bytes + 2 * b, 3, "%02x", tp[b]);
 			fprintf(tf(), "[trace]   unit %d: map %d mode %06lx/%06lx\n", u, map,
 			        (unsigned long)(rs.bp[bpTexReg(BP_TX_MODE0, map)] & 0xFFFFFF), (unsigned long)(rs.bp[bpTexReg(BP_TX_MODE1, map)] & 0xFFFFFF));
-			fprintf(tf(), "[trace]   unit %d: map %d fmt %u %ux%u at %p [%s] tlut %03x/%u avg rgba %08lx (min a %u) tc0 %g %g%s\n", u,
+			fprintf(tf(), "[trace]   unit %d: map %d fmt %u %ux%u at %p [%s] tlut %03x/%u avg rgba %08lx (min a %u, max %08lx) tc0 %g %g%s\n", u,
 			        map, (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1, (const void*)rs.texImage[map], bytes,
-			        tl & 0x3FF, (tl >> 10) & 3, (unsigned long)traceTexAvg(map), unsigned(s_traceMinA),
+			        tl & 0x3FF, (tl >> 10) & 3, (unsigned long)traceTexAvg(map), unsigned(s_traceMinA), (unsigned long)s_traceMax,
 			        n ? out[0].tc[u][0] : 0.f, n ? out[0].tc[u][1] : 0.f,
 			        ucopy[u] ? " (EFB copy)" : utex[u] ? "" : " (none)");
 			if (!ucopy[u] && utex[u]) traceTexCheck(tf(), u, map, utex[u]);
@@ -5638,6 +5777,17 @@ static void drawTriangles() {
 				        (unsigned long)nz, (unsigned long)sz);
 			}
 		}
+		for (int p = 0; p < tev.nPairs; p++) {  // textures the draw leaves without a unit (read as a constant)
+			bool has = false;
+			for (int u = 0; u < tev.nUnits; u++) has |= tev.unitPair[u] == p;
+			if (has || tev.pairMap[p] < 0) continue;
+			const int map = tev.pairMap[p];
+			const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)];
+			const uint32_t avg = traceTexAvg(map);
+			fprintf(tf(), "[trace]   pair %d (no unit): map %d fmt %u %ux%u avg rgba %08lx (min a %u, max %08lx)\n", p, map,
+			        (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1, (unsigned long)avg, unsigned(s_traceMinA),
+			        (unsigned long)s_traceMax);
+		}
 		fprintf(tf(), "[trace]   w %g..%g nan %u v0 %g %g %g %g pos %g %g %g pm %u m %g %g %g %g / %g %g %g %g / %g %g %g %g proj %g %g %g %g %g %g %s vp %g %g %g %g %g %g fmt %x\n",
 		        w0, w1, nan, n ? out[0].x : 0.f, n ? out[0].y : 0.f, n ? out[0].z : 0.f, n ? out[0].w : 0.f, p0f[0], p0f[1], p0f[2],
 		        hasMtx ? r_verts[L.mtx] : defPm, m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6], m0[7], m0[8], m0[9], m0[10],
@@ -5667,10 +5817,11 @@ static void drawTriangles() {
 				const uint32_t i = oidx[t + k];
 				const PicaVtx& o = out[i];
 				const uint8_t* v = r_verts + size_t(i) * r_stride;
-				float pos[3];
-				memcpy(pos, v, 12);
-				fprintf(tf(), " [%u screen %.3f %.3f %.6f w %.3f | pos %.4f %.4f %.4f pm %u | tc0 %.6f %.6f]", unsigned(i), o.x / o.w,
-				        o.y / o.w, o.z / o.w, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1]);
+				float pos[3] = {0.f, 0.f, 0.f};  // (a vertex an indirect draw added, past the game's: none)
+				if (i < r_count) memcpy(pos, v, 12);
+				fprintf(tf(), " [%u screen %.3f %.3f %.6f w %.3f | pos %.4f %.4f %.4f pm %u | tc0 %.6f %.6f q %.6f]", unsigned(i), o.x / o.w,
+				        o.y / o.w, o.z / o.w, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx && i < r_count ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1],
+				        o.tc[2][0]);
 			}
 			fprintf(tf(), "\n");
 		}
