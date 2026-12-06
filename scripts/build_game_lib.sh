@@ -64,6 +64,26 @@ for kind, name in (('cxx', 'SMS_DECOMP_CXX_SOURCES'), ('c', 'SMS_DECOMP_C_SOURCE
 for p in ('libs/dolphin/src/thp/THPDec.c', 'libs/dolphin/src/thp/THPAudio.c'):
     print('c\t%s\t0' % p)
 PY
+# JAudio's core (JASystem) as one unit (UNITY_AUDIO=0: one object per file, as before): its
+# ~2,000 calls a subframe go to many small functions in other files (TChannel::isOsc,
+# Driver::getUpdateInterval, ...), which only one unit lets GCC inline. Left out: the DVD thread
+# (the audio lock's hooks, below), JASCallback.cpp (the Makefile --wraps its register calls; a
+# wrap only redirects calls between objects) and JASDSPBuf.cpp (calls the wrapped
+# TDSPChannel::updateAll and Kernel::subframeCallback).
+if [ "${UNITY_AUDIO:-1}" = "1" ]; then
+  python3 - "$ROOT/build/units.tsv" "$DECOMP" <<'PY'
+import sys
+tsv, root = sys.argv[1], sys.argv[2]
+pre = 'libs/JSystem/src/JAudio/JASystem/'
+keep = {pre + f for f in ('JASDvdThread.cpp', 'JASCallback.cpp', 'JASDSPBuf.cpp')}
+lines = open(tsv).read().splitlines()
+unity = [l.split('\t')[1] for l in lines if l.split('\t')[1].startswith(pre) and l.split('\t')[0] == 'cxx' and l.split('\t')[1] not in keep]
+out = [l for l in lines if l.split('\t')[1] not in unity]
+open(root + '/' + pre + 'JASystem_unity.cpp', 'w').write(''.join('#include "%s"\n' % u[len(pre):] for u in unity))
+out.append('cxx\t%sJASystem_unity.cpp\t0' % pre)
+open(tsv, 'w').write('\n'.join(out) + '\n')
+PY
+fi
 TOTAL=$(wc -l < "$ROOT/build/units.tsv")
 [ -n "${LIMIT:-}" ] && head -n "$LIMIT" "$ROOT/build/units.tsv" > "$ROOT/build/units.limit.tsv" && mv "$ROOT/build/units.limit.tsv" "$ROOT/build/units.tsv"
 echo "units: $(wc -l < "$ROOT/build/units.tsv") of $TOTAL, jobs: $JOBS, compiler: $CXX"

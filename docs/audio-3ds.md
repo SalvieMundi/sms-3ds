@@ -379,6 +379,15 @@ updates 1.16 ms instead of 1.77, JAudio 4.02 instead of 4.51, the audio thread 4
 walks all 64 voice slots every subframe. It sounded the same, so 2 is the default since 2026-10-21
 (`SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT` in `source_game/main.cpp`); 1 gives the game's own updates.
 
+**JASystem as one unit** (2026-12-06, `scripts/build_game_lib.sh`, `UNITY_AUDIO=0` turns it off): the
+profile's small functions above (`isOsc`, `getUpdateInterval`, `JASDSPChannelGetLogicalChannel`, ...) are
+called across files, which GCC cannot inline one object at a time. Built as one unit (all of JASystem but
+the DVD thread, `JASCallback.cpp` and `JASDSPBuf.cpp`, which the Makefile's `--wrap`s need apart), the
+same code ran about 9 % faster in Azahar (Delfino Plaza standing still, 8 windows of 5 s each, at
+22.2 fps both): JAudio's blocks 88 ms a second instead of 97 (sequencer 41 instead of 44, channel updates
+28 instead of 33). About 0.4 ms a frame at that speed. Unused voice slots were never the cost:
+`TDSPChannel::updateAll` skips free ones; the channel updates are the playing voices' own.
+
 ## 7. Next steps
 
 1. Measure the second version (section 6) and listen: music and effects present, pitches and levels
