@@ -766,6 +766,7 @@ static const char kDefaultSettings[] =
 extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
+extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
@@ -1259,6 +1260,11 @@ static void* game_thread(void*)
 		if (setting_value(kAutoPath, "vram_textures", v, sizeof v) && strcmp(v, "off") == 0) {
 			pica_set_vram_textures(0);
 			fprintf(stderr, "[3ds] autorun.txt: textures in FCRAM only (no VRAM textures)\n");
+		}
+		// autorun.txt chunk_cull = off: batches drawn whole, as before culling within them (testing).
+		if (setting_value(kAutoPath, "chunk_cull", v, sizeof v) && strcmp(v, "off") == 0) {
+			GX3DS_SetChunkCull(0);
+			fprintf(stderr, "[3ds] autorun.txt: no off-screen culling within batches (chunk_cull)\n");
 		}
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).

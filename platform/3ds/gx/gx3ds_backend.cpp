@@ -16,6 +16,7 @@
 #include "gx_internal.h"
 #include "../pica/pica_draw.h"
 #include "gx3ds_tevsym.h"
+#include <float.h>
 #include <malloc.h>
 
 #include <math.h>
@@ -179,9 +180,16 @@ static PrimClass s_bclass = PRIM_TRIS;
 
 // A resident batch's indices: its runs' 16-bit indices where the arena stored them (GPU-readable,
 // relative to the page), runs stored one after another making one span. Nothing is copied per frame.
+// Off-screen culling within a run (chunkCull): a box per kChunk indices of a block, the stored
+// order's, made when runs are stored. Runs start at multiples of 6 indices (each is padded to one),
+// so a chunk's edges are triangles' edges; a chunk holding the end of one run and the start of the
+// next has a box holding both, still a box of each.
+static const uint32_t kChunk = 96;
 struct IdxSpan {
 	const uint16_t* idx;
 	uint32_t n;
+	const float* box;  // its block's chunk boxes (chunkCull), null: none
+	uint32_t at;       // idx's place in its block (indices)
 };
 static std::vector<IdxSpan> s_bSpans;
 static uint32_t s_bSpanIdx;        // indices in s_bSpans
@@ -201,6 +209,8 @@ static const uint16_t* r_idx;      // r_nidx indices (null while r_spans holds t
 static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indices relative to its page,
 static uint32_t r_nspans, r_bmin;  // r_verts the page's first vertex; its vertices from r_bmin are drawn
 static uint64_t s_spanBatches, s_spansDrawn, s_spanCopies;  // render side: resident batches, their spans, those copied
+static bool s_chunkCull = true;             // chunkCull, below
+static uint64_t s_ccIdx[2], s_ccBatches[2];  // render side (chunkCull): indices tested, left out | batches tested, left out whole
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
 // its first vertex, as before they were stored (the GPU took ~8 ms more a frame drawing them in
 // place on Delfino Plaza; to compare).
@@ -631,13 +641,17 @@ static void perfFrameEnd() {
 		}
 		{
 			static uint32_t far0[2];
+			static uint64_t cc0[4];
+			const uint64_t cc[4] = {s_ccIdx[0], s_ccIdx[1], s_ccBatches[0], s_ccBatches[1]};
 			fprintf(stderr, "[perf]   off-screen culling: %.1f display-list draws (%.0f verts) skipped per frame%s | farther than "
-			        "%.0f: %.1f (%.0f verts)\n",
+			        "%.0f: %.1f (%.0f verts) | within batches%s: %.0f of %.0f indices left out, %.1f of %.1f batches whole\n",
 			        (GXPC_CullRuns - s_perfCullRuns0) / frames, (GXPC_CullVerts - s_perfCullVerts0) / frames,
 			        GXPC_CullOff ? " (off: L held at launch)" : "", double(GXPC_CullFar), (GXPC_CullFarRuns - far0[0]) / frames,
-			        (GXPC_CullFarVerts - far0[1]) / frames);
+			        (GXPC_CullFarVerts - far0[1]) / frames, s_chunkCull ? "" : " (off: chunk_cull)", (cc[1] - cc0[1]) / frames,
+			        (cc[0] - cc0[0]) / frames, (cc[3] - cc0[3]) / frames, (cc[2] - cc0[2]) / frames);
 			far0[0] = GXPC_CullFarRuns;
 			far0[1] = GXPC_CullFarVerts;
+			memcpy(cc0, cc, sizeof cc);
 		}
 		static const char* const kFail[7] = {"not-valid", "size", "vcd", "vat", "mtx", "array", "changed"};
 		char fl[160];
@@ -4420,6 +4434,86 @@ static void logLighting(int ch, int cha, bool hasNrm, bool hasClr, const VtxFmtL
 	}
 }
 
+// Off-screen culling within a resident batch (render side): the chunks (kChunk indices) of its spans
+// whose boxes lie wholly outside the clip volume (past one edge of the view, or behind the camera) are
+// left out of its index list; the rest are drawn as one list, as several spans are. Exact: the GPU
+// draws nothing outside the clip volume. The front half leaves out whole runs only, with a quarter of
+// the view as a margin (gx_fifo.cpp's dlRunOffscreen), so a map piece with a corner on screen was drawn
+// whole: 14-28% of the triangles drawn in Bianco Hills, Delfino Plaza and Pianta Village (Azahar) were
+// in chunks of 32 triangles wholly off screen. Not batches with per-vertex matrices.
+// Off: autorun.txt chunk_cull = off, or L held at launch (as gx_fifo.cpp's culling).
+extern "C" void GX3DS_SetChunkCull(int on) { s_chunkCull = on != 0; }
+extern "C" int GXPC_CullOff;  // gx_fifo.cpp (patch 0014): culling off
+static std::vector<IdxSpan> r_vis;
+// The indices of the batch left to draw; r_spans and r_nspans point at r_vis when some were left out.
+static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
+	if (!s_chunkCull || GXPC_CullOff || !r_spans || r_amtx || r_class != PRIM_TRIS) return nidx;
+	// Clip-space x, y and w as rows over (x, y, z, 1) in model space (GX's projection: perspective
+	// x = P0 vx + P1 vz, y = P2 vy + P3 vz, w = -vz; orthographic x = P0 vx + P1, y = P2 vy + P3, w = 1).
+	float m[12], P[6];
+	memcpy(m, &rs.xfMem[4 * pm], sizeof m);
+	memcpy(P, &rs.xfReg[XFR_PROJ], sizeof P);
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	float X[4], Y[4], W[4];
+	for (int k = 0; k < 4; k++) {
+		if (!ortho) {
+			X[k] = P[0] * m[k] + P[1] * m[8 + k];
+			Y[k] = P[2] * m[4 + k] + P[3] * m[8 + k];
+			W[k] = -m[8 + k];
+		} else {
+			X[k] = P[0] * m[k] + (k == 3 ? P[1] : 0.f);
+			Y[k] = P[2] * m[4 + k] + (k == 3 ? P[3] : 0.f);
+			W[k] = k == 3 ? 1.f : 0.f;
+		}
+	}
+	// A point is off screen past an edge when one of these is negative: w + x, w - x, w + y, w - y, w.
+	float E[5][4], A[5][3];
+	for (int k = 0; k < 4; k++) {
+		E[0][k] = W[k] + X[k];
+		E[1][k] = W[k] - X[k];
+		E[2][k] = W[k] + Y[k];
+		E[3][k] = W[k] - Y[k];
+		E[4][k] = W[k];
+	}
+	for (int e = 0; e < 5; e++)
+		for (int k = 0; k < 3; k++) A[e][k] = fabsf(E[e][k]);
+	r_vis.clear();
+	uint32_t vis = 0;
+	for (uint32_t si = 0; si < r_nspans; si++) {
+		const IdxSpan& sp = r_spans[si];
+		for (uint32_t k = 0; k < sp.n;) {
+			const uint32_t c = (sp.at + k) / kChunk;
+			const uint32_t end = std::min(sp.n, (c + 1) * kChunk - sp.at);
+			bool off = false;
+			if (sp.box) {
+				const float* b = sp.box + 6 * c;
+				const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]), cz = 0.5f * (b[2] + b[5]);
+				const float ex = 0.5f * (b[3] - b[0]), ey = 0.5f * (b[4] - b[1]), ez = 0.5f * (b[5] - b[2]);
+				for (int e = 0; e < 5 && !off; e++) {
+					// the box's largest value of the plane's expression: below 0, every point is past it
+					const float d = E[e][0] * cx + E[e][1] * cy + E[e][2] * cz + E[e][3];
+					const float r = A[e][0] * ex + A[e][1] * ey + A[e][2] * ez;
+					off = d + r < 0.f;  // (not finite: false)
+				}
+			}
+			if (!off) {
+				if (!r_vis.empty() && r_vis.back().idx + r_vis.back().n == sp.idx + k) r_vis.back().n += end - k;
+				else r_vis.push_back(IdxSpan{sp.idx + k, end - k, sp.box, sp.at + k});
+				vis += end - k;
+			}
+			k = end;
+		}
+	}
+	s_ccIdx[0] += nidx;
+	s_ccIdx[1] += nidx - vis;
+	s_ccBatches[0]++;
+	s_ccBatches[1] += vis == 0;
+	if (vis == nidx) return nidx;
+	r_spans = r_vis.data();
+	r_nspans = uint32_t(r_vis.size());
+	r_nidx = vis;
+	return vis;
+}
 static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, bool debug,
                     PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
                     const int ucoord[PICA_MAX_TEX], PicaState& st) {
@@ -4428,6 +4522,8 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	if (n == 0 || n > 0xFFFF) return gpuFail(FB_SIZE, n);
 	const bool hasMtx = (r_fmt & VF_MTX) != 0, hasNrm = (r_fmt & VF_NRM) != 0;
 	const uint32_t defPm = rs.xfReg[XFR_MATIDX_A] & 63;
+	nidx = chunkCull(nidx, defPm);
+	if (nidx == 0) return true;  // wholly off screen
 	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
 	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
 	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
@@ -7131,7 +7227,8 @@ uint32_t arenaGeneration() { return s_agen; }
 // [3]: where its 16-bit indices are stored (arenaIdxAlloc), [4]: how many (with padding).
 // [5]: the vertices stored (fewer than the run's when duplicates were merged), [6]: bit 0 when its
 // triangles were reordered, [7...]: its vertex reuse (runReuse, kRunStat words).
-static const uint32_t kRunInfo = 7 + kRunStat;
+// [7 + kRunStat]: its block's chunk boxes, [8 + kRunStat]: where in the block its indices start.
+static const uint32_t kRunInfo = 9 + kRunStat;
 
 // Duplicate vertices (the same bytes) are stored once and their indices pointed at that one
 // (s_mergeDup; circle pad right at launch: off).
@@ -7305,7 +7402,9 @@ static void runReuse(const uint8_t* verts, uint32_t n, uint32_t stride, const ui
 struct IdxBlock {
 	uint16_t* base;
 	uint32_t cap, used;  // indices
+	float* box;          // per kChunk indices of the block: the box of their vertices (chunkCull)
 };
+
 static std::vector<IdxBlock> s_ablocks;
 static const uint32_t kIdxBlock = 128u << 10;  // indices (256 KB)
 static uint16_t* arenaIdxAlloc(ArenaPage& pg, uint32_t n) {
@@ -7323,8 +7422,19 @@ static uint16_t* arenaIdxAlloc(ArenaPage& pg, uint32_t n) {
 	if (s_abytes + bytes > kArenaMax || pica_linear_free() <= kArenaReserve + bytes) return nullptr;
 	uint16_t* p = static_cast<uint16_t*>(pica_linear_alloc(bytes));
 	if (!p) return nullptr;
+	const uint32_t chunks = bytes / 2 / kChunk + 1;
+	float* box = static_cast<float*>(malloc(size_t(chunks) * 6 * sizeof(float)));
+	if (!box) {
+		pica_linear_free_block(p);
+		return nullptr;
+	}
+	for (uint32_t c = 0; c < chunks; c++) {
+		float* b = box + 6 * c;
+		b[0] = b[1] = b[2] = FLT_MAX;
+		b[3] = b[4] = b[5] = -FLT_MAX;
+	}
 	s_abytes += bytes;
-	s_ablocks.push_back(IdxBlock{p, bytes / 2, n});
+	s_ablocks.push_back(IdxBlock{p, bytes / 2, n, box});
 	pg.iblock = int(s_ablocks.size() - 1);
 	return p;
 }
@@ -7378,7 +7488,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 		s_abytes += bytes;
 	}
 	ArenaPage& pg = s_apages[size_t(pi)];
-	const uint32_t nstore = (nidx & 1) ? nidx + 3 : nidx;
+	const uint32_t nstore = (nidx + 5) / 6 * 6;  // even (4-byte aligned starts), and whole triangles (chunkCull)
 	// (n and the page were chosen for the run's own vertex count: merging only stores fewer)
 	uint16_t* ix = arenaIdxAlloc(pg, nstore);
 	if (!ix) {
@@ -7419,6 +7529,22 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	}
 	for (uint32_t i = nidx; i < nstore; i++) ix[i] = ix[nidx - 1];
 	pica_flush(ix, nstore * 2);
+	const IdxBlock& blk = s_ablocks[size_t(pg.iblock)];
+	const uint32_t at = uint32_t(ix - blk.base);
+	for (uint32_t i = 0; i < nstore; i++) {
+		float* b = blk.box + 6 * ((at + i) / kChunk);
+		float q[3];
+		memcpy(q, pg.base + size_t(ix[i]) * stride, 12);  // the position, three floats at the start
+		for (int k = 0; k < 3; k++) {
+			if (!(q[k] >= -FLT_MAX && q[k] <= FLT_MAX)) {  // not finite: the chunk is never left out
+				b[k] = -INFINITY;
+				b[3 + k] = INFINITY;
+				continue;
+			}
+			if (q[k] < b[k]) b[k] = q[k];
+			if (q[k] > b[3 + k]) b[3 + k] = q[k];
+		}
+	}
 	pica_flush(dst, nstored * stride);
 	pg.used += nstored;
 	const size_t io = s_aidx.size() + kRunInfo;
@@ -7428,6 +7554,8 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	s_aidx[io - kRunInfo + 4] = nstore;
 	s_aidx[io - kRunInfo + 5] = nstored;
 	s_aidx[io - kRunInfo + 6] = flags;
+	s_aidx[io - kRunInfo + 7 + kRunStat] = uint32_t(uintptr_t(blk.box));
+	s_aidx[io - kRunInfo + 8 + kRunStat] = at;
 	runReuse(verts, n, stride, idx, nidx, &s_aidx[io - kRunInfo + 7]);
 	{
 		// the vertices a 16-entry FIFO cache shades for the indices as stored (merged, reordered)
@@ -7493,8 +7621,11 @@ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& r
 		s_reordDraws++;
 		if (!orderFree()) s_reordUnsafe++;
 	}
-	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix) s_bSpans.back().n += ns;
-	else s_bSpans.push_back(IdxSpan{ix, ns});
+	const float* box = reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat]));
+	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix && s_bSpans.back().box == box)
+		s_bSpans.back().n += ns;
+	else
+		s_bSpans.push_back(IdxSpan{ix, ns, box, info[8 + kRunStat]});
 	s_bSpanIdx += ns;
 }
 
@@ -7517,7 +7648,10 @@ static void arenaFrameEnd(bool force) {
 	pica_gpu_idle();  // every queued frame done with the pages
 	for (const ArenaPage& p : s_apages) pica_linear_free_block(p.base);
 	s_apages.clear();
-	for (const IdxBlock& b : s_ablocks) pica_linear_free_block(b.base);
+	for (const IdxBlock& b : s_ablocks) {
+		pica_linear_free_block(b.base);
+		free(b.box);
+	}
 	s_ablocks.clear();
 	for (int& p : s_apageFor) p = -1;
 	s_aidx.clear();
