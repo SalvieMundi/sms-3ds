@@ -361,7 +361,6 @@ struct PicaTex {
 	uint32_t lastUse, vramUse, vcopyFrame, vtryFrame; /* frame numbers (s_frameNo) */
 	uint32_t heatWin;          /* how often draws bind it (tex_heat): the window heatCur counts in */
 	uint16_t heatCur, heatPrev; /* binds in that window and in the one before */
-	uint32_t vcopyAfter;        /* its copy into VRAM waits for this frame (vram_place) */
 };
 
 /* A texture freed while a frame may still be drawing with it waits for two frame starts. */
@@ -625,7 +624,7 @@ static int pool_gives_way(const PoolEnt* e, int why, const PicaTex* t, uint32_t 
 		*cost = 0;
 		return 1;
 	}
-	if (why == WIN_COPY_NOW && vram_recent(v)) return 0;
+	if (why != WIN_COPY_LATER && vram_recent(v)) return 0;
 	if (why == WIN_TEX && !(h && s_frameNo - v->vcopyFrame >= VRAM_STAY && !v->vpending && tex_heat(v) * 2 < h)) return 0;
 	*cost = (uint64_t)tex_heat(v) * ((v->bytes >> 10) + 1) + 1;
 	return 1;
@@ -663,8 +662,12 @@ static void vram_drop(PicaTex* t);
 static bool vram_drop_later(PicaTex* t);
 /* VRAM for texture t, which a draw binds: a gap, else the stretch whose textures are worth least to give
  * up: unbound lately, or (placement by use) bound less than half as often as t and in VRAM VRAM_STAY
- * frames. Those bound in a frame the GPU may still be drawing go back to FCRAM now, and t's copy into
- * their place waits two frame starts (vcopyAfter), as freed memory does (release_dead).
+ * frames. Never textures bound in the last 3 frames (vram_recent): once such a texture's place was
+ * given at once, with t's copy into it held back two frame starts, and in Delfino Plaza (Azahar and a
+ * New 3DS, about one run in three) the goop map, drawn every frame into its own next copy, was the
+ * one giving way: a stripe of another texture's texels went into the map for good, drawn as goop
+ * fighting the ground. Bianco Hills' FCRAM texture reads: 2249 KB a frame (2130 with such textures
+ * giving way, 2575 first come, first served).
  * First come, first served, the textures of the first frames of a stage held VRAM while the ones
  * drawn most stayed in FCRAM (Bianco Hills on a New 3DS: a 256x256 drawn 8 times a frame and
  * 256x1024 ground textures outside, 60-160 textures drawn less often in). */
@@ -678,10 +681,8 @@ static void* vram_place(PicaTex* t)
 	int first, last;
 	uint32_t start;
 	if (s_npent + 1 >= POOL_MAX || !pool_window(t->bytes, WIN_TEX, t, h, &first, &last, &start)) return NULL;
-	bool recent = false;
 	for (int k = last - 1; k >= first; k--) { /* vram_drop moves the entries after it */
 		PicaTex* v = s_pent[k].t;
-		recent = recent || vram_recent(v);
 		if (vram_idle(v)) {
 			s_vramEvicted++;
 		} else {
@@ -690,7 +691,6 @@ static void* vram_place(PicaTex* t)
 		}
 		vram_drop(v);
 	}
-	t->vcopyAfter = recent ? s_frameNo + 2 : 0;
 	return pool_put(first, start, pool_round(t->bytes), t, 0);
 }
 static void vram_copy(PicaTex* t);
@@ -816,7 +816,7 @@ static void vram_copy(PicaTex* t)
 		s_vramAnimated++;
 		return;
 	}
-	if (s_in_frame && s_ovl && ovl_queue_room() && (int32_t)(s_frameNo - t->vcopyAfter) >= 0) {
+	if (s_in_frame && s_ovl && ovl_queue_room()) {
 		GX_TextureCopy((u32*)t->tex.data, 0, (u32*)t->vram, 0, t->bytes, 8);
 		s_texGen++;
 		t->vready = 1;
