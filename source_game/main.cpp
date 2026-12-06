@@ -673,6 +673,12 @@ static const char kDefaultSettings[] =
     "# GameCube's arithmetic (on), or drawn as translated (off).\n"
     "tev_compiler = on\n"
     "\n"
+    "# Texture data and display lists nothing reported writing to are hashed again, in case something\n"
+    "# did, every 8 and 30 frames as sms-pc-port does (often), or every 120 (seldom: about 380 KB less\n"
+    "# hashing a frame in Delfino Plaza, and such a write, as a texture Delfino Plaza changes when a\n"
+    "# movie starts, shows up to 120 frames late).\n"
+    "write_check = often\n"
+    "\n"
     "# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;\n"
     "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
     "# faster). Shadow Mario's colours:\n"
@@ -751,6 +757,8 @@ extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.tx
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
 // indirect_water_piece, indirect_water_vertices
 extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
+// sms-pc-port (patch 0055): settings.txt write_check, how often unreported writes are looked for.
+extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists);
 extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices);  // kind 1 heat haze, 2 water
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
@@ -1204,6 +1212,16 @@ static void* game_thread(void*)
 			GX3DS_SetIndirectSplit(2, wp, wv);
 			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (pieces of %d px, %d vertices a frame), "
 			        "water %s (%d px, %d vertices)\n", sm ? "on" : "off", haze ? "on" : "off", hp, hv, water ? "on" : "off", wp, wv);
+		}
+		// Data nothing reported writing to: hashed again every 8 frames (textures) and 30 (display lists),
+		// as sms-pc-port does, or every 120 with write_check = seldom.
+		{
+			const bool seldom = (setting_value(kAutoPath, "write_check", v, sizeof v) ||
+			                     setting_value(kSettingsPath, "write_check", v, sizeof v)) &&
+			                    strcmp(v, "seldom") == 0;
+			GXPC_SetRecheckFrames(seldom ? 120 : 8, seldom ? 120 : 30);
+			fprintf(stderr, "[3ds] write check: textures every %d frames, display lists every %d (write_check = %s)\n",
+			        seldom ? 120 : 8, seldom ? 120 : 30, seldom ? "seldom" : "often");
 		}
 		// gpu_projective = on: draws with projective texgens (the screen-copy lookups of the sea and of
 		// Bowser's hot tub's water) on the GPU path, through shaders/gx_proj.v.pica. Not working yet:
