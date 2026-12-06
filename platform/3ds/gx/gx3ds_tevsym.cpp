@@ -1535,8 +1535,10 @@ void gxEval(const TevSymIn& in, const Sample& smp, int* outc) {
 		R[da][3] = res[3];
 	}
 	const int oc = int((in.ce[in.numStages - 1] >> 22) & 3), oa = int((in.ae[in.numStages - 1] >> 22) & 3);
-	for (int k = 0; k < 3; k++) outc[k] = clampI(R[oc][k], 0, 255);
-	outc[3] = clampI(R[oa][3], 0, 255);
+	// The last stage reaches the framebuffer through its low 8 bits (an unclamped result wraps,
+	// as on the console and in Dolphin), not clamped.
+	for (int k = 0; k < 3; k++) outc[k] = R[oc][k] & 255;
+	outc[3] = R[oa][3] & 255;
 }
 
 // The PICA's combiners on one sample (8-bit, rounded): rgba out.
