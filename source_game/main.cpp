@@ -627,6 +627,14 @@ static const char kDefaultSettings[] =
     "# before).\n"
     "map_passes = full\n"
     "\n"
+    "# The HUD's and menus' pictures (not the fonts), made for 640x480: at half size (half, the\n"
+    "# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).\n"
+    "hud_textures = half\n"
+    "\n"
+    "# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour\n"
+    "# steps) or exact (exact: 32 bits where 16 do not hold them).\n"
+    "hud_texture_format = rgba4\n"
+    "\n"
     "# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with\n"
     "# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones\n"
     "# (cmpr, the default: the colours between each block's two are off by at most 4 of 255, the rest\n"
@@ -764,6 +772,7 @@ static const char kDefaultSettings[] =
 #define SMS3DS_ETC1_DEFAULT 0
 #endif
 extern "C" void GX3DS_SetMips(int mode);
+extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
@@ -1111,6 +1120,12 @@ static void* game_thread(void*)
 		bool mapFull = true;
 		if (setting_value(kSettingsPath, "map_passes", v, sizeof v)) mapFull = strcmp(v, "screen") != 0;
 		GX3DS_SetMapPasses(mapFull);
+		bool hudHalf = true, hudRgba4 = true;
+		if (setting_value(kSettingsPath, "hud_textures", v, sizeof v)) hudHalf = strcmp(v, "full") != 0;
+		if (setting_value(kSettingsPath, "hud_texture_format", v, sizeof v)) hudRgba4 = strcmp(v, "exact") != 0;
+		GX3DS_SetHudTextures(hudHalf, hudRgba4);
+		fprintf(stderr, "[3ds] HUD pictures: %s, %s (hud_textures, hud_texture_format)\n", hudHalf ? "half size" : "full size",
+		        hudRgba4 ? "16 bits where 32 would hold them" : "exact");
 		fprintf(stderr, "[3ds] goop maps drawn %s (map_passes)\n", mapFull ? "at their own resolution" : "at render_size's scale");
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
