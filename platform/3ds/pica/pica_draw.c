@@ -73,7 +73,7 @@ static C3D_RenderTarget* s_efb;
  * the screen, RGB565, no depth (the HUD tests none); made at the first pass. s_botOn: draws go there,
  * GX pixels (640x448) over the whole screen through a tilted projection. */
 static C3D_RenderTarget* s_bot;
-static int s_botOn, s_botDrawn, s_botShown, s_botWanted;
+static int s_botOn, s_botDrawn, s_botShown, s_botWanted, s_botCacheWanted;
 /* The HUD there redrawn only where it changed (pica_bottom_pass's modes): one rectangle of the
  * picture (the counters, which the HUD's sparkles fly over) saved after the HUD draws it and put
  * back before the sparkles are drawn again. s_botRect: the rectangles the game sets (GX pixels),
@@ -86,6 +86,7 @@ static int16_t s_botRect[16][4];
 static int s_botClip, s_botClipU0, s_botClipV0, s_botClipU1, s_botClipV1;
 static volatile int s_botLost;
 void pica_set_hud_bottom(int on) { if (!s_ready) s_botWanted = on != 0; }
+void pica_set_hud_cache(int on) { if (!s_ready) s_botCacheWanted = on != 0; }
 static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? s_bot : s_efb; }
 static C3D_Tex s_efbTex;
 static DVLB_s* s_dvlb;
@@ -292,7 +293,8 @@ int pica_init(void)
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
 		s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
 		if (s_bot) C3D_RenderTargetSetOutput(s_bot, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
-		if (s_bot) s_botCache = (uint8_t*)vramAlloc(BOT_CACHE_BYTES);
+		if (s_bot && s_botCacheWanted) /* (hud_redraw = always never restores from it) */
+			s_botCache = (uint8_t*)vramAlloc(BOT_CACHE_BYTES);
 		s_botShown = s_bot != NULL; /* (so the first frame clears it: the screen's memory starts unset) */
 		fprintf(stderr, s_bot ? "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n"
 		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");

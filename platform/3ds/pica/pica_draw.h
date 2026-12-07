@@ -194,6 +194,9 @@ int pica_bottom_lost(void);
 int pica_bottom_apart(int slotA, int slotB);
 /* Before the renderer starts: make the bottom screen's picture (settings.txt hud_screen = bottom). */
 void pica_set_hud_bottom(int on);
+/* Before the renderer starts: keep 64 KB of VRAM to restore the HUD's unchanged parts from
+   (settings.txt hud_redraw = changes; always redraws all of it and needs none). */
+void pica_set_hud_cache(int on);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */

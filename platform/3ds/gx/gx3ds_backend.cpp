@@ -8699,7 +8699,10 @@ extern "C" int SMS3DS_HudRectsApart(int slotA, int slotB) { return pica_bottom_a
 // settings.txt hud_redraw: changes (default: the bottom screen's HUD redrawn only where it changed)
 // or always (all of it every frame, as the top screen's).
 static bool s_hudRedrawAlways;
-extern "C" void GX3DS_SetHudRedraw(int always) { s_hudRedrawAlways = always != 0; }
+extern "C" void GX3DS_SetHudRedraw(int always) {
+	s_hudRedrawAlways = always != 0;
+	pica_set_hud_cache(s_hudBottom && !s_hudRedrawAlways);
+}
 extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
 void screenSwitch(uint8_t bottom) {
 	if (batchHasVertices()) flushBatch();
