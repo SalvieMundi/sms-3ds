@@ -1,0 +1,80 @@
+--- a/src/GC2D/GCConsole2.cpp
++++ b/src/GC2D/GCConsole2.cpp
+@@ -75,6 +75,15 @@
+ #include <System/DummyMactorString.hpp>
+ #include <System/DummyStrings.hpp>
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038, gx3ds_backend.cpp), settings.txt hud_screen = bottom: the HUD's
++// draws are marked (SMS3DS_HudScreen, in perform), and the shines, blue coins, coins and lives stay
++// shown (SMS3DS_HudAlways: their disappearing is left out, and the shines and blue coins, which a
++// stage starts with hidden, are brought in by the per-frame update). Nothing otherwise.
++extern "C" void SMS3DS_HudScreen(int bottom);
++extern "C" int SMS3DS_HudAlways(void);
++#endif
++
+ JUTPoint TGCConsole2::cDownTopPoint(0, -100);
+ JUTPoint TGCConsole2::cDownMidPoint(0, 30);
+ JUTPoint TGCConsole2::cDownBotPoint(0, 0);
+@@ -1362,6 +1371,10 @@
+ 
+ void TGCConsole2::startDisappearCoin()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	unk4D = true;
+ 	unk5A = true;
+ 
+@@ -1925,6 +1938,10 @@
+ 
+ void TGCConsole2::startDisappearStar()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	unk140->updatePaneOffset(40, 0,
+ 	                         unk26A + GCConsole2HideAboveScreenY(unk140));
+ 	unk160->updatePaneOffset(40, 0, GCConsole2HideAboveScreenY(unk160));
+@@ -2123,6 +2140,10 @@
+ 
+ void TGCConsole2::startDisappearMario()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	if (!unk3A8->getPane()->isVisible() || unk3B)
+ 		return;
+ 
+@@ -4056,6 +4077,15 @@
+ 		console->unk20 = coins;
+ 	}
+ 
++#if defined(__3DS__)
++	// The meter retail shows after 200 idle frames (below), shown at once and kept.
++	if (SMS3DS_HudAlways() && !console->unk34
++	    && !console->unk140->isInterpolatorAtZero()
++	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
++		console->startAppearStar();
++		console->startAppearMario(false);
++	}
++#endif
+ 	if (gpMarioOriginal->mStatus == 0xC400201
+ 	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
+ 		// Retail leaves the counter alone while the meter is hidden.
+@@ -4956,6 +4986,12 @@
+ 
+ 	if (flags & 8) {
+ 		SMS3DS_ZONE(9);
++#if defined(__3DS__)
++		SMS3DS_HudScreen(1);
++#endif
+ 		drawConsole(this, graphics);
++#if defined(__3DS__)
++		SMS3DS_HudScreen(0);
++#endif
+ 	}
+ }
