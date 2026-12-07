@@ -1,6 +1,6 @@
 --- a/src/GC2D/GCConsole2.cpp
 +++ b/src/GC2D/GCConsole2.cpp
-@@ -75,6 +75,36 @@
+@@ -75,6 +75,39 @@
  #include <System/DummyMactorString.hpp>
  #include <System/DummyStrings.hpp>
  
@@ -8,11 +8,14 @@
 +// 3DS port (decomp patch 3ds-0038, gx3ds_backend.cpp), settings.txt hud_screen = bottom: the HUD's
 +// draws are marked (SMS3DS_HudScreen, in perform), and the shines, blue coins, coins and lives stay
 +// shown (SMS3DS_HudAlways: their disappearing is left out, and the shines and blue coins, which a
-+// stage starts with hidden, are brought in by the per-frame update, already in place). The HUD's
-+// particles go in emitter group 7, which EmitterViewObj.cpp draws on the bottom screen too.
-+// Nothing otherwise.
++// stage starts with hidden, are brought in by the per-frame update, one row after another:
++// SMS3DS_RowsStep). The HUD's particles go in emitter group 7, which EmitterViewObj.cpp draws on
++// the bottom screen too. Nothing otherwise.
 +extern "C" void SMS3DS_HudScreen(int bottom);
 +extern "C" int SMS3DS_HudAlways(void);
++// The rows' entry: frames since it began (-1: none running), for which console.
++static int s3dsRowsFrame = -1;
++static const void* s3dsRowsConsole;
 +#endif
 +
 +static inline bool GCConsole2Emitter(JPAEmitterManager* manager,
@@ -37,7 +40,7 @@
  JUTPoint TGCConsole2::cDownTopPoint(0, -100);
  JUTPoint TGCConsole2::cDownMidPoint(0, 30);
  JUTPoint TGCConsole2::cDownBotPoint(0, 0);
-@@ -332,7 +362,7 @@
+@@ -332,7 +365,7 @@
  	JUTRect bounds(pane->getPane()->mGlobalBounds);
  	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
  	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
@@ -46,7 +49,7 @@
  }
  
  // fabricated: the coin counter's "swap the digit texture and puff a particle
-@@ -348,7 +378,7 @@
+@@ -348,7 +381,7 @@
  	bounds = pane->getPane()->getGlobalBounds();
  	position.set(bounds.x1 + bounds.getWidth() * 0.5f,
  	             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
@@ -55,7 +58,7 @@
  }
  
  // fabricated
-@@ -1119,16 +1149,16 @@
+@@ -1119,16 +1152,16 @@
  
  	JGeometry::TVec3<f32> emitterPos(-20.0f, -20.0f, 0.0f);
  
@@ -75,7 +78,7 @@
  	unk144 = gpEmitterManager4D2->unkC8[0][0];
  	unk144->setStatus(JPABaseEmitter::STATUS_STOP_EMIT);
  
-@@ -1362,6 +1392,10 @@
+@@ -1362,6 +1395,10 @@
  
  void TGCConsole2::startDisappearCoin()
  {
@@ -86,7 +89,7 @@
  	unk4D = true;
  	unk5A = true;
  
-@@ -1925,6 +1959,10 @@
+@@ -1925,6 +1962,10 @@
  
  void TGCConsole2::startDisappearStar()
  {
@@ -97,7 +100,18 @@
  	unk140->updatePaneOffset(40, 0,
  	                         unk26A + GCConsole2HideAboveScreenY(unk140));
  	unk160->updatePaneOffset(40, 0, GCConsole2HideAboveScreenY(unk160));
-@@ -2123,6 +2161,10 @@
+@@ -1939,6 +1980,10 @@
+ 
+ void TGCConsole2::startAppearStar()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways() && s3dsRowsFrame >= 0 && s3dsRowsConsole == this)
++		return; // (the rows' entry is running: SMS3DS_RowsStep)
++#endif
+ 	if (unk34 || unk140->isInterpolatorAtZero())
+ 		return;
+ 
+@@ -2123,6 +2168,10 @@
  
  void TGCConsole2::startDisappearMario()
  {
@@ -108,7 +122,7 @@
  	if (!unk3A8->getPane()->isVisible() || unk3B)
  		return;
  
-@@ -2504,7 +2546,7 @@
+@@ -2504,7 +2553,7 @@
  	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
  	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
  	JPAEmitterManager* manager = gpEmitterManager4D2;
@@ -117,7 +131,7 @@
  }
  
  // TODO: frame 0x50 short, instructions exact. The getWhite()/mWhite temps sit
-@@ -2744,7 +2786,7 @@
+@@ -2744,7 +2793,7 @@
  			position.x = bounds.x1 + bounds.getWidth() * 0.5f;
  			position.y = bounds.y1 + bounds.getHeight() * 0.5f;
  			position.z = 0.0f;
@@ -126,7 +140,7 @@
  			                                   nullptr);
  
  			if (blueCoins % 10 == 0) {
-@@ -2753,7 +2795,7 @@
+@@ -2753,7 +2802,7 @@
  				position.y = bounds.y1 + bounds.getHeight() * 0.5f;
  				position.z = 0.0f;
  				JPAEmitterManager* manager = gpEmitterManager4D2;
@@ -135,15 +149,156 @@
  			}
  		} else {
  			startAppearStar();
-@@ -4056,6 +4098,34 @@
+@@ -3720,6 +3769,136 @@
+ }
+ 
+ // fabricated: the flags&1 HUD update, one inlined callee (see perform).
++#if defined(__3DS__)
++// The shine, blue coin and coin rows come in one after another, each the way retail brings in the
++// shine row (startAppearStar, processAppearStar): the row slides down from above the screen, its
++// icon drops in, then its cross and digits. SMS3DS_RowsStart takes the rows' end state from
++// retail's own appearing (run to its end), parks them, and SMS3DS_RowsStep plays the entry. The
++// slide takes the lives row's 50 frames (startAppearMario), eased out rather than retail's
++// constant speed: three rows one after another read as mechanical without it.
++static const int kRowsDelay = 15; // frames between one row's start and the next
++static const int kRowsSlide = 50; // frames of each row's slide
++static int s3dsRowsX[3], s3dsRowsY[3];
++static bool s3dsRowsShown[3][5]; // the cross, the second mark, the three digits: shown at the end
++
++static inline TExPane* SMS3DS_Row(TGCConsole2* c, int r)
++{
++	return r == 0 ? c->unk140 : r == 1 ? c->unk160 : c->unk108;
++}
++static inline TBoundPane*& SMS3DS_RowIcon(TGCConsole2* c, int r)
++{
++	return r == 0 ? c->unk128 : r == 1 ? c->unk148 : c->unkC8;
++}
++static inline TBoundPane*& SMS3DS_RowPart(TGCConsole2* c, int r, int k) // 0: cross, 1: second mark
++{
++	if (k == 0)
++		return r == 0 ? c->unk12C : r == 1 ? c->unk14C : c->unkCC;
++	return r == 0 ? c->unk130 : r == 1 ? c->unk150 : c->unkD0;
++}
++static inline J2DPane* SMS3DS_RowDigit(TGCConsole2* c, int r, int i)
++{
++	return r == 0 ? c->unk134[i]->getPane() : r == 1 ? c->unk154[i]->getPane()
++	                                                 : c->unkD4[i]->getPane();
++}
++
++static void SMS3DS_RowsStart(TGCConsole2* c)
++{
++	for (int r = 0; r < 3; ++r) {
++		TExPane* row = SMS3DS_Row(c, r);
++		s3dsRowsX[r] = (int)row->mOffsetInterpolator.getCurrentX();
++		s3dsRowsY[r] = (int)row->mOffsetInterpolator.getCurrentY();
++		row->mPane->move(row->mInitialBounds.x1 + s3dsRowsX[r],
++		                 row->mInitialBounds.y1 + GCConsole2HideAboveScreenY(row));
++		SMS3DS_RowIcon(c, r)->getPane()->hide();
++		for (int k = 0; k < 2; ++k) {
++			J2DPane* part = SMS3DS_RowPart(c, r, k)->getPane();
++			s3dsRowsShown[r][k] = part->isVisible();
++			part->hide();
++		}
++		for (int i = 0; i < 3; ++i) {
++			J2DPane* digit = SMS3DS_RowDigit(c, r, i);
++			s3dsRowsShown[r][2 + i] = digit->isVisible();
++			digit->hide();
++		}
++	}
++	s3dsRowsFrame   = 0;
++	s3dsRowsConsole = c;
++}
++
++static void SMS3DS_RowsStep(TGCConsole2* c)
++{
++	bool done = true;
++	for (int r = 0; r < 3; ++r) {
++		const int f = s3dsRowsFrame - r * kRowsDelay;
++		if (f < 0) {
++			done = false;
++			continue;
++		}
++		TExPane* row = SMS3DS_Row(c, r);
++		if (f <= kRowsSlide) {
++			// (the pane moved here, its offset interpolator left at the end retail's appearing
++			// put it at)
++			const f32 t    = 1.0f - (f32)f / kRowsSlide;
++			const f32 ease = 1.0f - t * t * t;
++			const int top  = GCConsole2HideAboveScreenY(row);
++			row->mPane->move(row->mInitialBounds.x1 + s3dsRowsX[r],
++			                 row->mInitialBounds.y1 + top
++			                     + (int)((s3dsRowsY[r] - top) * ease + 0.5f));
++		}
++		if (f == 0) {
++			SMS3DS_RowIcon(c, r)->getPane()->show();
++			SMS3DS_RowIcon(c, r)->setPanePosition(50, TGCConsole2::cDownTopPoint,
++			                                      TGCConsole2::cDownMidPoint,
++			                                      TGCConsole2::cDownMidPoint);
++		}
++		for (int k = 0; k < 2; ++k)
++			if (f == 14 + 10 * k && s3dsRowsShown[r][k]) {
++				SMS3DS_RowPart(c, r, k)->getPane()->show();
++				SMS3DS_RowPart(c, r, k)->setPanePosition(50, TGCConsole2::cDownTopPoint,
++				                                         TGCConsole2::cDownMidPoint,
++				                                         TGCConsole2::cDownMidPoint);
++			}
++		for (int i = 0; i < 3; ++i)
++			if (f == 28 + 6 * i && s3dsRowsShown[r][2 + i]) {
++				SMS3DS_RowDigit(c, r, i)->show();
++				if (r == 1)
++					c->unk154[i]->setPanePosition(50, TGCConsole2::cDownTopPoint,
++					                              TGCConsole2::cDownMidPoint,
++					                              TGCConsole2::cDownMidPoint);
++				else
++					(r == 0 ? c->unk134[i] : c->unkD4[i])
++					    ->setPanePosition(50, TGCConsole2::cDownTopPoint,
++					                      TGCConsole2::cDownMidPoint,
++					                      TGCConsole2::cDownMidPoint);
++			}
++		if (f < kRowsSlide)
++			done = false;
++		updateDownPaneState(SMS3DS_RowIcon(c, r), done);
++		updateDownPaneState(SMS3DS_RowPart(c, r, 0), done);
++		updateDownPaneState(SMS3DS_RowPart(c, r, 1), done);
++		for (int i = 0; i < 3; ++i) {
++			if (r == 1)
++				updateDownPaneState(c->unk154[i], done);
++			else
++				updateDownBlendPaneState(r == 0 ? c->unk134[i] : c->unkD4[i], done);
++		}
++	}
++
++	// The rows' sparkles follow their crosses, as retail's appearing has them.
++	JUTRect bounds(c->unkCC->getPane()->getGlobalBounds());
++	c->unk124->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++	bounds = c->unk12C->getPane()->getGlobalBounds();
++	c->unk144->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++	bounds = c->unk14C->getPane()->getGlobalBounds();
++	c->unk164->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++
++	s3dsRowsFrame = done ? -1 : s3dsRowsFrame + 1;
++}
++#endif
++
+ static inline void updateConsole(TGCConsole2* console)
+ {
+ 	if (!console->unk50) {
+@@ -4056,6 +4235,39 @@
  		console->unk20 = coins;
  	}
  
 +#if defined(__3DS__)
-+	// The meter retail shows after 200 idle frames (below), shown and kept. Its rows' slide in
-+	// (the coins pushed down under the shines and blue coins) is run to its end at once: with
-+	// all three rows always there, the push reads as a jolt.
-+	if (SMS3DS_HudAlways() && !console->unk34
++	// The meter retail shows after 200 idle frames (below), shown and kept. Retail's appearing
++	// (the coins pushed down under the shines and blue coins) is run to its end at once, for
++	// where everything ends; the rows then come in one after another (SMS3DS_RowsStep).
++	if (s3dsRowsConsole != console)
++		s3dsRowsFrame = -1; // (a new stage's console)
++	if (SMS3DS_HudAlways() && s3dsRowsFrame >= 0)
++		SMS3DS_RowsStep(console);
++	else if (SMS3DS_HudAlways() && !console->unk34
 +	    && !console->unk140->isInterpolatorAtZero()
 +	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
 +		// The coins first (startAppearStar would show their row without its icon and digits,
@@ -165,12 +320,13 @@
 +			}
 +			++console->unk5C;
 +		}
++		SMS3DS_RowsStart(console);
 +	}
 +#endif
  	if (gpMarioOriginal->mStatus == 0xC400201
  	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
  		// Retail leaves the counter alone while the meter is hidden.
-@@ -4420,7 +4490,7 @@
+@@ -4420,7 +4632,7 @@
  			JGeometry::TVec3<f32> position;
  			position.set(bounds.x1 + bounds.getWidth() * 0.5f,
  			             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
@@ -179,7 +335,7 @@
  		}
  		console->unk444 = redCoins;
  	}
-@@ -4956,6 +5026,12 @@
+@@ -4956,6 +5168,12 @@
  
  	if (flags & 8) {
  		SMS3DS_ZONE(9);
@@ -194,29 +350,33 @@
  }
 --- a/src/GC2D/PauseMenu2.cpp
 +++ b/src/GC2D/PauseMenu2.cpp
-@@ -130,6 +130,12 @@
+@@ -130,6 +130,13 @@
  #include <MSound/MSoundBGM.hpp>
  #include <System/DummyMactorString.hpp>
  #include <System/DummyStrings.hpp>
 +
 +#if defined(__3DS__)
 +// 3DS port (decomp patch 3ds-0038): with the HUD on the bottom screen, the menu (all but its
-+// darkening) is raised to the middle of the screen the HUD's rows no longer take the top of.
++// darkening) is raised 56 GX pixels, to the middle of the screen the HUD's rows no longer take the
++// top of.
 +extern "C" int SMS3DS_HudAlways(void);
 +#endif
  #include <sms_modhook.h>
  
  // fabricated: the draw switch, inlined at each perform site (retail lays the
-@@ -328,6 +334,13 @@
+@@ -328,6 +335,16 @@
  #endif
  		snprintf(mScenarioName->getStringPtr(), 0x80, "%s", scenarioName);
  	}
 +#if defined(__3DS__)
-+	if (SMS3DS_HudAlways())
++	// The menu is one pane ('ROOT') with the darkening ('mask') inside it: the whole raised, the
++	// darkening put back.
++	if (SMS3DS_HudAlways()) {
 +		for (JSUTree<J2DPane>* child = mScreen->getFirstChild(); child;
 +		     child = child->getNextChild())
-+			if (child->getObject() != mBackground)
-+				child->getObject()->add(0, -56);
++			child->getObject()->add(0, -56);
++		mBackground->add(0, 56);
++	}
 +#endif
  }
  
