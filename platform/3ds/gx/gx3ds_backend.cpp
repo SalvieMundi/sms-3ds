@@ -397,6 +397,7 @@ static void arenaFrameEnd(bool force = false);
 static int debugColorMode();  // SELECT's mode: 0 material, 1 debug colours, 2 opaque
 static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped);  // (map passes, below)
 static void mapPassDraw();  // a draw starts or ends a map pass (below)
+static uint32_t s_mapSameN, s_mapSameSkips;  // map copies left out as the same as the last (mapSame, below)
 static bool renderThreaded();    // the render thread runs (else records are drawn as they are queued)
 static uint64_t gameWaitTicks(); // the profiler window's game-thread wait for the render thread
 static void renderThreadPerf(double frames);
@@ -730,7 +731,8 @@ static void perfFrameEnd() {
 			mapPassStats(&mapN, &mapMiss, &mapSkip);
 			if (mapN || mapMiss || mapSkip)
 				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
-				        "map copies left out\n", (unsigned long)mapN, (unsigned long)mapMiss, (unsigned long)mapSkip);
+				        "map copies left out, %lu copies left out as the same as the last (%u maps)\n", (unsigned long)mapN,
+				        (unsigned long)mapMiss, (unsigned long)mapSkip, (unsigned long)s_mapSameSkips, unsigned(s_mapSameN));
 			uint32_t eN, eKB, eEnc;
 			float eMs, eDb;
 			pica_etc1_stats(&eN, &eKB, &eEnc, &eMs, &eDb);
@@ -6542,6 +6544,176 @@ static void enqueueDraw() {
 	rcCommit(uint32_t(size));
 }
 
+// Map copies left out as the same as the last (mapSame, at the copy). Each frame a goop map is drawn
+// from its own last copy plus the frame's stamps, copied out and read back: the GPU's copy and
+// fetch and the render thread's convert cost about 8 ms a frame in Bianco Hills, for a map that
+// changes only while something is sprayed or spreads. Exact: a pass is a function of its draws'
+// inputs (registers, matrices, vertices, the textures it samples) and of the map's last copy; when
+// two copies in a row came out the same (pica_efb_readback_same) under draws whose inputs were the
+// same, the copy is a fixed point of those draws, and every later frame with the same inputs would
+// copy it again. Its copy texture and memory already hold it: the copy and the readback are left out
+// until an input changes. Anything that may change on its own (another map's copy, resident
+// vertices, texture memory the CPU wrote) is hashed with what tells its version, or stops the skip.
+static bool s_mapSameOn = true;  // autorun.txt map_same = off (testing)
+extern "C" void GX3DS_SetMapSame(int on) { s_mapSameOn = on != 0; }
+static uint64_t s_mpHash;  // this pass's draws' inputs so far
+static bool s_mpBad;       // it sampled or drew something whose version is not known
+struct MpTex {
+	const uint8_t* ptr;
+	uint32_t bytes;  // a texture read from memory: checked against the write stamps at the copy
+	uint32_t clock;  // an EFB copy (bytes 0): its copy's writeClock()
+};
+static MpTex s_mpTex[8];
+static uint32_t s_mpNTex;
+struct MapSame {
+	const void* dest;
+	uint64_t hash;      // the inputs of its last copy
+	uint32_t frame;     // that copy's frame (s_rFrames)
+	uint32_t runFrom;   // the first frame of the run of copies with those inputs
+	uint32_t clock;     // writeClock() at that copy
+	const PicaTex* tex;
+	bool fixed;         // two copies in a row in this run came out the same: left out
+};
+static MapSame s_mapSameAt[kMapCopies];
+static void mpBegin() {
+	s_mpHash = 0x6D61705061737331ull;
+	s_mpBad = false;
+	s_mpNTex = 0;
+}
+static void mpNoteTex(const uint8_t* ptr, uint32_t bytes, uint32_t clock) {
+	for (uint32_t i = 0; i < s_mpNTex; i++)
+		if (s_mpTex[i].ptr == ptr && s_mpTex[i].bytes == bytes && s_mpTex[i].clock == clock) return;
+	if (s_mpNTex == 8) {
+		s_mpBad = true;
+		return;
+	}
+	s_mpTex[s_mpNTex++] = MpTex{ptr, bytes, clock};
+}
+// After a map pass's draw: what it drew with, into the pass's hash.
+static void mpNoteDraw(const DrawRec* d, const uint8_t* data, size_t vbytes) {
+	if (s_mpBad) return;
+	if (d->cut) {  // (profile runs)
+		s_mpBad = true;
+		return;
+	}
+	uint32_t bp[256];
+	memcpy(bp, rs.bp, sizeof bp);
+	bp[BP_DRAWDONE] = bp[BP_PE_TOKEN] = bp[BP_PE_TOKEN_INT] = 0;  // frame markers, not drawing state
+	uint64_t h = hashBytes(bp, sizeof bp, s_mpHash);
+	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
+	h = hashBytes(rs.xfReg, sizeof rs.xfReg, h);
+	// The matrices it reads only: the scene's draws rewrite the other slots every frame.
+	const uint32_t ia = rs.xfReg[XFR_MATIDX_A], ib = rs.xfReg[XFR_MATIDX_B];
+	if (d->fmt & VF_MTX) {  // per-vertex indices: any of them
+		h = hashBytes(&rs.xfMem[0], 0x100 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm], 0x60 * 4, h);
+	} else {
+		const uint32_t pos = ia & 63;
+		h = hashBytes(&rs.xfMem[pos * 4], 12 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm + pos * 3], 9 * 4, h);
+		for (uint32_t t = 0; t < 8; t++) {
+			const uint32_t tm = t < 4 ? (ia >> (6 + 6 * t)) & 63 : (ib >> (6 * (t - 4))) & 63;
+			h = hashBytes(&rs.xfMem[tm * 4], 12 * 4, h);
+		}
+	}
+	if (rs.xfReg[XFR_DUALTEX] & 1)
+		for (uint32_t t = 0; t < 8; t++) h = hashBytes(&rs.xfMem[0x500 + (rs.xfReg[XFR_POSTTEX + t] & 63) * 4], 12 * 4, h);
+	bool lit = false;  // lights: when a channel is lit
+	for (uint32_t ch = 0; ch < 4; ch++) lit |= (rs.xfReg[XFR_COLOR0CTRL + ch] >> 1) & 1;
+	if (lit) h = hashBytes(&rs.xfMem[0x600], 0x80 * 4, h);
+	const uint32_t head[6] = {d->cls, d->fmt, d->stride, d->count, d->nidx, uint32_t(d->native) | uint32_t(d->pnMax) << 8};
+	h = hashBytes(head, sizeof head, h);
+	h = hashBytes(&d->L, sizeof d->L, h);
+	h = hashBytes(d->texMtx, sizeof d->texMtx, h);
+	if (d->nspans) {
+		// Resident vertices: a stored run's page and indices are written once and kept until the pages
+		// are emptied (arenaFrameEnd, with the render thread idle), which counts a generation.
+		const uintptr_t at[3] = {uintptr_t(d->arena), uintptr_t(d->bmin), uintptr_t(arenaGeneration())};
+		h = hashBytes(at, sizeof at, h);
+		h = hashBytes(data, size_t(d->nspans) * sizeof(IdxSpan), h);
+	} else {
+		h = hashBytes(data, vbytes + size_t(d->nidx) * 2, h);
+	}
+	// The maps its TEV stages and indirect stages read.
+	uint32_t used = 0;
+	const uint32_t gen = rs.bp[BP_GENMODE], n = ((gen >> 10) & 15) + 1, nInd = (gen >> 16) & 7;
+	for (uint32_t s = 0; s < n; s++) {
+		const uint32_t o = (rs.bp[BP_TREF + (s >> 1)] >> ((s & 1) * 12)) & 0x3FF;
+		if ((o >> 6) & 1) used |= 1u << (o & 7);
+	}
+	for (uint32_t s = 0; s < nInd && s < 4; s++) used |= 1u << ((rs.bp[BP_RAS1_IREF] >> (6 * s)) & 7);
+	for (int m = 0; m < 8; m++) {
+		if (!(used & (1u << m))) continue;
+		const uint8_t* ptr = rs.texImage[m];
+		if (!ptr) continue;
+		if (const EfbCopy* c = findEfbCopy(ptr)) {
+			mpNoteTex(ptr, 0, c->clock);
+			continue;
+		}
+		const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, m)];
+		const uint32_t fmt = (img0 >> 20) & 15;
+		mpNoteTex(ptr, texLevelBytes(fmt, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1), 0);
+		if (fmt >= 8 && fmt <= 10) {  // its palette, in TMEM
+			const uint32_t tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, m)], at = (tlutReg & 0x3FF) << 9;
+			uint32_t bytes = fmt == 8 ? 32 : fmt == 9 ? 512 : 0x8000;
+			if (at + bytes > TMEM_TLUT_SIZE) bytes = at < TMEM_TLUT_SIZE ? TMEM_TLUT_SIZE - at : 0;  // (as textureForMap)
+			h = hashBytes(rs.tlutMem + at, bytes, h);
+		}
+	}
+	s_mpHash = h;
+}
+// At a map's copy (exact, its copy texture c kept): true when it may be left out (see above).
+static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float rowScale) {
+	const bool can = s_mapSameOn && s_mapOn && !s_mpBad && c && trustWriteStamps();
+	MapSame* m = nullptr;
+	for (uint32_t i = 0; i < s_mapSameN && !m; i++)
+		if (s_mapSameAt[i].dest == dest) m = &s_mapSameAt[i];
+	if (!m) {
+		if (!can) return false;
+		if (s_mapSameN < kMapCopies) {
+			m = &s_mapSameAt[s_mapSameN++];
+		} else {  // the one copied longest ago gives way
+			m = &s_mapSameAt[0];
+			for (uint32_t i = 1; i < s_mapSameN; i++)
+				if (s_mapSameAt[i].frame < m->frame) m = &s_mapSameAt[i];
+		}
+		*m = MapSame{dest, 0, 0, 0, 0, nullptr, false};
+	}
+	uint64_t h = s_mpHash;
+	bool ok = can;
+	for (uint32_t i = 0; i < s_mpNTex && ok; i++) {
+		const MpTex& t = s_mpTex[i];
+		if (t.bytes) {
+			// Texture memory: unchanged since this map's last copy, and not the map itself read from
+			// memory (its readbacks write it unstamped).
+			ok = t.ptr != dest && m->frame && unwrittenSince(t.ptr, t.bytes, m->clock);
+			h = hashBytes(&t.ptr, sizeof t.ptr, h);
+		} else if (t.ptr != dest) {  // another copy: which one of it
+			h = hashBytes(&t, sizeof t, h);
+		}
+	}
+	const uint32_t regs[6] = {ctrl, rs.bp[BP_COPY_SRC_TL], rs.bp[BP_COPY_SRC_WH], rs.bp[BP_CLEAR_AR], rs.bp[BP_CLEAR_GB],
+	                          rs.bp[BP_CLEAR_Z]};
+	h = hashBytes(regs, sizeof regs, h);
+	h = hashBytes(&rowScale, sizeof rowScale, h);
+	const bool cont = ok && m->tex == c->tex && m->hash == h && m->frame + 1 == s_rFrames;
+	if (!cont) {
+		m->runFrom = s_rFrames;
+		m->fixed = false;
+	} else if (!m->fixed) {
+		// The readback of a copy after the run's first (the one before it had these inputs and read
+		// this copy texture) wrote what the copy before it did.
+		uint32_t tag;
+		m->fixed = pica_efb_readback_same(dest, &tag) && tag > m->runFrom;
+	}
+	m->hash = h;
+	m->frame = s_rFrames;
+	m->tex = c ? c->tex : nullptr;
+	if (!m->fixed) m->clock = writeClock();
+	if (m->fixed) s_mapSameSkips++;
+	return m->fixed;
+}
+
 // Profile runs (prof_3ds.cpp, part 4; GX3DS_SetDropDraws): the render thread applies every record
 // but draws nothing, so its draw work and the GPU's are gone while the GX thread works as ever.
 static std::atomic<bool> s_dropDraws{false};
@@ -6574,6 +6746,7 @@ static void renderDraw(const RecHdr* h) {
 	r_bmin = d->bmin;
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
+	if (s_mapOn) mpNoteDraw(d, data, vbytes);
 	free(d->ext);
 }
 
@@ -6593,6 +6766,7 @@ static void mapPassDraw() {
 	const MapCopySeen& p = s_mapPrev[s_mapCurN];
 	if (!p.exact || p.x != x0 || p.y != y0 || p.x + p.w != x1 || p.y + p.h != y1) return;
 	s_mapOn = true;
+	mpBegin();
 	s_mapX0 = x0, s_mapY0 = y0, s_mapX1 = x1, s_mapY1 = y1;
 	s_mapPasses++;
 	pica_efb_map_pass(float(x1), float(y1));
@@ -8630,7 +8804,10 @@ static void renderCopy(const CopyRec* cr) {
 			c->w = rw;
 			c->h = rh;
 			memcpy(c->win, win, sizeof win);
-			c->clock = writeClock();
+			// A goop map's copy the same as its last (mapSame): its texture and memory hold it already.
+			const bool readsBack = cfmt == 1 || (cfmt >= 8 && cfmt <= 10);
+			const bool same = readsBack && !leftOut && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
+			if (!same) c->clock = writeClock();
 			// Alpha reads as 1 when the EFB format has none (anything but RGBA6_Z24, as sms-pc-port's
 			// copy) or the copy's texture format has none (RGB565: a GX texture of it decodes alpha 1).
 			const uint32_t pix = rs.bp[BP_PE_CONTROL] & 7;
@@ -8646,7 +8823,7 @@ static void renderCopy(const CopyRec* cr) {
 				pica_efb_depth_copy_to(c->tex, c->win, rowScale);
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 3) / 4, 6, c->x, c->y, c->w, c->h);
-			} else if (!keep && !leftOut) {
+			} else if (!keep && !leftOut && !same) {
 				PerfScope ps(PERF_COPY);
 				// One-channel formats read back with that channel in all four (R8 and I8 as I8),
 				// RA4 / RA8 with red as the intensity.
@@ -8658,13 +8835,14 @@ static void renderCopy(const CopyRec* cr) {
 			// map, TPollutionLayer::isPolluted). Not A8: the game's two A8 copies (Sirena Beach's
 			// Phantamanta shadow, 640x448 every frame, and the bath water) only feed the GPU, and
 			// converting the manta's took the render thread ~5 ms a frame on a console.
-			if (!keep && !zcopy && (cfmt == 1 || (cfmt >= 8 && cfmt <= 10))) {
+			if (!keep && !zcopy && !same && readsBack) {
 				const bool intensity = ((ctrl >> 15) & 3) == 3;
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				const int chan = cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2 : cfmt == 1 && intensity ? 4 : 0;
 				// Tiles a row from the copy's width (BP_COPY_STRIDE holds bytes a texel row in sms-pc-port's
 				// front half, not the hardware's 32-byte tile units).
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
+				pica_efb_readback_tag(d, s_rFrames);
 			}
 			logCopyKind(c, ctrl, pix);
 		}
