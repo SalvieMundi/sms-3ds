@@ -1,6 +1,6 @@
 --- a/src/GC2D/GCConsole2.cpp
 +++ b/src/GC2D/GCConsole2.cpp
-@@ -75,6 +75,15 @@
+@@ -75,6 +75,36 @@
  #include <System/DummyMactorString.hpp>
  #include <System/DummyStrings.hpp>
  
@@ -8,15 +8,74 @@
 +// 3DS port (decomp patch 3ds-0038, gx3ds_backend.cpp), settings.txt hud_screen = bottom: the HUD's
 +// draws are marked (SMS3DS_HudScreen, in perform), and the shines, blue coins, coins and lives stay
 +// shown (SMS3DS_HudAlways: their disappearing is left out, and the shines and blue coins, which a
-+// stage starts with hidden, are brought in by the per-frame update). Nothing otherwise.
++// stage starts with hidden, are brought in by the per-frame update, already in place). The HUD's
++// particles go in emitter group 7, which EmitterViewObj.cpp draws on the bottom screen too.
++// Nothing otherwise.
 +extern "C" void SMS3DS_HudScreen(int bottom);
 +extern "C" int SMS3DS_HudAlways(void);
 +#endif
 +
++static inline bool GCConsole2Emitter(JPAEmitterManager* manager,
++                                     const JGeometry::TVec3<f32>& position, s32 id,
++                                     JPACallBackBase<JPABaseEmitter*>* callBack,
++                                     JPACallBackBase2<JPABaseEmitter*, JPABaseParticle*>* particleCallBack)
++{
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways()) {
++		JPABaseEmitter* emitter = manager->createSimpleEmitterID(position, id, 7, 0, callBack,
++		                                                         particleCallBack);
++		if (!emitter)
++			return false;
++		manager->unkC4       = 1; // (as createEmitter leaves them)
++		manager->unkC8[0][0] = emitter;
++		return true;
++	}
++#endif
++	return manager->createEmitter(position, id, callBack, particleCallBack);
++}
++
  JUTPoint TGCConsole2::cDownTopPoint(0, -100);
  JUTPoint TGCConsole2::cDownMidPoint(0, 30);
  JUTPoint TGCConsole2::cDownBotPoint(0, 0);
-@@ -1362,6 +1371,10 @@
+@@ -332,7 +362,7 @@
+ 	JUTRect bounds(pane->getPane()->mGlobalBounds);
+ 	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-	gpEmitterManager4D2->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // fabricated: the coin counter's "swap the digit texture and puff a particle
+@@ -348,7 +378,7 @@
+ 	bounds = pane->getPane()->getGlobalBounds();
+ 	position.set(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-	manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // fabricated
+@@ -1119,16 +1149,16 @@
+ 
+ 	JGeometry::TVec3<f32> emitterPos(-20.0f, -20.0f, 0.0f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk124                  = gpEmitterManager4D2->unkC8[0][0];
+ 	unk124->setRate(0.01f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk164 = gpEmitterManager4D2->unkC8[0][0];
+ 	unk164->setStatus(JPABaseEmitter::STATUS_STOP_EMIT);
+ 	unk164->setRate(0.012f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk144 = gpEmitterManager4D2->unkC8[0][0];
+ 	unk144->setStatus(JPABaseEmitter::STATUS_STOP_EMIT);
+ 
+@@ -1362,6 +1392,10 @@
  
  void TGCConsole2::startDisappearCoin()
  {
@@ -27,7 +86,7 @@
  	unk4D = true;
  	unk5A = true;
  
-@@ -1925,6 +1938,10 @@
+@@ -1925,6 +1959,10 @@
  
  void TGCConsole2::startDisappearStar()
  {
@@ -38,7 +97,7 @@
  	unk140->updatePaneOffset(40, 0,
  	                         unk26A + GCConsole2HideAboveScreenY(unk140));
  	unk160->updatePaneOffset(40, 0, GCConsole2HideAboveScreenY(unk160));
-@@ -2123,6 +2140,10 @@
+@@ -2123,6 +2161,10 @@
  
  void TGCConsole2::startDisappearMario()
  {
@@ -49,23 +108,78 @@
  	if (!unk3A8->getPane()->isVisible() || unk3B)
  		return;
  
-@@ -4056,6 +4077,15 @@
+@@ -2504,7 +2546,7 @@
+ 	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+ 	JPAEmitterManager* manager = gpEmitterManager4D2;
+-	manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // TODO: frame 0x50 short, instructions exact. The getWhite()/mWhite temps sit
+@@ -2744,7 +2786,7 @@
+ 			position.x = bounds.x1 + bounds.getWidth() * 0.5f;
+ 			position.y = bounds.y1 + bounds.getHeight() * 0.5f;
+ 			position.z = 0.0f;
+-			gpEmitterManager4D2->createEmitter(position, 0x1FC, nullptr,
++			GCConsole2Emitter(gpEmitterManager4D2, position, 0x1FC, nullptr,
+ 			                                   nullptr);
+ 
+ 			if (blueCoins % 10 == 0) {
+@@ -2753,7 +2795,7 @@
+ 				position.y = bounds.y1 + bounds.getHeight() * 0.5f;
+ 				position.z = 0.0f;
+ 				JPAEmitterManager* manager = gpEmitterManager4D2;
+-				manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++				GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ 			}
+ 		} else {
+ 			startAppearStar();
+@@ -4056,6 +4098,34 @@
  		console->unk20 = coins;
  	}
  
 +#if defined(__3DS__)
-+	// The meter retail shows after 200 idle frames (below), shown at once and kept.
++	// The meter retail shows after 200 idle frames (below), shown and kept. Its rows' slide in
++	// (the coins pushed down under the shines and blue coins) is run to its end at once: with
++	// all three rows always there, the push reads as a jolt.
 +	if (SMS3DS_HudAlways() && !console->unk34
 +	    && !console->unk140->isInterpolatorAtZero()
 +	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
++		// The coins first (startAppearStar would show their row without its icon and digits,
++		// and the game's own startAppearCoin then finds it shown), to their end too.
++		if (!console->unk108->getPane()->isVisible())
++			console->startAppearCoin();
++		for (int i = 0; console->unk4F && i < 120; ++i)
++			if (console->processAppearCoin(console->unk88++))
++				console->unk4F = 0;
 +		console->startAppearStar();
 +		console->startAppearMario(false);
++		for (int i = 0; console->unk34 && i < 120; ++i) {
++			bool done = true;
++			done &= console->processAppearStar(console->unk5C);
++			done &= console->processDownCoin(console->unk5C);
++			if (done) {
++				console->unk24 = TFlagManager::smInstance->getFlag(0x40000);
++				console->unk34 = 0;
++			}
++			++console->unk5C;
++		}
 +	}
 +#endif
  	if (gpMarioOriginal->mStatus == 0xC400201
  	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
  		// Retail leaves the counter alone while the meter is hidden.
-@@ -4956,6 +4986,12 @@
+@@ -4420,7 +4490,7 @@
+ 			JGeometry::TVec3<f32> position;
+ 			position.set(bounds.x1 + bounds.getWidth() * 0.5f,
+ 			             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-			manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++			GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ 		}
+ 		console->unk444 = redCoins;
+ 	}
+@@ -4956,6 +5026,12 @@
  
  	if (flags & 8) {
  		SMS3DS_ZONE(9);
@@ -78,3 +192,63 @@
 +#endif
  	}
  }
+--- a/src/GC2D/PauseMenu2.cpp
++++ b/src/GC2D/PauseMenu2.cpp
+@@ -130,6 +130,12 @@
+ #include <MSound/MSoundBGM.hpp>
+ #include <System/DummyMactorString.hpp>
+ #include <System/DummyStrings.hpp>
++
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038): with the HUD on the bottom screen, the menu (all but its
++// darkening) is raised to the middle of the screen the HUD's rows no longer take the top of.
++extern "C" int SMS3DS_HudAlways(void);
++#endif
+ #include <sms_modhook.h>
+ 
+ // fabricated: the draw switch, inlined at each perform site (retail lays the
+@@ -328,6 +334,13 @@
+ #endif
+ 		snprintf(mScenarioName->getStringPtr(), 0x80, "%s", scenarioName);
+ 	}
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		for (JSUTree<J2DPane>* child = mScreen->getFirstChild(); child;
++		     child = child->getNextChild())
++			if (child->getObject() != mBackground)
++				child->getObject()->add(0, -56);
++#endif
+ }
+ 
+ // fabricated: binding levels over the pane arrays, +8 of low region each.
+--- a/src/System/EmitterViewObj.cpp
++++ b/src/System/EmitterViewObj.cpp
+@@ -15,6 +15,12 @@
+ // HUD's panes. Drawn as HUD, each moves with the third of the screen it is
+ // in, as the pane it was emitted at does.
+ extern "C" void GXPC_SetHud(int on);
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038): with the HUD on the bottom screen, its particles (group 7,
++// GCConsole2.cpp) go there with it; the rest of the 2D ones (the pause menu's) stay on top.
++extern "C" void SMS3DS_HudScreen(int bottom);
++extern "C" int SMS3DS_HudAlways(void);
++#endif
+ extern JPAEmitterManager* gpEmitterManager4D2;
+ #endif
+ 
+@@ -93,6 +99,15 @@
+ 		bool hud = unk10 == gpEmitterManager4D2;
+ 		if (hud)
+ 			GXPC_SetHud(1);
++#if defined(__3DS__)
++		if (hud && SMS3DS_HudAlways()) {
++			for (u8 group = 0; group < 7; ++group)
++				unk10->draw(&drawInfo, group);
++			SMS3DS_HudScreen(1);
++			unk10->draw(&drawInfo, 7);
++			SMS3DS_HudScreen(0);
++		} else
++#endif
+ 		unk10->draw(&drawInfo);
+ 		if (hud)
+ 			GXPC_SetHud(0);
