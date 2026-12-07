@@ -1088,15 +1088,36 @@ struct TexEntry {
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
 	bool half = false;                           // a 2D picture's, at half size (s_hudHalf)
 };
-// The HUD's and menus' colour pictures (2D draws: orthographic; RGB565 / RGB5A3 / RGBA8 / CMPR without
-// mip levels) are made for 640x480 and shown at about half that: kept at half size, box-filtered,
-// they take a quarter of the memory and look smoother than the GPU's own sampling of the full ones,
-// which skips texels (settings.txt hud_textures). Not the grey formats: the fonts' sheets pack their
-// glyphs edge to edge, and halved, neighbouring glyphs ran into each other. In RGBA4 where they would
-// take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of opaque and
-// translucent texels, which no 16-bit format holds exactly; no difference seen in the HUD.
+// The HUD's and menus' pictures (2D draws: orthographic, without mip levels) are made for 640x480
+// and shown at about half that: kept at half size, box-filtered, they take a quarter of the memory
+// and look smoother than the GPU's own sampling of the full ones, which skips texels (settings.txt
+// hud_textures). Not the fonts' sheets (JUTResFont reports them, decomp patch 3ds-0037): they pack
+// their glyphs edge to edge, and halved, neighbouring glyphs ran into each other. In RGBA4 where
+// they would take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of
+// opaque and translucent texels, which no 16-bit format holds exactly; no difference seen.
 static bool s_hudHalf = true, s_hudRgba4 = true;
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4) { s_hudHalf = half != 0, s_hudRgba4 = rgba4 != 0; }
+// Game thread when a font loads, render thread at uploads: each range is written before it counts.
+static const uint32_t kFontSheetsMax = 32;
+static uintptr_t s_fontSheet[kFontSheetsMax][2];
+static std::atomic<uint32_t> s_fontSheets{0};
+extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes) {
+	const uintptr_t a = uintptr_t(block), e = a + bytes;
+	const uint32_t n = s_fontSheets.load(std::memory_order_relaxed);
+	for (uint32_t i = 0; i < n; i++)
+		if (s_fontSheet[i][0] == a && s_fontSheet[i][1] == e) return;
+	// (more fonts than places: the oldest place is taken again; a font no longer loaded then has none)
+	const uint32_t i = n < kFontSheetsMax ? n : (a >> 5) % kFontSheetsMax;
+	s_fontSheet[i][0] = a, s_fontSheet[i][1] = e;
+	if (n < kFontSheetsMax) s_fontSheets.store(n + 1, std::memory_order_release);
+	fprintf(stderr, "[gx3ds] font sheets at %p (%lu KB) kept at full size (hud_textures)\n", block, bytes >> 10);
+}
+static bool fontSheet(const void* p) {
+	const uint32_t n = s_fontSheets.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++)
+		if (uintptr_t(p) >= s_fontSheet[i][0] && uintptr_t(p) < s_fontSheet[i][1]) return true;
+	return false;
+}
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf;
@@ -1560,7 +1581,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
-	const bool i8Direct = fmt == 1;  // I8: decoded straight into an I8 texture (I, alpha read from red)
+	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && !fontSheet(ptr);  // (hud_textures)
+	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
+	// decoded as the rest, for the box filter.
+	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf);
 	int levels = 1;
 	if (mipLevels > 1) {
 		bool blank = true;
@@ -1600,10 +1624,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	} else {
 		tf = PICA_TF_I8;
 	}
-	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && levels == 1 && fmt >= 4 && !etcLater;
-	const bool half = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
+	const bool half = picture2d && s_hudHalf && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
 	if (half) pw /= 2, ph /= 2;
-	if (picture2d && s_hudRgba4 && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
+	if (picture2d && s_hudRgba4 && !etcLater && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
 	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half)) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
@@ -1639,12 +1662,20 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		evictTextures();
 		return e.tex;
 	}
-	if (half) {  // box filter down
+	if (half) {
+		// Box filter down, but the outermost rows and columns as the picture's own: frames stretch
+		// them along their sides (J2DWindow draws each edge from its corner's last column, at
+		// u = 1.0), and averaged with the next ones, the corners' dots drew lines (the file select's
+		// boxes).
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
-			const uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
+			uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
+			if (y == 0) y1 = 1;
+			if (y == ph - 1) y0 = h - 1, y1 = h;
 			for (uint32_t x = 0; x < pw; x++) {
-				const uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
+				uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
+				if (x == 0) x1 = 1;
+				if (x == pw - 1) x0 = w - 1, x1 = w;
 				uint32_t sum[4] = {0, 0, 0, 0}, n = 0;
 				for (uint32_t yy = y0; yy < y1; yy++)
 					for (uint32_t xx = x0; xx < x1; xx++, n++)

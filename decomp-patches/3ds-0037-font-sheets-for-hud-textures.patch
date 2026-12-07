@@ -1,0 +1,25 @@
+--- a/libs/JSystem/src/JUtility/JUTResFont.cpp
++++ b/libs/JSystem/src/JUtility/JUTResFont.cpp
+@@ -123,6 +123,12 @@
+ 	}
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0037, gx3ds_backend.cpp): each glyph block's sheets, so the renderer
++// keeps them at full size where it halves the other 2D pictures (settings.txt hud_textures).
++extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes);
++#endif
++
+ void JUTResFont::setBlock()
+ {
+ 	int widthNum = 0;
+@@ -144,6 +150,9 @@
+ 			break;
+ 		case 'GLY1':
+ 			mpGlyphBlocks[glyphNum] = (ResFONT::GLY1*)header;
++#if defined(__3DS__)
++			GX3DS_FontSheets(header, mpGlyphBlocks[glyphNum]->size);
++#endif
+ 			glyphNum++;
+ 			break;
+ 		case 'MAP1':
