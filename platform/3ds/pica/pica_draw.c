@@ -2821,6 +2821,7 @@ typedef struct {
 	uint16_t tc0, tr0, ncols, nrows;
 	volatile uint32_t* done; /* set to doneVal once written (pica_efb_readback_flag), else NULL */
 	uint32_t doneVal;
+	uint32_t tag; /* pica_efb_readback_tag, 0: none */
 } Readback;
 /* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
  * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
@@ -2871,6 +2872,59 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->buf = NULL;
 	r->done = NULL;
 	r->doneVal = 0;
+	r->tag = 0;
+}
+
+/* What each map's readbacks wrote, as a hash: a goop map drawn from its own last copy with the
+ * same draws as the frame before, and copied out the same as the frame before, is the same every
+ * frame those draws stay the same (gx3ds_backend.cpp, mapSame). */
+#define RB_SAME_MAX 32
+typedef struct {
+	const uint8_t* dest;
+	uint64_t hash;
+	uint32_t tag;
+	int same;
+} RbSame;
+static RbSame s_rbSame[RB_SAME_MAX];
+static int s_nrbSame;
+void pica_efb_readback_tag(const void* dest, uint32_t tag)
+{
+	for (int i = 0; i < s_nrbCur; i++)
+		if (s_rbCur[i].dest == (const uint8_t*)dest) s_rbCur[i].tag = tag;
+}
+int pica_efb_readback_same(const void* dest, uint32_t* tag)
+{
+	for (int i = 0; i < s_nrbSame; i++)
+		if (s_rbSame[i].dest == (const uint8_t*)dest) {
+			*tag = s_rbSame[i].tag;
+			return s_rbSame[i].same;
+		}
+	return 0;
+}
+static void rb_same_note(const Readback* r, uint32_t bytes)
+{
+	/* 64-bit FNV-1a over words (the bytes are whole 32-byte tiles) */
+	uint64_t h = 14695981039346656037ull;
+	const uint32_t* w = (const uint32_t*)r->dest;
+	for (uint32_t k = 0; k < bytes / 4; k++) h = (h ^ w[k]) * 1099511628211ull;
+	RbSame* e = NULL;
+	for (int i = 0; i < s_nrbSame && !e; i++)
+		if (s_rbSame[i].dest == r->dest) e = &s_rbSame[i];
+	if (!e) {
+		if (s_nrbSame < RB_SAME_MAX) e = &s_rbSame[s_nrbSame++];
+		else { /* the oldest tag gives way */
+			e = &s_rbSame[0];
+			for (int i = 1; i < s_nrbSame; i++)
+				if (s_rbSame[i].tag < e->tag) e = &s_rbSame[i];
+		}
+		e->dest = r->dest;
+		e->tag = 0;
+		e->same = 0;
+		e->hash = ~h;
+	}
+	e->same = e->tag && e->tag + 1 == r->tag && e->hash == h;
+	e->hash = h;
+	e->tag = r->tag;
 }
 void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
                             float w, float h, volatile uint32_t* done, uint32_t doneVal)
@@ -3098,6 +3152,7 @@ static void readback_finish(void)
 			for (uint32_t k = 0; k < bytes; k++) before += r->dest[k] > 100;
 		if (s_rbDone == 0) rb_dump("cpu", r);
 		readback_rows(r);
+		if (r->tag) rb_same_note(r, bytes);
 		if (s_rbDumpAll) {
 			char tag[16];
 			snprintf(tag, sizeof tag, "%08lx", (unsigned long)(uintptr_t)r->dest);

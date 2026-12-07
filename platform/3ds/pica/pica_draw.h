@@ -177,6 +177,12 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
  * back, gx3ds_backend.cpp peekZ / peekColor). */
 void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
                             float w, float h, volatile uint32_t* done, uint32_t doneVal);
+/* The readback asked for dest this frame tagged (the backend's frame number), for
+ * pica_efb_readback_same. */
+void pica_efb_readback_tag(const void* dest, uint32_t tag);
+/* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
+ * one less (two copies in a row came out the same); *tag: the latest one's tag. */
+int pica_efb_readback_same(const void* dest, uint32_t* tag);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */

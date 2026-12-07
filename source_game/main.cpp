@@ -767,6 +767,7 @@ extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
+extern "C" void GX3DS_SetMapSame(int on);  // gx3ds_backend.cpp: autorun.txt map_same
 extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
@@ -1274,6 +1275,12 @@ static void* game_thread(void*)
 		if (setting_value(kAutoPath, "chunk_cull", v, sizeof v) && strcmp(v, "off") == 0) {
 			GX3DS_SetChunkCull(0);
 			fprintf(stderr, "[3ds] autorun.txt: no off-screen culling within batches (chunk_cull)\n");
+		}
+		// autorun.txt map_same = off: goop maps copied and read back every frame, as before copies the
+		// same as the last were left out (testing).
+		if (setting_value(kAutoPath, "map_same", v, sizeof v) && strcmp(v, "off") == 0) {
+			GX3DS_SetMapSame(0);
+			fprintf(stderr, "[3ds] autorun.txt: goop map copies made every frame (map_same)\n");
 		}
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
