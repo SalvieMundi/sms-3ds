@@ -631,6 +631,15 @@ static const char kDefaultSettings[] =
     "# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).\n"
     "hud_textures = half\n"
     "\n"
+    "# Where the HUD is drawn: over the picture on the top screen, as the GameCube shows it (top, the\n"
+    "# default), or on the bottom screen (bottom: the shines, coins and lives then stay shown, and the\n"
+    "# status text there is not).\n"
+    "hud_screen = top\n"
+    "\n"
+    "# With the HUD on the bottom screen: redrawn only where it changed (changes, the default: the\n"
+    "# same picture for less work) or all of it every frame (always).\n"
+    "hud_redraw = changes\n"
+    "\n"
     "# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour\n"
     "# steps) or exact (exact: 32 bits where 16 do not hold them).\n"
     "hud_texture_format = rgba4\n"
@@ -773,6 +782,8 @@ static const char kDefaultSettings[] =
 #endif
 extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
+extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
+extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
@@ -1635,9 +1646,6 @@ int main()
 	svcGetThreadId(&s_mainThreadId, CUR_THREAD_HANDLE);  // (__appExit: who ended the process)
 	osSetSpeedupEnable(true);
 	gfxInitDefault();
-	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread);
-	// this status text lives on the bottom screen.
-	consoleInit(GFX_BOTTOM, NULL);
 
 	// Everything the port prints goes to the SD card (sdmc:/sms/log.txt).
 	// The previous run's log is kept as log-prev.txt (FAT's rename does not replace a file).
@@ -1650,6 +1658,23 @@ int main()
 	static char logBuf[64 << 10];
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
 	settings_for_run();
+	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread). The
+	// bottom one shows this status text, or the HUD (settings.txt hud_screen = bottom: the renderer
+	// draws it there, double-buffered in RGB565; the status text then is not shown).
+	{
+		char v[12];
+		const bool hudBottom = setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "bottom") == 0;
+		if (hudBottom) {
+			gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+			gfxSetDoubleBuffering(GFX_BOTTOM, true);
+			s_statusDraw = false;
+			GX3DS_SetHudScreen(1);
+			GX3DS_SetHudRedraw(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "always") == 0);
+		} else {
+			consoleInit(GFX_BOTTOM, NULL);
+		}
+		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
+	}
 
 	bool isNew = false;
 	APT_CheckNew3DS(&isNew);

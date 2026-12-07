@@ -1,0 +1,737 @@
+--- a/src/GC2D/GCConsole2.cpp
++++ b/src/GC2D/GCConsole2.cpp
+@@ -75,6 +75,39 @@
+ #include <System/DummyMactorString.hpp>
+ #include <System/DummyStrings.hpp>
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038, gx3ds_backend.cpp), settings.txt hud_screen = bottom: the HUD's
++// draws are marked (SMS3DS_HudScreen, in perform), and the shines, blue coins, coins and lives stay
++// shown (SMS3DS_HudAlways: their disappearing is left out, and the shines and blue coins, which a
++// stage starts with hidden, are brought in by the per-frame update, one row after another:
++// SMS3DS_RowsStep). The HUD's particles go in emitter group 7, which EmitterViewObj.cpp draws on
++// the bottom screen too; and only what changed is drawn again (SMS3DS_DrawHud). Nothing otherwise.
++extern "C" void SMS3DS_HudScreen(int mode);
++extern "C" int SMS3DS_HudAlways(void);
++// The rows' entry: frames since it began (-1: none running), for which console.
++static int s3dsRowsFrame = -1;
++static const void* s3dsRowsConsole;
++#endif
++
++static inline bool GCConsole2Emitter(JPAEmitterManager* manager,
++                                     const JGeometry::TVec3<f32>& position, s32 id,
++                                     JPACallBackBase<JPABaseEmitter*>* callBack,
++                                     JPACallBackBase2<JPABaseEmitter*, JPABaseParticle*>* particleCallBack)
++{
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways()) {
++		JPABaseEmitter* emitter = manager->createSimpleEmitterID(position, id, 7, 0, callBack,
++		                                                         particleCallBack);
++		if (!emitter)
++			return false;
++		manager->unkC4       = 1; // (as createEmitter leaves them)
++		manager->unkC8[0][0] = emitter;
++		return true;
++	}
++#endif
++	return manager->createEmitter(position, id, callBack, particleCallBack);
++}
++
+ JUTPoint TGCConsole2::cDownTopPoint(0, -100);
+ JUTPoint TGCConsole2::cDownMidPoint(0, 30);
+ JUTPoint TGCConsole2::cDownBotPoint(0, 0);
+@@ -332,7 +365,7 @@
+ 	JUTRect bounds(pane->getPane()->mGlobalBounds);
+ 	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-	gpEmitterManager4D2->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // fabricated: the coin counter's "swap the digit texture and puff a particle
+@@ -348,7 +381,7 @@
+ 	bounds = pane->getPane()->getGlobalBounds();
+ 	position.set(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-	manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // fabricated
+@@ -1119,16 +1152,16 @@
+ 
+ 	JGeometry::TVec3<f32> emitterPos(-20.0f, -20.0f, 0.0f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk124                  = gpEmitterManager4D2->unkC8[0][0];
+ 	unk124->setRate(0.01f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk164 = gpEmitterManager4D2->unkC8[0][0];
+ 	unk164->setStatus(JPABaseEmitter::STATUS_STOP_EMIT);
+ 	unk164->setRate(0.012f);
+ 
+-	gpEmitterManager4D2->createEmitter(emitterPos, 0x1FB, nullptr, nullptr);
++	GCConsole2Emitter(gpEmitterManager4D2, emitterPos, 0x1FB, nullptr, nullptr);
+ 	unk144 = gpEmitterManager4D2->unkC8[0][0];
+ 	unk144->setStatus(JPABaseEmitter::STATUS_STOP_EMIT);
+ 
+@@ -1362,6 +1395,10 @@
+ 
+ void TGCConsole2::startDisappearCoin()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	unk4D = true;
+ 	unk5A = true;
+ 
+@@ -1925,6 +1962,10 @@
+ 
+ void TGCConsole2::startDisappearStar()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	unk140->updatePaneOffset(40, 0,
+ 	                         unk26A + GCConsole2HideAboveScreenY(unk140));
+ 	unk160->updatePaneOffset(40, 0, GCConsole2HideAboveScreenY(unk160));
+@@ -1939,6 +1980,10 @@
+ 
+ void TGCConsole2::startAppearStar()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways() && s3dsRowsFrame >= 0 && s3dsRowsConsole == this)
++		return; // (the rows' entry is running: SMS3DS_RowsStep)
++#endif
+ 	if (unk34 || unk140->isInterpolatorAtZero())
+ 		return;
+ 
+@@ -2123,6 +2168,10 @@
+ 
+ void TGCConsole2::startDisappearMario()
+ {
++#if defined(__3DS__)
++	if (SMS3DS_HudAlways())
++		return;
++#endif
+ 	if (!unk3A8->getPane()->isVisible() || unk3B)
+ 		return;
+ 
+@@ -2504,7 +2553,7 @@
+ 	JGeometry::TVec3<f32> position(bounds.x1 + bounds.getWidth() * 0.5f,
+ 	                               bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+ 	JPAEmitterManager* manager = gpEmitterManager4D2;
+-	manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++	GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ }
+ 
+ // TODO: frame 0x50 short, instructions exact. The getWhite()/mWhite temps sit
+@@ -2744,7 +2793,7 @@
+ 			position.x = bounds.x1 + bounds.getWidth() * 0.5f;
+ 			position.y = bounds.y1 + bounds.getHeight() * 0.5f;
+ 			position.z = 0.0f;
+-			gpEmitterManager4D2->createEmitter(position, 0x1FC, nullptr,
++			GCConsole2Emitter(gpEmitterManager4D2, position, 0x1FC, nullptr,
+ 			                                   nullptr);
+ 
+ 			if (blueCoins % 10 == 0) {
+@@ -2753,7 +2802,7 @@
+ 				position.y = bounds.y1 + bounds.getHeight() * 0.5f;
+ 				position.z = 0.0f;
+ 				JPAEmitterManager* manager = gpEmitterManager4D2;
+-				manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++				GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ 			}
+ 		} else {
+ 			startAppearStar();
+@@ -3720,6 +3769,136 @@
+ }
+ 
+ // fabricated: the flags&1 HUD update, one inlined callee (see perform).
++#if defined(__3DS__)
++// The shine, blue coin and coin rows come in one after another, each the way retail brings in the
++// shine row (startAppearStar, processAppearStar): the row slides down from above the screen, its
++// icon drops in, then its cross and digits. SMS3DS_RowsStart takes the rows' end state from
++// retail's own appearing (run to its end), parks them, and SMS3DS_RowsStep plays the entry. The
++// slide takes the lives row's 50 frames (startAppearMario), eased out rather than retail's
++// constant speed: three rows one after another read as mechanical without it.
++static const int kRowsDelay = 15; // frames between one row's start and the next
++static const int kRowsSlide = 50; // frames of each row's slide
++static int s3dsRowsX[3], s3dsRowsY[3];
++static bool s3dsRowsShown[3][5]; // the cross, the second mark, the three digits: shown at the end
++
++static inline TExPane* SMS3DS_Row(TGCConsole2* c, int r)
++{
++	return r == 0 ? c->unk140 : r == 1 ? c->unk160 : c->unk108;
++}
++static inline TBoundPane*& SMS3DS_RowIcon(TGCConsole2* c, int r)
++{
++	return r == 0 ? c->unk128 : r == 1 ? c->unk148 : c->unkC8;
++}
++static inline TBoundPane*& SMS3DS_RowPart(TGCConsole2* c, int r, int k) // 0: cross, 1: second mark
++{
++	if (k == 0)
++		return r == 0 ? c->unk12C : r == 1 ? c->unk14C : c->unkCC;
++	return r == 0 ? c->unk130 : r == 1 ? c->unk150 : c->unkD0;
++}
++static inline J2DPane* SMS3DS_RowDigit(TGCConsole2* c, int r, int i)
++{
++	return r == 0 ? c->unk134[i]->getPane() : r == 1 ? c->unk154[i]->getPane()
++	                                                 : c->unkD4[i]->getPane();
++}
++
++static void SMS3DS_RowsStart(TGCConsole2* c)
++{
++	for (int r = 0; r < 3; ++r) {
++		TExPane* row = SMS3DS_Row(c, r);
++		s3dsRowsX[r] = (int)row->mOffsetInterpolator.getCurrentX();
++		s3dsRowsY[r] = (int)row->mOffsetInterpolator.getCurrentY();
++		row->mPane->move(row->mInitialBounds.x1 + s3dsRowsX[r],
++		                 row->mInitialBounds.y1 + GCConsole2HideAboveScreenY(row));
++		SMS3DS_RowIcon(c, r)->getPane()->hide();
++		for (int k = 0; k < 2; ++k) {
++			J2DPane* part = SMS3DS_RowPart(c, r, k)->getPane();
++			s3dsRowsShown[r][k] = part->isVisible();
++			part->hide();
++		}
++		for (int i = 0; i < 3; ++i) {
++			J2DPane* digit = SMS3DS_RowDigit(c, r, i);
++			s3dsRowsShown[r][2 + i] = digit->isVisible();
++			digit->hide();
++		}
++	}
++	s3dsRowsFrame   = 0;
++	s3dsRowsConsole = c;
++}
++
++static void SMS3DS_RowsStep(TGCConsole2* c)
++{
++	bool done = true;
++	for (int r = 0; r < 3; ++r) {
++		const int f = s3dsRowsFrame - r * kRowsDelay;
++		if (f < 0) {
++			done = false;
++			continue;
++		}
++		TExPane* row = SMS3DS_Row(c, r);
++		if (f <= kRowsSlide) {
++			// (the pane moved here, its offset interpolator left at the end retail's appearing
++			// put it at)
++			const f32 t    = 1.0f - (f32)f / kRowsSlide;
++			const f32 ease = 1.0f - t * t * t;
++			const int top  = GCConsole2HideAboveScreenY(row);
++			row->mPane->move(row->mInitialBounds.x1 + s3dsRowsX[r],
++			                 row->mInitialBounds.y1 + top
++			                     + (int)((s3dsRowsY[r] - top) * ease + 0.5f));
++		}
++		if (f == 0) {
++			SMS3DS_RowIcon(c, r)->getPane()->show();
++			SMS3DS_RowIcon(c, r)->setPanePosition(50, TGCConsole2::cDownTopPoint,
++			                                      TGCConsole2::cDownMidPoint,
++			                                      TGCConsole2::cDownMidPoint);
++		}
++		for (int k = 0; k < 2; ++k)
++			if (f == 14 + 10 * k && s3dsRowsShown[r][k]) {
++				SMS3DS_RowPart(c, r, k)->getPane()->show();
++				SMS3DS_RowPart(c, r, k)->setPanePosition(50, TGCConsole2::cDownTopPoint,
++				                                         TGCConsole2::cDownMidPoint,
++				                                         TGCConsole2::cDownMidPoint);
++			}
++		for (int i = 0; i < 3; ++i)
++			if (f == 28 + 6 * i && s3dsRowsShown[r][2 + i]) {
++				SMS3DS_RowDigit(c, r, i)->show();
++				if (r == 1)
++					c->unk154[i]->setPanePosition(50, TGCConsole2::cDownTopPoint,
++					                              TGCConsole2::cDownMidPoint,
++					                              TGCConsole2::cDownMidPoint);
++				else
++					(r == 0 ? c->unk134[i] : c->unkD4[i])
++					    ->setPanePosition(50, TGCConsole2::cDownTopPoint,
++					                      TGCConsole2::cDownMidPoint,
++					                      TGCConsole2::cDownMidPoint);
++			}
++		if (f < kRowsSlide)
++			done = false;
++		updateDownPaneState(SMS3DS_RowIcon(c, r), done);
++		updateDownPaneState(SMS3DS_RowPart(c, r, 0), done);
++		updateDownPaneState(SMS3DS_RowPart(c, r, 1), done);
++		for (int i = 0; i < 3; ++i) {
++			if (r == 1)
++				updateDownPaneState(c->unk154[i], done);
++			else
++				updateDownBlendPaneState(r == 0 ? c->unk134[i] : c->unkD4[i], done);
++		}
++	}
++
++	// The rows' sparkles follow their crosses, as retail's appearing has them.
++	JUTRect bounds(c->unkCC->getPane()->getGlobalBounds());
++	c->unk124->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++	bounds = c->unk12C->getPane()->getGlobalBounds();
++	c->unk144->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++	bounds = c->unk14C->getPane()->getGlobalBounds();
++	c->unk164->setGlobalTranslation(bounds.x1 + bounds.getWidth() * 0.5f,
++	                                bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
++
++	s3dsRowsFrame = done ? -1 : s3dsRowsFrame + 1;
++}
++#endif
++
+ static inline void updateConsole(TGCConsole2* console)
+ {
+ 	if (!console->unk50) {
+@@ -4056,6 +4235,39 @@
+ 		console->unk20 = coins;
+ 	}
+ 
++#if defined(__3DS__)
++	// The meter retail shows after 200 idle frames (below), shown and kept. Retail's appearing
++	// (the coins pushed down under the shines and blue coins) is run to its end at once, for
++	// where everything ends; the rows then come in one after another (SMS3DS_RowsStep).
++	if (s3dsRowsConsole != console)
++		s3dsRowsFrame = -1; // (a new stage's console)
++	if (SMS3DS_HudAlways() && s3dsRowsFrame >= 0)
++		SMS3DS_RowsStep(console);
++	else if (SMS3DS_HudAlways() && !console->unk34
++	    && !console->unk140->isInterpolatorAtZero()
++	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
++		// The coins first (startAppearStar would show their row without its icon and digits,
++		// and the game's own startAppearCoin then finds it shown), to their end too.
++		if (!console->unk108->getPane()->isVisible())
++			console->startAppearCoin();
++		for (int i = 0; console->unk4F && i < 120; ++i)
++			if (console->processAppearCoin(console->unk88++))
++				console->unk4F = 0;
++		console->startAppearStar();
++		console->startAppearMario(false);
++		for (int i = 0; console->unk34 && i < 120; ++i) {
++			bool done = true;
++			done &= console->processAppearStar(console->unk5C);
++			done &= console->processDownCoin(console->unk5C);
++			if (done) {
++				console->unk24 = TFlagManager::smInstance->getFlag(0x40000);
++				console->unk34 = 0;
++			}
++			++console->unk5C;
++		}
++		SMS3DS_RowsStart(console);
++	}
++#endif
+ 	if (gpMarioOriginal->mStatus == 0xC400201
+ 	    && gpMarDirector->mState != TMarDirector::STATE_UNK5 && !console->unk50) {
+ 		// Retail leaves the counter alone while the meter is hidden.
+@@ -4420,7 +4632,7 @@
+ 			JGeometry::TVec3<f32> position;
+ 			position.set(bounds.x1 + bounds.getWidth() * 0.5f,
+ 			             bounds.y1 + bounds.getHeight() * 0.5f, 0.0f);
+-			manager->createEmitter(position, 0x1FC, nullptr, nullptr);
++			GCConsole2Emitter(manager, position, 0x1FC, nullptr, nullptr);
+ 		}
+ 		console->unk444 = redCoins;
+ 	}
+@@ -4922,6 +5134,313 @@
+ #endif
+ }
+ 
++#if defined(__3DS__)
++// The HUD on the bottom screen redrawn only where it changed (settings.txt hud_redraw = changes; the
++// HUD always shown there, nothing else drawn over it but its own sparkles). The picture there is kept
++// from frame to frame; a frame redraws
++//  - all of it when anything outside FLUDD's corner changed (a counter, a row moving, the strip
++//    starting), then saves the rectangle the sparkles fly over;
++//  - else FLUDD's corner and the message strip (they overlap: the strip runs under the tank) when
++//    either changed or the strip is on, inside a clip that keeps the rest as it is;
++//  - and puts that saved rectangle back first when sparkles were drawn over it the frame before;
++//  - or nothing at all, the picture kept (no transfer).
++// "Changed": a hash of what the draw would use, per pane (position, turn, alpha, a picture's textures
++// and colours) and what drawWater, drawWaterBack and drawJuice draw themselves.
++extern "C" int SMS3DS_HudRect(int slot, int x0, int y0, int x1, int y1);
++extern "C" int SMS3DS_HudLost(void);
++extern "C" int SMS3DS_HudRectsApart(int slotA, int slotB);
++extern "C" int SMS3DS_HudRedrawChanges(void);
++extern "C" u32 VIGetRetraceCount(void);
++
++static u32 SMS3DS_Fnv(u32 h, const void* p, int n)
++{
++	const u8* b = (const u8*)p;
++	while (n-- > 0) {
++		h ^= *b++;
++		h *= 16777619u;
++	}
++	return h;
++}
++
++static void* s3dsPicVtbl;  // a J2DPicture's, a J2DTextBox's: the panes that draw something
++static void* s3dsTextVtbl;
++static bool s3dsSparkDrawn; // the HUD's sparkles were drawn this frame (EmitterViewObj.cpp)
++extern "C" void SMS3DS_HudSparkles(int drawn) { s3dsSparkDrawn = drawn != 0; }
++
++static u32 SMS3DS_HashPane(u32 h, J2DPane* p)
++{
++	h = SMS3DS_Fnv(h, &p->mBounds, sizeof p->mBounds);
++	h = SMS3DS_Fnv(h, &p->mRotation, sizeof p->mRotation);
++	h = SMS3DS_Fnv(h, &p->mRotAxis, 1);
++	h = SMS3DS_Fnv(h, &p->mRotateOffsetX, sizeof(int) * 2);
++	h = SMS3DS_Fnv(h, &p->mAlpha, 1);
++	h = SMS3DS_Fnv(h, &p->mIsInfluencedAlpha, 1);
++	if (*(void**)p == s3dsPicVtbl) {
++		J2DPicture* q = (J2DPicture*)p;
++		for (int i = 0; i < 4; ++i) {
++			// (a digit's texture is changed in place: its image, not only its JUTTexture)
++			const void* info = q->mTextures[i] ? (const void*)q->mTextures[i]->getTexInfo() : nullptr;
++			h                = SMS3DS_Fnv(h, &q->mTextures[i], sizeof(void*));
++			h                = SMS3DS_Fnv(h, &info, sizeof info);
++		}
++		h = SMS3DS_Fnv(h, &q->mTextureNum, 1);
++		h = SMS3DS_Fnv(h, q->unk104, sizeof q->unk104);
++		h = SMS3DS_Fnv(h, q->unk114, sizeof q->unk114);
++		h = SMS3DS_Fnv(h, &q->mWhite, sizeof q->mWhite);
++		h = SMS3DS_Fnv(h, &q->mBlack, sizeof q->mBlack);
++		h = SMS3DS_Fnv(h, q->mCornerColor, sizeof q->mCornerColor);
++		h = SMS3DS_Fnv(h, &q->mBlendKonstColor, sizeof q->mBlendKonstColor);
++		h = SMS3DS_Fnv(h, &q->mBlendKonstAlpha, sizeof q->mBlendKonstAlpha);
++	} else if (*(void**)p == s3dsTextVtbl) {
++		J2DTextBox* t = (J2DTextBox*)p;
++		h             = SMS3DS_Fnv(h, &t->mCharColor, sizeof t->mCharColor);
++		h             = SMS3DS_Fnv(h, &t->mGradColor, sizeof t->mGradColor);
++		if (t->mText)
++			for (const char* c = t->mText; *c; ++c)
++				h = SMS3DS_Fnv(h, c, 1);
++	}
++	return h;
++}
++
++// The pane tree as drawn (a hidden pane hides its children): FLUDD's corner into one hash, the rest
++// into the other.
++static void SMS3DS_HashTree(J2DPane* p, J2DPane* fludd, bool inFludd, u32& rest, u32& corner)
++{
++	if (!p->mVisible)
++		return;
++	inFludd     = inFludd || p == fludd;
++	const u32 h = SMS3DS_HashPane(2166136261u, p);
++	if (inFludd)
++		corner = SMS3DS_Fnv(corner, &h, sizeof h);
++	else
++		rest = SMS3DS_Fnv(rest, &h, sizeof h);
++	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
++		SMS3DS_HashTree(child->getObject(), fludd, inFludd, rest, corner);
++}
++
++// What drawWater, drawWaterBack and drawJuice use besides the tree (the X prompt's blink is its
++// alpha, unk288; the tank's water its level, unk2B8).
++static u32 SMS3DS_HashFluddOwn(TGCConsole2* c, u32 h)
++{
++	TWaterGun* gun = gpMarioOriginal->getFludd();
++	h              = SMS3DS_Fnv(h, &gun->mCurrentWater, sizeof gun->mCurrentWater);
++	const s32 nozzle = gun->getCurrentNozzleIndex();
++	h                = SMS3DS_Fnv(h, &nozzle, sizeof nozzle);
++	h                = SMS3DS_Fnv(h, &c->unk9A, sizeof c->unk9A);
++	h                = SMS3DS_Fnv(h, &c->unk9E, sizeof c->unk9E);
++	h                = SMS3DS_Fnv(h, &c->unk45, 2);
++	h                = SMS3DS_Fnv(h, &c->unk48, 1);
++	h                = SMS3DS_Fnv(h, &c->unk14, sizeof c->unk14);
++	h                = SMS3DS_Fnv(h, &c->unk50, 1);
++	const u8 alive   = gpMarioOriginal->getHealth() != 0 && gpMarioOriginal->getAir() != 0;
++	h                = SMS3DS_Fnv(h, &alive, 1);
++	J2DPane* own[]   = { c->unk26C->getPane(), c->unk270->getPane(), c->unk274->getPane(),
++		                 c->unk288,            c->unk2A0[0],         c->unk2A0[1],
++		                 c->unk2A0[2],         c->unk2AC[0],         c->unk2AC[1],
++		                 c->unk2AC[2] };
++	for (int i = 0; i < (int)(sizeof own / sizeof own[0]); ++i) {
++		if (!own[i]) // unk2AC[0] is never set (the game has no 'w_m1')
++			continue;
++		h = SMS3DS_Fnv(h, &own[i]->mVisible, 1);
++		h = SMS3DS_HashPane(h, own[i]);
++	}
++	h                = SMS3DS_Fnv(h, &c->unk29C->getPane()->mGlobalBounds, sizeof(JUTRect));
++	h                = SMS3DS_Fnv(h, &c->unk2B8, sizeof c->unk2B8);
++	h                = SMS3DS_Fnv(h, c->unk2BC, sizeof c->unk2BC);
++	const u8 yoshi   = gpMarioOriginal->mYoshi->onYoshi();
++	h                = SMS3DS_Fnv(h, &yoshi, 1);
++	h                = SMS3DS_Fnv(h, &gpModelWaterManager->unk5D5F, 1);
++	h                = SMS3DS_Fnv(h, &c->unkA2, 12);
++	h                = SMS3DS_Fnv(h, &c->unk328, sizeof c->unk328);
++	h                = SMS3DS_Fnv(h, &c->unk32C, sizeof c->unk32C);
++	h                = SMS3DS_Fnv(h, &c->unk334, sizeof c->unk334);
++	return h;
++}
++
++static inline bool SMS3DS_Draws(J2DPane* p)
++{
++	void* v = *(void**)p;
++	return v == s3dsPicVtbl || v == s3dsTextVtbl;
++}
++static inline bool SMS3DS_Meet(const JUTRect& a, const JUTRect& b, int gap)
++{
++	return a.x1 < b.x2 + gap && b.x1 < a.x2 + gap && a.y1 < b.y2 + gap && b.y1 < a.y2 + gap;
++}
++static void SMS3DS_Grow(JUTRect& r, bool& any, const JUTRect& b)
++{
++	if (!any) {
++		r   = b;
++		any = true;
++		return;
++	}
++	if (b.x1 < r.x1) r.x1 = b.x1;
++	if (b.y1 < r.y1) r.y1 = b.y1;
++	if (b.x2 > r.x2) r.x2 = b.x2;
++	if (b.y2 > r.y2) r.y2 = b.y2;
++}
++static void SMS3DS_Clamp(JUTRect& r)
++{
++	if (r.x1 < 0) r.x1 = 0;
++	if (r.y1 < 0) r.y1 = 0;
++	if (r.x2 > 640) r.x2 = 640;
++	if (r.y2 > 448) r.y2 = 448;
++}
++// Bounds of the drawing panes shown, FLUDD's corner's (inFludd) or the rest's outside `skip`.
++static void SMS3DS_Bounds(J2DPane* p, J2DPane* fludd, bool inFludd, bool wantFludd, const JUTRect* skip,
++                          JUTRect& r, bool& any)
++{
++	if (!p->mVisible)
++		return;
++	inFludd = inFludd || p == fludd;
++	if (SMS3DS_Draws(p) && inFludd == wantFludd && !(skip && SMS3DS_Meet(p->mGlobalBounds, *skip, 0))) {
++		SMS3DS_Grow(r, any, p->mGlobalBounds);
++	}
++	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
++		SMS3DS_Bounds(child->getObject(), fludd, inFludd, wantFludd, skip, r, any);
++}
++
++static struct {
++	const TGCConsole2* console;
++	bool valid, stripWas, cacheOk, partOk;
++	u32 restHash, cornerHash, retrace;
++	JUTRect part;            // FLUDD's corner and the strip (GX pixels)
++	int partSlot, cacheSlot, nextSlot;
++	int stat[4], statFrames; // frames redrawn whole, in part, only where sparkles were, not at all
++} s3dsHud;
++
++// After a whole redraw (the panes' global bounds just made): the part redrawn on its own and the
++// rectangle the sparkles fly over (the rest, with a margin for them; saved only if the cache holds
++// it and shares no tile with the part). The part: FLUDD's corner, the screen's bottom right from a
++// little above the tank (its top near 317; its nozzle jumps up to 100 GX pixels: setPanePosition(90, ...,
++// JUTPoint(0, -100), ...)) rather than its panes' bounds, which drawWater does not keep to (it
++// draws the tank's pictures at their own bounds, about 60 GX pixels left of where they show), and
++// the strip's rectangle when the strip is set up.
++static void SMS3DS_HudLayout(TGCConsole2* c)
++{
++	J2DPane* fludd = c->unk2F8->getPane();
++	JUTRect part(400, 214, 640, 448);
++	bool anyPart = true;
++	if (c->unk44)
++		SMS3DS_Grow(part, anyPart, c->unk544);
++	SMS3DS_Clamp(part);
++	JUTRect rest;
++	bool anyRest = false;
++	SMS3DS_Bounds(c->unkB0, fludd, false, false, anyPart ? &part : nullptr, rest, anyRest);
++	rest.x1 -= 24;
++	rest.y1 -= 24;
++	rest.x2 += 24;
++	rest.y2 += 24;
++	SMS3DS_Clamp(rest);
++
++	s3dsHud.part      = part;
++	s3dsHud.partOk    = anyPart;
++	s3dsHud.partSlot  = s3dsHud.nextSlot++ & 15;
++	s3dsHud.cacheSlot = s3dsHud.nextSlot++ & 15;
++	SMS3DS_HudRect(s3dsHud.partSlot, part.x1, part.y1, part.x2, part.y2);
++	s3dsHud.cacheOk = anyRest && SMS3DS_HudRect(s3dsHud.cacheSlot, rest.x1, rest.y1, rest.x2, rest.y2)
++	               && SMS3DS_HudRectsApart(s3dsHud.partSlot, s3dsHud.cacheSlot);
++}
++
++// The partial redraw: the drawing panes outside the part hidden for it (the clip keeps the picture
++// right without this; it saves their drawing).
++static J2DPane* s3dsHidden[256];
++static int s3dsHiddenN;
++static void SMS3DS_HideRest(J2DPane* p, J2DPane* fludd, bool inFludd, const JUTRect& part)
++{
++	if (!p->mVisible)
++		return;
++	inFludd = inFludd || p == fludd;
++	if (!inFludd && SMS3DS_Draws(p) && !SMS3DS_Meet(p->mGlobalBounds, part, 0)) {
++		if (s3dsHiddenN < 256) {
++			p->mVisible               = false;
++			s3dsHidden[s3dsHiddenN++] = p;
++		}
++		return;
++	}
++	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
++		SMS3DS_HideRest(child->getObject(), fludd, inFludd, part);
++}
++
++static void SMS3DS_DrawHud(TGCConsole2* c, JDrama::TGraphics* graphics)
++{
++	if (!SMS3DS_HudRedrawChanges()) {
++		SMS3DS_HudScreen(1);
++		drawConsole(c, graphics);
++		SMS3DS_HudScreen(0);
++		return;
++	}
++	if (!s3dsPicVtbl) {
++		s3dsPicVtbl  = *(void**)c->unk134[0]->getPane();
++		s3dsTextVtbl = *(void**)c->unk528;
++	}
++	J2DPane* fludd = c->unk2F8->getPane();
++	u32 rest = 2166136261u, corner = 2166136261u;
++	SMS3DS_HashTree(c->unkB0, fludd, false, rest, corner);
++	corner              = SMS3DS_HashFluddOwn(c, corner);
++	const u8 stripSetUp = c->unk44 != 0; // (its rectangle is part of the layout)
++	rest                = SMS3DS_Fnv(rest, &stripSetUp, 1);
++	if (stripSetUp)
++		rest = SMS3DS_Fnv(rest, &c->unk544, sizeof c->unk544);
++	const bool strip = c->unk44 && !c->unk43 && !c->unk42 && c->unk520->getPane()->isVisible();
++	const bool spark = s3dsSparkDrawn; // last frame's, to be wiped
++	s3dsSparkDrawn   = false;
++
++	// Whole: the first time, after a gap (the picture cleared, or frames without the HUD: the game
++	// runs ahead of the render side, which says so only later), or a change outside the corner.
++	const u32 now = VIGetRetraceCount();
++	bool whole    = !s3dsHud.valid || s3dsHud.console != c || SMS3DS_HudLost()
++	            || now - s3dsHud.retrace > 8 || rest != s3dsHud.restHash
++	            || (spark && !s3dsHud.cacheOk);
++	s3dsHud.retrace = now;
++	if (whole) {
++		SMS3DS_HudScreen(1);
++		drawConsole(c, graphics);
++		SMS3DS_HudLayout(c);
++		if (s3dsHud.cacheOk)
++			SMS3DS_HudScreen(0x40 | s3dsHud.cacheSlot);
++		SMS3DS_HudScreen(0);
++		s3dsHud.valid   = true;
++		s3dsHud.console = c;
++		++s3dsHud.stat[0];
++	} else {
++		const bool part = corner != s3dsHud.cornerHash || strip || s3dsHud.stripWas;
++		if (!part && !spark) {
++			SMS3DS_HudScreen(3);
++			++s3dsHud.stat[3];
++		} else {
++			SMS3DS_HudScreen(2);
++			if (spark)
++				SMS3DS_HudScreen(0x80 | s3dsHud.cacheSlot);
++			if (part) {
++				SMS3DS_HudScreen(0xC0 | s3dsHud.partSlot);
++				// (cleared to black by the render side as the clip starts: pica_bottom_pass)
++				s3dsHiddenN = 0;
++				SMS3DS_HideRest(c->unkB0, fludd, false, s3dsHud.part);
++				drawConsole(c, graphics);
++				for (int i = 0; i < s3dsHiddenN; ++i)
++					s3dsHidden[i]->mVisible = true;
++				SMS3DS_HudScreen(4);
++				++s3dsHud.stat[1];
++			} else {
++				++s3dsHud.stat[2];
++			}
++			SMS3DS_HudScreen(0);
++		}
++	}
++	s3dsHud.restHash   = rest;
++	s3dsHud.cornerHash = corner;
++	s3dsHud.stripWas   = strip;
++	if (++s3dsHud.statFrames == 600) {
++		OSReport("[hud] 600 frames on the bottom screen: redrawn whole %d, in part %d, under the "
++		         "sparkles only %d, not at all %d (sparkle rectangle cached: %s)\n",
++		         s3dsHud.stat[0], s3dsHud.stat[1], s3dsHud.stat[2], s3dsHud.stat[3],
++		         s3dsHud.cacheOk ? "yes" : "no");
++		s3dsHud.stat[0] = s3dsHud.stat[1] = s3dsHud.stat[2] = s3dsHud.stat[3] = 0;
++		s3dsHud.statFrames = 0;
++	}
++}
++#endif
++
+ // Retail's stack objects place each flag pass in one inlined callee: the
+ // referenced objects run, top down, the flags&1 pass's temporaries (blink
+ // rects over life-meter rects/colours) then its named locals in reverse
+@@ -4956,6 +5475,11 @@
+ 
+ 	if (flags & 8) {
+ 		SMS3DS_ZONE(9);
++#if defined(__3DS__)
++		if (SMS3DS_HudAlways())
++			SMS3DS_DrawHud(this, graphics);
++		else
++#endif
+ 		drawConsole(this, graphics);
+ 	}
+ }
+--- a/src/GC2D/PauseMenu2.cpp
++++ b/src/GC2D/PauseMenu2.cpp
+@@ -130,6 +130,13 @@
+ #include <MSound/MSoundBGM.hpp>
+ #include <System/DummyMactorString.hpp>
+ #include <System/DummyStrings.hpp>
++
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038): with the HUD on the bottom screen, the menu (all but its
++// darkening) is raised 56 GX pixels, to the middle of the screen the HUD's rows no longer take the
++// top of.
++extern "C" int SMS3DS_HudAlways(void);
++#endif
+ #include <sms_modhook.h>
+ 
+ // fabricated: the draw switch, inlined at each perform site (retail lays the
+@@ -328,6 +335,16 @@
+ #endif
+ 		snprintf(mScenarioName->getStringPtr(), 0x80, "%s", scenarioName);
+ 	}
++#if defined(__3DS__)
++	// The menu is one pane ('ROOT') with the darkening ('mask') inside it: the whole raised, the
++	// darkening put back.
++	if (SMS3DS_HudAlways()) {
++		for (JSUTree<J2DPane>* child = mScreen->getFirstChild(); child;
++		     child = child->getNextChild())
++			child->getObject()->add(0, -56);
++		mBackground->add(0, 56);
++	}
++#endif
+ }
+ 
+ // fabricated: binding levels over the pane arrays, +8 of low region each.
+--- a/src/System/EmitterViewObj.cpp
++++ b/src/System/EmitterViewObj.cpp
+@@ -15,6 +15,13 @@
+ // HUD's panes. Drawn as HUD, each moves with the third of the screen it is
+ // in, as the pane it was emitted at does.
+ extern "C" void GXPC_SetHud(int on);
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0038): with the HUD on the bottom screen, its particles (group 7,
++// GCConsole2.cpp) go there with it; the rest of the 2D ones (the pause menu's) stay on top.
++extern "C" void SMS3DS_HudScreen(int mode);
++extern "C" int SMS3DS_HudAlways(void);
++extern "C" void SMS3DS_HudSparkles(int drawn);
++#endif
+ extern JPAEmitterManager* gpEmitterManager4D2;
+ #endif
+ 
+@@ -93,6 +100,24 @@
+ 		bool hud = unk10 == gpEmitterManager4D2;
+ 		if (hud)
+ 			GXPC_SetHud(1);
++#if defined(__3DS__)
++		if (hud && SMS3DS_HudAlways()) {
++			for (u8 group = 0; group < 7; ++group)
++				unk10->draw(&drawInfo, group);
++			// (the HUD's next frame wipes them first: SMS3DS_HudSparkles, GCConsole2.cpp)
++			u32 particles                 = 0;
++			JSUList<JPABaseEmitter>* list = &unk10->unk44[7];
++			for (JSULink<JPABaseEmitter>* link = list->getFirst(); link != list->getEnd();
++			     link                       = link->getNext())
++				particles += link->getObject()->getParticleNumber();
++			SMS3DS_HudSparkles(particles != 0);
++			if (particles) {
++				SMS3DS_HudScreen(1);
++				unk10->draw(&drawInfo, 7);
++				SMS3DS_HudScreen(0);
++			}
++		} else
++#endif
+ 		unk10->draw(&drawInfo);
+ 		if (hud)
+ 			GXPC_SetHud(0);

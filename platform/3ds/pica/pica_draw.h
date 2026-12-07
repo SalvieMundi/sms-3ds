@@ -183,6 +183,20 @@ void pica_efb_readback_tag(const void* dest, uint32_t tag);
 /* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
  * one less (two copies in a row came out the same); *tag: the latest one's tag. */
 int pica_efb_readback_same(const void* dest, uint32_t* tag);
+/* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
+ * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
+void pica_bottom_pass(int mode);
+/* A rectangle (GX pixels) for pica_bottom_pass's save and restore modes; 0 when the cache cannot hold it. */
+int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1);
+/* 1 once after the bottom screen's picture was cleared for a frame without the HUD (then 0 again). */
+int pica_bottom_lost(void);
+/* 1 if the two rectangles (pica_bottom_rect slots) share no tile of the bottom screen's picture. */
+int pica_bottom_apart(int slotA, int slotB);
+/* Before the renderer starts: make the bottom screen's picture (settings.txt hud_screen = bottom). */
+void pica_set_hud_bottom(int on);
+/* Before the renderer starts: keep 64 KB of VRAM to restore the HUD's unchanged parts from
+   (settings.txt hud_redraw = changes; always redraws all of it and needs none). */
+void pica_set_hud_cache(int on);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */

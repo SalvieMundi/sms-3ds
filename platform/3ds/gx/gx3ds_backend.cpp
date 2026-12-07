@@ -6112,7 +6112,7 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -6964,6 +6964,7 @@ static void renderDrain() {
 		case RC_DRAW: renderDraw(h); break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;
 		case RC_PEEK: renderPeek(body); break;
+		case RC_SCREEN: pica_bottom_pass(body[0]); break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
@@ -8671,6 +8672,49 @@ static void peekQueue(uint16_t token) {
 		r->x = int16_t(x), r->y = int16_t(y), r->w = int16_t(w), r->h = int16_t(h);
 		rcCommit(size);
 	}
+}
+
+// The HUD on the bottom screen (settings.txt hud_screen = bottom). The game thread marks where the HUD's
+// draws start and end (decomp patch 3ds-0038, TGCConsole2::perform; SMS3DS_HudScreen), as a command in
+// the stream (kStreamOpScreen, GXPC_StreamScreen); the GX thread ends its batch there and queues the
+// switch (screenSwitch), and the render side draws what follows on the bottom screen's picture
+// (pica_bottom_pass), the 640x448 GX pixels over its 320x240.
+static bool s_hudBottom;
+extern "C" void GXPC_StreamScreen(uint8_t bottom);  // gx_fifo.cpp (patch 0057)
+extern "C" void GX3DS_SetHudScreen(int bottom) {
+	s_hudBottom = bottom != 0;
+	pica_set_hud_bottom(s_hudBottom);
+}
+extern "C" int SMS3DS_HudAlways(void) { return s_hudBottom; }  // decomp patch 3ds-0038: the HUD always shown
+// The mode byte goes through the stream as is: pica_bottom_pass lists them (the HUD redrawn only
+// where it changed: TGCConsole2's SMS3DS_DrawHud, decomp patch 3ds-0038).
+extern "C" void SMS3DS_HudScreen(int mode) {
+	if (s_hudBottom) GXPC_StreamScreen(uint8_t(mode));
+}
+// The rectangles those modes use (read by the render side when it gets to them: a ring of 16), and
+// whether the picture was cleared since (a frame without the HUD).
+extern "C" int SMS3DS_HudRect(int slot, int x0, int y0, int x1, int y1) { return pica_bottom_rect(slot, x0, y0, x1, y1); }
+extern "C" int SMS3DS_HudLost(void) { return pica_bottom_lost(); }
+extern "C" int SMS3DS_HudRectsApart(int slotA, int slotB) { return pica_bottom_apart(slotA, slotB); }
+// settings.txt hud_redraw: changes (default: the bottom screen's HUD redrawn only where it changed)
+// or always (all of it every frame, as the top screen's).
+static bool s_hudRedrawAlways;
+extern "C" void GX3DS_SetHudRedraw(int always) {
+	s_hudRedrawAlways = always != 0;
+	pica_set_hud_cache(s_hudBottom && !s_hudRedrawAlways);
+}
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
+void screenSwitch(uint8_t bottom) {
+	if (batchHasVertices()) flushBatch();
+	rcInit();
+	emitState();
+	const uint32_t size = uint32_t(sizeof(RecHdr) + 8 + 7) & ~7u;
+	uint8_t* p = rcReserve(size);
+	RecHdr* hd = reinterpret_cast<RecHdr*>(p);
+	hd->type = RC_SCREEN;
+	hd->size = size;
+	p[sizeof(RecHdr)] = bottom;
+	rcCommit(size);
 }
 
 // Render side: the window copied (depth as is, colour with its alpha in all four channels) and

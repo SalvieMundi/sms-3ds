@@ -1,0 +1,52 @@
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -359,6 +359,8 @@
+                                  // a state block's registers, in order (gx_api.cpp, GXPC_StateBlock)
+     kStreamOpBlock = 0xD1,       // u16 id, u16 n, then n host-order u32 values: the block's registers
+                                  // written with them, as its separate writes would have been
++    kStreamOpScreen = 0xD2,      // u8: the draws that follow on the bottom screen (1: the HUD there,
++                                 // 3DS settings.txt hud_screen) or the top (0); GXPC_StreamScreen
+ };
+ // The bytes of a kStreamOpJ3DShape before its groups, its op byte included (sms3ds_j3d.h).
+ enum { kJ3DShapeHead = 4 + offsetof(SMS3DSJ3DShapeOp, group) };
+@@ -393,6 +395,7 @@
+                                    // registers as the native records left them (else g's kreg,
+                                    // texture images, copy destination, as every batch)
+ void j3dStateOut();                // the registers written since the last state record, sent now
++void screenSwitch(uint8_t bottom); // kStreamOpScreen: the draws that follow on the bottom screen (1) or the top (0)
+ void j3dEmitSig(const uint32_t* w, uint32_t n);  // verify mode: the registers the render side should hold
+ void j3dEffKregTex(uint32_t* kreg, const uint8_t** tex);  // gx_fifo.cpp: konst colours, texture images now
+ #endif
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1291,6 +1291,7 @@
+     case kStreamOpFilterCheck: return avail < 5 ? 5 : 5 + 4 * p[4];
+     case kStreamOpProfObj: return 5;
+     case kStreamOpOrigin: return 2;
++    case kStreamOpScreen: return 2;
+     case kStreamOpJ3DMat: return 10;
+     case kStreamOpJ3DShape:
+         return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group) + p[3] * uint32_t(kJ3DShapeMtxBytes);
+@@ -1580,6 +1581,7 @@
+         GXPC_ProfObj = be32(p + 1);
+         break;
+     case kStreamOpOrigin: setOrigin(p[1] & 7); break;
++    case kStreamOpScreen: screenSwitch(p[1]); break;
+     case kStreamOpJ3DMat:
+     case kStreamOpJ3DShape:
+     case kStreamOpJ3DEnd: natOp(p); break;
+@@ -3978,6 +3980,14 @@
+ void GXPC_StreamOrigin(uint8_t origin) {
+     if (g_gxStream && !getPipeRedirect()) streamOp(kStreamOpOrigin, &origin, 1);
+ }
++// The draws that follow on the bottom screen (1) or the top (0), in order with them: on the GX thread
++// (kStreamOpScreen), or at once without it. Not while the pipe is redirected (a display list being
++// recorded): the op would land in the list.
++void GXPC_StreamScreen(uint8_t bottom) {
++    if (getPipeRedirect()) return;
++    if (g_gxStream) streamOp(kStreamOpScreen, &bottom, 1);
++    else screenSwitch(bottom);
++}
+ void GXPC_StreamBytes(const void* bytes, uint32_t n) { pipePut(static_cast<const uint8_t*>(bytes), n); }
+ // The GX thread: executes the whole commands in [p, p + n) and returns the bytes used; a command
+ // cut at the end is left, *need its whole length.
