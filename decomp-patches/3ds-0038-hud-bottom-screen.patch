@@ -335,7 +335,7 @@
  		}
  		console->unk444 = redCoins;
  	}
-@@ -4922,6 +5134,311 @@
+@@ -4922,6 +5134,313 @@
  #endif
  }
  
@@ -444,6 +444,8 @@
 +		                 c->unk2A0[2],         c->unk2AC[0],         c->unk2AC[1],
 +		                 c->unk2AC[2] };
 +	for (int i = 0; i < (int)(sizeof own / sizeof own[0]); ++i) {
++		if (!own[i]) // unk2AC[0] is never set (the game has no 'w_m1')
++			continue;
 +		h = SMS3DS_Fnv(h, &own[i]->mVisible, 1);
 +		h = SMS3DS_HashPane(h, own[i]);
 +	}
@@ -647,7 +649,7 @@
  // Retail's stack objects place each flag pass in one inlined callee: the
  // referenced objects run, top down, the flags&1 pass's temporaries (blink
  // rects over life-meter rects/colours) then its named locals in reverse
-@@ -4956,6 +5473,11 @@
+@@ -4956,6 +5475,11 @@
  
  	if (flags & 8) {
  		SMS3DS_ZONE(9);
