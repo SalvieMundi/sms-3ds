@@ -1086,7 +1086,17 @@ struct TexEntry {
 	uint32_t draws = 0, draws0 = 0;              // draws that sampled it, so far and at the last report
 	uint32_t uploadFrame = 0;                    // when it was last uploaded
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
+	bool half = false;                           // a 2D picture's, at half size (s_hudHalf)
 };
+// The HUD's and menus' colour pictures (2D draws: orthographic; RGB565 / RGB5A3 / RGBA8 / CMPR without
+// mip levels) are made for 640x480 and shown at about half that: kept at half size, box-filtered,
+// they take a quarter of the memory and look smoother than the GPU's own sampling of the full ones,
+// which skips texels (settings.txt hud_textures). Not the grey formats: the fonts' sheets pack their
+// glyphs edge to edge, and halved, neighbouring glyphs ran into each other. In RGBA4 where they would
+// take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of opaque and
+// translucent texels, which no 16-bit format holds exactly; no difference seen in the HUD.
+static bool s_hudHalf = true, s_hudRgba4 = true;
+extern "C" void GX3DS_SetHudTextures(int half, int rgba4) { s_hudHalf = half != 0, s_hudRgba4 = rgba4 != 0; }
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf;
@@ -1549,7 +1559,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
 
-	const uint32_t pw = pow2Side(w), ph = pow2Side(h);
+	uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	const bool i8Direct = fmt == 1;  // I8: decoded straight into an I8 texture (I, alpha read from red)
 	int levels = 1;
 	if (mipLevels > 1) {
@@ -1590,13 +1600,18 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	} else {
 		tf = PICA_TF_I8;
 	}
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf)) {
+	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && levels == 1 && fmt >= 4 && !etcLater;
+	const bool half = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
+	if (half) pw /= 2, ph /= 2;
+	if (picture2d && s_hudRgba4 && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half)) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
 	}
 	if (!e.tex) {
 		e.levels = levels;
+		e.half = half;
 		e.tex = levels > 1 ? pica_tex_create_mip(pw, ph, levels, 0.f, tf)
 		                   : pica_tex_create_fmt(pw, ph, tf);
 		if (!e.tex) {
@@ -1624,7 +1639,21 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		evictTextures();
 		return e.tex;
 	}
-	if (pw != w || ph != h) {  // nearest resample to the power-of-two size
+	if (half) {  // box filter down
+		s_scaleBuf.resize(size_t(pw) * ph * 4);
+		for (uint32_t y = 0; y < ph; y++) {
+			const uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
+			for (uint32_t x = 0; x < pw; x++) {
+				const uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
+				uint32_t sum[4] = {0, 0, 0, 0}, n = 0;
+				for (uint32_t yy = y0; yy < y1; yy++)
+					for (uint32_t xx = x0; xx < x1; xx++, n++)
+						for (int c = 0; c < 4; c++) sum[c] += s_decodeBuf[(size_t(yy) * w + xx) * 4 + c];
+				for (int c = 0; c < 4; c++) s_scaleBuf[(size_t(y) * pw + x) * 4 + c] = uint8_t((sum[c] + n / 2) / n);
+			}
+		}
+		src = s_scaleBuf.data();
+	} else if (pw != w || ph != h) {  // nearest resample to the power-of-two size
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
 			const uint8_t* row = s_decodeBuf.data() + size_t(y * h / ph) * w * 4;
