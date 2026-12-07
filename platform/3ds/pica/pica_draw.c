@@ -74,6 +74,17 @@ static C3D_RenderTarget* s_efb;
  * GX pixels (640x448) over the whole screen through a tilted projection. */
 static C3D_RenderTarget* s_bot;
 static int s_botOn, s_botDrawn, s_botShown, s_botWanted;
+/* The HUD there redrawn only where it changed (pica_bottom_pass's modes): one rectangle of the
+ * picture (the counters, which the HUD's sparkles fly over) saved after the HUD draws it and put
+ * back before the sparkles are drawn again. s_botRect: the rectangles the game sets (GX pixels),
+ * a ring so that each save or restore uses the one current when it was queued. */
+#define BOT_CACHE_BYTES (64u << 10)
+static uint8_t* s_botCache;
+static int16_t s_botRect[16][4];
+/* While the HUD is redrawn in part, its draws kept inside that part (its portrait pixels; 0: no
+ * clip). s_botLost: the picture was cleared for a frame without the HUD (pica_bottom_lost). */
+static int s_botClip, s_botClipU0, s_botClipV0, s_botClipU1, s_botClipV1;
+static volatile int s_botLost;
 void pica_set_hud_bottom(int on) { if (!s_ready) s_botWanted = on != 0; }
 static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? s_bot : s_efb; }
 static C3D_Tex s_efbTex;
@@ -281,6 +292,7 @@ int pica_init(void)
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
 		s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
 		if (s_bot) C3D_RenderTargetSetOutput(s_bot, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
+		if (s_bot) s_botCache = (uint8_t*)vramAlloc(BOT_CACHE_BYTES);
 		s_botShown = s_bot != NULL; /* (so the first frame clears it: the screen's memory starts unset) */
 		fprintf(stderr, s_bot ? "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n"
 		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");
@@ -2384,8 +2396,20 @@ static void apply_state(const PicaState* st, uint32_t same)
 			const float kx = 320.0f / PICA_EFB_WIDTH, ky = 240.0f / PICA_EFB_HEIGHT;
 			const float u0 = 240.0f - st->sc_y1 * ky, u1 = 240.0f - st->sc_y0 * ky;
 			const float v0 = 320.0f - st->sc_x1 * kx, v1 = 320.0f - st->sc_x0 * kx;
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, u0 < 0.0f ? 0 : (u32)(u0 + 1e-3f), v0 < 0.0f ? 0 : (u32)(v0 + 1e-3f),
-			               u1 < 0.0f ? 0 : (u32)ceilf(u1 - 1e-3f), v1 < 0.0f ? 0 : (u32)ceilf(v1 - 1e-3f));
+			int su0 = u0 < 0.0f ? 0 : (int)(u0 + 1e-3f), sv0 = v0 < 0.0f ? 0 : (int)(v0 + 1e-3f);
+			int su1 = u1 < 0.0f ? 0 : (int)ceilf(u1 - 1e-3f), sv1 = v1 < 0.0f ? 0 : (int)ceilf(v1 - 1e-3f);
+			if (s_botClip) {
+				if (su0 < s_botClipU0) su0 = s_botClipU0;
+				if (sv0 < s_botClipV0) sv0 = s_botClipV0;
+				if (su1 > s_botClipU1) su1 = s_botClipU1;
+				if (sv1 > s_botClipV1) sv1 = s_botClipV1;
+				if (su1 < su0) su1 = su0;
+				if (sv1 < sv0) sv1 = sv0;
+			}
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)su0, (u32)sv0, (u32)su1, (u32)sv1);
+		} else if (s_botOn && s_botClip) {
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)s_botClipU0, (u32)s_botClipV0, (u32)s_botClipU1,
+			               (u32)s_botClipV1);
 		} else if (s_botOn) {
 			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 		} else if (st->scissor) {
@@ -2485,10 +2509,16 @@ void pica_clear_rect(float x, float y, float w, float h, uint32_t rgba, uint32_t
 	/* 0xRRGGBBAA -> the constant's 0xAABBGGRR */
 	C3D_TexEnvColor(env, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
 	passthrough_from(1);
-	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+	if (s_botOn && s_botClip) /* (the bottom screen's HUD redrawn in part: pica_bottom_pass) */
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)s_botClipU0, (u32)s_botClipV0, (u32)s_botClipU1, (u32)s_botClipV1);
+	else
+		C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
+	if (s_botOn) /* (no depth buffer there) */
+		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	else
+		C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 	cpu_mode();
 	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
@@ -2521,14 +2551,116 @@ void pica_efb_map_pass(float right, float bottom)
 	if (s_in_frame) draw_on(game_rt());
 }
 
-/* The HUD on the bottom screen (gx3ds_backend.cpp, settings.txt hud_screen): the draws that follow go
- * to the bottom screen's picture (on), or back to the EFB. Cleared at its first draw of a frame;
- * a frame that draws none there clears it once (pica_present). */
-void pica_bottom_pass(int on)
+/* A rectangle of the bottom screen's picture in its tiles: GX pixels (the 640x448 over the portrait
+ * 240x320, as efb_proj_make's tilted projection lays them) to whole 8x8 tiles, 30 to a tile row. */
+static int bottom_tiles(int slot, int* tu0, int* tv0, int* tu1, int* tv1)
+{
+	const int16_t* r = s_botRect[slot & 15];
+	*tu0 = (240 - r[3] * 240 / 448) >> 3;
+	*tu1 = (240 - r[1] * 240 / 448 + 7) >> 3;
+	*tv0 = (320 - r[2] / 2) >> 3;
+	*tv1 = (320 - r[0] / 2 + 7) >> 3;
+	if (*tu0 < 0) *tu0 = 0;
+	if (*tv0 < 0) *tv0 = 0;
+	if (*tu1 > 30) *tu1 = 30;
+	if (*tv1 > 40) *tv1 = 40;
+	if (*tu1 < *tu0) *tu1 = *tu0;
+	if (*tv1 < *tv0) *tv1 = *tv0;
+	return *tu1 > *tu0 && *tv1 > *tv0 && (uint32_t)(*tu1 - *tu0) * (uint32_t)(*tv1 - *tv0) * 128u <= BOT_CACHE_BYTES;
+}
+
+int pica_bottom_lost(void)
+{
+	const int lost = s_botLost;
+	if (lost) s_botLost = 0;
+	return lost;
+}
+
+int pica_bottom_apart(int slotA, int slotB)
+{
+	int a[4], b[4];
+	bottom_tiles(slotA, &a[0], &a[1], &a[2], &a[3]);
+	bottom_tiles(slotB, &b[0], &b[1], &b[2], &b[3]);
+	return a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+}
+
+int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1)
+{
+	int16_t* r = s_botRect[slot & 15];
+	r[0] = (int16_t)x0, r[1] = (int16_t)y0, r[2] = (int16_t)x1, r[3] = (int16_t)y1;
+	int tu0, tv0, tu1, tv1;
+	return s_botCache && bottom_tiles(slot, &tu0, &tv0, &tu1, &tv1);
+}
+
+/* The rectangle copied between the picture and the cache (save: into the cache), by the GPU in its
+ * place in the frame: the draws queued so far go into the frame's queue first, as at its end. */
+static void bottom_copy(int slot, int save)
+{
+	int tu0, tv0, tu1, tv1;
+	if (!s_botCache || !bottom_tiles(slot, &tu0, &tv0, &tu1, &tv1)) return;
+	if (s_ovl) {
+		u32* buf;
+		u32 size;
+		if (C3Di_SplitFrame(&buf, &size)) GX_ProcessCommandList(buf, size * 4, GX_CMDLIST_FLUSH);
+	} else {
+		flush_rings();
+		C3D_FrameSplit(GX_CMDLIST_FLUSH);
+	}
+	/* (the tile rows in memory run the other way from the scissor's rows: the last first) */
+	const uint32_t width = (uint32_t)(tu1 - tu0) * 128u, gap = 30u * 128u - width;
+	const uint32_t size = width * (uint32_t)(tv1 - tv0);
+	uint8_t* pic = (uint8_t*)s_bot->frameBuf.colorBuf + ((uint32_t)(40 - tv1) * 30u + (uint32_t)tu0) * 128u;
+	if (save)
+		GX_TextureCopy((u32*)pic, GX_BUFFER_DIM(width >> 4, gap >> 4), (u32*)s_botCache,
+		               GX_BUFFER_DIM(width >> 4, 0), size, 8);
+	else
+		GX_TextureCopy((u32*)s_botCache, GX_BUFFER_DIM(width >> 4, 0), (u32*)pic,
+		               GX_BUFFER_DIM(width >> 4, gap >> 4), size, 8);
+	draw_on(game_rt()); /* (the target again after the split) */
+}
+
+/* The HUD on the bottom screen (gx3ds_backend.cpp, settings.txt hud_screen), by mode:
+ *  0: the draws that follow go back to the EFB;
+ *  1: they go to the bottom screen's picture, cleared at its first draw of a frame;
+ *  2: they go there over what it already shows (the HUD redrawn only where it changed);
+ *  3: nothing drawn there this frame, and what it shows is kept (no clear, no transfer);
+ *  4: the clip below ended;
+ *  0x40 | slot, 0x80 | slot: the rectangle s_botRect[slot] saved to the cache, or put back from it;
+ *  0xC0 | slot: the draws that follow kept inside s_botRect[slot] (whole tiles).
+ * A frame that draws none there and keeps nothing clears it once (pica_present). */
+void pica_bottom_pass(int mode)
 {
 	if (!pica_init()) return;
-	on = on != 0;
-	if (on && !s_bot) return;
+	if (mode && !s_bot) return;
+	if ((mode & 0xC0) == 0xC0) {
+		int tu0, tv0, tu1, tv1;
+		bottom_tiles(mode & 15, &tu0, &tv0, &tu1, &tv1);
+		s_botClip = 1;
+		s_botClipU0 = tu0 * 8, s_botClipV0 = tv0 * 8, s_botClipU1 = tu1 * 8, s_botClipV1 = tv1 * 8;
+		/* Cleared here, whole tiles (past the rectangle on every side, the clip bounding it), so
+		 * that the game's own GX state is left as its draws expect. */
+		if (s_botOn) {
+			const int16_t* r = s_botRect[mode & 15];
+			pica_clear_rect((float)(r[0] - 32), (float)(r[1] - 32), (float)(r[2] - r[0] + 64),
+			                (float)(r[3] - r[1] + 64), 0x000000FFu, 0);
+		}
+		s_last_valid = 0; /* (the scissor again) */
+		return;
+	}
+	if (mode == 4) {
+		s_botClip = 0;
+		s_last_valid = 0;
+		return;
+	}
+	if (mode & 0xC0) {
+		if (s_botOn) bottom_copy(mode & 15, (mode & 0x40) != 0);
+		return;
+	}
+	if (mode == 3) {
+		s_botDrawn = 1;
+		return;
+	}
+	const int on = mode != 0;
 	if (on == s_botOn) return;
 	if (!s_in_frame) frame_begin();
 	s_botOn = on;
@@ -2536,7 +2668,7 @@ void pica_bottom_pass(int on)
 	set_cpu_proj(&s_projEfb);
 	s_last_valid = 0;
 	if (on && !s_botDrawn) {
-		C3D_RenderTargetClear(s_bot, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB565) */
+		if (mode == 1) C3D_RenderTargetClear(s_bot, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB565) */
 		s_botDrawn = 1;
 	}
 	draw_on(game_rt());
@@ -2855,6 +2987,7 @@ void pica_present(void)
 	if (s_bot && !s_botDrawn && s_botShown) {
 		C3D_RenderTargetClear(s_bot, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB565) */
 		s_bot->used = true;
+		s_botLost = 1;
 	}
 	s_botShown = s_botDrawn;
 	s_botDrawn = 0;

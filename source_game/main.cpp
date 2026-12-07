@@ -636,6 +636,10 @@ static const char kDefaultSettings[] =
     "# status text there is not).\n"
     "hud_screen = top\n"
     "\n"
+    "# With the HUD on the bottom screen: redrawn only where it changed (changes, the default: the\n"
+    "# same picture for less work) or all of it every frame (always).\n"
+    "hud_redraw = changes\n"
+    "\n"
     "# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour\n"
     "# steps) or exact (exact: 32 bits where 16 do not hold them).\n"
     "hud_texture_format = rgba4\n"
@@ -779,6 +783,7 @@ static const char kDefaultSettings[] =
 extern "C" void GX3DS_SetMips(int mode);
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
+extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
@@ -1664,6 +1669,7 @@ int main()
 			gfxSetDoubleBuffering(GFX_BOTTOM, true);
 			s_statusDraw = false;
 			GX3DS_SetHudScreen(1);
+			GX3DS_SetHudRedraw(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "always") == 0);
 		} else {
 			consoleInit(GFX_BOTTOM, NULL);
 		}

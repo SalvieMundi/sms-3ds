@@ -8686,9 +8686,21 @@ extern "C" void GX3DS_SetHudScreen(int bottom) {
 	pica_set_hud_bottom(s_hudBottom);
 }
 extern "C" int SMS3DS_HudAlways(void) { return s_hudBottom; }  // decomp patch 3ds-0038: the HUD always shown
-extern "C" void SMS3DS_HudScreen(int bottom) {
-	if (s_hudBottom) GXPC_StreamScreen(uint8_t(bottom != 0));
+// The mode byte goes through the stream as is: pica_bottom_pass lists them (the HUD redrawn only
+// where it changed: TGCConsole2's SMS3DS_DrawHud, decomp patch 3ds-0038).
+extern "C" void SMS3DS_HudScreen(int mode) {
+	if (s_hudBottom) GXPC_StreamScreen(uint8_t(mode));
 }
+// The rectangles those modes use (read by the render side when it gets to them: a ring of 16), and
+// whether the picture was cleared since (a frame without the HUD).
+extern "C" int SMS3DS_HudRect(int slot, int x0, int y0, int x1, int y1) { return pica_bottom_rect(slot, x0, y0, x1, y1); }
+extern "C" int SMS3DS_HudLost(void) { return pica_bottom_lost(); }
+extern "C" int SMS3DS_HudRectsApart(int slotA, int slotB) { return pica_bottom_apart(slotA, slotB); }
+// settings.txt hud_redraw: changes (default: the bottom screen's HUD redrawn only where it changed)
+// or always (all of it every frame, as the top screen's).
+static bool s_hudRedrawAlways;
+extern "C" void GX3DS_SetHudRedraw(int always) { s_hudRedrawAlways = always != 0; }
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
 void screenSwitch(uint8_t bottom) {
 	if (batchHasVertices()) flushBatch();
 	rcInit();
