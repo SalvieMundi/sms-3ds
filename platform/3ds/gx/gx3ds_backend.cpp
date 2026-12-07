@@ -1581,7 +1581,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
-	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && !fontSheet(ptr);  // (hud_textures)
+	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
+	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
+	// and the intro movie ran at 80 ms a frame instead of 34.
+	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && w <= 256 && h <= 256 &&
+	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
 	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf);
