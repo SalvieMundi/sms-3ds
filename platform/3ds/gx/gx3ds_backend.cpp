@@ -1099,11 +1099,13 @@ struct TexEntry {
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
 	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
 	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
+	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce), and the most it can take
 	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
-	// with levels whose level 0 is not blank), and the last frames a draw showed it closer than
-	// kReduceClose and kReduceNear texels a pixel (densityNote); gw x gh its GX size.
+	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
+	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
+	// gw x gh its GX size.
 	bool reducible = false;
-	uint32_t closeFrame = 0, nearFrame = 0, gw = 0, gh = 0;
+	uint32_t closeFrame[2] = {0, 0}, nearFrame[2] = {0, 0}, gw = 0, gh = 0;
 };
 // The HUD's and menus' pictures (2D draws: orthographic, without mip levels) are made for 640x480
 // and shown at about half that: kept at half size, box-filtered, they take a quarter of the memory
@@ -1117,7 +1119,8 @@ static bool s_hudHalf = true, s_hudRgba4 = true;
 // that may be (TexEntry::reducible) is kept smaller only while every draw of it shows it at
 // kReduceNear texels a pixel or more for kReduceWait frames, at full size again the frame after a
 // draw shows it under kReduceClose (densityNote): at 2 texels a pixel the GPU skips every other
-// texel of the full one, so the half one shows the same detail. Otherwise: mips leaves out a
+// texel of the full one, so the half one shows the same detail. A quarter likewise at twice those
+// (4 texels a pixel), back to half under it. Otherwise: mips leaves out a
 // mipmapped texture's level 0. At 400x240 the GPU picks a level about one finer than the GameCube's
 // 640x448 would only where a texture is magnified, so every pixel whose level was 1 or more is the
 // same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
@@ -1589,12 +1592,17 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.usedFrame = s_rFrames;
 	e.draws++;
 	s_mapEntry[map & 7] = &e;
-	if (!e.tex) e.nearFrame = s_rFrames;  // full size until its draws have been seen
-	bool wantReduce = false;
-	if (s_texReduce == 3 && e.reducible)
-		wantReduce = (e.half || e.top) ? s_rFrames - e.closeFrame > kDensEvery
-		                               : s_rFrames - e.nearFrame > kReduceWait && s_rFrames - e.uploadFrame > kReduceWait;
-	const bool reduceChange = s_texReduce == 3 && e.tex && e.reducible && (e.half || e.top) != wantReduce;
+	if (!e.tex) e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
+	// Down a step at once when a draw showed it closer than its step allows; up one when every draw
+	// has shown it far enough for the next for kReduceWait frames (and as long since its last upload).
+	int wantLevel = 0;
+	if (s_texReduce == 3 && e.reducible) {
+		int lv = e.reduce;
+		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
+		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait && lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
+		wantLevel = lv;
+	}
+	const bool reduceChange = s_texReduce == 3 && e.tex && e.reducible && e.reduce != wantLevel;
 	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
@@ -1636,7 +1644,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
 	const bool recentUpload = e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
-	const bool half3d = bigFlat && ((s_texReduce == 2 && !recentUpload) || (s_texReduce == 3 && wantReduce));
+	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
+	int shrink = !bigFlat ? 0 : s_texReduce == 2 ? !recentUpload : s_texReduce == 3 ? wantLevel : 0;
+	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
+	const bool half3d = shrink > 0;
 	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d;
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
@@ -1644,10 +1655,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
-		if (levels > 1 && !blank && (s_texReduce == 1 || s_texReduce == 2 || (s_texReduce == 3 && wantReduce))) top = 1;
+		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : s_texReduce == 3 ? wantLevel : 0;
+		top = std::min(top, levels - 1);
 		e.reducible = levels > 1 && !blank;
+		e.maxReduce = uint8_t(std::min(2, levels - 1));
 	} else {
 		e.reducible = bigFlat;
+		int mr = 0;
+		while (mr < 2 && (pow2Side(w) >> (mr + 1)) >= 8 && (pow2Side(h) >> (mr + 1)) >= 8) mr++;
+		e.maxReduce = uint8_t(mr);
 	}
 	e.gw = w, e.gh = h;
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
@@ -1684,10 +1700,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		tf = PICA_TF_I8;
 	}
 	const bool half = ((picture2d && s_hudHalf) || half3d) && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
-	if (half) pw /= 2, ph /= 2;
+	if (half) pw >>= half3d ? shrink : 1, ph >>= half3d ? shrink : 1;
+	const int applied = half && half3d ? shrink : top;  // the halvings this upload makes
 	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && !etcLater && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top)) {
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.reduce != applied)) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
@@ -1696,6 +1713,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.levels = levels;
 		e.half = half;
 		e.top = uint8_t(top);
+		e.reduce = uint8_t(applied);
 		e.tex = levels - top > 1 ? pica_tex_create_mip(pw, ph, levels - top, 0.f, tf)
 		                   : pica_tex_create_fmt(pw, ph, tf);
 		if (!e.tex) {
@@ -5660,22 +5678,26 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 	for (int u = 0; u < tev.nUnits && u < PICA_MAX_TEX; u++) {
 		if (!utex[u] || ucopy[u]) continue;
 		TexEntry* e = s_mapEntry[tev.pairMap[tev.unitPair[u]] & 7];
-		if (!e || !e->reducible || e->tex != utex[u] || e->closeFrame == s_rFrames) continue;
+		if (!e || !e->reducible || e->tex != utex[u] || e->closeFrame[0] == s_rFrames) continue;
 		ents[u] = e;
 		any = true;
 	}
 	if (!any) return;
-	auto close = [&](int u, bool isClose) {
-		if (isClose) ents[u]->closeFrame = s_rFrames;
-		ents[u]->nearFrame = s_rFrames;
-		s_densClose += isClose;
+	// What a draw showing the texture at `ratio` texels a pixel rules out (0: the camera reaches it).
+	auto note = [&](int u, float ratio) {
+		for (int k = 0; k < 2; k++) {
+			const float step = float(1 << k);
+			if (ratio < kReduceClose * step) ents[u]->closeFrame[k] = s_rFrames;
+			if (ratio < kReduceNear * step) ents[u]->nearFrame[k] = s_rFrames;
+		}
+		s_densClose += ratio < kReduceClose;
 	};
 	s_densDraws++;
 	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
 	if (!r_arena || s_mapOn || ortho || !r_nidx) {
 		s_densUnknown++;
 		for (int u = 0; u < PICA_MAX_TEX; u++)
-			if (ents[u]) close(u, true);
+			if (ents[u]) note(u, 0.f);
 		return;
 	}
 	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
@@ -5740,26 +5762,27 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 		}
 		best *= texSide;
 		if (reach) {
-			close(u, true);
+			note(u, 0.f);
 			continue;
 		}
-		if (best < kReduceClose) close(u, true);
-		else if (best < kReduceNear) close(u, false);
+		note(u, best);
 	}
 }
 
 static void texReduceLog(double frames) {
 	if (s_texReduce != 3) return;
-	uint32_t n = 0, nRed = 0;
+	uint32_t n = 0, nRed = 0, nQuarter = 0;
 	for (const auto& kv : s_texCache) {
 		const TexEntry& e = kv.second;
 		if (!e.tex || !e.reducible || s_rFrames - e.usedFrame > 2) continue;
 		n++;
-		nRed += e.half || e.top;
+		nRed += e.reduce > 0;
+		nQuarter += e.reduce > 1;
 	}
-	fprintf(stderr, "[perf]   texture_reduce auto: %u of %u textures in use that may be smaller kept smaller | their draws %.1f a frame, "
-	        "%.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured, %.2f ms a frame\n",
-	        unsigned(nRed), unsigned(n), s_densDraws / frames, s_densClose / frames, s_densUnknown / frames, unsigned(s_densGeo.size()),
+	fprintf(stderr, "[perf]   texture_reduce auto: %u of %u textures in use that may be smaller kept smaller (%u at a quarter) | "
+	        "their draws %.1f a frame, %.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured, "
+	        "%.2f ms a frame\n",
+	        unsigned(nRed), unsigned(n), unsigned(nQuarter), s_densDraws / frames, s_densClose / frames, s_densUnknown / frames, unsigned(s_densGeo.size()),
 	        double(s_densTicks) / frames / kTicksPerMs);
 	s_densDraws = s_densClose = s_densUnknown = 0;
 	s_densTicks = 0;
