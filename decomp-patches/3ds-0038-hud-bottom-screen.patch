@@ -382,7 +382,7 @@
 +	h = SMS3DS_Fnv(h, &p->mIsInfluencedAlpha, 1);
 +	if (*(void**)p == s3dsPicVtbl) {
 +		J2DPicture* q = (J2DPicture*)p;
-+		for (int i = 0; i < 4; ++i) {
++		for (int i = 0; i < q->mTextureNum && i < 4; ++i) { // (slots past mTextureNum: never set)
 +			// (a digit's texture is changed in place: its image, not only its JUTTexture)
 +			const void* info = q->mTextures[i] ? (const void*)q->mTextures[i]->getTexInfo() : nullptr;
 +			h                = SMS3DS_Fnv(h, &q->mTextures[i], sizeof(void*));
@@ -441,10 +441,10 @@
 +	h                = SMS3DS_Fnv(h, &alive, 1);
 +	J2DPane* own[]   = { c->unk26C->getPane(), c->unk270->getPane(), c->unk274->getPane(),
 +		                 c->unk288,            c->unk2A0[0],         c->unk2A0[1],
-+		                 c->unk2A0[2],         c->unk2AC[0],         c->unk2AC[1],
++		                 c->unk2A0[2],         nullptr,              c->unk2AC[1],
 +		                 c->unk2AC[2] };
 +	for (int i = 0; i < (int)(sizeof own / sizeof own[0]); ++i) {
-+		if (!own[i]) // unk2AC[0] is never set (the game has no 'w_m1')
++		if (!own[i]) // (unk2AC[0]: never set, the game's loop skips it; garbage after a stage change)
 +			continue;
 +		h = SMS3DS_Fnv(h, &own[i]->mVisible, 1);
 +		h = SMS3DS_HashPane(h, own[i]);
