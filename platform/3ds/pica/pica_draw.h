@@ -352,6 +352,12 @@ void pica_set_render_size(int w, int h);
 void pica_render_scale(float* kx, float* ky);
 /* Textures moved out of VRAM to make one stretch for a larger one drawn often (so far). */
 uint32_t pica_vram_moved(void);
+/* The texture's VRAM copy without its first `skip` levels (drawn at that size; 0: all of it); the
+ * copy is made again when this changes, the texture drawn from FCRAM meanwhile. */
+void pica_tex_set_vram_skip(PicaTex* t, int skip);
+/* The texture drawn with its level 0 alone whenever it is drawn whole: its other levels are only
+ * for VRAM copies at a smaller size (pica_tex_set_vram_skip). */
+void pica_tex_level0_only(PicaTex* t);
 void pica_set_aspect_43(int on);
 float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */

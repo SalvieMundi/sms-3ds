@@ -1100,7 +1100,8 @@ struct TexEntry {
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
 	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
 	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
-	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce), and the most it can take
+	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
+	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
 	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
 	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
 	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
@@ -1129,12 +1130,13 @@ static bool s_hudHalf = true, s_hudRgba4 = true;
 static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
 static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
 static const uint32_t kReduceWait = 60;
-// Changes of size a frame: a camera sweeping a stage (Bianco Hills' intro) brought dozens of
-// textures close at once, each decoded and uploaded again (tex 3-5 -> 8-12 ms a frame there, a
-// hitch). Getting smaller can wait; getting larger shows, so more of those (the rest a frame or two
-// later, at the smaller size meanwhile). New meshes measured a frame likewise (the rest count as
-// close until their turn).
-static const uint32_t kReduceSmallerPerFrame = 1, kReduceLargerPerFrame = 2, kDensNewPerFrame = 2;
+// Changes of size a frame. A change is a new VRAM copy of other levels (pica_tex_set_vram_skip; the
+// texture's own levels hold every size, made at its upload): once each was a decode and upload of
+// its own, ~50 ms in Azahar for a large one, and a camera sweeping a stage (Bianco Hills' intro)
+// made dozens at once, a hitch. Getting larger draws from FCRAM at full size at once, its copy
+// following; the counts still spread the copies. New meshes measured a frame likewise (the rest
+// count as close until their turn).
+static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDensNewPerFrame = 2;
 static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
 // Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
 // place in it) so each frame does as much: a texture shown close is at full size again within as
@@ -1168,7 +1170,7 @@ static bool fontSheet(const void* p) {
 }
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
-static std::vector<uint8_t> s_decodeBuf, s_scaleBuf;
+static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
 static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
 
 // settings.txt etc1_textures: the ETC1 encodes, ~20 ms a texture on a New 3DS, ran here in the
@@ -1607,7 +1609,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (s_texReduce == 3 && e.reducible) {
 		int lv = e.reduce;
 		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
-		// (Straight to the smallest its draws allow: each step is an upload.)
+		// (Straight to the smallest its draws allow: each step is a VRAM copy.)
 		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait)
 			while (lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
 		if (e.tex && lv != e.reduce) {
@@ -1617,8 +1619,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			else lv = e.reduce;  // its turn comes later
 		}
 		wantLevel = lv;
+		if (e.tex && lv != e.reduce) {
+			pica_tex_set_vram_skip(e.tex, lv);
+			e.reduce = uint8_t(lv);
+		}
 	}
-	const bool reduceChange = s_texReduce == 3 && e.tex && e.reducible && e.reduce != wantLevel;
+	const bool reduceChange = false;
 	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
@@ -1661,17 +1667,17 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool recentUpload = e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
 	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
-	int shrink = !bigFlat ? 0 : s_texReduce == 2 ? !recentUpload : s_texReduce == 3 ? wantLevel : 0;
+	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
 	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
 	const bool half3d = shrink > 0;
-	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d;
+	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat);
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
-		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : s_texReduce == 3 ? wantLevel : 0;
+		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : 0;
 		top = std::min(top, levels - 1);
 		e.reducible = levels > 1 && !blank;
 		e.maxReduce = uint8_t(std::min(2, levels - 1));
@@ -1682,6 +1688,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.maxReduce = uint8_t(mr);
 	}
 	e.gw = w, e.gh = h;
+	// texture_reduce = auto: a large one without levels gets e.maxReduce of them (2x2 averages, made
+	// here once), drawn whole with level 0 alone, the rest for its smaller VRAM copies.
+	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
@@ -1720,7 +1729,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const int applied = half && half3d ? shrink : top;  // the halvings this upload makes
 	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && !etcLater && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.reduce != applied)) {
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.extra != extra ||
+	              (s_texReduce != 3 && e.reduce != applied))) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
@@ -1729,9 +1739,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.levels = levels;
 		e.half = half;
 		e.top = uint8_t(top);
-		e.reduce = uint8_t(applied);
-		e.tex = levels - top > 1 ? pica_tex_create_mip(pw, ph, levels - top, 0.f, tf)
-		                   : pica_tex_create_fmt(pw, ph, tf);
+		e.extra = uint8_t(extra);
+		if (s_texReduce != 3) e.reduce = uint8_t(applied);
+		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
+		                                 : pica_tex_create_fmt(pw, ph, tf);
+		if (e.tex && extra) pica_tex_level0_only(e.tex);
+		if (e.tex && s_texReduce == 3) pica_tex_set_vram_skip(e.tex, e.reduce);
 		if (!e.tex) {
 			s_texCache.erase(key);
 			return nullptr;
@@ -1805,6 +1818,23 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (levels - top > 1) {
 		pica_tex_upload_level(e.tex, 0, src);
 		for (int l = 1; l + top < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l + top]);
+	} else if (extra) {
+		pica_tex_upload_level(e.tex, 0, src);
+		const uint8_t* lv = src;
+		for (int l = 1; l <= extra; l++) {  // each level the 2x2 averages of the one before
+			const uint32_t lw = pw >> l, lh = ph >> l, sw = pw >> (l - 1);
+			std::vector<uint8_t>& out = s_chainBuf[(l - 1) & 1];
+			out.resize(size_t(lw) * lh * 4);
+			for (uint32_t y = 0; y < lh; y++) {
+				const uint8_t* r0 = lv + size_t(2 * y) * sw * 4;
+				const uint8_t* r1 = r0 + size_t(sw) * 4;
+				uint8_t* o = out.data() + size_t(y) * lw * 4;
+				for (uint32_t x = 0; x < lw; x++, r0 += 8, r1 += 8, o += 4)
+					for (int c = 0; c < 4; c++) o[c] = uint8_t((r0[c] + r0[4 + c] + r1[c] + r1[4 + c] + 2) >> 2);
+			}
+			pica_tex_upload_level(e.tex, l, out.data());
+			lv = out.data();
+		}
 	} else {
 		pica_tex_upload(e.tex, src);
 	}
