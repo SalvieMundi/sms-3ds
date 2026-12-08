@@ -382,7 +382,7 @@
 +	h = SMS3DS_Fnv(h, &p->mIsInfluencedAlpha, 1);
 +	if (*(void**)p == s3dsPicVtbl) {
 +		J2DPicture* q = (J2DPicture*)p;
-+		for (int i = 0; i < 4; ++i) {
++		for (int i = 0; i < q->mTextureNum && i < 4; ++i) { // (slots past mTextureNum: never set)
 +			// (a digit's texture is changed in place: its image, not only its JUTTexture)
 +			const void* info = q->mTextures[i] ? (const void*)q->mTextures[i]->getTexInfo() : nullptr;
 +			h                = SMS3DS_Fnv(h, &q->mTextures[i], sizeof(void*));
