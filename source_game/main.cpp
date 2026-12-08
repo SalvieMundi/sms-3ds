@@ -726,10 +726,11 @@ static const char kDefaultSettings[] =
     "indirect_water_piece = 32\n"
     "indirect_water_vertices = 4000\n"
     "\n"
-    "# Draws with projective texgens (the sea's and Bowser's hot tub's lookups of the screen) on the\n"
-    "# GPU path through a second shader (on), or on the CPU path (off). Not working yet: its first\n"
-    "# try locked a New 3DS's GPU up at the title screen, and the title's sky still comes out black.\n"
-    "# gpu_projective = off\n"
+    "# Draws with projective texgens (lookups of the screen or of a projected texture: shadows, the\n"
+    "# sea, Bowser's hot tub) on the GPU path through a second shader (on, the default), or on the\n"
+    "# CPU path, which transforms their vertices on the CPU (off). The same picture either way; on,\n"
+    "# Bowser's fight ran about 2.5 times as fast in Azahar.\n"
+    "gpu_projective = on\n"
     "\n"
     "# The news ticker's glyphs wholly outside its window left out (on), or every glyph of the\n"
     "# message drawn each frame as the original (off). The same pixels: the window's scissor\n"
@@ -799,6 +800,7 @@ extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
 extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists);
 extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices);  // kind 1 heat haze, 2 water
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
+extern "C" int pica_gx_projective(void);           // ... its shader loaded
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
 #ifndef SMS3DS_STATE_BLOCKS_DEFAULT
 #define SMS3DS_STATE_BLOCKS_DEFAULT 1
@@ -1275,15 +1277,9 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] write check: textures every %d frames, display lists every %d (write_check = %s)\n",
 			        seldom ? 120 : 8, seldom ? 120 : 30, seldom ? "seldom" : "often");
 		}
-		// gpu_projective = on: draws with projective texgens (the screen-copy lookups of the sea and of
-		// Bowser's hot tub's water) on the GPU path, through shaders/gx_proj.v.pica. Not working yet:
-		// the first try of it locked a New 3DS's GPU up at the title screen, and in Azahar the title's
-		// sky still comes out black. Off: the CPU path.
-		if ((setting_value(kAutoPath, "gpu_projective", v, sizeof v) || setting_value(kSettingsPath, "gpu_projective", v, sizeof v)) &&
-		    strcmp(v, "on") == 0) {
-			const int ok = pica_set_projective_shader(1);
-			fprintf(stderr, "[3ds] projective texgens: %s (gpu_projective)\n", ok ? "on the GPU path (gx_proj shader)" : "shader not loaded: CPU path");
-		}
+		// gpu_projective (read before the renderer starts, with hud_screen, in main):
+		fprintf(stderr, "[3ds] projective texgens: %s (gpu_projective)\n",
+		        pica_gx_projective() ? "on the GPU path (gx_proj shader)" : "on the CPU path");
 		// autorun.txt vram_textures = off: every texture drawn from FCRAM, as holding ZL at launch (testing).
 		if (setting_value(kAutoPath, "vram_textures", v, sizeof v) && strcmp(v, "off") == 0) {
 			pica_set_vram_textures(0);
@@ -1663,6 +1659,11 @@ int main()
 	// draws it there, double-buffered in RGB565), or with hud_screen = top this status text.
 	{
 		char v[12];
+		// gpu_projective (on by default): draws with projective texgens (shadows, the sea, Bowser's hot
+		// tub's water) on the GPU path, through shaders/gx_proj.v.pica, in place of the CPU path; off
+		// leaves them on the CPU path. Before the renderer starts: pica_init loads that shader.
+		if (!(setting_value(s_settingsPath, "gpu_projective", v, sizeof v) && strcmp(v, "off") == 0))
+			pica_set_projective_shader(1);
 		const bool hudBottom = !(setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "top") == 0);
 		if (hudBottom) {
 			gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);

@@ -258,23 +258,20 @@ static void gx_shader_uniforms(void)
 }
 
 /* gx_proj.v.pica in place of gx_pass (settings.txt gpu_projective = on): draws with projective
- * texgens on the GPU path (pica_gx_projective). Called once, before the game draws. */
+ * texgens on the GPU path (pica_gx_projective). Asked for before the renderer starts: pica_init loads
+ * it in gx_pass's place. Swapping the program after pica_init drew nothing right but the CPU path's
+ * draws in Azahar (a black scene), for any program whose uniforms sit elsewhere than gx_pass's
+ * (gx_pass itself swapped in drew right; gx_pass with two more uniforms loaded by pica_init did too). */
+static int s_projWanted;
 int pica_set_projective_shader(int on)
 {
-	if (!on || s_projShader) return s_projShader;
-	if (!pica_init()) return 0;
-	DVLB_s* d = DVLB_ParseFile((u32*)gx_proj_shbin, gx_proj_shbin_size);
-	if (!d) return 0;
-	shaderProgramFree(&s_prog);
-	DVLB_Free(s_dvlb);
-	s_dvlb = d;
-	shaderProgramInit(&s_prog);
-	shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
-	C3D_BindProgram(&s_prog);
-	gx_shader_uniforms();
-	s_mode = MODE_NONE;
-	s_projShader = s_uTQ >= 0 && s_uTQ1 >= 0;
-	return s_projShader;
+	if (!on) return s_projShader;
+	if (s_ready) {
+		fprintf(stderr, "[pica] gpu_projective asked for after the renderer started: left on the CPU path\n");
+		return s_projShader;
+	}
+	s_projWanted = 1;
+	return 1;
 }
 
 int pica_gx_projective(void) { return s_projShader; }
@@ -300,12 +297,14 @@ int pica_init(void)
 		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");
 	}
 
-	s_dvlb = DVLB_ParseFile((u32*)gx_pass_shbin, gx_pass_shbin_size);
+	s_dvlb = s_projWanted ? DVLB_ParseFile((u32*)gx_proj_shbin, gx_proj_shbin_size)
+	                      : DVLB_ParseFile((u32*)gx_pass_shbin, gx_pass_shbin_size);
 	if (!s_dvlb) goto fail;
 	shaderProgramInit(&s_prog);
 	shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
 	C3D_BindProgram(&s_prog);
 	gx_shader_uniforms();
+	s_projShader = s_projWanted && s_uTQ >= 0 && s_uTQ1 >= 0;
 
 	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_W, EFB_TEX_H, GPU_RGBA8)) goto fail;
 	s_efb = C3D_RenderTargetCreateFromTex(&s_efbTex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);

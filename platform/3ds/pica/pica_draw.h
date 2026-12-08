@@ -70,7 +70,8 @@ typedef struct {
 /* Lazily initialises citro3d and the top-screen render target. Returns 0 on failure. */
 int pica_init(void);
 /* The GX shader with projective texgens on the GPU path (shaders/gx_proj.v.pica) in place of
- * gx_pass (settings.txt gpu_projective = on), before the game draws; pica_gx_projective: it is. */
+ * gx_pass (settings.txt gpu_projective = on): asked for before the renderer starts (pica_init loads
+ * it); 0 when too late. pica_gx_projective: it is loaded. */
 int pica_set_projective_shader(int on);
 int pica_gx_projective(void);
 
