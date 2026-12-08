@@ -348,6 +348,16 @@ int pica_gpu_test_seen(void);     /* a test may have touched the frame being dra
 /* Before pica_init: the pixels the game draws (settings.txt render_size, at most 512x256) and the
  * picture's shape on the top screen (aspect: 0 stretched to 5:3, 1 4:3 pillarboxed). */
 void pica_set_render_size(int w, int h);
+/* The drawn pixels per GX pixel across and down (render_size over 640x448). */
+void pica_render_scale(float* kx, float* ky);
+/* Textures moved out of VRAM to make one stretch for a larger one drawn often (so far). */
+uint32_t pica_vram_moved(void);
+/* The texture's VRAM copy without its first `skip` levels (drawn at that size; 0: all of it); the
+ * copy is made again when this changes, the texture drawn from FCRAM meanwhile. */
+void pica_tex_set_vram_skip(PicaTex* t, int skip);
+/* The texture drawn with its level 0 alone whenever it is drawn whole: its other levels are only
+ * for VRAM copies at a smaller size (pica_tex_set_vram_skip). */
+void pica_tex_level0_only(PicaTex* t);
 void pica_set_aspect_43(int on);
 float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */

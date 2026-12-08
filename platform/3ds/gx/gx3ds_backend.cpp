@@ -396,6 +396,7 @@ static bool gpuFail(GpuFallback why, uint32_t n) {
 }
 
 static size_t arenaPageCount();
+static void texReduceLog(double frames);  // texture_reduce = auto's [perf] line (below)
 static size_t arenaBytes();
 static uint32_t arenaResets();
 static uint32_t arenaFullCount();
@@ -728,12 +729,14 @@ static void perfFrameEnd() {
 			pica_tex_stats(&vKB, &vN, &lKB, &lN, &vFree);
 			pica_copy_arena(&aUsed, &aPeak, &aSize);
 			fprintf(stderr, "[perf]   textures: %u with a VRAM copy (%u KB), %u in FCRAM only (%u KB) | VRAM free %u KB | "
-			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
+			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more, %lu moved for room), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
 			        "%lu KB of texture VRAM given to them so far\n",
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
 			        (unsigned long)(pica_vram_evicted() + pica_vram_displaced()), (unsigned long)pica_vram_displaced(),
+			        (unsigned long)pica_vram_moved(),
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			texReduceLog(frames);
 			uint32_t mapN, mapMiss, mapSkip;
 			mapPassStats(&mapN, &mapMiss, &mapSkip);
 			if (mapN || mapMiss || mapSkip)
@@ -1095,7 +1098,16 @@ struct TexEntry {
 	uint32_t draws = 0, draws0 = 0;              // draws that sampled it, so far and at the last report
 	uint32_t uploadFrame = 0;                    // when it was last uploaded
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
-	bool half = false;                           // a 2D picture's, at half size (s_hudHalf)
+	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
+	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
+	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
+	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
+	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
+	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
+	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
+	// gw x gh its GX size.
+	bool reducible = false;
+	uint32_t closeFrame[2] = {0, 0}, nearFrame[2] = {0, 0}, gw = 0, gh = 0;
 };
 // The HUD's and menus' pictures (2D draws: orthographic, without mip levels) are made for 640x480
 // and shown at about half that: kept at half size, box-filtered, they take a quarter of the memory
@@ -1105,6 +1117,35 @@ struct TexEntry {
 // they would take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of
 // opaque and translucent texels, which no 16-bit format holds exactly; no difference seen.
 static bool s_hudHalf = true, s_hudRgba4 = true;
+// settings.txt texture_reduce, to free VRAM (auto by default, set by main.cpp; lossy, docs/LOSSY.md). auto (3): each texture
+// that may be (TexEntry::reducible) is kept smaller only while every draw of it shows it at
+// kReduceNear texels a pixel or more for kReduceWait frames, at full size again the frame after a
+// draw shows it under kReduceClose (densityNote): at 2 texels a pixel the GPU skips every other
+// texel of the full one, so the half one shows the same detail. A quarter likewise at twice those
+// (4 texels a pixel), back to half under it. Otherwise: mips leaves out a
+// mipmapped texture's level 0. At 400x240 the GPU picks a level about one finer than the GameCube's
+// 640x448 would only where a texture is magnified, so every pixel whose level was 1 or more is the
+// same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
+// a side or more, at half size (box-filtered); not fonts, nor data rewritten in the last second.
+static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
+static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
+static const uint32_t kReduceWait = 60;
+// Changes of size a frame. A change is a new VRAM copy of other levels (pica_tex_set_vram_skip; the
+// texture's own levels hold every size, made at its upload): once each was a decode and upload of
+// its own, ~50 ms in Azahar for a large one, and a camera sweeping a stage (Bianco Hills' intro)
+// made dozens at once, a hitch. Getting larger draws from FCRAM at full size at once, its copy
+// following; the counts still spread the copies. New meshes measured a frame likewise (the rest
+// count as close until their turn).
+static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDensNewPerFrame = 2;
+static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
+// Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
+// place in it) so each frame does as much: a texture shown close is at full size again within as
+// many frames.
+static const uint32_t kDensEvery = 4;
+// The cache entry of each map's texture for the draw being set up (textureForMap; null for EFB
+// copies and the rest), for densityNote.
+static TexEntry* s_mapEntry[8];
+extern "C" void GX3DS_SetTextureReduce(int mode) { s_texReduce = mode; }
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4) { s_hudHalf = half != 0, s_hudRgba4 = rgba4 != 0; }
 // Game thread when a font loads, render thread at uploads: each range is written before it counts.
 static const uint32_t kFontSheetsMax = 32;
@@ -1129,7 +1170,7 @@ static bool fontSheet(const void* p) {
 }
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
-static std::vector<uint8_t> s_decodeBuf, s_scaleBuf;
+static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
 static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
 
 // settings.txt etc1_textures: the ETC1 encodes, ~20 ms a texture on a New 3DS, ran here in the
@@ -1492,6 +1533,7 @@ static void texInventory(double frames) {
 // The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
 // when the map is an EFB copy.
 static PicaTex* textureForMap(int map, const EfbCopy** copy) {
+	s_mapEntry[map & 7] = nullptr;
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1;
 	const uint32_t fmt = (img0 >> 20) & 15;
@@ -1559,7 +1601,31 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	TexEntry& e = s_texCache[key];
 	e.usedFrame = s_rFrames;
 	e.draws++;
-	if (e.tex && e.checkedFrame == s_rFrames) return e.tex;
+	s_mapEntry[map & 7] = &e;
+	if (!e.tex) e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
+	// Down a step at once when a draw showed it closer than its step allows; up one when every draw
+	// has shown it far enough for the next for kReduceWait frames (and as long since its last upload).
+	int wantLevel = 0;
+	if (s_texReduce == 3 && e.reducible) {
+		int lv = e.reduce;
+		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
+		// (Straight to the smallest its draws allow: each step is a VRAM copy.)
+		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait)
+			while (lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
+		if (e.tex && lv != e.reduce) {
+			if (s_reduceFrame != s_rFrames) s_reduceFrame = s_rFrames, s_reduceSmaller = s_reduceLarger = 0;
+			uint32_t& used = lv > e.reduce ? s_reduceSmaller : s_reduceLarger;
+			if (used < (lv > e.reduce ? kReduceSmallerPerFrame : kReduceLargerPerFrame)) used++;
+			else lv = e.reduce;  // its turn comes later
+		}
+		wantLevel = lv;
+		if (e.tex && lv != e.reduce) {
+			pica_tex_set_vram_skip(e.tex, lv);
+			e.reduce = uint8_t(lv);
+		}
+	}
+	const bool reduceChange = false;
+	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
 	// since it was last hashed, trust it, but still hash every kRecheckFrames frames for writes
@@ -1569,7 +1635,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.checkedFrame = s_rFrames;
 	const bool stamps = trustWriteStamps();
 	if (e.tex && th == e.tlutHash && stamps && s_rFrames - e.hashedFrame < kRecheckFrames &&
-	    unwrittenSince(ptr, bytes, e.hashedClock))
+	    unwrittenSince(ptr, bytes, e.hashedClock) && !reduceChange)
 		return e.tex;
 	// Data the write stamps say the game rewrote (streamed textures, such as THP movie frames every
 	// frame) is uploaded without hashing it first: it has almost always changed. Memory outside the
@@ -1587,7 +1653,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			if (uintptr_t(ptr) + bytes > s_texOutHi) s_texOutHi = uintptr_t(ptr) + bytes;
 		}
 	}
-	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
+	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) return e.tex;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
@@ -1597,13 +1663,34 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
-	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf);
-	int levels = 1;
+	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
+	const bool recentUpload = e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
+	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
+	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
+	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
+	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
+	const bool half3d = shrink > 0;
+	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat);
+	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
+		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
+		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : 0;
+		top = std::min(top, levels - 1);
+		e.reducible = levels > 1 && !blank;
+		e.maxReduce = uint8_t(std::min(2, levels - 1));
+	} else {
+		e.reducible = bigFlat;
+		int mr = 0;
+		while (mr < 2 && (pow2Side(w) >> (mr + 1)) >= 8 && (pow2Side(h) >> (mr + 1)) >= 8) mr++;
+		e.maxReduce = uint8_t(mr);
 	}
+	e.gw = w, e.gh = h;
+	// texture_reduce = auto: a large one without levels gets e.maxReduce of them (2x2 averages, made
+	// here once), drawn whole with level 0 alone, the rest for its smaller VRAM copies.
+	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
@@ -1637,10 +1724,13 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	} else {
 		tf = PICA_TF_I8;
 	}
-	const bool half = picture2d && s_hudHalf && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
-	if (half) pw /= 2, ph /= 2;
+	const bool half = ((picture2d && s_hudHalf) || half3d) && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
+	if (half) pw >>= half3d ? shrink : 1, ph >>= half3d ? shrink : 1;
+	const int applied = half && half3d ? shrink : top;  // the halvings this upload makes
+	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && !etcLater && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half)) {
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.extra != extra ||
+	              (s_texReduce != 3 && e.reduce != applied))) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
@@ -1648,8 +1738,13 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!e.tex) {
 		e.levels = levels;
 		e.half = half;
-		e.tex = levels > 1 ? pica_tex_create_mip(pw, ph, levels, 0.f, tf)
-		                   : pica_tex_create_fmt(pw, ph, tf);
+		e.top = uint8_t(top);
+		e.extra = uint8_t(extra);
+		if (s_texReduce != 3) e.reduce = uint8_t(applied);
+		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
+		                                 : pica_tex_create_fmt(pw, ph, tf);
+		if (e.tex && extra) pica_tex_level0_only(e.tex);
+		if (e.tex && s_texReduce == 3) pica_tex_set_vram_skip(e.tex, e.reduce);
 		if (!e.tex) {
 			s_texCache.erase(key);
 			return nullptr;
@@ -1683,12 +1778,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
 			uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
-			if (y == 0) y1 = 1;
-			if (y == ph - 1) y0 = h - 1, y1 = h;
+			if (y == 0 && !half3d) y1 = 1;
+			if (y == ph - 1 && !half3d) y0 = h - 1, y1 = h;
 			for (uint32_t x = 0; x < pw; x++) {
 				uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
-				if (x == 0) x1 = 1;
-				if (x == pw - 1) x0 = w - 1, x1 = w;
+				if (x == 0 && !half3d) x1 = 1;
+				if (x == pw - 1 && !half3d) x0 = w - 1, x1 = w;
 				uint32_t sum[4] = {0, 0, 0, 0}, n = 0;
 				for (uint32_t yy = y0; yy < y1; yy++)
 					for (uint32_t xx = x0; xx < x1; xx++, n++)
@@ -1697,6 +1792,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			}
 		}
 		src = s_scaleBuf.data();
+	} else if (top) {
+		src = s_decodeBuf.data() + levelOff[top];
 	} else if (pw != w || ph != h) {  // nearest resample to the power-of-two size
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
@@ -1718,9 +1815,26 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_texAvg[e.tex] = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 |
 		                  uint32_t(sum[3] / px);
 	}
-	if (levels > 1) {
+	if (levels - top > 1) {
 		pica_tex_upload_level(e.tex, 0, src);
-		for (int l = 1; l < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l]);
+		for (int l = 1; l + top < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l + top]);
+	} else if (extra) {
+		pica_tex_upload_level(e.tex, 0, src);
+		const uint8_t* lv = src;
+		for (int l = 1; l <= extra; l++) {  // each level the 2x2 averages of the one before
+			const uint32_t lw = pw >> l, lh = ph >> l, sw = pw >> (l - 1);
+			std::vector<uint8_t>& out = s_chainBuf[(l - 1) & 1];
+			out.resize(size_t(lw) * lh * 4);
+			for (uint32_t y = 0; y < lh; y++) {
+				const uint8_t* r0 = lv + size_t(2 * y) * sw * 4;
+				const uint8_t* r1 = r0 + size_t(sw) * 4;
+				uint8_t* o = out.data() + size_t(y) * lw * 4;
+				for (uint32_t x = 0; x < lw; x++, r0 += 8, r1 += 8, o += 4)
+					for (int c = 0; c < 4; c++) o[c] = uint8_t((r0[c] + r0[4 + c] + r1[c] + r1[4 + c] + 2) >> 2);
+			}
+			pica_tex_upload_level(e.tex, l, out.data());
+			lv = out.data();
+		}
 	} else {
 		pica_tex_upload(e.tex, src);
 	}
@@ -5470,6 +5584,264 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 }
 
 
+// texture_reduce = auto: how close each draw shows its reducible textures, in texels of the full
+// texture a drawn pixel. A resident mesh is cut once into up to 64 cells (a grid over its triangles,
+// each matrix's apart), each with a bounding sphere and its texture coordinates per unit of its own
+// space (area-weighted over its triangles, through the texture matrices of its first draw); each draw
+// then takes, over the cells in view, the fewest texels a pixel at a cell's nearest point facing the
+// camera (the most it can be magnified there). A single sphere for a whole stage held the camera
+// and kept its ground at full size from afar. Draws it cannot judge (geometry decoded anew each
+// frame, map passes) count as close: full size.
+struct DensCell {
+	uint8_t pm;
+	float c[3], r;
+	float dens[8];  // per texture coordinate: texture coordinate units per unit of the cell's space; -1 not yet
+};
+struct DensGeo {
+	std::vector<DensCell> cells;
+	std::vector<uint8_t> triCell;  // each triangle's cell
+	uint32_t frame;
+};
+static std::unordered_map<uint64_t, DensGeo> s_densGeo;
+static uint32_t s_densDraws, s_densUnknown, s_densClose;  // draws of reducible textures (perf window)
+static uint64_t s_densTicks;                               // densityNote's time (perf_timers)
+extern "C" void pica_render_scale(float* kx, float* ky);
+
+template <typename F> static void forEachIndex(F f) {
+	if (r_spans) {
+		for (uint32_t s = 0; s < r_nspans; s++)
+			for (uint32_t i = 0; i < r_spans[s].n; i++) f(r_spans[s].idx[i]);
+	} else {
+		for (uint32_t i = 0; i < r_nidx; i++) f(r_idx[i]);
+	}
+}
+
+static void densCells(DensGeo& g, uint32_t defPm) {
+	const bool hasMtx = (r_fmt & VF_MTX) != 0;
+	const VtxFmtLayout& L = r_layout;
+	auto pos = [&](uint16_t i, float p[3]) { memcpy(p, r_verts + size_t(i) * r_stride, 12); };
+	auto pmOf = [&](uint16_t i) { return uint8_t(hasMtx ? r_verts[size_t(i) * r_stride + L.mtx] : defPm); };
+	float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+	forEachIndex([&](uint16_t i) {
+		float p[3];
+		pos(i, p);
+		for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], p[k]), hi[k] = std::max(hi[k], p[k]);
+	});
+	// The grid: up to 64 cells, each side cut in proportion to the mesh's extent along it.
+	const float ext[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+	const float big = std::max(ext[0], std::max(ext[1], ext[2]));
+	int dim[3];
+	for (int k = 0; k < 3; k++) dim[k] = big > 0.f ? std::max(1, int(4.f * ext[k] / big + 0.5f)) : 1;
+	if (dim[0] * dim[1] * dim[2] < 16)  // a flat mesh: 8 along its two long sides
+		for (int k = 0; k < 3; k++) dim[k] = big > 0.f ? std::max(1, int(8.f * ext[k] / big + 0.5f)) : 1;
+	while (dim[0] * dim[1] * dim[2] > 64)
+		for (int k = 0; k < 3; k++) dim[k] = std::max(1, dim[k] - 1);
+	std::unordered_map<uint32_t, uint8_t> cellOf;  // (matrix, grid cell) -> cell
+	struct Acc { float lo[3], hi[3]; };
+	std::vector<Acc> acc;
+	uint16_t tri[3];
+	int k = 0;
+	forEachIndex([&](uint16_t i) {
+		tri[k++] = i;
+		if (k < 3) return;
+		k = 0;
+		float p[3][3], cen[3] = {0, 0, 0};
+		for (int j = 0; j < 3; j++) {
+			pos(tri[j], p[j]);
+			for (int a = 0; a < 3; a++) cen[a] += p[j][a] / 3.f;
+		}
+		uint32_t gidx = 0;
+		for (int a = 0; a < 3; a++) {
+			int c = ext[a] > 0.f ? int((cen[a] - lo[a]) / ext[a] * float(dim[a])) : 0;
+			c = c < 0 ? 0 : c >= dim[a] ? dim[a] - 1 : c;
+			gidx = gidx * 8 + uint32_t(c);
+		}
+		const uint8_t pm = pmOf(tri[0]);
+		const uint32_t ck = uint32_t(pm) << 16 | gidx;
+		auto f = cellOf.find(ck);
+		uint8_t ci;
+		if (f == cellOf.end()) {
+			if (g.cells.size() >= 255) {  // (many matrices: the rest share the last cell)
+				ci = 254;
+			} else {
+				ci = uint8_t(g.cells.size());
+				cellOf.emplace(ck, ci);
+				DensCell c;
+				c.pm = pm;
+				for (float& d : c.dens) d = -1.f;
+				g.cells.push_back(c);
+				acc.push_back(Acc{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}});
+			}
+		} else {
+			ci = f->second;
+		}
+		g.triCell.push_back(ci);
+		for (int j = 0; j < 3; j++)
+			for (int a = 0; a < 3; a++) acc[ci].lo[a] = std::min(acc[ci].lo[a], p[j][a]), acc[ci].hi[a] = std::max(acc[ci].hi[a], p[j][a]);
+	});
+	for (size_t c = 0; c < g.cells.size(); c++) {
+		float r2 = 0.f;
+		for (int a = 0; a < 3; a++) {
+			g.cells[c].c[a] = 0.5f * (acc[c].lo[a] + acc[c].hi[a]);
+			r2 += 0.25f * (acc[c].hi[a] - acc[c].lo[a]) * (acc[c].hi[a] - acc[c].lo[a]);
+		}
+		g.cells[c].r = sqrtf(r2);
+	}
+}
+
+// Texture coordinate units per unit of space, per cell, for one texture coordinate.
+static void densCoord(DensGeo& g, int coord, const uint8_t defTex[8]) {
+	std::vector<double> uvA(g.cells.size(), 0.0), posA(g.cells.size(), 0.0);
+	const VtxFmtLayout& L = r_layout;
+	uint16_t tri[3];
+	int k = 0;
+	size_t t = 0;
+	forEachIndex([&](uint16_t i) {
+		tri[k++] = i;
+		if (k < 3) return;
+		k = 0;
+		const uint8_t ci = g.triCell[t++];
+		float p[3][3], tc[3][2];
+		for (int j = 0; j < 3; j++) {
+			const uint8_t* v = r_verts + size_t(tri[j]) * r_stride;
+			memcpy(p[j], v, 12);
+			texCoord(coord, v, L, r_fmt, defTex, tc[j][0], tc[j][1]);
+		}
+		const float ax = p[1][0] - p[0][0], ay = p[1][1] - p[0][1], az = p[1][2] - p[0][2];
+		const float bx = p[2][0] - p[0][0], by = p[2][1] - p[0][1], bz = p[2][2] - p[0][2];
+		const float cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+		posA[ci] += sqrt(double(cx) * cx + double(cy) * cy + double(cz) * cz);
+		uvA[ci] += fabs(double(tc[1][0] - tc[0][0]) * (tc[2][1] - tc[0][1]) - double(tc[2][0] - tc[0][0]) * (tc[1][1] - tc[0][1]));
+	});
+	for (size_t c = 0; c < g.cells.size(); c++)
+		g.cells[c].dens[coord] = posA[c] > 0.0 && uvA[c] > 0.0 ? float(sqrt(uvA[c] / posA[c])) : 0.f;
+}
+
+static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
+                        const int ucoord[PICA_MAX_TEX]) {
+	TexEntry* ents[PICA_MAX_TEX] = {};
+	bool any = false;
+	for (int u = 0; u < tev.nUnits && u < PICA_MAX_TEX; u++) {
+		if (!utex[u] || ucopy[u]) continue;
+		TexEntry* e = s_mapEntry[tev.pairMap[tev.unitPair[u]] & 7];
+		if (!e || !e->reducible || e->tex != utex[u] || e->closeFrame[0] == s_rFrames) continue;
+		ents[u] = e;
+		any = true;
+	}
+	if (!any) return;
+	// What a draw showing the texture at `ratio` texels a pixel rules out (0: the camera reaches it).
+	auto note = [&](int u, float ratio) {
+		for (int k = 0; k < 2; k++) {
+			const float step = float(1 << k);
+			if (ratio < kReduceClose * step) ents[u]->closeFrame[k] = s_rFrames;
+			if (ratio < kReduceNear * step) ents[u]->nearFrame[k] = s_rFrames;
+		}
+		s_densClose += ratio < kReduceClose;
+	};
+	s_densDraws++;
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	if (!r_arena || s_mapOn || ortho || !r_nidx) {
+		s_densUnknown++;
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ents[u]) note(u, 0.f);
+		return;
+	}
+	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
+	const uint32_t defPm = matA & 63;
+	uint64_t key[6] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
+	                   uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans,
+	                   (r_fmt & VF_MTX) ? 0 : defPm};
+	const uint64_t h = hashBytes(key, sizeof key);
+	auto it = s_densGeo.find(h);
+	static uint32_t s_newFrame, s_newCount;
+	if (s_newFrame != s_rFrames) s_newFrame = s_rFrames, s_newCount = 0;
+	if (it == s_densGeo.end() && s_newCount >= kDensNewPerFrame) {  // measured at a later turn
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ents[u]) note(u, 0.f);
+		return;
+	}
+	if (it == s_densGeo.end()) {
+		s_newCount++;
+		if (s_densGeo.size() >= 4096)  // the meshes not drawn for 10 s go
+			for (auto j = s_densGeo.begin(); j != s_densGeo.end();) j = s_rFrames - j->second.frame > 600 ? s_densGeo.erase(j) : std::next(j);
+		it = s_densGeo.emplace(h, DensGeo()).first;
+		densCells(it->second, defPm);
+	}
+	DensGeo& g = it->second;
+	g.frame = s_rFrames;
+	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
+	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
+	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
+	float kx, ky;
+	pica_render_scale(&kx, &ky);
+	// Drawn pixels per unit of the camera's space at depth 1, across and down: the larger. The view's
+	// side planes (clip x = +-w, y = +-w), for leaving out the cells outside it.
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	const float px1 = std::max(fabsf(p0 * xff(XFR_VIEWPORT)) * kx, fabsf(p2 * xff(XFR_VIEWPORT + 1)) * ky);
+	const float nxa = 1.f / sqrtf(p0 * p0 + (p1 + 1.f) * (p1 + 1.f)), nxb = 1.f / sqrtf(p0 * p0 + (1.f - p1) * (1.f - p1));
+	const float nya = 1.f / sqrtf(p2 * p2 + (p3 + 1.f) * (p3 + 1.f)), nyb = 1.f / sqrtf(p2 * p2 + (1.f - p3) * (1.f - p3));
+	for (int u = 0; u < PICA_MAX_TEX; u++) {
+		if (!ents[u]) continue;
+		const int coord = ucoord[u] & 7;
+		const float texSide = sqrtf(float(ents[u]->gw) * float(ents[u]->gh));
+		if (g.cells.empty() || g.cells[0].dens[coord] < 0.f) densCoord(g, coord, defTex);
+		float best = 1e30f;  // the fewest texels a pixel per texel of the side, over the cells in view
+		bool reach = false;
+		uint32_t scPm = 0xFFFFFFFFu;
+		float scLast = 0.f;
+		for (const DensCell& c : g.cells) {
+			const float* m = xfMtx(uint32_t(c.pm) * 4);
+			const float vx = m[0] * c.c[0] + m[1] * c.c[1] + m[2] * c.c[2] + m[3];
+			const float vy = m[4] * c.c[0] + m[5] * c.c[1] + m[6] * c.c[2] + m[7];
+			const float vz = m[8] * c.c[0] + m[9] * c.c[1] + m[10] * c.c[2] + m[11];
+			if (c.pm != scPm) {  // the matrix's largest stretch (cells of one matrix come together)
+				scPm = c.pm;
+				scLast = 0.f;
+				for (int a = 0; a < 3; a++) scLast = std::max(scLast, m[a] * m[a] + m[4 + a] * m[4 + a] + m[8 + a] * m[8 + a]);
+				scLast = sqrtf(scLast);
+			}
+			const float sc = scLast;
+			const float r = c.r * sc;
+			if (vz - r > 0.f) continue;  // behind the camera
+			// Outside a side plane (clip x - w = p0 x + (p1 + 1) z, and so on; z is negative in front).
+			if ((p0 * vx + (p1 + 1.f) * vz) * nxa > r || (-p0 * vx + (1.f - p1) * vz) * nxb > r) continue;
+			if ((p2 * vy + (p3 + 1.f) * vz) * nya > r || (-p2 * vy + (1.f - p3) * vz) * nyb > r) continue;
+			const float zNear = -vz - r;
+			if (c.dens[coord] <= 0.f) continue;  // flat in the texture: any size shows the same
+			if (zNear <= 1e-3f || sc <= 0.f) {
+				reach = true;
+				break;
+			}
+			best = std::min(best, c.dens[coord] / (px1 * sc / zNear));
+		}
+		best *= texSide;
+		if (reach) {
+			note(u, 0.f);
+			continue;
+		}
+		note(u, best);
+	}
+}
+
+static void texReduceLog(double frames) {
+	if (s_texReduce != 3) return;
+	uint32_t n = 0, nRed = 0, nQuarter = 0;
+	for (const auto& kv : s_texCache) {
+		const TexEntry& e = kv.second;
+		if (!e.tex || !e.reducible || s_rFrames - e.usedFrame > 2) continue;
+		n++;
+		nRed += e.reduce > 0;
+		nQuarter += e.reduce > 1;
+	}
+	fprintf(stderr, "[perf]   texture_reduce auto: %u of %u textures in use that may be smaller kept smaller (%u at a quarter) | "
+	        "their draws %.1f a frame, %.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured, "
+	        "%.2f ms a frame\n",
+	        unsigned(nRed), unsigned(n), unsigned(nQuarter), s_densDraws / frames, s_densClose / frames, s_densUnknown / frames, unsigned(s_densGeo.size()),
+	        double(s_densTicks) / frames / kTicksPerMs);
+	s_densDraws = s_densClose = s_densUnknown = 0;
+	s_densTicks = 0;
+}
+
 static void drawTriangles() {
 	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
 	if (((rs.bp[BP_GENMODE] >> 14) & 3) == 3) return;  // every face culled
@@ -5797,6 +6169,13 @@ static void drawTriangles() {
 	}
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
+	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
+	if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densNth = 0;
+	if (s_texReduce == 3 && !debug && (s_densNth++ + s_rFrames) % kDensEvery == 0) {
+		const uint64_t t0 = perfTick();
+		densityNote(tev, utex, ucopy, ucoord);
+		if (s_perfTimers) s_densTicks += perfTick() - t0;
+	}
 	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
 	s_lastFb = -1;
 	if (indirect) gpuFail(FB_INDIRECT, n);
