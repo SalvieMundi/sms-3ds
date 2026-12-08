@@ -631,10 +631,10 @@ static const char kDefaultSettings[] =
     "# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).\n"
     "hud_textures = half\n"
     "\n"
-    "# Where the HUD is drawn: over the picture on the top screen, as the GameCube shows it (top, the\n"
-    "# default), or on the bottom screen (bottom: the shines, coins and lives then stay shown, and the\n"
-    "# status text there is not).\n"
-    "hud_screen = top\n"
+    "# Where the HUD is drawn: on the bottom screen (bottom, the default: the shines, coins and lives\n"
+    "# then stay shown, and the status text there is not), or over the picture on the top screen, as\n"
+    "# the GameCube shows it (top).\n"
+    "hud_screen = bottom\n"
     "\n"
     "# With the HUD on the bottom screen: redrawn only where it changed (changes, the default: the\n"
     "# same picture for less work) or all of it every frame (always).\n"
@@ -1659,11 +1659,11 @@ int main()
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
 	settings_for_run();
 	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread). The
-	// bottom one shows this status text, or the HUD (settings.txt hud_screen = bottom: the renderer
-	// draws it there, double-buffered in RGB565; the status text then is not shown).
+	// bottom one shows the HUD (settings.txt hud_screen, bottom by default: the renderer
+	// draws it there, double-buffered in RGB565), or with hud_screen = top this status text.
 	{
 		char v[12];
-		const bool hudBottom = setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "bottom") == 0;
+		const bool hudBottom = !(setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "top") == 0);
 		if (hudBottom) {
 			gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
 			gfxSetDoubleBuffering(GFX_BOTTOM, true);
