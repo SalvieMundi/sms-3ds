@@ -149,6 +149,11 @@ void pica_copy_tex_layout(float x, float y, float w, float h, int half, int exac
 PicaTex* pica_copy_tex_create(uint32_t tw, uint32_t th, int rgb565);
 /* The same where there is room already: no textures made to give way (a coarser copy's retries). */
 PicaTex* pica_copy_tex_try(uint32_t tw, uint32_t th, int rgb565);
+/* A one-byte map's copy texture (RGBA8): with goop_pack on, a channel of one shared with maps of its
+ * size. Freed with pica_tex_free as any. */
+PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th);
+void pica_set_goop_pack(int on);
+void pica_goop_pack_stats(uint32_t* maps, uint32_t* textures);
 int pica_copy_tex_fits(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
 /* Whether t is of that format and at least tw x th (a copy's texture kept at another size). */
 int pica_copy_tex_at_least(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
