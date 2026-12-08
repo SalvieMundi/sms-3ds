@@ -730,12 +730,12 @@ static void perfFrameEnd() {
 			pica_copy_arena(&aUsed, &aPeak, &aSize);
 			fprintf(stderr, "[perf]   textures: %u with a VRAM copy (%u KB), %u in FCRAM only (%u KB) | VRAM free %u KB | "
 			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more, %lu moved for room), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
-			        "%lu KB of texture VRAM given to them so far\n",
+			        "%u KB of it lent to textures, %lu KB of texture VRAM given to them so far\n",
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
 			        (unsigned long)(pica_vram_evicted() + pica_vram_displaced()), (unsigned long)pica_vram_displaced(),
 			        (unsigned long)pica_vram_moved(),
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
-			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			        unsigned(aPeak), unsigned(pica_copy_region_lent_kb()), (unsigned long)(pica_vram_given_to_copies() >> 10));
 			texReduceLog(frames);
 			uint32_t mapN, mapMiss, mapSkip;
 			mapPassStats(&mapN, &mapMiss, &mapSkip);
@@ -9500,7 +9500,10 @@ void GX3DS_SetGxPoll(int on) { gx::s_gxPoll = on != 0; }  // settings.txt gx_pol
 void GX3DS_SetGamePoll(int on) { gx::s_gamePoll = on != 0; }
 void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
-void GX3DS_NewStage(void) { gx::s_newStage.store(true); }
+void GX3DS_NewStage(void) {
+	gx::s_newStage.store(true);
+	pica_vram_new_stage();
+}
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {
 	gx::s_skipTev = id;
 	gx::s_skipTevTo = to > id ? to : id;
