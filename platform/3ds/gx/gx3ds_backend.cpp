@@ -1095,7 +1095,8 @@ struct TexEntry {
 	uint32_t draws = 0, draws0 = 0;              // draws that sampled it, so far and at the last report
 	uint32_t uploadFrame = 0;                    // when it was last uploaded
 	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
-	bool half = false;                           // a 2D picture's, at half size (s_hudHalf)
+	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
+	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
 };
 // The HUD's and menus' pictures (2D draws: orthographic, without mip levels) are made for 640x480
 // and shown at about half that: kept at half size, box-filtered, they take a quarter of the memory
@@ -1105,6 +1106,13 @@ struct TexEntry {
 // they would take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of
 // opaque and translucent texels, which no 16-bit format holds exactly; no difference seen.
 static bool s_hudHalf = true, s_hudRgba4 = true;
+// settings.txt texture_reduce, an experiment to free VRAM (off by default): mips leaves out a
+// mipmapped texture's level 0. At 400x240 the GPU picks a level about one finer than the GameCube's
+// 640x448 would only where a texture is magnified, so every pixel whose level was 1 or more is the
+// same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
+// a side or more, at half size (box-filtered); not fonts, nor data rewritten in the last second.
+static int s_texReduce = 0;  // 0 off, 1 mips, 2 all
+extern "C" void GX3DS_SetTextureReduce(int mode) { s_texReduce = mode; }
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4) { s_hudHalf = half != 0, s_hudRgba4 = rgba4 != 0; }
 // Game thread when a font loads, render thread at uploads: each range is written before it counts.
 static const uint32_t kFontSheetsMax = 32;
@@ -1597,12 +1605,17 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
-	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf);
-	int levels = 1;
+	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
+	const bool half3d = s_texReduce >= 2 && persp3d && mipLevels == 1 && w >= 64 && h >= 64 &&
+	                    !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
+	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d;
+	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
+		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
+		if (s_texReduce >= 1 && levels > 1 && !blank) top = 1;
 	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
@@ -1637,10 +1650,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	} else {
 		tf = PICA_TF_I8;
 	}
-	const bool half = picture2d && s_hudHalf && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
+	const bool half = ((picture2d && s_hudHalf) || half3d) && !etcLater && !i8Direct && pw >= 16 && ph >= 16;
 	if (half) pw /= 2, ph /= 2;
+	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && !etcLater && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half)) {
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top)) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
@@ -1648,7 +1662,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!e.tex) {
 		e.levels = levels;
 		e.half = half;
-		e.tex = levels > 1 ? pica_tex_create_mip(pw, ph, levels, 0.f, tf)
+		e.top = uint8_t(top);
+		e.tex = levels - top > 1 ? pica_tex_create_mip(pw, ph, levels - top, 0.f, tf)
 		                   : pica_tex_create_fmt(pw, ph, tf);
 		if (!e.tex) {
 			s_texCache.erase(key);
@@ -1683,12 +1698,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
 			uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
-			if (y == 0) y1 = 1;
-			if (y == ph - 1) y0 = h - 1, y1 = h;
+			if (y == 0 && !half3d) y1 = 1;
+			if (y == ph - 1 && !half3d) y0 = h - 1, y1 = h;
 			for (uint32_t x = 0; x < pw; x++) {
 				uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
-				if (x == 0) x1 = 1;
-				if (x == pw - 1) x0 = w - 1, x1 = w;
+				if (x == 0 && !half3d) x1 = 1;
+				if (x == pw - 1 && !half3d) x0 = w - 1, x1 = w;
 				uint32_t sum[4] = {0, 0, 0, 0}, n = 0;
 				for (uint32_t yy = y0; yy < y1; yy++)
 					for (uint32_t xx = x0; xx < x1; xx++, n++)
@@ -1697,6 +1712,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			}
 		}
 		src = s_scaleBuf.data();
+	} else if (top) {
+		src = s_decodeBuf.data() + levelOff[top];
 	} else if (pw != w || ph != h) {  // nearest resample to the power-of-two size
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
@@ -1718,9 +1735,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_texAvg[e.tex] = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 |
 		                  uint32_t(sum[3] / px);
 	}
-	if (levels > 1) {
+	if (levels - top > 1) {
 		pica_tex_upload_level(e.tex, 0, src);
-		for (int l = 1; l < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l]);
+		for (int l = 1; l + top < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l + top]);
 	} else {
 		pica_tex_upload(e.tex, src);
 	}
