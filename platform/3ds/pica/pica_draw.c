@@ -834,6 +834,9 @@ static void vram_make_room_moving(PicaTex* t)
 	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
 }
 static void vram_copy(PicaTex* t);
+static uint32_t s_vmBytes;
+static int s_vmWanted;
+#define VM_SLACK (256u << 10) /* pool room resident vertices' copies leave to textures */
 /* A draw binds t: give it a VRAM copy if there is (or can be made) room. */
 static void vram_try(PicaTex* t)
 {
@@ -852,7 +855,14 @@ static void vram_try(PicaTex* t)
 	t->vbytes = t->level0Only ? (uint32_t)C3D_TexCalcLevelSize(t->tex.size, t->vskip) : t->bytes - t->voff;
 	t->vskipNow = t->vskip;
 	void* p = vram_place(t);
-	if (!p) return;
+	if (!p) {
+		/* Resident vertices make room, when room is what it lacks (not a gap of its size, or a place
+		 * the textures there do not give up). */
+		if (s_vmBytes && tex_heat(t) >= VRAM_HOT &&
+		    s_poolSize - s_poolUsed < pool_round(t->vbytes) + copy_reserve() + VM_SLACK)
+			s_vmWanted = 1;
+		return;
+	}
 	tex_count(t, -1);
 	t->vram = p;
 	t->vramUse = s_frameNo;
@@ -985,6 +995,170 @@ static void vram_drain(void)
 		vram_copy(t);
 	}
 }
+/* ---- resident vertices in VRAM (settings.txt vertex_vram) ---------------------------------- */
+/* The GX back end's resident pages (its display-list arena, in FCRAM) that draws read most get a
+ * copy in VRAM the textures leave free, and draws read that instead. A New 3DS's GPU reads vertices
+ * from FCRAM at the shader's pace only while the CPU cores leave memory alone, which in play they
+ * never do: with two cores copying memory, an index cost 97-104 ns with 36-byte vertices in FCRAM
+ * and 42-48 in VRAM (214 vs 42 with 56 bytes; [vbench], 2026-12-08). Indices stay in FCRAM: in VRAM
+ * they gained nothing. Exact: a copy holds the page's bytes, written once (pages are only appended
+ * to, and emptied only with a new arena generation). Textures come first: copies take only room
+ * beyond VM_SLACK, and give it up when a texture drawn often finds none. */
+#define VM_MAX 64
+typedef struct {
+	const uint8_t* page; /* the page (FCRAM); NULL: a free slot */
+	uint32_t gen;        /* the arena generation it is of */
+	uint8_t* vram;       /* its copy, or NULL */
+	uint32_t copied;     /* bytes from the page's start the copy holds */
+	uint32_t size;       /* the copy's pool entry */
+	uint32_t end;        /* bytes from the page's start that draws reached */
+	uint32_t heat, heatPrev; /* bytes draws read from it this window, the last */
+	uint32_t lastFrame;  /* drawn last */
+} VMirror;
+static VMirror s_vm[VM_MAX];
+static int s_vmOn = 1, s_vmLast = -1, s_vmGenSeen;
+static uint32_t s_vmGenNow, s_vmFrame, s_vmPages;
+static uint64_t s_vmReadVram, s_vmReadAll; /* bytes draws read: from VRAM copies, in all (for [perf]) */
+static uint32_t s_vmCopies, s_vmGaveWay;
+#define VM_WINDOW 30          /* frames between decisions */
+/* Frames without new copies after one gave way to a texture: 120, doubled (up to 1200) while
+ * they give way within 600 frames of the last time, so they cannot keep pushing textures out. */
+static uint32_t s_vmHold = 120, s_vmHeldUntil, s_vmGaveFrame;
+void pica_set_vertex_vram(int on) { s_vmOn = on; }
+
+/* A draw of resident vertices: the page it reads, `from` to `end` bytes from its start. The page's
+ * start to draw from: its VRAM copy when it holds them, else the page. */
+const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end)
+{
+	if (!s_vmOn) return page;
+	if (gen != s_vmGenNow) {
+		s_vmGenNow = gen;
+		s_vmGenSeen = 1;
+		s_vmLast = -1;
+	}
+	VMirror* m = NULL;
+	if (s_vmLast >= 0 && s_vm[s_vmLast].page == page && s_vm[s_vmLast].gen == gen) {
+		m = &s_vm[s_vmLast];
+	} else {
+		int fr = -1;
+		for (int i = 0; i < VM_MAX; i++) {
+			if (s_vm[i].page == page && s_vm[i].gen == gen) {
+				m = &s_vm[i];
+				s_vmLast = i;
+				break;
+			}
+			if (fr < 0 && !s_vm[i].page) fr = i;
+		}
+		if (!m && fr >= 0) {
+			m = &s_vm[fr];
+			memset(m, 0, sizeof *m);
+			m->page = (const uint8_t*)page;
+			m->gen = gen;
+			s_vmLast = fr;
+		}
+	}
+	const uint32_t bytes = end > from ? end - from : 0;
+	s_vmReadAll += bytes;
+	if (!m) return page;
+	m->heat += bytes;
+	if (end > m->end) m->end = end;
+	m->lastFrame = s_frameNo;
+	if (m->vram && end <= m->copied) {
+		s_vmReadVram += bytes;
+		return m->vram;
+	}
+	return page;
+}
+/* Its copy freed two frame starts on (the GPU may still read it); 0 when the list is full. */
+static int vm_drop(VMirror* m)
+{
+	if (!m->vram) return 1;
+	if (s_nvlater[0] >= VRAM_LATER) return 0;
+	s_vlater[0][s_nvlater[0]++] = m->vram;
+	s_vmBytes -= m->size;
+	s_vmPages--;
+	m->vram = NULL;
+	m->copied = m->size = 0;
+	return 1;
+}
+static void vm_forget(VMirror* m)
+{
+	if (vm_drop(m)) m->page = NULL;
+}
+/* At a frame start, in the frame (its copies run before its draws). */
+static void vm_frame(void)
+{
+	if (!s_pool || !s_ovl) return;
+	if (!s_vmOn) {
+		for (int i = 0; i < VM_MAX; i++)
+			if (s_vm[i].page) vm_forget(&s_vm[i]);
+		return;
+	}
+	if (s_vmGenSeen) { /* pages of an older generation are gone */
+		s_vmGenSeen = 0;
+		for (int i = 0; i < VM_MAX; i++)
+			if (s_vm[i].page && s_vm[i].gen != s_vmGenNow) vm_forget(&s_vm[i]);
+		s_vmLast = -1;
+	}
+	if (s_vmWanted) { /* a texture drawn often lacks room: the copies give theirs (made again later) */
+		s_vmWanted = 0;
+		int n = 0;
+		for (int i = 0; i < VM_MAX; i++)
+			if (s_vm[i].vram && vm_drop(&s_vm[i])) n++;
+		if (n) {
+			s_vmGaveWay += n;
+			s_vmHold = s_vmGaveFrame && s_frameNo - s_vmGaveFrame < 600 ? (s_vmHold < 600 ? s_vmHold * 2 : 1200) : 120;
+			s_vmGaveFrame = s_frameNo;
+			s_vmHeldUntil = s_frameNo + s_vmHold;
+		}
+	}
+	if (s_frameNo - s_vmFrame < VM_WINDOW) return;
+	s_vmFrame = s_frameNo;
+	for (int i = 0; i < VM_MAX; i++) {
+		VMirror* m = &s_vm[i];
+		if (!m->page) continue;
+		m->heatPrev = m->heat;
+		m->heat = 0;
+		if (s_frameNo - m->lastFrame > 4 * VM_WINDOW) vm_forget(m); /* not drawn lately */
+		else if (m->vram && m->end > m->copied) vm_drop(m); /* its page grew: copied again whole */
+	}
+	if ((int32_t)(s_frameNo - s_vmHeldUntil) < 0) return;
+	/* New copies, the most read per byte first, while there is room beyond the textures' share:
+	 * those read at least a quarter of their size a frame. */
+	for (int n = 0; n < 4 && ovl_queue_room() && s_npent + 16 < POOL_MAX; n++) {
+		VMirror* b = NULL;
+		for (int i = 0; i < VM_MAX; i++) {
+			VMirror* m = &s_vm[i];
+			if (!m->page || m->vram || !m->end || m->heatPrev < m->end / 4 * VM_WINDOW) continue;
+			if (!b || (uint64_t)m->heatPrev * b->end > (uint64_t)b->heatPrev * m->end) b = m;
+		}
+		if (!b) break;
+		const uint32_t bytes = (b->end + 15) & ~15u, size = pool_round(bytes);
+		if (s_poolSize - s_poolUsed < size + VM_SLACK + copy_reserve()) break;
+		/* (from the pool's top, as small textures: large ones want its bottom in one piece) */
+		uint8_t* v = (uint8_t*)pool_last_fit(bytes, NULL, 0, s_copyLo, s_copyHi);
+		if (!v) break;
+		GX_TextureCopy((u32*)b->page, 0, (u32*)v, 0, bytes, 8);
+		b->vram = v;
+		b->copied = b->end;
+		b->size = size;
+		s_vmBytes += size;
+		s_vmPages++;
+		s_vmCopies++;
+	}
+}
+/* For [perf]: the copies now, and the share of what resident draws read since the last call that
+ * came from them (per mille). */
+void pica_vertex_vram_stats(uint32_t* kb, uint32_t* pages, uint32_t* permille, uint32_t* copies, uint32_t* gaveWay)
+{
+	*kb = s_vmBytes >> 10;
+	*pages = s_vmPages;
+	*permille = s_vmReadAll ? (uint32_t)(s_vmReadVram * 1000 / s_vmReadAll) : 0;
+	*copies = s_vmCopies;
+	*gaveWay = s_vmGaveWay;
+	s_vmReadVram = s_vmReadAll = 0;
+}
+
 /* Self-check of the VRAM copies (each run, one texture at a time): the GPU copies a texture's
  * VRAM copy back into FCRAM, and two frame starts later (its queue has run by then) it is
  * compared with the FCRAM original it was copied from. Mismatches are logged with the texture's
@@ -1872,6 +2046,7 @@ static int frame_begin_ex(u8 flags)
 	set_cpu_proj(&s_projEfb);
 	s_in_frame = 1;
 	if (s_ovl) vram_drain(); /* VRAM copies that did not fit in the last frame's queue */
+	vm_frame();
 	if (s_ovl && s_vfyOn) vram_verify();
 	return 1;
 }
@@ -4061,6 +4236,62 @@ static void vb_run_min(const char* name, const void* verts, const uint16_t* idx,
 	s_fIsCpu = 0;
 }
 
+/* VRAM for the benchmark from the texture pool (it holds nearly all of VRAM from pica_init on, so
+ * vramAlloc finds none): bank 0 from the pool's start, bank 1 from the copies' region on (VRAM's
+ * second bank, 0x1F300000 up). Nothing else is in the pool before the game starts. */
+static void* vb_vram(uint32_t bytes, int bank1)
+{
+	return pool_first_fit(bytes, NULL, 0, 0, bank1 ? s_copyLo : 0);
+}
+static int vb_bank(const void* p) { return p && (uintptr_t)p >= 0x1F300000u; }
+
+/* Other cores copying memory while the GPU draws, as the game's threads do (their FCRAM traffic is
+ * what the GPU's vertex fetch competes with in play). */
+static volatile int s_vbBusyStop;
+static volatile uint32_t s_vbBusyMB[2];
+static void vb_busy(void* arg)
+{
+	const int k = (int)(intptr_t)arg;
+	enum { N = 1u << 20 };
+	uint8_t* a = (uint8_t*)malloc(N);
+	uint8_t* b = (uint8_t*)malloc(N);
+	if (a && b) {
+		memset(a, k, N);
+		while (!s_vbBusyStop) {
+			memcpy(b, a, N);
+			memcpy(a, b, N);
+			s_vbBusyMB[k] += 2;
+		}
+	}
+	free(a);
+	free(b);
+}
+static Thread s_vbBusyT[2];
+static int vb_busy_start(void)
+{
+	s_vbBusyStop = 0;
+	s_vbBusyMB[0] = s_vbBusyMB[1] = 0;
+	int n = 0;
+	s_vbBusyT[0] = threadCreate(vb_busy, (void*)0, 16u << 10, 0x30, 2, false);
+	if (s_vbBusyT[0]) n++;
+	if (R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)))
+		s_vbBusyT[1] = threadCreate(vb_busy, (void*)1, 16u << 10, 0x30, 1, false);
+	if (s_vbBusyT[1]) n++;
+	return n;
+}
+static void vb_busy_stop(double secs)
+{
+	s_vbBusyStop = 1;
+	for (int k = 0; k < 2; k++)
+		if (s_vbBusyT[k]) {
+			threadJoin(s_vbBusyT[k], U64_MAX);
+			threadFree(s_vbBusyT[k]);
+			s_vbBusyT[k] = NULL;
+		}
+	fprintf(stderr, "[vbench] the other cores copied %lu + %lu MB (%.0f MB/s in all)\n", (unsigned long)s_vbBusyMB[0],
+	        (unsigned long)s_vbBusyMB[1], secs > 0 ? (s_vbBusyMB[0] + s_vbBusyMB[1]) / secs : 0.0);
+}
+
 void pica_vertex_bench(void)
 {
 	if (!pica_init() || s_ovl) return;
@@ -4091,8 +4322,13 @@ void pica_vertex_bench(void)
 	const size_t uniqueVerts = VB_UNIQUE_TRIS * 3;
 	struct V56* lin56 = (struct V56*)linearAlloc(VB_VERTS * sizeof(struct V56));
 	struct V24* lin24 = (struct V24*)linearAlloc(VB_VERTS * sizeof(struct V24));
-	struct V56* vram56 = (struct V56*)vramAlloc(VB_VERTS * sizeof(struct V56));
-	struct V24* vram24 = (struct V24*)vramAlloc(VB_VERTS * sizeof(struct V24));
+	struct V56* vram56 = (struct V56*)vb_vram(VB_VERTS * sizeof(struct V56), 0);
+	struct V24* vram24 = (struct V24*)vb_vram(VB_VERTS * sizeof(struct V24), 0);
+	/* D3's layout and the indices in each bank (optional: the lines that need one are skipped) */
+	struct V36* vram36a = (struct V36*)vb_vram(VB_VERTS * sizeof(struct V36), 0);
+	uint16_t* vidxa = (uint16_t*)vb_vram(VB_IDX * 2, 0);
+	struct V36* vram36b = (struct V36*)vb_vram(VB_VERTS * sizeof(struct V36), 1);
+	uint16_t* vidxb = (uint16_t*)vb_vram(VB_IDX * 2, 1);
 	struct V56* uniq56 = (struct V56*)linearAlloc(uniqueVerts * sizeof(struct V56));
 	struct V24m* lin24m = (struct V24m*)linearAlloc(VB_VERTS * sizeof(struct V24m));
 	struct V36* lin36 = (struct V36*)linearAlloc(VB_VERTS * sizeof(struct V36));
@@ -4176,7 +4412,39 @@ void pica_vertex_bench(void)
 	 * queued in this frame, ahead of its draw list, and are done before setup C reads them. */
 	GX_TextureCopy((u32*)lin56, 0, (u32*)vram56, 0, VB_VERTS * sizeof(struct V56), 8);
 	GX_TextureCopy((u32*)lin24, 0, (u32*)vram24, 0, VB_VERTS * sizeof(struct V24), 8);
+	fprintf(stderr, "[vbench] VRAM: 56B at %p, D3 at %p (bank %d) and %p (bank %d), indices at %p and %p\n",
+	        (void*)vram56, (void*)vram36a, vb_bank(vram36a), (void*)vram36b, vb_bank(vram36b), (void*)vidxa, (void*)vidxb);
+	if (vram36a) GX_TextureCopy((u32*)lin36, 0, (u32*)vram36a, 0, VB_VERTS * sizeof(struct V36), 8);
+	if (vidxa) GX_TextureCopy((u32*)idx, 0, (u32*)vidxa, 0, (VB_IDX * 2 + 15) & ~15, 8);
+	if (vram36b) GX_TextureCopy((u32*)lin36, 0, (u32*)vram36b, 0, VB_VERTS * sizeof(struct V36), 8);
+	if (vidxb) GX_TextureCopy((u32*)idx, 0, (u32*)vidxb, 0, (VB_IDX * 2 + 15) & ~15, 8);
 	const int R = 3;
+	/* V: where the vertices and indices are (FCRAM, VRAM bank 0 or 1), D3's 36-byte layout and A's,
+	 * then the same with the other cores copying memory meanwhile, as in play. */
+	for (int busy = 0; busy < 2; busy++) {
+		const int nb = busy ? vb_busy_start() : 0;
+		const u64 t0 = osGetTime();
+		const char* sfx = busy ? ", CPU busy" : "";
+		char name[80];
+#define VB_V(label, v, st, f, nf, ix)                                                                       \
+	do {                                                                                                    \
+		if ((v) && (ix)) {                                                                                  \
+			snprintf(name, sizeof name, "%s%s", label, sfx);                                               \
+			vb_run(name, v, st, f, nf, ix, VB_IDX, R, 0, 0, 1.0f, 1, 1, GPU_CULL_NONE);                     \
+		}                                                                                                   \
+	} while (0)
+		if (busy) fprintf(stderr, "[vbench] %d other cores copying memory\n", nb);
+		VB_V("V1 D3 36B: vertices FCRAM, indices FCRAM", lin36, 36, f36, 4, idx);
+		VB_V("V2 D3: vertices VRAM0, indices FCRAM", vram36a, 36, f36, 4, idx);
+		VB_V("V3 D3: vertices FCRAM, indices VRAM0", lin36, 36, f36, 4, vidxa);
+		VB_V("V4 D3: vertices VRAM0, indices VRAM0", vram36a, 36, f36, 4, vidxa);
+		VB_V("V5 D3: vertices VRAM1, indices VRAM1", vram36b, 36, f36, 4, vidxb);
+		VB_V("V6 A 56B: vertices FCRAM, indices FCRAM", lin56, 56, f56, 7, idx);
+		VB_V("V7 A: vertices VRAM0, indices VRAM0", vram56, 56, f56, 7, vidxa);
+		VB_V("V1' again (repeatability)", lin36, 36, f36, 4, idx);
+#undef VB_V
+		if (busy) vb_busy_stop((osGetTime() - t0) / 1000.0);
+	}
 	vb_run("A  f32 56B, FCRAM, lit + tex0 (as the game)", lin56, 56, f56, 7, idx, VB_IDX, R, 0, 0, 1.0f, 1, 1, GPU_CULL_NONE);
 	vb_run("A' again (repeatability)", lin56, 56, f56, 7, idx, VB_IDX, R, 0, 0, 1.0f, 1, 1, GPU_CULL_NONE);
 	vb_run("B  shortest shader (no light, no tex)", lin56, 56, f56, 7, idx, VB_IDX, R, 0, 0, 1.0f, 0, 0, GPU_CULL_NONE);
@@ -4327,8 +4595,12 @@ void pica_vertex_bench(void)
 out:
 	if (lin56) linearFree(lin56);
 	if (lin24) linearFree(lin24);
-	if (vram56) vramFree(vram56);
-	if (vram24) vramFree(vram24);
+	if (vram56) pool_free(vram56);
+	if (vram24) pool_free(vram24);
+	if (vram36a) pool_free(vram36a);
+	if (vidxa) pool_free(vidxa);
+	if (vram36b) pool_free(vram36b);
+	if (vidxb) pool_free(vidxb);
 	if (uniq56) linearFree(uniq56);
 	if (lin24m) linearFree(lin24m);
 	if (lin36) linearFree(lin36);

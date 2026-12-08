@@ -756,6 +756,13 @@ static void perfFrameEnd() {
 		}
 		renderThreadPerf(frames);
 		static uint64_t sb0, sd0, sc0;
+		{
+			uint32_t kb, pages, pm, copies, gave;
+			pica_vertex_vram_stats(&kb, &pages, &pm, &copies, &gave);
+			fprintf(stderr, "[perf]   resident vertices in VRAM: %u pages (%u KB), %u.%u%% of the bytes resident draws read | "
+			        "%u copies made, %u given up for textures so far\n", unsigned(pages), unsigned(kb), unsigned(pm / 10),
+			        unsigned(pm % 10), unsigned(copies), unsigned(gave));
+		}
 		fprintf(stderr, "[perf]   resident vertices: %.0f drawn from %u pages (%u KB with their indices) per frame, %.0f KB "
 		        "stored per frame | %lu resets, %lu times full%s | resident batches %.0f/frame in %.0f index spans, %.0f "
 		        "copied into the ring (more than one span)\n", double(s_arenaDrawVerts - s_perfArenaDraw0) / frames,
@@ -5025,6 +5032,11 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		if (!pica_alloc_raw(inPlace ? 0 : n * r_stride, oneSpan ? 0 : nidx, &vb, &ib)) return true;  // ring full: dropped
 		if (inPlace) vb = const_cast<uint8_t*>(r_verts) + (rebase ? size_t(r_bmin) * r_stride : 0);
 		else memcpy(vb, r_verts, size_t(n) * r_stride);
+		if (inPlace) {  // the GPU reads the page's VRAM copy if it has one (the CPU above, the page)
+			const uint8_t* at = static_cast<const uint8_t*>(
+			    pica_vertex_vram(r_arena, arenaGeneration(), r_bmin * r_stride, r_count * r_stride));
+			vb = const_cast<uint8_t*>(at) + (static_cast<uint8_t*>(vb) - r_arena);
+		}
 		if (oneSpan) {
 			ib = const_cast<uint16_t*>(r_spans[0].idx);
 		} else if (rebase) {
