@@ -634,6 +634,11 @@ static const char kDefaultSettings[] =
     "# read from main memory only (off). The same picture either way.\n"
     "vertex_vram = on\n"
     "\n"
+    "# Maps the game draws and copies back each frame (the goop's, one byte a texel) of one size\n"
+    "# kept together, one in each colour channel of a shared texture (on: less video memory, the\n"
+    "# same picture), or each in a texture of its own (off).\n"
+    "goop_pack = on\n"
+    "\n"
     "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
     "# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did\n"
     "# before).\n"
@@ -799,6 +804,7 @@ extern "C" void GX3DS_SetMips(int mode);
 // gx3ds_backend.cpp.
 extern "C" void GX3DS_SetTextureReduce(int mode);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
+extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
 extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
@@ -1153,6 +1159,9 @@ static void* game_thread(void*)
 		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
 		pica_set_vertex_vram(vertexVram);
 		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
+		const bool goopPack = !setting_value(kSettingsPath, "goop_pack", v, sizeof v) || strcmp(v, "off") != 0;
+		pica_set_goop_pack(goopPack);
+		fprintf(stderr, "[3ds] maps' copies of one size share a texture, a channel each: %s (goop_pack)\n", goopPack ? "on" : "off");
 		fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce%s)\n",
 		        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
 		        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"

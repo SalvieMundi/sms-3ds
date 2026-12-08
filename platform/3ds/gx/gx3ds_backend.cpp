@@ -737,6 +737,9 @@ static void perfFrameEnd() {
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), unsigned(pica_copy_region_lent_kb()), (unsigned long)(pica_vram_given_to_copies() >> 10));
 			texReduceLog(frames);
+			uint32_t pkMaps, pkTex;
+			pica_goop_pack_stats(&pkMaps, &pkTex);
+			if (pkMaps) fprintf(stderr, "[perf]   maps' copies packed: %u maps in %u textures (goop_pack)\n", unsigned(pkMaps), unsigned(pkTex));
 			uint32_t mapN, mapMiss, mapSkip;
 			mapPassStats(&mapN, &mapMiss, &mapSkip);
 			if (mapN || mapMiss || mapSkip)
@@ -9330,7 +9333,9 @@ static void renderCopy(const CopyRec* cr) {
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
 				s_efbCopies.erase(s_efbCopies.begin() + v);
 			}
-			PicaTex* t = pica_copy_tex_create(tw, th, rgb565);
+			// (a map: a channel of a texture shared with maps of its size, goop_pack)
+			auto create = [&] { return exact ? pica_copy_tex_create_map(tw, th) : pica_copy_tex_create(tw, th, rgb565); };
+			PicaTex* t = create();
 			// No VRAM for a map's copy (a goop map, drawn back and copied every frame): the other
 			// copies give way, least recently sampled first (they are made again when copied next).
 			while (!t && exact) {
@@ -9338,7 +9343,7 @@ static void renderCopy(const CopyRec* cr) {
 				if (v < 0) break;
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
 				s_efbCopies.erase(s_efbCopies.begin() + v);
-				t = pica_copy_tex_create(tw, th, rgb565);
+				t = create();
 				if (t) logCopyOnce(d, "no VRAM for a map's copy: other copies gave way", tw, th);
 			}
 			// No VRAM for it at its size (the copy arena full, the scene's textures in VRAM): at half the

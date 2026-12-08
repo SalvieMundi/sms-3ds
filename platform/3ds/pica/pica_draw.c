@@ -416,6 +416,11 @@ struct PicaTex {
 	 * texture the GameCube draws without levels). */
 	uint32_t vbytes, voff;
 	uint8_t vskip, vskipNow, level0Only;
+	/* goop_pack: one-byte maps of one size sharing an RGBA8 copy texture, a channel each. A map's
+	 * texture is then a view (pack: the texture it shares, chan1: its channel + 1), whose tex and
+	 * rt are the shared one's; the shared one's packUsed has a bit per channel taken. */
+	struct PicaTex* pack;
+	uint8_t chan1, packUsed;
 };
 
 /* A texture freed while a frame may still be drawing with it waits for two frame starts. */
@@ -438,6 +443,7 @@ static int s_nvlater[2];
 static void pool_free(void* p);
 
 static void copy_region_take_back(void);
+static void pack_release(PicaTex* v);
 static void release_dead(void)
 {
 	/* Runs just before C3D_FrameBegin, outside a frame (citro3d panics on C3D_RenderTargetDelete
@@ -446,6 +452,11 @@ static void release_dead(void)
 	 * the frame that could still draw with them, so they can go. */
 	for (int i = 0; i < s_ndead[1]; i++) {
 		PicaTex* t = s_dead[1][i];
+		if (t->pack) { /* a packed map: its channel free, the shared texture with the last of them */
+			pack_release(t);
+			free(t);
+			continue;
+		}
 		if (t->vram) vram_drop(t);
 		if (t->vpending) vram_unpend(t);
 		if (t->rt) {
@@ -2556,13 +2567,17 @@ static int effect_same(const PicaState* a, const PicaState* b)
 	       a->blend_color == b->blend_color;
 }
 
-/* The texture units holding intensity textures (PICA_TF_I8, I4: grey in L8 or L4, so the GPU reads
- * their alpha as 1): bit u for unit u. */
-static unsigned red_alpha_units(const PicaState* st)
+/* What each unit's operands read (4 bits a unit): 0 as they say, 1 red for alpha (an intensity
+ * texture, PICA_TF_I8 or I4: grey in L8 or L4, so the GPU reads its alpha as 1: alpha_in_red),
+ * 2 + c channel c for every one (a packed map, goop_pack). */
+static unsigned unit_chans(const PicaState* st)
 {
 	unsigned m = 0;
-	for (int u = 0; u < PICA_MAX_TEX && u < 3; u++)
-		if (alpha_in_red(st->tex[u])) m |= 1u << u;
+	for (int u = 0; u < PICA_MAX_TEX && u < 3; u++) {
+		const PicaTex* t = st->tex[u];
+		if (t && t->chan1) m |= (1u + t->chan1) << (4 * u);
+		else if (alpha_in_red(t)) m |= 1u << (4 * u);
+	}
 	return m;
 }
 
@@ -2570,16 +2585,41 @@ static unsigned red_alpha_units(const PicaState* st)
  * redA, read its red instead: the same value, as an intensity texture's alpha is its grey.
  * from/toOne: the operand values for alpha and one minus alpha, and for red and one minus red
  * (rgb and alpha operands number them differently). */
-static uint16_t red_alpha_ops(uint16_t src, uint16_t op, unsigned redA, unsigned fromA, unsigned fromOneMinusA,
-                              unsigned toR, unsigned toOneMinusR)
+static uint16_t red_alpha_ops(uint16_t src, uint16_t op, unsigned chans, unsigned fromA, unsigned fromOneMinusA,
+                              unsigned toR, unsigned toOneMinusR, int rgb)
 {
+	/* A packed map's channel c: every operand reading the texture reads c (one minus: one minus c). */
+	static const uint8_t rgbPos[4] = {GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B, GPU_TEVOP_RGB_SRC_ALPHA};
+	static const uint8_t rgbNeg[4] = {GPU_TEVOP_RGB_ONE_MINUS_SRC_R, GPU_TEVOP_RGB_ONE_MINUS_SRC_G,
+	                                  GPU_TEVOP_RGB_ONE_MINUS_SRC_B, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA};
+	static const uint8_t aPos[4] = {GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA};
+	static const uint8_t aNeg[4] = {GPU_TEVOP_A_ONE_MINUS_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_G, GPU_TEVOP_A_ONE_MINUS_SRC_B,
+	                                GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA};
 	for (int k = 0; k < 3; k++) {
 		const unsigned unit = ((src >> (4 * k)) & 0xF) - GPU_TEXTURE0;
-		if (unit >= 3 || !(redA & (1u << unit))) continue;
+		if (unit >= 3) continue;
+		const unsigned code = (chans >> (4 * unit)) & 0xF;
+		if (!code) continue;
 		const int sh = 4 * k;
 		const unsigned o = (op >> sh) & 0xF;
-		if (o == fromA || o == fromOneMinusA)
-			op = (uint16_t)((op & ~(0xFu << sh)) | ((o == fromA ? toR : toOneMinusR) << sh));
+		unsigned to = o;
+		if (code == 1) {
+			if (o == fromA || o == fromOneMinusA) to = o == fromA ? toR : toOneMinusR;
+		} else {
+			const unsigned c = code - 2;
+			if (rgb) {
+				if (o == GPU_TEVOP_RGB_SRC_COLOR || o == GPU_TEVOP_RGB_SRC_ALPHA || o == GPU_TEVOP_RGB_SRC_R ||
+				    o == GPU_TEVOP_RGB_SRC_G || o == GPU_TEVOP_RGB_SRC_B)
+					to = rgbPos[c];
+				else if (o == GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR || o == GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA ||
+				         o == GPU_TEVOP_RGB_ONE_MINUS_SRC_R || o == GPU_TEVOP_RGB_ONE_MINUS_SRC_G ||
+				         o == GPU_TEVOP_RGB_ONE_MINUS_SRC_B)
+					to = rgbNeg[c];
+			} else {
+				to = (o & 1) ? aNeg[c] : aPos[c]; /* alpha operands: even a channel, odd one minus it */
+			}
+		}
+		op = (uint16_t)((op & ~(0xFu << sh)) | (to << sh));
 	}
 	return op;
 }
@@ -2591,11 +2631,11 @@ static void set_stage(int i, const PicaTevStage* s, unsigned redA)
 	env->srcAlpha = s->src_alpha;
 	env->opRgb = s->op_rgb;
 	env->opAlpha = s->op_alpha;
-	if (redA) {
+	if (redA) { /* (unit_chans) */
 		env->opRgb = red_alpha_ops(s->src_rgb, s->op_rgb, redA, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA,
-		                           GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_ONE_MINUS_SRC_R);
+		                           GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_ONE_MINUS_SRC_R, 1);
 		env->opAlpha = red_alpha_ops(s->src_alpha, s->op_alpha, redA, GPU_TEVOP_A_SRC_ALPHA,
-		                             GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_R);
+		                             GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_R, 0);
 	}
 	env->funcRgb = s->func_rgb;
 	env->funcAlpha = s->func_alpha;
@@ -2684,8 +2724,11 @@ static void apply_state(const PicaState* st, uint32_t same)
 			C3D_TexEnvBufUpdate(C3D_Both, 0);
 		}
 	} else {
-		const unsigned redA = red_alpha_units(st);
-		const int redChanged = !L || redA != red_alpha_units(L);
+		/* (compared with the last state's as worked out then: its textures may be freed since) */
+		static unsigned s_chansLast;
+		const unsigned redA = unit_chans(st);
+		const int redChanged = !L || redA != s_chansLast;
+		s_chansLast = redA;
 		for (int i = 0; i < n; i++)
 			if (redChanged || i >= ln || memcmp(&st->stage[i], &L->stage[i], sizeof st->stage[i]) != 0) {
 				set_stage(i, &st->stage[i], redA);
@@ -3134,6 +3177,73 @@ void pica_tex_fcram_only(PicaTex* t)
 static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRoom);
 PicaTex* pica_copy_tex_create(uint32_t tw, uint32_t th, int rgb565) { return copy_tex_create(tw, th, rgb565, 1); }
 PicaTex* pica_copy_tex_try(uint32_t tw, uint32_t th, int rgb565) { return copy_tex_create(tw, th, rgb565, 0); }
+
+/* goop_pack (on by default). A one-byte map's copy (the goop's R8) is drawn into an RGBA8 texture
+ * with its value in all four channels, three bytes of every four the same: maps of one size share a
+ * texture instead, a channel each, copied in through a colour write mask, sampled through combiner
+ * operands that read their channel (unit_chans) and read back from it. Exact: each map keeps a
+ * texture of its own size, so wrapping and filtering at its edges are as before, and the channel
+ * holds the value every channel held. Ricco Harbor's two 512x256 maps take 512 KB of VRAM instead
+ * of 1 MB, Bianco Hills' two 256x256 ones 256 KB instead of 512. */
+static int s_goopPack = 1;
+void pica_set_goop_pack(int on) { s_goopPack = on; }
+#define MAX_PACKS 16
+static PicaTex* s_packs[MAX_PACKS]; /* shared textures with a channel free or taken */
+static uint32_t s_packViews, s_packShared;
+PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th)
+{
+	if (!s_goopPack) return copy_tex_create(tw, th, 0, 1);
+	PicaTex* b = NULL;
+	int slot = -1;
+	for (int i = 0; i < MAX_PACKS; i++) {
+		PicaTex* p = s_packs[i];
+		if (!p) {
+			if (slot < 0) slot = i;
+			continue;
+		}
+		if (!b && p->tex.width == tw && p->tex.height == th && p->packUsed != 0xF) b = p;
+	}
+	if (!b) {
+		if (slot < 0) return copy_tex_create(tw, th, 0, 1);
+		b = copy_tex_create(tw, th, 0, 1);
+		if (!b) return NULL;
+		s_packs[slot] = b;
+		s_packShared++;
+	}
+	PicaTex* v = (PicaTex*)calloc(1, sizeof *v);
+	if (!v) return NULL;
+	int c = 0;
+	while (b->packUsed & (1u << c)) c++;
+	b->packUsed |= (uint8_t)(1u << c);
+	v->tex = b->tex;
+	v->rt = b->rt;
+	v->bytes = b->bytes;
+	v->fmt = b->fmt;
+	v->copyLinear = b->copyLinear;
+	v->copyPool = b->copyPool;
+	v->copyRegion = b->copyRegion;
+	v->pack = b;
+	v->chan1 = (uint8_t)(c + 1);
+	s_packViews++;
+	return v;
+}
+/* (release_dead, two frame starts after the map was freed: no frame still draws with it) */
+static void pack_release(PicaTex* v)
+{
+	PicaTex* b = v->pack;
+	b->packUsed &= (uint8_t)~(1u << (v->chan1 - 1));
+	s_packViews--;
+	if (b->packUsed) return;
+	for (int i = 0; i < MAX_PACKS; i++)
+		if (s_packs[i] == b) s_packs[i] = NULL;
+	s_packShared--;
+	pica_tex_free(b);
+}
+void pica_goop_pack_stats(uint32_t* maps, uint32_t* textures)
+{
+	*maps = s_packViews;
+	*textures = s_packShared;
+}
 static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRoom)
 {
 	if (!pica_init()) return NULL;
@@ -3205,6 +3315,7 @@ void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB)
  * target, as the present pass (the whole EFB) and EFB copies (their source rectangle) do.
  * alpha_one: alpha 1 instead of the EFB's (formats without alpha). */
 static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, float y, float w, float h);
+static unsigned s_quadMask = GPU_WRITE_COLOR; /* the channels draw_efb_quad_ch writes (a packed map's: its own) */
 static void draw_efb_quad(int alpha_one, C3D_Tex* src)
 {
 	draw_efb_quad_ch(alpha_one, src, -1, 0.0f, 0.0f, PICA_EFB_WIDTH, PICA_EFB_HEIGHT);
@@ -3268,7 +3379,7 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL & ~GPU_WRITE_DEPTH);
+	C3D_DepthTest(false, GPU_ALWAYS, (GPU_WRITEMASK)s_quadMask);
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 	/* The quad over the whole target, whatever the game draws' mapping (a map pass's differs; the
 	 * present's own, onto the top screen, stays). */
@@ -3296,7 +3407,9 @@ void pica_efb_copy_to_ch(PicaTex* dst, int alpha_one, int chan, const float win[
 	/* A draw pass, not a texture copy: it stays in the frame's command list (no CPU wait) and
 	 * can fix alpha, as the GameCube's copy does for EFB formats without alpha. */
 	draw_on(dst->rt);
+	if (dst->chan1) s_quadMask = 1u << (dst->chan1 - 1); /* GPU_WRITE_RED << channel */
 	draw_efb_quad_ch(alpha_one, &s_efbTex, chan, x, y / yscale, w, h / yscale);
+	s_quadMask = GPU_WRITE_COLOR;
 	draw_on(game_rt());
 	{
 		char what[96];
@@ -3437,7 +3550,8 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->dw = (uint16_t)dw;
 	r->dh = (uint16_t)dh;
 	r->tilesPerRow = (uint16_t)tilesPerRow;
-	r->chan = (uint8_t)chan;
+	/* A packed map's value is in its channel only (every channel held it, so luminance too). */
+	r->chan = (uint8_t)(t->chan1 && chan <= 4 ? t->chan1 - 1 : chan);
 	r->tw = t->tex.width;
 	r->th = t->tex.height;
 	r->x = x;
