@@ -200,6 +200,12 @@ void pica_set_hud_bottom(int on);
 void pica_set_hud_cache(int on);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
+/* KB of the EFB copies' VRAM region lent to textures (they give it back at a new stage, or when a copy
+ * finds no room). */
+uint32_t pica_copy_region_lent_kb(void);
+/* A new stage loads: the textures lent the copies' region give it back, so the stage's copies find it
+ * whole. Any thread. */
+void pica_vram_new_stage(void);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
 void pica_set_copy_arena_kb(uint32_t kb);
 /* Testing (autorun.txt vram_hog_kb): that much VRAM taken away at the start. */
