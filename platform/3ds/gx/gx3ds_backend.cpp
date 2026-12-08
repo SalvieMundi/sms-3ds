@@ -1129,6 +1129,13 @@ static bool s_hudHalf = true, s_hudRgba4 = true;
 static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
 static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
 static const uint32_t kReduceWait = 60;
+// Changes of size a frame: a camera sweeping a stage (Bianco Hills' intro) brought dozens of
+// textures close at once, each decoded and uploaded again (tex 3-5 -> 8-12 ms a frame there, a
+// hitch). Getting smaller can wait; getting larger shows, so more of those (the rest a frame or two
+// later, at the smaller size meanwhile). New meshes measured a frame likewise (the rest count as
+// close until their turn).
+static const uint32_t kReduceSmallerPerFrame = 1, kReduceLargerPerFrame = 2, kDensNewPerFrame = 2;
+static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
 // Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
 // place in it) so each frame does as much: a texture shown close is at full size again within as
 // many frames.
@@ -1600,7 +1607,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (s_texReduce == 3 && e.reducible) {
 		int lv = e.reduce;
 		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
-		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait && lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
+		// (Straight to the smallest its draws allow: each step is an upload.)
+		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait)
+			while (lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
+		if (e.tex && lv != e.reduce) {
+			if (s_reduceFrame != s_rFrames) s_reduceFrame = s_rFrames, s_reduceSmaller = s_reduceLarger = 0;
+			uint32_t& used = lv > e.reduce ? s_reduceSmaller : s_reduceLarger;
+			if (used < (lv > e.reduce ? kReduceSmallerPerFrame : kReduceLargerPerFrame)) used++;
+			else lv = e.reduce;  // its turn comes later
+		}
 		wantLevel = lv;
 	}
 	const bool reduceChange = s_texReduce == 3 && e.tex && e.reducible && e.reduce != wantLevel;
@@ -5708,7 +5723,15 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 	                   (r_fmt & VF_MTX) ? 0 : defPm};
 	const uint64_t h = hashBytes(key, sizeof key);
 	auto it = s_densGeo.find(h);
+	static uint32_t s_newFrame, s_newCount;
+	if (s_newFrame != s_rFrames) s_newFrame = s_rFrames, s_newCount = 0;
+	if (it == s_densGeo.end() && s_newCount >= kDensNewPerFrame) {  // measured at a later turn
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ents[u]) note(u, 0.f);
+		return;
+	}
 	if (it == s_densGeo.end()) {
+		s_newCount++;
 		if (s_densGeo.size() >= 4096)  // the meshes not drawn for 10 s go
 			for (auto j = s_densGeo.begin(); j != s_densGeo.end();) j = s_rFrames - j->second.frame > 600 ? s_densGeo.erase(j) : std::next(j);
 		it = s_densGeo.emplace(h, DensGeo()).first;
