@@ -64,7 +64,10 @@ land in `SD:/luma/dumps/arm11/`.
 - Say what you tested: Azahar or which console, which stages, and for anything about speed the
   frame times before and after.
 - Match the code around your change. Comments say why, not what. Where a change trades accuracy
-  for speed, put it behind a setting (as `lite` does) rather than making it the default.
+  for speed, put it behind a setting (as `lite` does) rather than making it the default. The
+  exception is a lossy optimization meant to go unnoticed by a player: it may be on by default only
+  with a setting that turns it off, `[lossy]` at the start of that setting's description, and an
+  entry in [docs/LOSSY.md](docs/LOSSY.md).
 - Nothing from the game: no disc files, extracted assets, art, music or links to them.
 - Nothing personal: no `/Users/<name>` paths or real names in files, patches or commit messages.
 - AI assistance is welcome, as long as you say so (a `Co-Authored-By:` line in the commit is

@@ -1117,7 +1117,7 @@ struct TexEntry {
 // they would take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of
 // opaque and translucent texels, which no 16-bit format holds exactly; no difference seen.
 static bool s_hudHalf = true, s_hudRgba4 = true;
-// settings.txt texture_reduce, an experiment to free VRAM (off by default). auto (3): each texture
+// settings.txt texture_reduce, to free VRAM (auto by default, set by main.cpp; lossy, docs/LOSSY.md). auto (3): each texture
 // that may be (TexEntry::reducible) is kept smaller only while every draw of it shows it at
 // kReduceNear texels a pixel or more for kReduceWait frames, at full size again the frame after a
 // draw shows it under kReduceClose (densityNote): at 2 texels a pixel the GPU skips every other

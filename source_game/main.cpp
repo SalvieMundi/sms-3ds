@@ -622,10 +622,12 @@ static const char kDefaultSettings[] =
     "# size everywhere (off: shimmers in the distance, and slower).\n"
     "mipmaps = all\n"
     "\n"
-    "# An experiment to free VRAM: mipmapped textures without their largest level (mips: only\n"
-    "# close-up surfaces lose detail), also large textures without levels at half size (all), or\n"
-    "# each of those only while it is drawn too far away for the difference to show (auto).\n"
-    "# texture_reduce = off\n"
+    "# [lossy] Large textures kept at half or a quarter size while they are drawn too far away for\n"
+    "# the difference to show (auto, the default: frees VRAM, so more textures fit there and the GPU\n"
+    "# draws faster), or at full size as the GameCube does (off). Also: mipmapped textures without\n"
+    "# their largest level (mips: close-up surfaces lose detail), and large textures without levels\n"
+    "# at half size too (all). docs/LOSSY.md lists the defaults that are not exact.\n"
+    "texture_reduce = auto\n"
     "\n"
     "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
     "# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did\n"
@@ -787,8 +789,9 @@ static const char kDefaultSettings[] =
 #define SMS3DS_ETC1_DEFAULT 0
 #endif
 extern "C" void GX3DS_SetMips(int mode);
-// settings.txt texture_reduce (an experiment, off by default): off, mips (mipmapped textures
-// without level 0) or all (also large 3D textures without levels at half size); gx3ds_backend.cpp.
+// settings.txt texture_reduce: auto (the default, lossy: docs/LOSSY.md), off, mips (mipmapped
+// textures without level 0) or all (also large 3D textures without levels at half size);
+// gx3ds_backend.cpp.
 extern "C" void GX3DS_SetTextureReduce(int mode);
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
@@ -1137,14 +1140,16 @@ static void* game_thread(void*)
 		int mips = SMS3DS_MIPS_DEFAULT;
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
-		if (setting_value(kSettingsPath, "texture_reduce", v, sizeof v) && strcmp(v, "off") != 0) {
-			const int reduce = !strcmp(v, "auto") ? 3 : !strcmp(v, "all") ? 2 : 1;
-			GX3DS_SetTextureReduce(reduce);
-			fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce)\n",
-			        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
-			        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
-			                      : "mipmapped ones without level 0");
-		}
+		int reduce = 3;  // auto: lossy, but no difference seen on the console (docs/LOSSY.md)
+		if (setting_value(kSettingsPath, "texture_reduce", v, sizeof v))
+			reduce = !strcmp(v, "off") ? 0 : !strcmp(v, "mips") ? 1 : !strcmp(v, "all") ? 2 : 3;
+		GX3DS_SetTextureReduce(reduce);
+		fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce%s)\n",
+		        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
+		        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
+		        : reduce == 1 ? "mipmapped ones without level 0"
+		                      : "none, as on the GameCube",
+		        reduce ? ", lossy" : "");
 		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
 		bool mapFull = true;
 		if (setting_value(kSettingsPath, "map_passes", v, sizeof v)) mapFull = strcmp(v, "screen") != 0;
