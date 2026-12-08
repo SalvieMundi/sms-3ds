@@ -729,10 +729,11 @@ static void perfFrameEnd() {
 			pica_tex_stats(&vKB, &vN, &lKB, &lN, &vFree);
 			pica_copy_arena(&aUsed, &aPeak, &aSize);
 			fprintf(stderr, "[perf]   textures: %u with a VRAM copy (%u KB), %u in FCRAM only (%u KB) | VRAM free %u KB | "
-			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
+			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more, %lu moved for room), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
 			        "%lu KB of texture VRAM given to them so far\n",
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
 			        (unsigned long)(pica_vram_evicted() + pica_vram_displaced()), (unsigned long)pica_vram_displaced(),
+			        (unsigned long)pica_vram_moved(),
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
 			texReduceLog(frames);

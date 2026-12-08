@@ -350,6 +350,8 @@ int pica_gpu_test_seen(void);     /* a test may have touched the frame being dra
 void pica_set_render_size(int w, int h);
 /* The drawn pixels per GX pixel across and down (render_size over 640x448). */
 void pica_render_scale(float* kx, float* ky);
+/* Textures moved out of VRAM to make one stretch for a larger one drawn often (so far). */
+uint32_t pica_vram_moved(void);
 void pica_set_aspect_43(int on);
 float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */
