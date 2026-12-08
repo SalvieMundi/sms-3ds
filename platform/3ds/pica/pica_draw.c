@@ -18,9 +18,11 @@
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |                 \
 	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
 	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+/* The top screen's picture (s_top), RGB8 as the screen is: nothing reads its alpha (one opaque
+ * quad of the EFB texture over it), so RGBA8 only cost 94 KB more of VRAM. */
 #define DISPLAY_TRANSFER_FLAGS                                                                     \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |                 \
-	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
 	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
 /* A frame's vertices and indices live in one half of each ring; the other half belongs to the
@@ -289,7 +291,7 @@ int pica_init(void)
 	if (!C3D_Init(CMDBUF_BYTES)) goto fail;
 	svcGetThreadId(&s_initThread, CUR_THREAD_HANDLE);
 	aptHook(&s_aptCookie, pica_apt_hook, NULL);
-	s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, -1); /* no depth: the present pass needs none */
+	s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1); /* no depth: the present pass needs none */
 	if (!s_top) goto fail;
 	C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
@@ -1619,10 +1621,10 @@ static void shot_save(int id)
 		for (int x = 0; x < 240; x++) {
 			const int ix = x & 7, iy = y & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint8_t* p = top + (((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m) * 4;
-			trow[x * 3] = p[3];
-			trow[x * 3 + 1] = p[2];
-			trow[x * 3 + 2] = p[1];
+			const uint8_t* p = top + (((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m) * 3; /* B G R */
+			trow[x * 3] = p[2];
+			trow[x * 3 + 1] = p[1];
+			trow[x * 3 + 2] = p[0];
 		}
 		fwrite(trow, 3, 240, f);
 	}
