@@ -382,8 +382,14 @@ static const char* const kFallbackName[FB_COUNT] = {
 	"trace", "clip-off", "size", "pos-matrix>27", "two-colours", "texgen-type", "texgen-proj", "texgen-src",
 	"texmtx-varies", "post-normalise", "post-proj", "layout", "lights", "indirect"};
 static uint32_t s_fbBatches[FB_COUNT], s_fbVerts[FB_COUNT];
+// With perf_timers on: the CPU path's time per reason (its transform to its submit), and the
+// vertices indirect draws' splitting added; s_lastFb is the reason of the batch being drawn.
+static uint64_t s_fbTicks[FB_COUNT];
+static uint32_t s_fbSplitVerts;
+static int s_lastFb = -1;
 
 static bool gpuFail(GpuFallback why, uint32_t n) {
+	s_lastFb = why;
 	s_fbBatches[why]++;
 	s_fbVerts[why] += n;
 	return false;
@@ -511,12 +517,13 @@ static void perfFrameEnd() {
 		m0 = s_tevMisses;
 		c0 = s_tevClears;
 	}
-	char fb[256];
+	char fb[512];
 	int at = 0;
-	for (int i = 0; i < FB_COUNT && at < int(sizeof fb) - 48; i++)
+	for (int i = 0; i < FB_COUNT && at < int(sizeof fb) - 64; i++)
 		if (s_fbBatches[i])
-			at += snprintf(fb + at, sizeof fb - at, " %s %.1f/%.0fv", kFallbackName[i], s_fbBatches[i] / frames,
-			               s_fbVerts[i] / frames);
+			at += snprintf(fb + at, sizeof fb - at, s_perfTimers ? " %s %.1f/%.0fv %.2fms" : " %s %.1f/%.0fv", kFallbackName[i],
+			               s_fbBatches[i] / frames, s_fbVerts[i] / frames, double(s_fbTicks[i]) / frames / kTicksPerMs);
+	if (s_fbSplitVerts) at += snprintf(fb + at, sizeof fb - at, " (indirect split +%.0fv)", s_fbSplitVerts / frames);
 	if (at) fprintf(stderr, "[perf]   cpu fallbacks per frame (batches/verts):%s\n", fb);
 	{
 		// other = idle + GX commands outside our phases + status screen + the game itself
@@ -849,6 +856,8 @@ static void perfFrameEnd() {
 	}
 	memset(s_fbBatches, 0, sizeof s_fbBatches);
 	memset(s_fbVerts, 0, sizeof s_fbVerts);
+	memset(s_fbTicks, 0, sizeof s_fbTicks);
+	s_fbSplitVerts = 0;
 	s_perfWindowStart = now;
 	memset(s_perfAcc, 0, sizeof s_perfAcc);
 	s_perfFrames = s_perfBatches = s_perfVerts = 0;
@@ -4980,6 +4989,13 @@ struct IndUnit {
 	const uint8_t* texels; // the indirect texture, decoded RGBA, its smaller levels after it (indTexels)
 	uint32_t w, h;
 	int levels;            // levels held: w x h, then halved each to 1 x 1
+	// Each level's size and first texel, and its wrap masks (size - 1 when a power of 2, else -1:
+	// wrapped by division, which the ARM11 does in software), worked out once a draw rather than at
+	// each of the thousands of vertices a split draw adds.
+	struct Level {
+		const uint8_t* at;
+		int w, h, maskW, maskH;
+	} lv[11];
 	bool repeat[2];        // its wrap (else clamp)
 	float m[2][3];         // texels of the unit's texture per step of (s, t, u)
 	int bias[3];           // -128 on the components the command biases (8-bit offsets)
@@ -5099,7 +5115,15 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
 		d.texels = indTexels(map, d.w, d.h, d.repeat);
 		if (!d.texels) continue;
-		d.levels = indLevels(d.w, d.h);
+		d.levels = std::min(indLevels(d.w, d.h), int(sizeof d.lv / sizeof d.lv[0]));
+		for (int k = 0; k < d.levels; k++) {
+			uint32_t lw, lh;
+			IndUnit::Level& l = d.lv[k];
+			l.at = d.texels + indLevelStart(d.w, d.h, k, lw, lh) * 4;
+			l.w = int(lw), l.h = int(lh);
+			l.maskW = (lw & (lw - 1)) == 0 ? int(lw) - 1 : -1;
+			l.maskH = (lh & (lh - 1)) == 0 ? int(lh) - 1 : -1;
+		}
 		if (s_tracing) {  // the indirect texture's channels: (s, t, u) come from (a, b, g)
 			int lo[4] = {255, 255, 255, 255}, hi[4] = {0, 0, 0, 0};
 			uint64_t sum[4] = {0, 0, 0, 0};
@@ -5137,19 +5161,24 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 // texels average out; read once a piece from the finest level, a piece took whichever texel it
 // landed on, another each frame, and distant water (Noki Bay's) shimmered.
 static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot, float lod = 0.f) {
-	const int k = std::min(d.levels - 1, int(lod + 0.5f));
-	uint32_t lw, lh;
-	const uint8_t* lv = d.texels + indLevelStart(d.w, d.h, k, lw, lh) * 4;
-	const float fx = s * d.scale[0] * float(lw) - 0.5f, fy = t * d.scale[1] * float(lh) - 0.5f;
-	const float x0f = floorf(fx), y0f = floorf(fy), ax = fx - x0f, ay = fy - y0f;
-	const int W = int(lw), H = int(lh);
-	auto wrap = [](int v, int n, bool rep) { return rep ? ((v % n) + n) % n : v < 0 ? 0 : v >= n ? n - 1 : v; };
+	const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lod + 0.5f))];
+	const float fx = s * d.scale[0] * float(l.w) - 0.5f, fy = t * d.scale[1] * float(l.h) - 0.5f;
+	// floor without the library call (the VFPv2 has no rounding to minus infinity): the same for any
+	// coordinate an int holds.
+	int x0 = int(fx), y0 = int(fy);
+	x0 -= float(x0) > fx, y0 -= float(y0) > fy;
+	const float ax = fx - float(x0), ay = fy - float(y0);
+	// The same texels as ((v % n) + n) % n: a power-of-2 mask is that remainder in two's complement.
+	auto wrap = [](int v, int n, int mask, bool rep) {
+		return !rep ? (v < 0 ? 0 : v >= n ? n - 1 : v) : mask >= 0 ? v & mask : ((v % n) + n) % n;
+	};
+	const int xs[2] = {wrap(x0, l.w, l.maskW, d.repeat[0]), wrap(x0 + 1, l.w, l.maskW, d.repeat[0])};
+	const int ys[2] = {wrap(y0, l.h, l.maskH, d.repeat[1]), wrap(y0 + 1, l.h, l.maskH, d.repeat[1])};
 	float c[3] = {0.f, 0.f, 0.f};
 	for (int j = 0; j < 2; j++)
 		for (int i = 0; i < 2; i++) {
-			const int x = wrap(int(x0f) + i, W, d.repeat[0]), y = wrap(int(y0f) + j, H, d.repeat[1]);
 			const float wt = (i ? ax : 1.f - ax) * (j ? ay : 1.f - ay);
-			const uint8_t* px = lv + (size_t(y) * lw + size_t(x)) * 4;
+			const uint8_t* px = l.at + (size_t(ys[j]) * size_t(l.w) + size_t(xs[i])) * 4;
 			c[0] += wt * float(px[3]), c[1] += wt * float(px[2]), c[2] += wt * float(px[1]);  // a, b, g
 		}
 	for (int k = 0; k < 3; k++) c[k] += float(d.bias[k]);
@@ -5341,26 +5370,37 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 		const int L = level[t];
 		const uint32_t base = nv;
 		const float lod = lods[t];
-		const PicaVtx* P[3] = {&in[tri[0] < n ? tri[0] : 0], &in[tri[1] < n ? tri[1] : 0], &in[tri[2] < n ? tri[2] : 0]};
-		const float* C[3] = {crd + size_t(tri[0] < n ? tri[0] : 0) * PICA_MAX_TEX * 2,
-		                     crd + size_t(tri[1] < n ? tri[1] : 0) * PICA_MAX_TEX * 2,
-		                     crd + size_t(tri[2] < n ? tri[2] : 0) * PICA_MAX_TEX * 2};
+		// The corners copied out first: read through pointers, each store to a new vertex (which might
+		// alias them, as far as the compiler knows) had them read again; the weights i / L once a
+		// triangle. The same arithmetic as before, so the same vertices.
+		struct Corner {
+			float pos[4], tc[PICA_MAX_TEX][2], rgba[4], crd[PICA_MAX_TEX * 2];
+		} P[3];
+		for (int k = 0; k < 3; k++) {
+			const uint32_t vi = tri[k] < n ? tri[k] : 0;
+			const PicaVtx& v = in[vi];
+			P[k].pos[0] = v.x, P[k].pos[1] = v.y, P[k].pos[2] = v.z, P[k].pos[3] = v.w;
+			memcpy(P[k].tc, v.tc, sizeof P[k].tc);
+			for (int c = 0; c < 4; c++) P[k].rgba[c] = float(v.rgba[c]);
+			memcpy(P[k].crd, crd + size_t(vi) * PICA_MAX_TEX * 2, sizeof P[k].crd);
+		}
+		float wt[17];
+		for (int i = 0; i <= L; i++) wt[i] = float(i) / float(L);
 		for (int j = 0; j <= L; j++)
 			for (int i = 0; i + j <= L; i++) {  // vertex (i, j): weights (L - i - j, i, j) / L
-				const float wb = float(i) / float(L), wc = float(j) / float(L), wa = 1.f - wb - wc;
+				const float wb = wt[i], wc = wt[j], wa = 1.f - wb - wc;
 				PicaVtx& o = ov[nv++];
-				o.x = wa * P[0]->x + wb * P[1]->x + wc * P[2]->x;
-				o.y = wa * P[0]->y + wb * P[1]->y + wc * P[2]->y;
-				o.z = wa * P[0]->z + wb * P[1]->z + wc * P[2]->z;
-				o.w = wa * P[0]->w + wb * P[1]->w + wc * P[2]->w;
+				o.x = wa * P[0].pos[0] + wb * P[1].pos[0] + wc * P[2].pos[0];
+				o.y = wa * P[0].pos[1] + wb * P[1].pos[1] + wc * P[2].pos[1];
+				o.z = wa * P[0].pos[2] + wb * P[1].pos[2] + wc * P[2].pos[2];
+				o.w = wa * P[0].pos[3] + wb * P[1].pos[3] + wc * P[2].pos[3];
 				for (int u = 0; u < PICA_MAX_TEX; u++)
-					for (int c = 0; c < 2; c++) o.tc[u][c] = wa * P[0]->tc[u][c] + wb * P[1]->tc[u][c] + wc * P[2]->tc[u][c];
-				for (int c = 0; c < 4; c++)
-					o.rgba[c] = uint8_t(wa * P[0]->rgba[c] + wb * P[1]->rgba[c] + wc * P[2]->rgba[c] + 0.5f);
+					for (int c = 0; c < 2; c++) o.tc[u][c] = wa * P[0].tc[u][c] + wb * P[1].tc[u][c] + wc * P[2].tc[u][c];
+				for (int c = 0; c < 4; c++) o.rgba[c] = uint8_t(wa * P[0].rgba[c] + wb * P[1].rgba[c] + wc * P[2].rgba[c] + 0.5f);
 				for (int u = 0; u < PICA_MAX_TEX; u++) {
 					if (!ind[u].on) continue;
-					const float s = wa * C[0][u * 2] + wb * C[1][u * 2] + wc * C[2][u * 2];
-					const float tt = wa * C[0][u * 2 + 1] + wb * C[1][u * 2 + 1] + wc * C[2][u * 2 + 1];
+					const float s = wa * P[0].crd[u * 2] + wb * P[1].crd[u * 2] + wc * P[2].crd[u * 2];
+					const float tt = wa * P[0].crd[u * 2 + 1] + wb * P[1].crd[u * 2 + 1] + wc * P[2].crd[u * 2 + 1];
 					float os, ot;
 					indOffset(ind[u], s, tt, os, ot, lod);
 					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
@@ -5368,10 +5408,8 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 					o.tc[u][1] += ot * q;
 				}
 			}
-		auto at = [&](int i, int j) {  // row j holds L + 1 - j vertices
-			uint32_t k = 0;
-			for (int r = 0; r < j; r++) k += uint32_t(L + 1 - r);
-			return uint16_t(base + k + uint32_t(i));
+		auto at = [&](int i, int j) {  // row j holds L + 1 - j vertices: it starts after j (L + 1) - j (j - 1) / 2
+			return uint16_t(base + uint32_t(j * (L + 1) - j * (j - 1) / 2 + i));
 		};
 		for (int j = 0; j < L; j++)
 			for (int i = 0; i + j < L; i++) {
@@ -5760,6 +5798,7 @@ static void drawTriangles() {
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
 	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
+	s_lastFb = -1;
 	if (indirect) gpuFail(FB_INDIRECT, n);
 	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
 	s_cpuBatches++;
@@ -5936,6 +5975,7 @@ static void drawTriangles() {
 	memcpy(oidx, r_idx, size_t(nidx) * 2);
 	if (indirect) {
 		if (!indSubdivide(ind, indKind, st.proj0, n, nidx, s_indCrd.data(), out, oidx, submit)) return;
+		s_fbSplitVerts += s_indOutVtx > n ? s_indOutVtx - n : 0;
 		n = s_indOutVtx;  // the subdivided draw's
 		nidx = s_indOutIdx;
 	}
@@ -6090,6 +6130,7 @@ static void drawTriangles() {
 			pica_draw_triangles(out, oidx, nidx, &st);
 		}
 	}
+	if (s_perfTimers && s_lastFb >= 0) s_fbTicks[s_lastFb] += perfTick() - perfXform0;
 }
 
 // The PICA200 draw: r_verts/r_idx hold the batch, rs the register state.
