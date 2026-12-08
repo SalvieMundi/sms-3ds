@@ -61,6 +61,11 @@ void pica_set_aspect_43(int on) { if (!s_ready) s_aspect43 = on; }
 static float s_mapKx, s_mapKy;
 static inline float efb_kx(void) { return s_mapKx > 0.0f ? s_mapKx : (float)s_efbW / PICA_EFB_WIDTH; }
 static inline float efb_ky(void) { return s_mapKy > 0.0f ? s_mapKy : (float)s_efbH / PICA_EFB_HEIGHT; }
+void pica_render_scale(float* kx, float* ky)
+{
+	*kx = (float)s_efbW / PICA_EFB_WIDTH;
+	*ky = (float)s_efbH / PICA_EFB_HEIGHT;
+}
 static inline float efb_top(void) { return s_mapKx > 0.0f ? (float)EFB_TEX_H : (float)s_efbH; }
 static inline uint16_t efb_vw(void) { return s_mapKx > 0.0f ? EFB_TEX_W : s_efbW; }
 static inline uint16_t efb_vh(void) { return s_mapKx > 0.0f ? EFB_TEX_H : s_efbH; }

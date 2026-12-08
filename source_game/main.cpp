@@ -623,7 +623,8 @@ static const char kDefaultSettings[] =
     "mipmaps = all\n"
     "\n"
     "# An experiment to free VRAM: mipmapped textures without their largest level (mips: only\n"
-    "# close-up surfaces lose detail), or also large textures without levels at half size (all).\n"
+    "# close-up surfaces lose detail), also large textures without levels at half size (all), or\n"
+    "# each of those only while it is drawn too far away for the difference to show (auto).\n"
     "# texture_reduce = off\n"
     "\n"
     "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
@@ -1137,10 +1138,12 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
 		if (setting_value(kSettingsPath, "texture_reduce", v, sizeof v) && strcmp(v, "off") != 0) {
-			const int reduce = !strcmp(v, "all") ? 2 : 1;
+			const int reduce = !strcmp(v, "auto") ? 3 : !strcmp(v, "all") ? 2 : 1;
 			GX3DS_SetTextureReduce(reduce);
 			fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce)\n",
-			        reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size" : "mipmapped ones without level 0");
+			        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
+			        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
+			                      : "mipmapped ones without level 0");
 		}
 		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
 		bool mapFull = true;

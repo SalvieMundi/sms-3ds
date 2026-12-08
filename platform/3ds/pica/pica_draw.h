@@ -348,6 +348,8 @@ int pica_gpu_test_seen(void);     /* a test may have touched the frame being dra
 /* Before pica_init: the pixels the game draws (settings.txt render_size, at most 512x256) and the
  * picture's shape on the top screen (aspect: 0 stretched to 5:3, 1 4:3 pillarboxed). */
 void pica_set_render_size(int w, int h);
+/* The drawn pixels per GX pixel across and down (render_size over 640x448). */
+void pica_render_scale(float* kx, float* ky);
 void pica_set_aspect_43(int on);
 float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */
