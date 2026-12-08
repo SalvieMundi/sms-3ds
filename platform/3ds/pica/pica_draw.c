@@ -203,7 +203,7 @@ static LightLock s_linLock = 1; /* 1: unlocked */
 #define LIN_LOCK() LightLock_Lock(&s_linLock)
 #define LIN_UNLOCK() LightLock_Unlock(&s_linLock)
 
-/* VRAM for the EFB-copy textures first: the texture pool's first 1.25 MB (s_copyRegion), where
+/* VRAM for the EFB-copy textures first: 1.25 MB of the texture pool (s_copyLo to s_copyHi), where
  * copies go before anywhere else (copy_arena_alloc). Made from VRAM at large, a copy texture could
  * find it free but split into smaller pieces by texture copies (vram_try), and one that gets no
  * VRAM leaves the game sampling raw memory at its address (noise on screen). 1.25 MB: Bianco
@@ -216,7 +216,8 @@ static LightLock s_linLock = 1; /* 1: unlocked */
 #define COPY_ARENA_BYTES (1280u << 10)
 #define COPY_UNIT 4096u
 #define COPY_UNITS (COPY_ARENA_BYTES / COPY_UNIT)
-static uint32_t s_copyRegion; /* bytes at the pool's start: the copies' region (0: none) */
+static uint32_t s_copyRegion;         /* the copies' region's size (0: none) */
+static uint32_t s_copyLo, s_copyHi;   /* and where it is in the pool (offsets) */
 static uint32_t s_copyArenaUnits = COPY_UNITS; /* (pica_set_copy_arena_kb: smaller, for tests) */
 static uint32_t s_vramHogKB; /* (pica_set_vram_hog_kb: VRAM taken away at the start, for tests) */
 void pica_set_vram_hog_kb(uint32_t kb) { s_vramHogKB = kb; }
@@ -591,15 +592,27 @@ static void pool_init(void)
 		}
 	s_pool = part[0];
 	s_poolSize = (uint32_t)(part[n - 1] + size[n - 1] - s_pool);
-	/* The copies' region: the start of the first piece, if it holds all of it (one stretch). */
-	s_copyRegion = size[0] >= s_copyArenaUnits * COPY_UNIT + (512u << 10) ? s_copyArenaUnits * COPY_UNIT : 0;
+	/* The copies' region: the start of the last piece (VRAM's second bank, after the EFB's colour
+	 * buffer), as the arena it replaces was. Copies there leave the textures mostly in the first
+	 * bank, away from the colour buffer every pixel writes: with the region at the start of the
+	 * first piece instead, the textures moved to the second bank and a New 3DS's GPU took ~3 ms a
+	 * frame longer over Bianco Hills (46 -> 49 ms, the same work). */
+	const uint32_t want = s_copyArenaUnits * COPY_UNIT;
+	int rp = n - 1;
+	if (size[rp] < want + (512u << 10)) rp = 0;
+	if (size[rp] >= want + (512u << 10)) {
+		s_copyRegion = want;
+		s_copyLo = (uint32_t)(part[rp] - s_pool);
+		s_copyHi = s_copyLo + want;
+	}
 	uint32_t kb = 0;
 	for (int i = 0; i < n; i++) {
 		kb += size[i] >> 10;
 		if (i) pool_put(s_npent, (uint32_t)(part[i - 1] + size[i - 1] - s_pool), (uint32_t)(part[i] - part[i - 1] - size[i - 1]), NULL, 1);
 	}
-	fprintf(stderr, "[pica] texture VRAM: %lu KB in %d pieces (%lu KB left outside)\n", (unsigned long)kb, n,
-	        (unsigned long)(vramSpaceFree() >> 10));
+	fprintf(stderr, "[pica] texture VRAM: %lu KB in %d pieces (%lu KB left outside), EFB copies' first %lu KB at %p\n",
+	        (unsigned long)kb, n, (unsigned long)(vramSpaceFree() >> 10), (unsigned long)(s_copyRegion >> 10),
+	        (void*)(s_pool + s_copyLo));
 }
 static uint32_t pool_end(int i) { return s_pent[i].off + s_pent[i].size; }
 static uint32_t pool_round(uint32_t bytes) { return (bytes + POOL_ALIGN - 1) & ~(POOL_ALIGN - 1); }
@@ -612,15 +625,16 @@ static void* pool_put(int at, uint32_t off, uint32_t size, PicaTex* t, int copy)
 	s_poolUsed += size;
 	return s_pool + off;
 }
-/* The first gap of `bytes` at or above `from`. */
-static void* pool_first_fit(uint32_t bytes, PicaTex* t, int copy, uint32_t from)
+/* The first gap of `bytes` outside [aLo, aHi) (the copies' region, or nothing: 0, 0). */
+static void* pool_first_fit(uint32_t bytes, PicaTex* t, int copy, uint32_t aLo, uint32_t aHi)
 {
 	const uint32_t size = pool_round(bytes);
 	uint32_t at = 0;
 	for (int i = 0; i <= s_npent; i++) {
 		const uint32_t lim = i < s_npent ? s_pent[i].off : s_poolSize;
-		const uint32_t a = at > from ? at : from;
-		if (lim > a && lim - a >= size) return pool_put(i, a, size, t, copy);
+		const uint32_t l1 = lim < aLo ? lim : aLo, a2 = at > aHi ? at : aHi;
+		if (l1 > at && l1 - at >= size) return pool_put(i, at, size, t, copy);
+		if (lim > a2 && lim - a2 >= size) return pool_put(i, a2, size, t, copy);
 		if (i < s_npent) at = pool_end(i);
 	}
 	return NULL;
@@ -630,24 +644,26 @@ static void* pool_first_fit(uint32_t bytes, PicaTex* t, int copy, uint32_t from)
  * (texture_reduce = auto's many small textures left 1.3 MB free in Bianco Hills, no 512 KB of it
  * in one piece, and the ground drawn from FCRAM). */
 #define POOL_SMALL (64u << 10)
-static void* pool_last_fit(uint32_t bytes, PicaTex* t, int copy, uint32_t from)
+static void* pool_last_fit(uint32_t bytes, PicaTex* t, int copy, uint32_t aLo, uint32_t aHi)
 {
 	const uint32_t size = pool_round(bytes);
 	for (int i = s_npent; i >= 0; i--) {
-		const uint32_t at0 = i ? pool_end(i - 1) : 0, lim = i < s_npent ? s_pent[i].off : s_poolSize;
-		const uint32_t at = at0 > from ? at0 : from;
-		if (lim > at && lim - at >= size) return pool_put(i, lim - size, size, t, copy);
-		if (lim <= from) break;
+		const uint32_t at = i ? pool_end(i - 1) : 0, lim = i < s_npent ? s_pent[i].off : s_poolSize;
+		const uint32_t l1 = lim < aLo ? lim : aLo, a2 = at > aHi ? at : aHi;
+		if (lim > a2 && lim - a2 >= size) return pool_put(i, lim - size, size, t, copy);
+		if (l1 > at && l1 - at >= size) return pool_put(i, l1 - size, size, t, copy);
 	}
 	return NULL;
 }
-/* Where textures may go from: the pool's start while the copies' region is lent, else its end. */
-static uint32_t copy_region_lend(void)
+/* Whether textures may use the copies' region (lent): the part of the pool they keep out of is
+ * then none (*lo = *hi = 0), else the region. */
+static int copy_region_lend(uint32_t* lo, uint32_t* hi)
 {
-	return s_copyRegion && !s_lendBackReq && s_frameNo - s_copyQuietFrame > COPY_LEND_AFTER &&
-	               s_frameNo - s_lendBackFrame > COPY_LEND_AFTER
-	           ? 0
-	           : s_copyRegion;
+	const int lend = s_copyRegion && !s_lendBackReq && s_frameNo - s_copyQuietFrame > COPY_LEND_AFTER &&
+	                 s_frameNo - s_lendBackFrame > COPY_LEND_AFTER;
+	*lo = lend ? 0 : s_copyLo;
+	*hi = lend ? 0 : s_copyHi;
+	return lend;
 }
 static int pool_find(const void* p)
 {
@@ -712,14 +728,15 @@ static int pool_gives_way(const PoolEnt* e, int why, const PicaTex* t, uint32_t 
 }
 /* The stretch of `bytes` whose entries cost least to give up: entries [*first, *last) go, and the
  * stretch starts at *start. */
+/* (Within [from, limit), and outside [aLo, aHi).) */
 static int pool_window(uint32_t bytes, int why, const PicaTex* t, uint32_t h, uint32_t from, uint32_t limit,
-                       int* first, int* last, uint32_t* start)
+                       uint32_t aLo, uint32_t aHi, int* first, int* last, uint32_t* start)
 {
 	const uint32_t size = pool_round(bytes);
 	uint64_t best = UINT64_MAX;
 	for (int i = 0; i <= s_npent; i++) {
 		const uint32_t at = i ? pool_end(i - 1) : 0;
-		if (at < from) continue;
+		if (at < from || (at < aHi && at + size > aLo)) continue;
 		if (at + size > limit) break;
 		uint64_t sum = 0;
 		for (int j = i;; j++) {
@@ -760,18 +777,20 @@ static void* vram_place(PicaTex* t)
 {
 	const int roomInAll = s_poolSize - s_poolUsed >= pool_round(t->vbytes) + copy_reserve();
 	if (roomInAll) {
-		/* Above the copies' region first; in it only while it is lent. */
-		const uint32_t from = copy_region_lend();
-		void* p = t->vbytes < POOL_SMALL ? pool_last_fit(t->vbytes, t, 0, from)
-		                                 : pool_first_fit(t->vbytes, t, 0, s_copyRegion);
-		if (!p && t->vbytes >= POOL_SMALL && !from) p = pool_first_fit(t->vbytes, t, 0, 0);
+		/* Outside the copies' region first; in it only while it is lent. */
+		uint32_t lo, hi;
+		const int lend = copy_region_lend(&lo, &hi);
+		void* p = t->vbytes < POOL_SMALL ? pool_last_fit(t->vbytes, t, 0, lo, hi)
+		                                 : pool_first_fit(t->vbytes, t, 0, s_copyLo, s_copyHi);
+		if (!p && t->vbytes >= POOL_SMALL && lend) p = pool_first_fit(t->vbytes, t, 0, 0, 0);
 		if (p) return p;
 	}
 	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_heat(t) : 0;
 	int first, last;
 	uint32_t start;
-	if (s_npent + 1 >= POOL_MAX ||
-	    !pool_window(t->vbytes, WIN_TEX, t, h, copy_region_lend(), s_poolSize, &first, &last, &start)) {
+	uint32_t lo, hi;
+	copy_region_lend(&lo, &hi);
+	if (s_npent + 1 >= POOL_MAX || !pool_window(t->vbytes, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start)) {
 		if (h && roomInAll) vram_make_room_moving(t);
 		return NULL;
 	}
@@ -796,7 +815,9 @@ static void vram_make_room_moving(PicaTex* t)
 	if (s_moveFrame && s_frameNo - s_moveFrame < 60) return;
 	int first, last;
 	uint32_t start;
-	if (!pool_window(t->vbytes, WIN_COPY_LATER, NULL, 0, copy_region_lend(), s_poolSize, &first, &last, &start)) return;
+	uint32_t lo, hi;
+	copy_region_lend(&lo, &hi);
+	if (!pool_window(t->vbytes, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start)) return;
 	for (int k = first; k < last; k++)
 		if (!s_pent[k].t || s_pent[k].t->vbytes >= t->vbytes) return;
 	s_moveFrame = s_frameNo;
@@ -875,10 +896,10 @@ static bool vram_drop_later(PicaTex* t)
  * GPU may still be drawing, the least worth first. */
 static void* pool_copy_alloc(uint32_t bytes, PicaTex* c)
 {
-	void* p = pool_first_fit(bytes, c, 1, 0);
+	void* p = pool_first_fit(bytes, c, 1, 0, 0);
 	int first, last;
 	uint32_t start;
-	if (p || s_npent + 1 >= POOL_MAX || !pool_window(bytes, WIN_COPY_NOW, NULL, 0, 0, s_poolSize, &first, &last, &start))
+	if (p || s_npent + 1 >= POOL_MAX || !pool_window(bytes, WIN_COPY_NOW, NULL, 0, 0, s_poolSize, 0, 0, &first, &last, &start))
 		return p;
 	for (int k = last - 1; k >= first; k--) {
 		s_vramEvicted++;
@@ -906,7 +927,7 @@ static void vram_make_room_later(uint32_t bytes)
 	s_copyMadeSince = 0;
 	int first, last;
 	uint32_t start;
-	if (!pool_window(bytes + bytes / 4, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, &first, &last, &start)) return;
+	if (!pool_window(bytes + bytes / 4, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, 0, 0, &first, &last, &start)) return;
 	for (int k = last - 1; k >= first; k--) {
 		PicaTex* t = s_pent[k].t;
 		if (!vram_drop_later(t)) break;
@@ -2805,16 +2826,17 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 	uint32_t at = 0;
 	for (int i = 0; i <= s_npent; i++) {
 		uint32_t lim = i < s_npent ? s_pent[i].off : s_poolSize;
-		if (lim > s_copyRegion) lim = s_copyRegion;
-		if (lim > at && lim - at >= size) {
-			p = pool_put(i, at, size, t, 1);
+		if (lim > s_copyHi) lim = s_copyHi;
+		const uint32_t a = at > s_copyLo ? at : s_copyLo;
+		if (lim > a && lim - a >= size) {
+			p = pool_put(i, a, size, t, 1);
 			break;
 		}
-		if (i >= s_npent || (at = pool_end(i)) >= s_copyRegion) break;
+		if (i >= s_npent || (at = pool_end(i)) >= s_copyHi) break;
 	}
 	int first, last;
 	uint32_t start;
-	if (!p && pool_window(bytes, WIN_COPY_NOW, NULL, 0, 0, s_copyRegion, &first, &last, &start)) {
+	if (!p && pool_window(bytes, WIN_COPY_NOW, NULL, 0, s_copyLo, s_copyHi, 0, 0, &first, &last, &start)) {
 		for (int k = last - 1; k >= first; k--) {
 			s_vramEvicted++;
 			s_vramGivenToCopies += s_pent[k].t->vbytes;
@@ -2836,9 +2858,9 @@ void pica_vram_new_stage(void) { s_lendBackReq = 1; }
 static void copy_region_take_back(void)
 {
 	s_lendBackFrame = s_frameNo;
-	for (int i = 0; i < s_npent && s_pent[i].off < s_copyRegion; i++) {
+	for (int i = 0; i < s_npent && s_pent[i].off < s_copyHi; i++) {
 		PicaTex* v = s_pent[i].t;
-		if (!v || s_pent[i].copy) continue;
+		if (!v || s_pent[i].copy || s_pent[i].off < s_copyLo) continue;
 		if (!vram_drop_later(v)) return; /* (its list full: the rest next frame) */
 		v->vtryFrame = s_frameNo;
 		s_vramMoved++;
@@ -2849,8 +2871,8 @@ static void copy_region_take_back(void)
 uint32_t pica_copy_region_lent_kb(void)
 {
 	uint32_t b = 0;
-	for (int i = 0; i < s_npent && s_pent[i].off < s_copyRegion; i++)
-		if (s_pent[i].t && !s_pent[i].copy) b += s_pent[i].size;
+	for (int i = 0; i < s_npent && s_pent[i].off < s_copyHi; i++)
+		if (s_pent[i].t && !s_pent[i].copy && s_pent[i].off >= s_copyLo) b += s_pent[i].size;
 	return b >> 10;
 }
 
