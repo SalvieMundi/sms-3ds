@@ -5603,6 +5603,14 @@ struct DensGeo {
 	uint32_t frame;
 };
 static std::unordered_map<uint64_t, DensGeo> s_densGeo;
+// Its memory. Keyed by the arena's generation too (the resident vertices'), the meshes of a stage left
+// behind were never found again, yet kept until 4096 of them: after four stages on a New 3DS (2013
+// meshes) the heap ran out back in Delfino Plaza, and its caches were emptied over and over (lag).
+// Emptied when the generation changes, and kept under kDensMaxBytes.
+static size_t s_densBytes;
+static uint64_t s_densGen;
+static const size_t kDensMaxBytes = 1u << 20;
+static size_t densGeoBytes(const DensGeo& g) { return g.cells.capacity() * sizeof(DensCell) + g.triCell.capacity() + 48; }
 static uint32_t s_densDraws, s_densUnknown, s_densClose;  // draws of reducible textures (perf window)
 static uint64_t s_densTicks;                               // densityNote's time (perf_timers)
 extern "C" void pica_render_scale(float* kx, float* ky);
@@ -5751,6 +5759,11 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 	uint64_t key[6] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
 	                   uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans,
 	                   (r_fmt & VF_MTX) ? 0 : defPm};
+	if (s_densGen != arenaGeneration()) {  // none of them can be found again
+		std::unordered_map<uint64_t, DensGeo>().swap(s_densGeo);
+		s_densBytes = 0;
+		s_densGen = arenaGeneration();
+	}
 	const uint64_t h = hashBytes(key, sizeof key);
 	auto it = s_densGeo.find(h);
 	static uint32_t s_newFrame, s_newCount;
@@ -5762,10 +5775,19 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 	}
 	if (it == s_densGeo.end()) {
 		s_newCount++;
-		if (s_densGeo.size() >= 4096)  // the meshes not drawn for 10 s go
-			for (auto j = s_densGeo.begin(); j != s_densGeo.end();) j = s_rFrames - j->second.frame > 600 ? s_densGeo.erase(j) : std::next(j);
+		// Over its memory: the meshes not drawn for 10 s go, else those not drawn for 1 s.
+		for (uint32_t idle = 600; s_densBytes > kDensMaxBytes && idle >= 60; idle /= 10)
+			for (auto j = s_densGeo.begin(); j != s_densGeo.end();)
+				if (s_rFrames - j->second.frame > idle) {
+					s_densBytes -= densGeoBytes(j->second);
+					j = s_densGeo.erase(j);
+				} else {
+					++j;
+				}
 		it = s_densGeo.emplace(h, DensGeo()).first;
 		densCells(it->second, defPm);
+		it->second.triCell.shrink_to_fit();
+		s_densBytes += densGeoBytes(it->second);
 	}
 	DensGeo& g = it->second;
 	g.frame = s_rFrames;
@@ -5834,9 +5856,10 @@ static void texReduceLog(double frames) {
 		nQuarter += e.reduce > 1;
 	}
 	fprintf(stderr, "[perf]   texture_reduce auto: %u of %u textures in use that may be smaller kept smaller (%u at a quarter) | "
-	        "their draws %.1f a frame, %.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured, "
-	        "%.2f ms a frame\n",
+	        "their draws %.1f a frame, %.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured "
+	        "(%u KB), %.2f ms a frame\n",
 	        unsigned(nRed), unsigned(n), unsigned(nQuarter), s_densDraws / frames, s_densClose / frames, s_densUnknown / frames, unsigned(s_densGeo.size()),
+	        unsigned(s_densBytes >> 10),
 	        double(s_densTicks) / frames / kTicksPerMs);
 	s_densDraws = s_densClose = s_densUnknown = 0;
 	s_densTicks = 0;
