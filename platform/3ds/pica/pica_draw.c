@@ -786,10 +786,48 @@ static int pool_window(uint32_t bytes, int why, const PicaTex* t, uint32_t h, ui
 }
 static void vram_drop(PicaTex* t);
 static bool vram_drop_later(PicaTex* t);
-static void vram_make_room_moving(PicaTex* t);
+static void vram_make_room_moving(PicaTex* t, uint32_t h, int withVtx);
 static int vm_drop_at(uint32_t off);
 static void vm_hold(void);
 static uint32_t s_vmGaveTex, s_vmGaveCopies, s_vmBytes;
+/* How the entries of a stretch pool_window found give way (pool_clear). */
+typedef struct {
+	uint8_t later; /* freed two frame starts on (the GPU may still read them), else now */
+	uint8_t wait;  /* textures given up wait VRAM_IDLE frames before asking again: CLEAR_WAIT_* */
+	uint8_t given; /* their bytes count as given to EFB copies */
+	uint32_t *idle, *busy; /* counts of textures given up, idle (vram_idle) and not */
+	uint32_t* vtx; /* count of resident vertices' copies given up (always freed later) */
+} PoolClear;
+enum { CLEAR_WAIT_NONE, CLEAR_WAIT_BUSY, CLEAR_WAIT_ALL };
+/* Entries [first, last) give way as `how` says, the last first (a drop now moves the entries after
+ * it). Returns 0 if the list of later frees filled first (the rest stay). */
+static int pool_clear(int first, int last, const PoolClear* how)
+{
+	for (int k = last - 1; k >= first; k--) {
+		if (s_pent[k].copy == 2) {
+			if (vm_drop_at(s_pent[k].off) && how->vtx) (*how->vtx)++;
+			continue;
+		}
+		PicaTex* v = s_pent[k].t;
+		if (!v) continue; /* (already freed later) */
+		const int idle = vram_idle(v);
+		if (how->later) {
+			if (!vram_drop_later(v)) return 0;
+		} else {
+			vram_drop(v);
+		}
+		if (how->given) s_vramGivenToCopies += v->vbytes;
+		if (how->wait == CLEAR_WAIT_ALL || (how->wait == CLEAR_WAIT_BUSY && !idle)) v->vtryFrame = s_frameNo;
+		(*(idle ? how->idle : how->busy))++;
+	}
+	return 1;
+}
+static int pool_vtx_in(int first, int last)
+{
+	int n = 0;
+	for (int k = first; k < last; k++) n += s_pent[k].copy == 2;
+	return n;
+}
 /* VRAM for texture t, which a draw binds: a gap, else the stretch whose textures are worth least to give
  * up: unbound lately, or (placement by use) bound less than half as often as t and in VRAM VRAM_STAY
  * frames. Never textures bound in the last 3 frames (vram_recent): once such a texture's place was
@@ -819,77 +857,45 @@ static void* vram_place(PicaTex* t)
 	uint32_t lo, hi;
 	copy_region_lend(&lo, &hi);
 	if (s_npent + 1 >= POOL_MAX || !pool_window(t->vslot, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start)) {
-		if (h && roomInAll) vram_make_room_moving(t);
+		if (h && roomInAll) vram_make_room_moving(t, h, 0);
 		return NULL;
 	}
-	for (int k = last - 1; k >= first; k--) { /* vram_drop moves the entries after it */
-		PicaTex* v = s_pent[k].t;
-		if (vram_idle(v)) {
-			s_vramEvicted++;
-		} else {
-			s_vramDisplaced++;
-			v->vtryFrame = s_frameNo; /* it waits VRAM_IDLE frames before asking again */
-		}
-		vram_drop(v);
-	}
+	const PoolClear how = {0, CLEAR_WAIT_BUSY, 0, &s_vramEvicted, &s_vramDisplaced, NULL};
+	pool_clear(first, last, &how);
 	return pool_put(first, start, pool_round(t->vslot), t, 0);
 }
-/* Room in all but no gap for t, drawn often: the textures smaller than t in the stretch costing least
- * to give up go back to FCRAM (freed two frame starts on: the GPU may still read them) and find
- * other gaps later; t takes the stretch at its next try. Once a second at most. */
+/* Room in all but no gap for t, drawn often (worth h): the textures smaller than t in the stretch
+ * costing least to give up go back to FCRAM (freed two frame starts on: the GPU may still read them)
+ * and find other gaps later; t takes the stretch at its next try. Once a second at most.
+ * withVtx (vm_make_room_for, room only with vertex copies counted as free): copies of resident
+ * vertices in the stretch go too, at almost no cost, and the stretch must hold some (else it is the
+ * textures-only case's). (A large texture, Ricco Harbor's 672 KB RGB565 ones, found no stretch
+ * without a texture drawn in the last frames and stayed in FCRAM while vertex copies held 1.3 MB.) */
 static uint32_t s_moveFrame;
-static void vram_make_room_moving(PicaTex* t)
+static void vram_make_room_moving(PicaTex* t, uint32_t h, int withVtx)
 {
-	if (s_moveFrame && s_frameNo - s_moveFrame < 60) return;
-	int first, last;
-	uint32_t start;
-	uint32_t lo, hi;
-	copy_region_lend(&lo, &hi);
-	if (!pool_window(t->vslot, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start)) return;
-	for (int k = first; k < last; k++)
-		if (!s_pent[k].t || s_pent[k].t->vslot >= t->vslot) return;
-	s_moveFrame = s_frameNo;
-	for (int k = last - 1; k >= first; k--) {
-		PicaTex* v = s_pent[k].t;
-		if (!vram_drop_later(v)) break;
-		v->vtryFrame = s_frameNo;
-		s_vramMoved++;
+	if (withVtx) {
+		if (!h || !s_vmBytes || s_poolSize - s_poolUsed + s_vmBytes < pool_round(t->vslot) + copy_reserve()) return;
+	} else if (s_moveFrame && s_frameNo - s_moveFrame < 60) {
+		return;
 	}
-	/* t tries again 3 frames on, once the stretch is freed (two frame starts) and before the textures
-	 * moved out try again (VRAM_IDLE): trying with them, they took their places back first. */
-	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
-}
-/* Still none, for a texture drawn often, while VRAM would hold it but for vertex copies: as
- * vram_make_room_moving, the stretch costing least where vertex copies and textures smaller than t
- * go (freed two frame starts on), these at a texture's cost and the vertex copies at almost none.
- * (A large texture, Ricco Harbor's 672 KB RGB565 ones, found no stretch without a texture drawn in
- * the last frames and stayed in FCRAM while vertex copies held 1.3 MB.) */
-static void vm_make_room_moving(PicaTex* t, uint32_t h, uint32_t lo, uint32_t hi)
-{
-	if (!h || !s_vmBytes || s_poolSize - s_poolUsed + s_vmBytes < pool_round(t->vslot) + copy_reserve()) return;
 	int first, last;
-	uint32_t start;
-	s_winVtx = 1;
+	uint32_t start, lo, hi;
+	copy_region_lend(&lo, &hi);
+	s_winVtx = withVtx;
 	const int ok = pool_window(t->vslot, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start);
 	s_winVtx = 0;
 	if (!ok) return;
-	int vtx = 0;
-	for (int k = first; k < last; k++) {
-		if (s_pent[k].copy == 2) vtx++;
-		else if (!s_pent[k].t || s_pent[k].t->vslot >= t->vslot) return;
-	}
-	if (!vtx) return; /* (textures alone: vram_make_room_moving's) */
-	for (int k = last - 1; k >= first; k--) {
-		if (s_pent[k].copy == 2) {
-			if (vm_drop_at(s_pent[k].off)) s_vmGaveTex++;
-		} else {
-			PicaTex* v = s_pent[k].t;
-			if (!vram_drop_later(v)) break;
-			v->vtryFrame = s_frameNo;
-			s_vramMoved++;
-		}
-	}
-	vm_hold();
+	for (int k = first; k < last; k++)
+		if (s_pent[k].copy != 2 && (!s_pent[k].t || s_pent[k].t->vslot >= t->vslot)) return;
+	const int vtx = pool_vtx_in(first, last);
+	if (withVtx && !vtx) return;
+	if (!withVtx) s_moveFrame = s_frameNo;
+	const PoolClear how = {1, CLEAR_WAIT_ALL, 0, &s_vramMoved, &s_vramMoved, &s_vmGaveTex};
+	pool_clear(first, last, &how);
+	if (vtx) vm_hold();
+	/* t tries again 3 frames on, once the stretch is freed (two frame starts) and before the textures
+	 * moved out try again (VRAM_IDLE): trying with them, they took their places back first. */
 	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
 }
 /* No place for t, a texture a draw binds, even with the textures worth less giving way: the stretch
@@ -909,19 +915,13 @@ static void vm_make_room_for(PicaTex* t)
 	               pool_window(t->vslot, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start);
 	s_winVtx = 0;
 	if (!ok) {
-		vm_make_room_moving(t, h, lo, hi);
+		vram_make_room_moving(t, h, 1);
 		return;
 	}
-	int vtx = 0;
-	for (int k = first; k < last; k++) vtx += s_pent[k].copy == 2;
-	if (!vtx) return; /* (vram_place found nothing without them: nothing changes with them either) */
-	for (int k = last - 1; k >= first; k--) {
-		if (s_pent[k].copy == 2) {
-			if (vm_drop_at(s_pent[k].off)) s_vmGaveTex++;
-		} else if (s_pent[k].t && vram_drop_later(s_pent[k].t)) {
-			s_vramDisplaced++;
-		}
-	}
+	/* (vram_place found nothing without them: nothing changes with them either) */
+	if (!pool_vtx_in(first, last)) return;
+	const PoolClear how = {1, CLEAR_WAIT_NONE, 0, &s_vramDisplaced, &s_vramDisplaced, &s_vmGaveTex};
+	pool_clear(first, last, &how);
 	vm_hold();
 	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
 }
@@ -1001,19 +1001,22 @@ static bool vram_drop_later(PicaTex* t)
 }
 /* For an EFB-copy texture: `bytes` of the pool, from a gap or from textures not drawn in a frame the
  * GPU may still be drawing, the least worth first. */
+/* EFB copy c's `bytes` within [from, limit), from textures not drawn in a frame the GPU may still be
+ * drawing, freed now. */
+static void* pool_copy_take(uint32_t bytes, PicaTex* c, uint32_t from, uint32_t limit)
+{
+	int first, last;
+	uint32_t start;
+	if (s_npent + 1 >= POOL_MAX || !pool_window(bytes, WIN_COPY_NOW, NULL, 0, from, limit, 0, 0, &first, &last, &start))
+		return NULL;
+	const PoolClear how = {0, CLEAR_WAIT_NONE, 1, &s_vramEvicted, &s_vramEvicted, NULL};
+	pool_clear(first, last, &how);
+	return pool_put(first, start, pool_round(bytes), c, 1);
+}
 static void* pool_copy_alloc(uint32_t bytes, PicaTex* c)
 {
 	void* p = pool_first_fit(bytes, c, 1, 0, 0);
-	int first, last;
-	uint32_t start;
-	if (p || s_npent + 1 >= POOL_MAX || !pool_window(bytes, WIN_COPY_NOW, NULL, 0, 0, s_poolSize, 0, 0, &first, &last, &start))
-		return p;
-	for (int k = last - 1; k >= first; k--) {
-		s_vramEvicted++;
-		s_vramGivenToCopies += s_pent[k].t->vbytes;
-		vram_drop(s_pent[k].t);
-	}
-	return pool_put(first, start, pool_round(bytes), c, 1);
+	return p ? p : pool_copy_take(bytes, c, 0, s_poolSize);
 }
 
 /* For an EFB copy with no room even then (every texture in VRAM drawn lately): textures give way,
@@ -1040,18 +1043,8 @@ static void vram_make_room_later(uint32_t bytes)
 	s_winVtx = 0;
 	if (!ok) return;
 	vm_hold();
-	for (int k = last - 1; k >= first; k--) {
-		if (s_pent[k].copy == 2) {
-			if (vm_drop_at(s_pent[k].off)) s_vmGaveCopies++;
-			continue;
-		}
-		PicaTex* t = s_pent[k].t;
-		if (!t) continue;
-		if (!vram_drop_later(t)) break;
-		t->vtryFrame = s_frameNo;
-		s_vramGivenToCopies += t->vbytes;
-		s_vramEvicted++;
-	}
+	const PoolClear how = {1, CLEAR_WAIT_ALL, 1, &s_vramEvicted, &s_vramEvicted, &s_vmGaveCopies};
+	pool_clear(first, last, &how);
 }
 uint32_t pica_vram_given_to_copies(void) { return s_vramGivenToCopies; }
 static void vram_unpend(PicaTex* t)
@@ -1380,8 +1373,8 @@ static void vm_decide(void)
 		int first, last;
 		uint32_t start;
 		if (pool_window(size, WIN_VTX, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start) && last > first) {
-			for (int j = last - 1; j >= first; j--)
-				if (vm_drop_at(s_pent[j].off)) s_vmSwaps++;
+			const PoolClear how = {1, CLEAR_WAIT_NONE, 0, NULL, NULL, &s_vmSwaps};
+			pool_clear(first, last, &how);
 		}
 		break;
 	}
@@ -3454,16 +3447,7 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 		}
 		if (i >= s_npent || (at = pool_end(i)) >= s_copyHi) break;
 	}
-	int first, last;
-	uint32_t start;
-	if (!p && pool_window(bytes, WIN_COPY_NOW, NULL, 0, s_copyLo, s_copyHi, 0, 0, &first, &last, &start)) {
-		for (int k = last - 1; k >= first; k--) {
-			s_vramEvicted++;
-			s_vramGivenToCopies += s_pent[k].t->vbytes;
-			vram_drop(s_pent[k].t);
-		}
-		p = pool_put(first, start, size, t, 1);
-	}
+	if (!p) p = pool_copy_take(bytes, t, s_copyLo, s_copyHi);
 	if (!p) return NULL;
 	t->copyPool = 1;
 	t->copyRegion = 1;
