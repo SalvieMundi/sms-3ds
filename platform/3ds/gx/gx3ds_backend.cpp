@@ -210,6 +210,15 @@ static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indice
 static uint32_t r_nspans, r_bmin;  // r_verts the page's first vertex; its vertices from r_bmin are drawn
 static uint64_t s_spanBatches, s_spansDrawn, s_spanCopies;  // render side: resident batches, their spans, those copied
 static bool s_chunkCull = true;             // chunkCull, below
+// settings.txt tiny_draws (chunkCull; lossy, docs/LOSSY.md): a resident draw with one matrix whose
+// chunks left on screen fit in a box this many drawn pixels from its middle to its side (2: about 4
+// pixels across) is left out, saving the ~16 us each draw costs a New 3DS. Pinna Park skipped ~144
+// draws a frame at 2 (Azahar). Animated (skinned) meshes are never left out: their boxes do not
+// follow their bones. 0: none.
+static float s_tinyPx = 2.f;
+extern "C" void pica_render_scale(float* kx, float* ky);
+extern "C" void GX3DS_SetTinyDraws(float px) { s_tinyPx = px; }
+static double s_tinyN[3], s_tinyIdx[3];  // a perf window's draws left out: [0] all, [1] in a viewport under 64 pixels wide, [2] ortho
 static uint64_t s_ccIdx[2], s_ccBatches[2];
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
 // its first vertex, as before they were stored (the GPU took ~8 ms more a frame drawing them in
@@ -661,6 +670,12 @@ static void perfFrameEnd() {
 			far0[0] = GXPC_CullFarRuns;
 			far0[1] = GXPC_CullFarVerts;
 			memcpy(cc0, cc, sizeof cc);
+			if (s_tinyPx > 0.f) {
+				fprintf(stderr, "[perf]   tiny draws left out (tiny_draws = %.2f px, lossy): %.1f a frame (%.0f indices) | of them in a viewport under 64 px wide %.1f (%.0f), orthographic %.1f (%.0f)\n",
+				        double(s_tinyPx), s_tinyN[0] / frames, s_tinyIdx[0] / frames, s_tinyN[1] / frames, s_tinyIdx[1] / frames,
+				        s_tinyN[2] / frames, s_tinyIdx[2] / frames);
+				memset(s_tinyN, 0, sizeof s_tinyN), memset(s_tinyIdx, 0, sizeof s_tinyIdx);
+			}
 		}
 		static const char* const kFail[7] = {"not-valid", "size", "vcd", "vat", "mtx", "array", "changed"};
 		char fl[160];
@@ -4679,6 +4694,8 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 		for (int k = 0; k < 3; k++) A[e][k] = fabsf(E[e][k]);
 	r_vis.clear();
 	uint32_t vis = 0;
+	const bool tiny = s_tinyPx > 0.f;
+	float ulo[3] = {INFINITY, INFINITY, INFINITY}, uhi[3] = {-INFINITY, -INFINITY, -INFINITY};  // the chunks left (tiny_draws)
 	for (uint32_t si = 0; si < r_nspans; si++) {
 		const IdxSpan& sp = r_spans[si];
 		for (uint32_t k = 0; k < sp.n;) {
@@ -4697,6 +4714,14 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 				}
 			}
 			if (!off) {
+				if (tiny) {
+					if (sp.box) {
+						const float* b = sp.box + 6 * c;
+						for (int a = 0; a < 3; a++) ulo[a] = std::min(ulo[a], b[a]), uhi[a] = std::max(uhi[a], b[3 + a]);
+					} else {
+						ulo[0] = -INFINITY;  // (no box: never tiny)
+					}
+				}
 				if (!r_vis.empty() && r_vis.back().idx + r_vis.back().n == sp.idx + k) r_vis.back().n += end - k;
 				else r_vis.push_back(IdxSpan{sp.idx + k, end - k, sp.box, sp.at + k});
 				vis += end - k;
@@ -4708,6 +4733,26 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 	s_ccIdx[1] += nidx - vis;
 	s_ccBatches[0]++;
 	s_ccBatches[1] += vis == 0;
+	if (tiny && vis) {
+		// The chunks left as one box: its half-size across and down over its nearest w, in drawn pixels.
+		const float cx = 0.5f * (ulo[0] + uhi[0]), cy = 0.5f * (ulo[1] + uhi[1]), cz = 0.5f * (ulo[2] + uhi[2]);
+		const float ex = 0.5f * (uhi[0] - ulo[0]), ey = 0.5f * (uhi[1] - ulo[1]), ez = 0.5f * (uhi[2] - ulo[2]);
+		const float wNear = W[0] * cx + W[1] * cy + W[2] * cz + W[3] - (fabsf(W[0]) * ex + fabsf(W[1]) * ey + fabsf(W[2]) * ez);
+		const float hx = fabsf(X[0]) * ex + fabsf(X[1]) * ey + fabsf(X[2]) * ez;
+		const float hy = fabsf(Y[0]) * ex + fabsf(Y[1]) * ey + fabsf(Y[2]) * ez;
+		if (wNear > 0.f && hx >= 0.f && hy >= 0.f) {  // (not finite: drawn)
+			float kx, ky;
+			pica_render_scale(&kx, &ky);
+			const float vw = fabsf(xff(XFR_VIEWPORT)), vh = fabsf(xff(XFR_VIEWPORT + 1)) / efbRowScale();
+			const float px = std::max(hx * vw * kx, hy * vh * ky) / wNear;
+			if (px < s_tinyPx) {
+				s_tinyN[0] += 1, s_tinyIdx[0] += vis;
+				if (2.f * vw < 64.f) s_tinyN[1] += 1, s_tinyIdx[1] += vis;
+				if (ortho) s_tinyN[2] += 1, s_tinyIdx[2] += vis;
+				return 0;
+			}
+		}
+	}
 	if (vis == nidx) return nidx;
 	r_spans = r_vis.data();
 	r_nspans = uint32_t(r_vis.size());
@@ -5825,7 +5870,6 @@ static const size_t kDensMaxBytes = 1u << 20;
 static size_t densGeoBytes(const DensGeo& g) { return g.cells.capacity() * sizeof(DensCell) + g.triCell.capacity() + 48; }
 static uint32_t s_densDraws, s_densUnknown, s_densClose;  // draws of reducible textures (perf window)
 static uint64_t s_densTicks;                               // densityNote's time (perf_timers)
-extern "C" void pica_render_scale(float* kx, float* ky);
 
 template <typename F> static void forEachIndex(F f) {
 	if (r_spans) {

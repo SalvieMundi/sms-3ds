@@ -32,3 +32,24 @@ faster (~50 to ~46 ms). Deciding which size to use costs about 1.4 ms a frame on
 
 **Checked:** in Azahar, screenshots side by side with `off` through Bianco Hills' intro and play;
 on a New 3DS, by eye through the same runs. No difference was seen.
+
+## `tiny_draws = 2`
+
+**What changes:** a draw of a stored (resident) mesh with one matrix, whose part on screen fits in a
+box no more than 2 drawn pixels from its middle to its side (about 4 pixels across), is left out.
+The box is the one around the mesh's chunks that are on screen, so a draw counts as tiny only when
+all of it is. Animated (skinned) meshes, such as characters, are never left out, nor draws without
+stored boxes. The game's own data and behaviour do not change; only those draws' pixels do.
+
+**Why it should not show:** at that size an object covers a handful of pixels at most, far away.
+
+**What it gains:** on a New 3DS in Pinna Park, standing still, ~146 draws a frame left out: the
+frame from ~71 to ~69 ms, the renderer's submit time from ~12.1 to ~10.6 ms, and the GPU's drawing
+from 39.9 to 35.6 ms. In Azahar, ~31 draws a frame are left out in Bianco Hills.
+
+**Checked:** by eye in Azahar, in Bianco Hills and Pinna Park, standing still and during Pinna
+Park's opening chase, at 1, 2, 4, 6 and 8 pixels; and played by hand at 6, 4 and 2. Nothing was
+seen until 12, where far objects visibly went missing. At 2, played by hand while looking for it,
+nothing could be caught popping in or out. At 4 (about twice the draws left out in Pinna
+Park) far objects can be caught popping in and out when looked for, so it is not the default, but
+it is the next step if more speed is needed.
