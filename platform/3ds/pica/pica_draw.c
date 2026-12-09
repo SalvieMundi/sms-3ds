@@ -3230,10 +3230,17 @@ static void apply_state(const PicaState* st, uint32_t same)
 		} else if (st->scissor) {
 			/* The EFB texture holds the EFB with its bottom row first (pica_efb_uv); scissor
 			 * coordinates are its pixels. */
+			/* A pixel is inside when its centre is, as the GPU fills a triangle: an edge between
+			 * pixels (render_size 400x240: GX row 256 at row 137.14) then splits them as the
+			 * rectangle's own quads do. Rounded out, the row past such an edge took a pass's draws
+			 * that the copy's clear, a quad at the same edge, did not reach: Pinna Park's 256x256
+			 * corner pass left that row's colour and depth, a blue line where the scene behind was
+			 * farther. (Map passes, a texel a GX pixel, have their edges on pixel bounds anyway.) */
 			const float kx = efb_kx(), ky = efb_ky(), top = efb_top();
-			const float fb = top - st->sc_y1 * ky, ft = ceilf(top - st->sc_y0 * ky - 1e-3f);
-			u32 l = (u32)(st->sc_x0 * kx + 1e-3f), r = (u32)ceilf(st->sc_x1 * kx - 1e-3f);
-			u32 b = fb < 0.0f ? 0 : (u32)(fb + 1e-3f), t = ft < 0.0f ? 0 : (u32)ft;
+			const float el = ceilf(st->sc_x0 * kx - 0.5f), er = ceilf(st->sc_x1 * kx - 0.5f);
+			const float eb = ceilf(top - st->sc_y1 * ky - 0.5f), et = ceilf(top - st->sc_y0 * ky - 0.5f);
+			const u32 l = el < 0.0f ? 0 : (u32)el, b = eb < 0.0f ? 0 : (u32)eb;
+			const u32 r = er < (float)l ? l : (u32)er, t = et < (float)b ? b : (u32)et;
 			C3D_SetScissor(GPU_SCISSOR_NORMAL, l, b, r, t);
 		} else if (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H) {
 			/* Kept to the drawn part: the texels around it are read by filtering at its edges. */
