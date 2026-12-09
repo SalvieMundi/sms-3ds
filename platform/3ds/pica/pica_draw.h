@@ -215,7 +215,8 @@ void pica_vram_new_stage(void);
  * page's bytes [from, end) of arena generation gen: where to draw the page from (its copy or it). */
 void pica_set_vertex_vram(int on);
 const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end);
-void pica_vertex_vram_stats(uint32_t* kb, uint32_t* pages, uint32_t* permille, uint32_t* copies, uint32_t* gaveWay);
+void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, uint32_t* copies, uint32_t* gaveTex,
+                            uint32_t* gaveCopies, uint32_t* swaps);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
 void pica_set_copy_arena_kb(uint32_t kb);
 /* Testing (autorun.txt vram_hog_kb): that much VRAM taken away at the start. */

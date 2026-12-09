@@ -415,6 +415,7 @@ struct PicaTex {
 	 * level0Only: drawn with level 0 alone at full size (levels made for the smaller VRAM copies of a
 	 * texture the GameCube draws without levels). */
 	uint32_t vbytes, voff;
+	uint32_t vslot; /* the VRAM it takes: vbytes, and room for the levels Azahar adds (vram_try) */
 	uint8_t vskip, vskipNow, level0Only;
 	/* goop_pack: one-byte maps of one size sharing an RGBA8 copy texture, a channel each. A map's
 	 * texture is then a view (pack: the texture it shares, chan1: its channel + 1), whose tex and
@@ -572,7 +573,9 @@ typedef struct {
 	uint32_t off, size;
 	PicaTex* t;   /* the texture whose VRAM copy it holds, or the EFB-copy texture; NULL: freed two
 	               * frame starts on (vram_drop_later) */
-	uint8_t copy; /* an EFB-copy texture's memory: never given to a texture */
+	uint8_t copy; /* 1: an EFB-copy texture's memory (or a gap between pieces): never given to a
+	               * texture; 2: a copy of resident vertices (vertex_vram), which gives way when asked
+	               * (s_winVtx), freed two frame starts on */
 } PoolEnt;
 static PoolEnt s_pent[POOL_MAX]; /* by address */
 static int s_npent;
@@ -696,7 +699,7 @@ static int pool_find(const void* p)
 static void pool_free(void* p)
 {
 	const int i = pool_find(p);
-	if (i < 0 || (s_pent[i].copy && !s_pent[i].t)) return;
+	if (i < 0 || (s_pent[i].copy == 1 && !s_pent[i].t)) return;
 	s_poolUsed -= s_pent[i].size;
 	memmove(&s_pent[i], &s_pent[i + 1], sizeof(PoolEnt) * (size_t)(s_npent - i - 1));
 	s_npent--;
@@ -721,13 +724,22 @@ static int vram_idle(const PicaTex* t) { return s_frameNo - t->vramUse >= VRAM_I
 /* Bound, or copied into, in a frame the GPU may still be drawing. */
 static int vram_recent(const PicaTex* t) { return s_frameNo - t->vramUse < 3 || s_frameNo - t->vcopyFrame <= 2; }
 
-enum { WIN_TEX, WIN_COPY_NOW, WIN_COPY_LATER };
+enum { WIN_TEX, WIN_COPY_NOW, WIN_COPY_LATER, WIN_VTX };
+static int vm_seg_cost(uint32_t off, uint64_t* cost);
 /* Whether entry e may give way, and what that costs (what its texture is worth to the frame), for:
  * WIN_TEX, texture `t` worth `h` (0: only idle textures give way); WIN_COPY_NOW, an EFB copy, now
  * (textures not drawn in a frame the GPU may still be drawing); WIN_COPY_LATER, an EFB copy two
  * frames on (any texture). */
+static int s_winVtx; /* pool_window: copies of resident vertices give way too (they are freed later) */
 static int pool_gives_way(const PoolEnt* e, int why, const PicaTex* t, uint32_t h, uint64_t* cost)
 {
+	if (why == WIN_VTX) /* (a vertex copy read more: only those read less than half as much per byte) */
+		return e->copy == 2 && vm_seg_cost(e->off, cost);
+	if (e->copy == 2) { /* resident vertices come after textures and EFB copies, whatever they are worth */
+		if (!s_winVtx || why == WIN_COPY_NOW) return 0;
+		*cost = 1;
+		return 1;
+	}
 	PicaTex* v = e->t;
 	if (!v || e->copy || v == t) return 0;
 	if (vram_idle(v)) {
@@ -775,6 +787,9 @@ static int pool_window(uint32_t bytes, int why, const PicaTex* t, uint32_t h, ui
 static void vram_drop(PicaTex* t);
 static bool vram_drop_later(PicaTex* t);
 static void vram_make_room_moving(PicaTex* t);
+static int vm_drop_at(uint32_t off);
+static void vm_hold(void);
+static uint32_t s_vmGaveTex, s_vmGaveCopies, s_vmBytes;
 /* VRAM for texture t, which a draw binds: a gap, else the stretch whose textures are worth least to give
  * up: unbound lately, or (placement by use) bound less than half as often as t and in VRAM VRAM_STAY
  * frames. Never textures bound in the last 3 frames (vram_recent): once such a texture's place was
@@ -788,14 +803,14 @@ static void vram_make_room_moving(PicaTex* t);
  * 256x1024 ground textures outside, 60-160 textures drawn less often in). */
 static void* vram_place(PicaTex* t)
 {
-	const int roomInAll = s_poolSize - s_poolUsed >= pool_round(t->vbytes) + copy_reserve();
+	const int roomInAll = s_poolSize - s_poolUsed >= pool_round(t->vslot) + copy_reserve();
 	if (roomInAll) {
 		/* Outside the copies' region first; in it only while it is lent. */
 		uint32_t lo, hi;
 		const int lend = copy_region_lend(&lo, &hi);
-		void* p = t->vbytes < POOL_SMALL ? pool_last_fit(t->vbytes, t, 0, lo, hi)
-		                                 : pool_first_fit(t->vbytes, t, 0, s_copyLo, s_copyHi);
-		if (!p && t->vbytes >= POOL_SMALL && lend) p = pool_first_fit(t->vbytes, t, 0, 0, 0);
+		void* p = t->vslot < POOL_SMALL ? pool_last_fit(t->vslot, t, 0, lo, hi)
+		                                 : pool_first_fit(t->vslot, t, 0, s_copyLo, s_copyHi);
+		if (!p && t->vslot >= POOL_SMALL && lend) p = pool_first_fit(t->vslot, t, 0, 0, 0);
 		if (p) return p;
 	}
 	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_heat(t) : 0;
@@ -803,7 +818,7 @@ static void* vram_place(PicaTex* t)
 	uint32_t start;
 	uint32_t lo, hi;
 	copy_region_lend(&lo, &hi);
-	if (s_npent + 1 >= POOL_MAX || !pool_window(t->vbytes, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start)) {
+	if (s_npent + 1 >= POOL_MAX || !pool_window(t->vslot, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start)) {
 		if (h && roomInAll) vram_make_room_moving(t);
 		return NULL;
 	}
@@ -817,7 +832,7 @@ static void* vram_place(PicaTex* t)
 		}
 		vram_drop(v);
 	}
-	return pool_put(first, start, pool_round(t->vbytes), t, 0);
+	return pool_put(first, start, pool_round(t->vslot), t, 0);
 }
 /* Room in all but no gap for t, drawn often: the textures smaller than t in the stretch costing least
  * to give up go back to FCRAM (freed two frame starts on: the GPU may still read them) and find
@@ -830,9 +845,9 @@ static void vram_make_room_moving(PicaTex* t)
 	uint32_t start;
 	uint32_t lo, hi;
 	copy_region_lend(&lo, &hi);
-	if (!pool_window(t->vbytes, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start)) return;
+	if (!pool_window(t->vslot, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start)) return;
 	for (int k = first; k < last; k++)
-		if (!s_pent[k].t || s_pent[k].t->vbytes >= t->vbytes) return;
+		if (!s_pent[k].t || s_pent[k].t->vslot >= t->vslot) return;
 	s_moveFrame = s_frameNo;
 	for (int k = last - 1; k >= first; k--) {
 		PicaTex* v = s_pent[k].t;
@@ -844,10 +859,73 @@ static void vram_make_room_moving(PicaTex* t)
 	 * moved out try again (VRAM_IDLE): trying with them, they took their places back first. */
 	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
 }
+/* Still none, for a texture drawn often, while VRAM would hold it but for vertex copies: as
+ * vram_make_room_moving, the stretch costing least where vertex copies and textures smaller than t
+ * go (freed two frame starts on), these at a texture's cost and the vertex copies at almost none.
+ * (A large texture, Ricco Harbor's 672 KB RGB565 ones, found no stretch without a texture drawn in
+ * the last frames and stayed in FCRAM while vertex copies held 1.3 MB.) */
+static void vm_make_room_moving(PicaTex* t, uint32_t h, uint32_t lo, uint32_t hi)
+{
+	if (!h || !s_vmBytes || s_poolSize - s_poolUsed + s_vmBytes < pool_round(t->vslot) + copy_reserve()) return;
+	int first, last;
+	uint32_t start;
+	s_winVtx = 1;
+	const int ok = pool_window(t->vslot, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start);
+	s_winVtx = 0;
+	if (!ok) return;
+	int vtx = 0;
+	for (int k = first; k < last; k++) {
+		if (s_pent[k].copy == 2) vtx++;
+		else if (!s_pent[k].t || s_pent[k].t->vslot >= t->vslot) return;
+	}
+	if (!vtx) return; /* (textures alone: vram_make_room_moving's) */
+	for (int k = last - 1; k >= first; k--) {
+		if (s_pent[k].copy == 2) {
+			if (vm_drop_at(s_pent[k].off)) s_vmGaveTex++;
+		} else {
+			PicaTex* v = s_pent[k].t;
+			if (!vram_drop_later(v)) break;
+			v->vtryFrame = s_frameNo;
+			s_vramMoved++;
+		}
+	}
+	vm_hold();
+	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
+}
+/* No place for t, a texture a draw binds, even with the textures worth less giving way: the stretch
+ * it could have if copies of resident vertices in it gave way too (with idle textures and those
+ * worth less), the textures before vertices. Those go (freed two frame starts on), t tries again 3
+ * frames on, and no new vertex copies are made meanwhile, so the stretch is t's. The vertex copies
+ * are placed from the pool's top (small textures' end), large textures from its bottom: they meet
+ * only once VRAM is full, and then the vertices move. */
+static void vm_make_room_for(PicaTex* t)
+{
+	int first, last;
+	uint32_t start, lo, hi;
+	copy_region_lend(&lo, &hi);
+	const uint32_t h = s_vramPlace && tex_heat(t) >= VRAM_HOT ? tex_heat(t) : 0;
+	s_winVtx = 1;
+	const int ok = s_npent + 1 < POOL_MAX &&
+	               pool_window(t->vslot, WIN_TEX, t, h, 0, s_poolSize, lo, hi, &first, &last, &start);
+	s_winVtx = 0;
+	if (!ok) {
+		vm_make_room_moving(t, h, lo, hi);
+		return;
+	}
+	int vtx = 0;
+	for (int k = first; k < last; k++) vtx += s_pent[k].copy == 2;
+	if (!vtx) return; /* (vram_place found nothing without them: nothing changes with them either) */
+	for (int k = last - 1; k >= first; k--) {
+		if (s_pent[k].copy == 2) {
+			if (vm_drop_at(s_pent[k].off)) s_vmGaveTex++;
+		} else if (s_pent[k].t && vram_drop_later(s_pent[k].t)) {
+			s_vramDisplaced++;
+		}
+	}
+	vm_hold();
+	t->vtryFrame = s_frameNo - VRAM_IDLE + 3;
+}
 static void vram_copy(PicaTex* t);
-static uint32_t s_vmBytes;
-static int s_vmWanted;
-#define VM_SLACK (256u << 10) /* pool room resident vertices' copies leave to textures */
 /* A draw binds t: give it a VRAM copy if there is (or can be made) room. */
 static void vram_try(PicaTex* t)
 {
@@ -864,14 +942,20 @@ static void vram_try(PicaTex* t)
 	t->voff = t->vskip ? (uint32_t)C3D_TexCalcTotalSize(t->tex.size, t->vskip - 1) : 0;
 	/* (Drawn with one level: only that one.) */
 	t->vbytes = t->level0Only ? (uint32_t)C3D_TexCalcLevelSize(t->tex.size, t->vskip) : t->bytes - t->voff;
+	/* Azahar takes a copy of a texture's lower levels for a texture with as many levels as the
+	 * texture it came from (AccelerateTextureCopy: its destination takes the source surface's level
+	 * count), and writes those levels back into memory later: past the copy, over whatever the pool
+	 * put there (a 32x32 texture's 8x8 level put 80 bytes over resident vertices in Ricco Harbor:
+	 * a stretched vertex). The slot holds them; a console writes only vbytes. */
+	t->vslot = t->vbytes;
+	if (t->vskip && !t->level0Only) {
+		const uint32_t chain = (uint32_t)C3D_TexCalcTotalSize(C3D_TexCalcLevelSize(t->tex.size, t->vskip), t->tex.maxLevel);
+		if (chain > t->vslot) t->vslot = chain;
+	}
 	t->vskipNow = t->vskip;
 	void* p = vram_place(t);
 	if (!p) {
-		/* Resident vertices make room, when room is what it lacks (not a gap of its size, or a place
-		 * the textures there do not give up). */
-		if (s_vmBytes && tex_heat(t) >= VRAM_HOT &&
-		    s_poolSize - s_poolUsed < pool_round(t->vbytes) + copy_reserve() + VM_SLACK)
-			s_vmWanted = 1;
+		vm_make_room_for(t);
 		return;
 	}
 	tex_count(t, -1);
@@ -950,9 +1034,19 @@ static void vram_make_room_later(uint32_t bytes)
 	s_copyMadeSince = 0;
 	int first, last;
 	uint32_t start;
-	if (!pool_window(bytes + bytes / 4, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, 0, 0, &first, &last, &start)) return;
+	/* (copies of resident vertices give way too, at less cost than any texture) */
+	s_winVtx = 1;
+	const int ok = pool_window(bytes + bytes / 4, WIN_COPY_LATER, NULL, 0, 0, s_poolSize, 0, 0, &first, &last, &start);
+	s_winVtx = 0;
+	if (!ok) return;
+	vm_hold();
 	for (int k = last - 1; k >= first; k--) {
+		if (s_pent[k].copy == 2) {
+			if (vm_drop_at(s_pent[k].off)) s_vmGaveCopies++;
+			continue;
+		}
 		PicaTex* t = s_pent[k].t;
+		if (!t) continue;
 		if (!vram_drop_later(t)) break;
 		t->vtryFrame = s_frameNo;
 		s_vramGivenToCopies += t->vbytes;
@@ -1007,166 +1101,472 @@ static void vram_drain(void)
 	}
 }
 /* ---- resident vertices in VRAM (settings.txt vertex_vram) ---------------------------------- */
-/* The GX back end's resident pages (its display-list arena, in FCRAM) that draws read most get a
- * copy in VRAM the textures leave free, and draws read that instead. A New 3DS's GPU reads vertices
- * from FCRAM at the shader's pace only while the CPU cores leave memory alone, which in play they
- * never do: with two cores copying memory, an index cost 97-104 ns with 36-byte vertices in FCRAM
- * and 42-48 in VRAM (214 vs 42 with 56 bytes; [vbench], 2026-12-08). Indices stay in FCRAM: in VRAM
- * they gained nothing. Exact: a copy holds the page's bytes, written once (pages are only appended
- * to, and emptied only with a new arena generation). Textures come first: copies take only room
- * beyond VM_SLACK, and give it up when a texture drawn often finds none. */
-#define VM_MAX 64
+/* The GX back end's resident pages (its display-list arena, in FCRAM): the parts draws read are
+ * copied into the VRAM the EFB copies and textures leave, the most read per byte first, until it is
+ * full, and draws read them there. A New 3DS's GPU reads vertices from FCRAM at the shader's pace
+ * only while the CPU cores leave memory alone, which in play they never do: with two cores copying
+ * memory, an index cost 97-104 ns with 36-byte vertices in FCRAM and 42-48 in VRAM (214 vs 42 with
+ * 56 bytes; [vbench], 2026-12-08). Indices stay in FCRAM: in VRAM they gained nothing.
+ * A copy is a segment of a page: 8 KB chunks, joined where a draw reads across their boundary (so
+ * a draw reads one segment or none) and, else, up to VM_SEG_MAX while each is read; the GPU reads
+ * a segment through a base address that many bytes before it (its offsets in the page kept).
+ * Exact: a segment holds the page's bytes, written once (pages are only appended to, and emptied
+ * with a new arena generation; a segment holds only what draws had reached). Order: EFB copies,
+ * then textures, then vertices: a texture or a copy finding no room takes vertex copies' place
+ * (vm_make_room_for, vram_make_room_later), and none are made for VM_HOLD frames after. */
+#define VM_SH 13                 /* chunks of 8 KB */
+#define VM_SEG_MAX (64u << 10)   /* a segment joined only for being read, at most this */
+#define VM_PAGES 128
+#define VM_SEGS 512
+#define VM_CANDS 1024
+#define VM_WINDOW 30             /* frames between decisions */
+#define VM_MARGIN (32u << 10)    /* pool room left free (a texture new to the scene, before it asks) */
+#define VM_HOLD 10               /* frames without new copies after some gave way */
+#define VM_SWAP_BYTES (256u << 10) /* copies a window gives up for ones read twice as much per byte */
 typedef struct {
-	const uint8_t* page; /* the page (FCRAM); NULL: a free slot */
-	uint32_t gen;        /* the arena generation it is of */
-	uint8_t* vram;       /* its copy, or NULL */
-	uint32_t copied;     /* bytes from the page's start the copy holds */
-	uint32_t size;       /* the copy's pool entry */
-	uint32_t end;        /* bytes from the page's start that draws reached */
-	uint32_t heat, heatPrev; /* bytes draws read from it this window, the last */
-	uint32_t lastFrame;  /* drawn last */
-} VMirror;
-static VMirror s_vm[VM_MAX];
-static int s_vmOn = 1, s_vmLast = -1, s_vmGenSeen;
-static uint32_t s_vmGenNow, s_vmFrame, s_vmPages;
+	const uint8_t* page; /* NULL: a free slot */
+	uint32_t gen, end;   /* its arena generation; bytes from its start draws reached */
+	uint32_t nch;        /* chunks its arrays hold */
+	uint32_t* heat;      /* bytes draws read in each chunk: [0, nch) this window, [nch, 2 nch) the last */
+	uint8_t* cross;      /* 1: a draw read across the chunk's end into the next */
+	uint32_t lastFrame;
+	int16_t first, lastSeg; /* its segments (a list through VSeg.next), the one a draw found last */
+} VPage;
+typedef struct {
+	int16_t pg, next;    /* pg -1: a free slot */
+	uint32_t lo, hi;     /* the page's bytes it holds */
+	uint8_t* vram;       /* its pool entry (copy 2) */
+	uint32_t size, heat; /* the entry's size; bytes draws read from it in the last window */
+	uint32_t hash, madeFrame; /* (vertex_vram_check: the page's bytes when copied, and when) */
+	uint8_t checked; /* (vertex_vram_check: looked at since it was made) */
+} VSeg;
+typedef struct {
+	int16_t pg, seg;     /* seg: the copy holding it, or -1 */
+	uint32_t lo, hi, heat;
+} VCand;
+static VPage s_vp[VM_PAGES];
+static VSeg s_vs[VM_SEGS];
+static VCand s_vc[VM_CANDS];
+static int s_nvc, s_vcNext; /* candidates, the next one to place */
+static int s_vmOn = 1, s_vmLastPg = -1, s_vmGenSeen;
+static uint32_t s_vmGenNow, s_vmFrame, s_vmHeldUntil, s_vmSegs;
 static uint64_t s_vmReadVram, s_vmReadAll; /* bytes draws read: from VRAM copies, in all (for [perf]) */
-static uint32_t s_vmCopies, s_vmGaveWay;
-#define VM_WINDOW 30          /* frames between decisions */
-/* Frames without new copies after one gave way to a texture: 120, doubled (up to 1200) while
- * they give way within 600 frames of the last time, so they cannot keep pushing textures out. */
-static uint32_t s_vmHold = 120, s_vmHeldUntil, s_vmGaveFrame;
+static uint32_t s_vmCopies, s_vmSwaps, s_vmNoRoom;
 void pica_set_vertex_vram(int on) { s_vmOn = on; }
+static void vm_hold(void) { s_vmHeldUntil = s_frameNo + VM_HOLD; }
+
+static int vm_page_grow(VPage* p, uint32_t end)
+{
+	const uint32_t need = (end + (1u << VM_SH) - 1) >> VM_SH;
+	if (need <= p->nch) return 1;
+	uint32_t n = p->nch ? p->nch : 8;
+	while (n < need) n *= 2;
+	uint32_t* h = (uint32_t*)calloc(2 * (size_t)n, 4);
+	uint8_t* c = (uint8_t*)calloc(n, 1);
+	if (!h || !c) {
+		free(h);
+		free(c);
+		return 0;
+	}
+	if (p->nch) {
+		memcpy(h, p->heat, p->nch * 4u);
+		memcpy(h + n, p->heat + p->nch, p->nch * 4u);
+		memcpy(c, p->cross, p->nch);
+	}
+	free(p->heat);
+	free(p->cross);
+	p->heat = h;
+	p->cross = c;
+	p->nch = n;
+	return 1;
+}
 
 /* A draw of resident vertices: the page it reads, `from` to `end` bytes from its start. The page's
- * start to draw from: its VRAM copy when it holds them, else the page. */
+ * start to draw from: a segment's base when one holds them, else the page. */
+static int s_vmReady; /* (vm_frame has set the segment slots free) */
 const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end)
 {
-	if (!s_vmOn) return page;
+	if (!s_vmOn || end <= from || !s_vmReady) return page;
 	if (gen != s_vmGenNow) {
 		s_vmGenNow = gen;
 		s_vmGenSeen = 1;
-		s_vmLast = -1;
+		s_vmLastPg = -1;
 	}
-	VMirror* m = NULL;
-	if (s_vmLast >= 0 && s_vm[s_vmLast].page == page && s_vm[s_vmLast].gen == gen) {
-		m = &s_vm[s_vmLast];
-	} else {
+	s_vmReadAll += end - from;
+	int pi = s_vmLastPg;
+	if (pi < 0 || s_vp[pi].page != page || s_vp[pi].gen != gen) {
+		pi = -1;
 		int fr = -1;
-		for (int i = 0; i < VM_MAX; i++) {
-			if (s_vm[i].page == page && s_vm[i].gen == gen) {
-				m = &s_vm[i];
-				s_vmLast = i;
+		for (int i = 0; i < VM_PAGES; i++) {
+			if (s_vp[i].page == page && s_vp[i].gen == gen) {
+				pi = i;
 				break;
 			}
-			if (fr < 0 && !s_vm[i].page) fr = i;
+			if (fr < 0 && !s_vp[i].page) fr = i;
 		}
-		if (!m && fr >= 0) {
-			m = &s_vm[fr];
-			memset(m, 0, sizeof *m);
-			m->page = (const uint8_t*)page;
-			m->gen = gen;
-			s_vmLast = fr;
+		if (pi < 0) {
+			if (fr < 0) return page;
+			VPage* n = &s_vp[fr];
+			memset(n, 0, sizeof *n);
+			n->page = (const uint8_t*)page;
+			n->gen = gen;
+			n->first = n->lastSeg = -1;
+			pi = fr;
 		}
+		s_vmLastPg = pi;
 	}
-	const uint32_t bytes = end > from ? end - from : 0;
-	s_vmReadAll += bytes;
-	if (!m) return page;
-	m->heat += bytes;
-	if (end > m->end) m->end = end;
-	m->lastFrame = s_frameNo;
-	if (m->vram && end <= m->copied) {
-		s_vmReadVram += bytes;
-		return m->vram;
+	VPage* p = &s_vp[pi];
+	if (!vm_page_grow(p, end)) return page;
+	if (end > p->end) p->end = end;
+	p->lastFrame = s_frameNo;
+	const uint32_t c0 = from >> VM_SH, c1 = (end - 1) >> VM_SH;
+	for (uint32_t c = c0; c <= c1; c++) {
+		const uint32_t a = c << VM_SH, b = a + (1u << VM_SH);
+		p->heat[c] += (end < b ? end : b) - (from > a ? from : a);
+		if (c < c1) p->cross[c] = 1;
 	}
-	return page;
+	int si = p->lastSeg;
+	if (si < 0 || s_vs[si].pg != pi || from < s_vs[si].lo || end > s_vs[si].hi)
+		for (si = p->first; si >= 0; si = s_vs[si].next)
+			if (from >= s_vs[si].lo && end <= s_vs[si].hi) break;
+	if (si < 0) return page;
+	p->lastSeg = (int16_t)si;
+	s_vmReadVram += end - from;
+	return s_vs[si].vram - s_vs[si].lo;
 }
-/* Its copy freed two frame starts on (the GPU may still read it); 0 when the list is full. */
-static int vm_drop(VMirror* m)
+/* Segment si's copy freed two frame starts on (the GPU may still read it); 0 when that list is full. */
+static int vm_seg_drop(int si)
 {
-	if (!m->vram) return 1;
+	VSeg* g = &s_vs[si];
+	if (g->pg < 0) return 1;
 	if (s_nvlater[0] >= VRAM_LATER) return 0;
-	s_vlater[0][s_nvlater[0]++] = m->vram;
-	s_vmBytes -= m->size;
-	s_vmPages--;
-	m->vram = NULL;
-	m->copied = m->size = 0;
+	s_vlater[0][s_nvlater[0]++] = g->vram;
+	VPage* p = &s_vp[g->pg];
+	for (int16_t* at = &p->first; *at >= 0; at = &s_vs[*at].next)
+		if (*at == si) {
+			*at = g->next;
+			break;
+		}
+	if (p->lastSeg == si) p->lastSeg = -1;
+	s_vmBytes -= g->size;
+	s_vmSegs--;
+	g->pg = -1;
+	for (int i = 0; i < s_nvc; i++)
+		if (s_vc[i].seg == si) s_vc[i].seg = -1;
 	return 1;
 }
-static void vm_forget(VMirror* m)
+/* The segment at pool offset off gives way. */
+static int vm_drop_at(uint32_t off)
 {
-	if (vm_drop(m)) m->page = NULL;
+	uint8_t* v = s_pool + off;
+	for (int i = 0; i < VM_SEGS; i++)
+		if (s_vs[i].pg >= 0 && s_vs[i].vram == v) return vm_seg_drop(i);
+	return 0;
+}
+static void vm_page_forget(int pi)
+{
+	VPage* p = &s_vp[pi];
+	while (p->first >= 0)
+		if (!vm_seg_drop(p->first)) return; /* (the rest next frame) */
+	free(p->heat);
+	free(p->cross);
+	memset(p, 0, sizeof *p);
+	for (int i = 0; i < s_nvc; i++)
+		if (s_vc[i].pg == pi) s_vc[i].pg = -1;
+	if (s_vmLastPg == pi) s_vmLastPg = -1;
+}
+/* WIN_VTX: the candidate a stretch is sought for, and the cost of segment copies in it. */
+static uint32_t s_vmWinHeat, s_vmWinSize;
+static int vm_seg_cost(uint32_t off, uint64_t* cost)
+{
+	uint8_t* v = s_pool + off;
+	for (int i = 0; i < VM_SEGS; i++) {
+		const VSeg* g = &s_vs[i];
+		if (g->pg < 0 || g->vram != v) continue;
+		if ((uint64_t)g->heat * 2 * s_vmWinSize >= (uint64_t)s_vmWinHeat * (g->hi - g->lo)) return 0;
+		*cost = (uint64_t)g->heat + 1;
+		return 1;
+	}
+	return 0; /* (one already given up: freed later) */
+}
+/* A gap of `size` outside [lo, hi). */
+static int vm_gap(uint32_t size, uint32_t lo, uint32_t hi)
+{
+	uint32_t at = 0;
+	for (int i = 0; i <= s_npent; i++) {
+		const uint32_t lim = i < s_npent ? s_pent[i].off : s_poolSize;
+		const uint32_t l1 = lim < lo ? lim : lo, a2 = at > hi ? at : hi;
+		if ((l1 > at && l1 - at >= size) || (lim > a2 && lim - a2 >= size)) return 1;
+		if (i < s_npent) at = pool_end(i);
+	}
+	return 0;
+}
+static int vm_cand_cmp(const void* a, const void* b)
+{
+	const VCand *x = (const VCand*)a, *y = (const VCand*)b;
+	/* read per byte, most first */
+	const uint64_t l = (uint64_t)x->heat * (y->hi - y->lo), r = (uint64_t)y->heat * (x->hi - x->lo);
+	return l > r ? -1 : l < r ? 1 : 0;
+}
+/* The segments to hold, from the last window's reads: each page's chunks read, joined where a draw
+ * read across, and up to VM_SEG_MAX where not; copies that are no longer one go. */
+static void vm_decide(void)
+{
+	s_nvc = 0;
+	for (int pi = 0; pi < VM_PAGES; pi++) {
+		VPage* p = &s_vp[pi];
+		if (!p->page) continue;
+		const uint32_t n = (p->end + (1u << VM_SH) - 1) >> VM_SH;
+		const uint32_t* h = p->heat + p->nch;
+		for (uint32_t c = 0; c < n && s_nvc < VM_CANDS;) {
+			if (!h[c] && !(c && p->cross[c - 1])) {
+				c++;
+				continue;
+			}
+			const uint32_t c0 = c;
+			uint32_t heat = h[c];
+			while (c + 1 < n && (p->cross[c] || (h[c + 1] && ((c + 2 - c0) << VM_SH) <= VM_SEG_MAX))) heat += h[++c];
+			c++;
+			VCand* k = &s_vc[s_nvc++];
+			k->pg = (int16_t)pi;
+			k->seg = -1;
+			k->lo = c0 << VM_SH;
+			k->hi = c << VM_SH < p->end ? c << VM_SH : p->end;
+			k->heat = heat;
+		}
+	}
+	/* Each copy that is still a candidate stays as it is; one not read lately stays too while VRAM
+	 * has room (a candidate read 0: the first to give way), unless a candidate overlaps it. */
+	for (int si = 0; si < VM_SEGS; si++) {
+		VSeg* g = &s_vs[si];
+		if (g->pg < 0) continue;
+		int found = 0, overlap = 0;
+		for (int i = 0; i < s_nvc; i++) {
+			if (s_vc[i].pg != g->pg) continue;
+			if (s_vc[i].lo == g->lo && s_vc[i].hi == g->hi) {
+				s_vc[i].seg = (int16_t)si;
+				g->heat = s_vc[i].heat;
+				found = 1;
+				break;
+			}
+			if (s_vc[i].lo < g->hi && g->lo < s_vc[i].hi) overlap = 1;
+		}
+		if (found) continue;
+		if (overlap || s_nvc == VM_CANDS) {
+			vm_seg_drop(si);
+			continue;
+		}
+		VCand* k = &s_vc[s_nvc++];
+		k->pg = g->pg;
+		k->seg = (int16_t)si;
+		k->lo = g->lo;
+		k->hi = g->hi;
+		k->heat = g->heat = 0;
+	}
+	qsort(s_vc, (size_t)s_nvc, sizeof s_vc[0], vm_cand_cmp);
+	s_vcNext = 0;
+	/* Room for the most read: the first that fits in no gap takes a stretch whose vertex copies are
+	 * read less than half as much per byte (one a window; textures never move for it). Freed two
+	 * frame starts on, it is placed at the next decision, before the ones read less. */
+	uint32_t lo, hi;
+	copy_region_lend(&lo, &hi);
+	for (int i = 0; i < s_nvc; i++) {
+		const VCand* k = &s_vc[i];
+		if (k->seg >= 0 || k->pg < 0 || !k->heat) continue;
+		const uint32_t size = pool_round(k->hi - k->lo);
+		if (s_poolSize - s_poolUsed >= size + VM_MARGIN + copy_reserve() && vm_gap(size, lo, hi)) continue;
+		s_vmWinHeat = k->heat;
+		s_vmWinSize = k->hi - k->lo;
+		int first, last;
+		uint32_t start;
+		if (pool_window(size, WIN_VTX, NULL, 0, 0, s_poolSize, lo, hi, &first, &last, &start) && last > first) {
+			for (int j = last - 1; j >= first; j--)
+				if (vm_drop_at(s_pent[j].off)) s_vmSwaps++;
+		}
+		break;
+	}
+}
+/* Self-check (autorun.txt vertex_vram_check): one segment at a time, the GPU copies it back into
+ * FCRAM, and two frame starts later (its queue has run) that is compared with the page's bytes it
+ * was copied from; mismatches and pool entries that are not the segment's are logged. */
+static void cache_invalidate(const void* p, uint32_t n);
+static uint32_t vm_hash(const uint8_t* p, uint32_t n)
+{
+	uint32_t h = 2166136261u;
+	for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+	return h;
+}
+#define VM_CHECK_BYTES (1024u << 10)
+static int s_vmCheck;
+static uint8_t* s_vmCheckBuf;
+static int s_vmCheckSeg = -1, s_vmCheckNext;
+static uint32_t s_vmCheckFrame, s_vmCheckLo, s_vmCheckHi, s_vmCheckOk, s_vmCheckBad;
+static const uint8_t* s_vmCheckPage;
+static uint8_t* s_vmCheckVram;
+void pica_set_vertex_vram_check(int on) { s_vmCheck = on; }
+static void vm_check(void)
+{
+	if (!s_vmCheckBuf) {
+		LIN_LOCK();
+		s_vmCheckBuf = (uint8_t*)linearAlloc(VM_CHECK_BYTES);
+		LIN_UNLOCK();
+		if (!s_vmCheckBuf) {
+			s_vmCheck = 0;
+			return;
+		}
+	}
+	if (s_vmCheckSeg >= 0) {
+		if (s_frameNo - s_vmCheckFrame < 3) return;
+		const VSeg* g = &s_vs[s_vmCheckSeg];
+		if (g->pg >= 0 && g->vram == s_vmCheckVram && g->lo == s_vmCheckLo && g->hi == s_vmCheckHi &&
+		    s_vp[g->pg].page == s_vmCheckPage) {
+			const uint32_t n = s_vmCheckHi - s_vmCheckLo;
+			cache_invalidate(s_vmCheckBuf, (n + 15) & ~15u);
+			const uint8_t* a = s_vmCheckBuf;
+			const uint8_t* b = s_vmCheckPage + s_vmCheckLo;
+			uint32_t bad = 0, first = 0;
+			for (uint32_t i = 0; i < n; i++)
+				if (a[i] != b[i] && !bad++) first = i;
+			if (bad) {
+				s_vmCheckBad++;
+				uint32_t lastBad = first;
+				for (uint32_t i = first; i < n; i++)
+					if (a[i] != b[i]) lastBad = i;
+				fprintf(stderr, "[vmcheck] segment %d of page %p [%lu, %lu) at %p: %lu bytes differ, +%lu to +%lu; page %s since "
+				        "its copy (frame %lu, now %lu)\n", s_vmCheckSeg, (const void*)s_vmCheckPage, (unsigned long)s_vmCheckLo,
+				        (unsigned long)s_vmCheckHi, (void*)s_vmCheckVram, (unsigned long)bad, (unsigned long)first,
+				        (unsigned long)lastBad, vm_hash(b, n) == g->hash ? "UNCHANGED" : "CHANGED", (unsigned long)g->madeFrame,
+				        (unsigned long)s_frameNo);
+				char hx[2][100];
+				for (int w = 0; w < 2; w++)
+					for (int i = 0; i < 32; i++) snprintf(hx[w] + 3 * i, 4, "%02x ", (w ? b : a)[(first & ~15u) + i]);
+				fprintf(stderr, "[vmcheck]   vram: %s\n[vmcheck]   page: %s\n", hx[0], hx[1]);
+			} else {
+				s_vmCheckOk++;
+			}
+			if ((s_vmCheckOk + s_vmCheckBad) % 100 == 0)
+				fprintf(stderr, "[vmcheck] %lu segments checked, %lu differed\n", (unsigned long)(s_vmCheckOk + s_vmCheckBad),
+				        (unsigned long)s_vmCheckBad);
+		}
+		s_vmCheckSeg = -1;
+	}
+	/* New copies first (each soon after it is made), then all in turn. */
+	int fresh = -1;
+	for (int k = 0; k < VM_SEGS && fresh < 0; k++)
+		if (s_vs[k].pg >= 0 && !s_vs[k].checked && s_frameNo - s_vs[k].madeFrame >= 2) fresh = k;
+	for (int k = 0; k < VM_SEGS; k++) {
+		const int si = fresh >= 0 ? fresh : (s_vmCheckNext + k) % VM_SEGS;
+		VSeg* g = &s_vs[si];
+		if (g->pg < 0 || g->hi - g->lo > VM_CHECK_BYTES || !ovl_queue_room()) continue;
+		g->checked = 1;
+		const int pe = pool_find(g->vram);
+		if (pe < 0 || s_pent[pe].copy != 2 || s_pent[pe].size != g->size)
+			fprintf(stderr, "[vmcheck] segment %d at %p: pool entry %d (copy %d, size %lu vs %lu)\n", si, (void*)g->vram, pe,
+			        pe >= 0 ? s_pent[pe].copy : -1, pe >= 0 ? (unsigned long)s_pent[pe].size : 0, (unsigned long)g->size);
+		GX_TextureCopy((u32*)g->vram, 0, (u32*)s_vmCheckBuf, 0, (g->hi - g->lo + 15) & ~15u, 8);
+		s_vmCheckSeg = si;
+		if (fresh < 0) s_vmCheckNext = si + 1;
+		s_vmCheckFrame = s_frameNo;
+		s_vmCheckLo = g->lo;
+		s_vmCheckHi = g->hi;
+		s_vmCheckPage = s_vp[g->pg].page;
+		s_vmCheckVram = g->vram;
+		break;
+	}
 }
 /* At a frame start, in the frame (its copies run before its draws). */
 static void vm_frame(void)
 {
 	if (!s_pool || !s_ovl) return;
+	if (!s_vmReady) { /* (pg -1: a free slot) */
+		for (int i = 0; i < VM_SEGS; i++) s_vs[i].pg = -1;
+		s_vmReady = 1;
+	}
 	if (!s_vmOn) {
-		for (int i = 0; i < VM_MAX; i++)
-			if (s_vm[i].page) vm_forget(&s_vm[i]);
+		for (int i = 0; i < VM_PAGES; i++)
+			if (s_vp[i].page) vm_page_forget(i);
+		s_nvc = 0;
 		return;
 	}
 	if (s_vmGenSeen) { /* pages of an older generation are gone */
 		s_vmGenSeen = 0;
-		for (int i = 0; i < VM_MAX; i++)
-			if (s_vm[i].page && s_vm[i].gen != s_vmGenNow) vm_forget(&s_vm[i]);
-		s_vmLast = -1;
+		for (int i = 0; i < VM_PAGES; i++)
+			if (s_vp[i].page && s_vp[i].gen != s_vmGenNow) vm_page_forget(i);
 	}
-	if (s_vmWanted) { /* a texture drawn often lacks room: the copies give theirs (made again later) */
-		s_vmWanted = 0;
-		int n = 0;
-		for (int i = 0; i < VM_MAX; i++)
-			if (s_vm[i].vram && vm_drop(&s_vm[i])) n++;
-		if (n) {
-			s_vmGaveWay += n;
-			s_vmHold = s_vmGaveFrame && s_frameNo - s_vmGaveFrame < 600 ? (s_vmHold < 600 ? s_vmHold * 2 : 1200) : 120;
-			s_vmGaveFrame = s_frameNo;
-			s_vmHeldUntil = s_frameNo + s_vmHold;
+	if (s_frameNo - s_vmFrame >= VM_WINDOW) {
+		s_vmFrame = s_frameNo;
+		for (int i = 0; i < VM_PAGES; i++) {
+			VPage* p = &s_vp[i];
+			if (!p->page) continue;
+			if (s_frameNo - p->lastFrame > 4 * VM_WINDOW) { /* not drawn lately */
+				vm_page_forget(i);
+				continue;
+			}
+			memcpy(p->heat + p->nch, p->heat, p->nch * 4u);
+			memset(p->heat, 0, p->nch * 4u);
 		}
+		vm_decide();
 	}
-	if (s_frameNo - s_vmFrame < VM_WINDOW) return;
-	s_vmFrame = s_frameNo;
-	for (int i = 0; i < VM_MAX; i++) {
-		VMirror* m = &s_vm[i];
-		if (!m->page) continue;
-		m->heatPrev = m->heat;
-		m->heat = 0;
-		if (s_frameNo - m->lastFrame > 4 * VM_WINDOW) vm_forget(m); /* not drawn lately */
-		else if (m->vram && m->end > m->copied) vm_drop(m); /* its page grew: copied again whole */
-	}
+	if (s_vmCheck) vm_check();
 	if ((int32_t)(s_frameNo - s_vmHeldUntil) < 0) return;
-	/* New copies, the most read per byte first, while there is room beyond the textures' share:
-	 * those read at least a quarter of their size a frame. */
-	for (int n = 0; n < 4 && ovl_queue_room() && s_npent + 16 < POOL_MAX; n++) {
-		VMirror* b = NULL;
-		for (int i = 0; i < VM_MAX; i++) {
-			VMirror* m = &s_vm[i];
-			if (!m->page || m->vram || !m->end || m->heatPrev < m->end / 4 * VM_WINDOW) continue;
-			if (!b || (uint64_t)m->heatPrev * b->end > (uint64_t)b->heatPrev * m->end) b = m;
+	/* Copies of the candidates in turn, the most read per byte first, while VRAM has room for them
+	 * (beyond VM_MARGIN and what EFB copies keep free), from the pool's top. */
+	uint32_t lo, hi;
+	copy_region_lend(&lo, &hi);
+	for (int made = 0; s_vcNext < s_nvc && made < 4 && ovl_queue_room() && s_npent + 16 < POOL_MAX; s_vcNext++) {
+		VCand* k = &s_vc[s_vcNext];
+		if (k->seg >= 0 || k->pg < 0 || !k->heat) continue;
+		const VPage* p = &s_vp[k->pg];
+		const uint32_t bytes = (k->hi - k->lo + 15) & ~15u, size = pool_round(bytes);
+		if (s_poolSize - s_poolUsed < size + VM_MARGIN + copy_reserve()) {
+			s_vmNoRoom++;
+			continue; /* (a smaller one may fit) */
 		}
-		if (!b) break;
-		const uint32_t bytes = (b->end + 15) & ~15u, size = pool_round(bytes);
-		if (s_poolSize - s_poolUsed < size + VM_SLACK + copy_reserve()) break;
-		/* (from the pool's top, as small textures: large ones want its bottom in one piece) */
-		uint8_t* v = (uint8_t*)pool_last_fit(bytes, NULL, 0, s_copyLo, s_copyHi);
-		if (!v) break;
-		GX_TextureCopy((u32*)b->page, 0, (u32*)v, 0, bytes, 8);
-		b->vram = v;
-		b->copied = b->end;
-		b->size = size;
+		int si = 0;
+		while (si < VM_SEGS && s_vs[si].pg >= 0) si++;
+		if (si == VM_SEGS) break;
+		uint8_t* v = (uint8_t*)pool_last_fit(bytes, NULL, 2, lo, hi);
+		if (!v) continue;
+		/* The GPU reads from the segment's base, k->lo bytes before it: inside VRAM (from 0x1F000000). */
+		if ((uintptr_t)v - 0x1F000000u < k->lo) {
+			pool_free(v);
+			continue;
+		}
+		GX_TextureCopy((u32*)(p->page + k->lo), 0, (u32*)v, 0, bytes, 8);
+		VSeg* g = &s_vs[si];
+		if (s_vmCheck) {
+			g->hash = vm_hash(p->page + k->lo, k->hi - k->lo);
+			g->madeFrame = s_frameNo;
+			g->checked = 0;
+		}
+		g->pg = k->pg;
+		g->lo = k->lo;
+		g->hi = k->hi;
+		g->vram = v;
+		g->size = size;
+		g->heat = k->heat;
+		g->next = s_vp[k->pg].first;
+		s_vp[k->pg].first = (int16_t)si;
+		k->seg = (int16_t)si;
 		s_vmBytes += size;
-		s_vmPages++;
+		s_vmSegs++;
 		s_vmCopies++;
+		made++;
 	}
 }
 /* For [perf]: the copies now, and the share of what resident draws read since the last call that
- * came from them (per mille). */
-void pica_vertex_vram_stats(uint32_t* kb, uint32_t* pages, uint32_t* permille, uint32_t* copies, uint32_t* gaveWay)
+ * came from them (per mille); copies given up for textures, for EFB copies, and for vertices read
+ * more (so far). */
+void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, uint32_t* copies, uint32_t* gaveTex,
+                            uint32_t* gaveCopies, uint32_t* swaps)
 {
 	*kb = s_vmBytes >> 10;
-	*pages = s_vmPages;
+	*segs = s_vmSegs;
 	*permille = s_vmReadAll ? (uint32_t)(s_vmReadVram * 1000 / s_vmReadAll) : 0;
 	*copies = s_vmCopies;
-	*gaveWay = s_vmGaveWay;
+	*gaveTex = s_vmGaveTex;
+	*gaveCopies = s_vmGaveCopies;
+	*swaps = s_vmSwaps;
 	s_vmReadVram = s_vmReadAll = 0;
 }
 
@@ -3079,8 +3479,13 @@ static void copy_region_take_back(void)
 {
 	s_lendBackFrame = s_frameNo;
 	for (int i = 0; i < s_npent && s_pent[i].off < s_copyHi; i++) {
+		if (s_pent[i].off < s_copyLo) continue;
+		if (s_pent[i].copy == 2) { /* resident vertices lent it too */
+			if (vm_drop_at(s_pent[i].off)) s_vmGaveCopies++;
+			continue;
+		}
 		PicaTex* v = s_pent[i].t;
-		if (!v || s_pent[i].copy || s_pent[i].off < s_copyLo) continue;
+		if (!v || s_pent[i].copy) continue;
 		if (!vram_drop_later(v)) return; /* (its list full: the rest next frame) */
 		v->vtryFrame = s_frameNo;
 		s_vramMoved++;
@@ -3092,7 +3497,7 @@ uint32_t pica_copy_region_lent_kb(void)
 {
 	uint32_t b = 0;
 	for (int i = 0; i < s_npent && s_pent[i].off < s_copyHi; i++)
-		if (s_pent[i].t && !s_pent[i].copy && s_pent[i].off >= s_copyLo) b += s_pent[i].size;
+		if (((s_pent[i].t && !s_pent[i].copy) || s_pent[i].copy == 2) && s_pent[i].off >= s_copyLo) b += s_pent[i].size;
 	return b >> 10;
 }
 
