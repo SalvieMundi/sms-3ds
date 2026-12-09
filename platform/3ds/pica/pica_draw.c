@@ -107,6 +107,11 @@ enum { MODE_NONE = -1, MODE_CPU = 0, MODE_GX = 1 };
 static int s_mode = MODE_NONE;
 static const C3D_Mtx* s_cpuProj; /* what F holds in CPU mode */
 static int s_fIsCpu;              /* F currently holds s_cpuProj */
+/* gx_setup's uniforms (all but the matrix rows) as the last GX draw sent them, and whether the
+ * shader still holds them (cleared by whatever else writes those slots). */
+static PicaGxUniforms s_uSent;
+static int s_uSentValid;
+static uint8_t s_uSentProj;
 static PicaGxLayout s_gxLayout;   /* attribute setup of the last GX-mode draw */
 static int s_gxLayoutValid;
 static int s_gxMatricesLoaded;
@@ -1972,6 +1977,7 @@ static void cpu_mode(void)
 	if (!s_fIsCpu && s_cpuProj) {
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uF, s_cpuProj);
 		s_fIsCpu = 1;
+		s_uSentValid = 0; /* F is no longer what the last GX draw sent (gx_setup) */
 	}
 }
 
@@ -2679,17 +2685,34 @@ enum { ST_TEXBIND, ST_STAGE, ST_ROWS, ST_UNIF, ST_BOOL, ST_DRAW, ST_COUNT };
 static uint32_t s_stat[ST_COUNT];
 void pica_state_stats(uint32_t out[6]) { memcpy(out, s_stat, sizeof s_stat); }
 
+/* A vertex shader uniform, set only if it changed. Compared as bits, not floats: each float compare
+ * on the ARM11 waits for the VFP to hand its flags back: a New 3DS's GX-mode draw spent 6.5 us on its
+ * uniforms with float compares, 5.2 with these, though most find nothing changed. (Bits: a NaN matches
+ * itself, and -0 and 0 differ, which only sends the vector again.) C3D_FVec holds w, z, y, x in order. */
 static inline void vunif(int id, float x, float y, float z, float w)
 {
-	const C3D_FVec* v = &C3D_FVUnif[GPU_VERTEX_SHADER][id];
-	if (v->x != x || v->y != y || v->z != z || v->w != w) {
+	const float in[4] = {w, z, y, x};
+	uint32_t a[4], b[4];
+	memcpy(a, C3D_FVUnif[GPU_VERTEX_SHADER][id].c, sizeof a);
+	memcpy(b, in, sizeof b);
+	if ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) {
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, id, x, y, z, w);
 		s_stat[(id >= s_uP && id < s_uP + PICA_GX_MTX_ROWS) || (id >= s_uN && id < s_uN + PICA_GX_MTX_ROWS) ? ST_ROWS
 		                                                                                                    : ST_UNIF]++;
 	}
 }
 
-static inline int vzero(const float* v) { return v[0] == 0.f && v[1] == 0.f && v[2] == 0.f && v[3] == 0.f; }
+/* v is (0 or 1, ...) as `ones` says (bit i: component i is 1, else 0), compared as bits for the same
+ * reason as vunif's: 0 is any value without magnitude bits (-0 too, as == 0.f has it), 1 has one form. */
+static inline int vis(const float* v, unsigned ones)
+{
+	uint32_t b[4];
+	memcpy(b, v, sizeof b);
+	uint32_t diff = 0;
+	for (int i = 0; i < 4; i++) diff |= (ones >> i) & 1 ? b[i] ^ 0x3F800000u : b[i] << 1;
+	return diff == 0;
+}
+static inline int vzero(const float* v) { return vis(v, 0); }
 
 /* A vertex shader bool, set only if it changed: each set re-sends the bool register. */
 static inline void bunif(int id, bool v)
@@ -2747,10 +2770,9 @@ static void gx_shortcuts(const PicaGxUniforms* u)
 		const float* w1 = u->W[2 * k + 1];
 		int direct;
 		if (k < 2)
-			direct = w0[0] == 0.f && w0[1] == 0.f && w0[2] == (k == 0 ? 1.f : 0.f) &&
-			         w0[3] == (k == 1 ? 1.f : 0.f) && vzero(w1);
+			direct = vis(w0, k == 0 ? 4u : 8u) && vzero(w1);
 		else
-			direct = vzero(w0) && w1[0] == 1.f && w1[1] == 0.f && w1[2] == 0.f && w1[3] == 0.f;
+			direct = vzero(w0) && vis(w1, 1u);
 		bunif(s_bTu[k], !(vzero(u->T[2 * k]) && vzero(u->T[2 * k + 1])));
 		bunif(s_bTd[k], direct);
 	}
@@ -2760,12 +2782,22 @@ static void gx_shortcuts(const PicaGxUniforms* u)
  * draws; a matrix is sent again only when its rows changed. */
 static float s_lnRows[PICA_GX_MTX_ROWS / 3][9];
 static uint8_t s_lnValid[PICA_GX_MTX_ROWS / 3];
+/* Nine floats' bits the same, without memcmp: newlib's goes a byte at a time. */
+static inline int words_same(const float a[9], const float b[9])
+{
+	uint32_t x[9], y[9];
+	memcpy(x, a, sizeof x);
+	memcpy(y, b, sizeof y);
+	return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) |
+	        (x[6] ^ y[6]) | (x[7] ^ y[7]) | (x[8] ^ y[8])) == 0;
+}
+
 static void gx_normal_rows(const float (*nrm_rows)[4])
 {
 	for (int k = 0; k < PICA_GX_MTX_ROWS / 3; k++) {
 		float m[9];
 		for (int i = 0; i < 3; i++) memcpy(&m[3 * i], nrm_rows[3 * k + i], 12);
-		if (s_lnValid[k] && memcmp(m, s_lnRows[k], sizeof m) == 0) continue;
+		if (s_lnValid[k] && words_same(m, s_lnRows[k])) continue;
 		memcpy(s_lnRows[k], m, sizeof m);
 		s_lnValid[k] = 1;
 		for (int i = 0; i < 3; i++) vunif(s_uN + 3 * k + i, m[3 * i], m[3 * i + 1], m[3 * i + 2], 0.0f);
@@ -2793,6 +2825,26 @@ static inline int gx_layout_same(const PicaGxLayout* a, const PicaGxLayout* b)
 
 static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUniforms* u, uint32_t matrices_dirty,
                     const float (*pos_rows)[4], const float (*nrm_rows)[4], const PicaState* st, uint32_t same);
+
+/* a and b hold the same bits, compared a word at a time, eight between exits: newlib's memcmp (a byte
+ * at a time) took longer over these 532 bytes than the uniforms it let gx_setup skip. */
+typedef uint32_t __attribute__((may_alias)) gx_word;
+_Static_assert(sizeof(PicaGxUniforms) % 4 == 0 && _Alignof(PicaGxUniforms) >= 4, "compared as words");
+static inline int gx_unif_same(const PicaGxUniforms* a, const PicaGxUniforms* b)
+{
+	const gx_word* x = (const gx_word*)a;
+	const gx_word* y = (const gx_word*)b;
+	enum { N = sizeof *a / 4 };
+	int i = 0;
+	for (; i + 8 <= N; i += 8) {
+		const uint32_t d = (x[i] ^ y[i]) | (x[i + 1] ^ y[i + 1]) | (x[i + 2] ^ y[i + 2]) | (x[i + 3] ^ y[i + 3]) |
+		                   (x[i + 4] ^ y[i + 4]) | (x[i + 5] ^ y[i + 5]) | (x[i + 6] ^ y[i + 6]) | (x[i + 7] ^ y[i + 7]);
+		if (d) return 0;
+	}
+	uint32_t d = 0;
+	for (; i < N; i++) d |= x[i] ^ y[i];
+	return d == 0;
+}
 
 int pica_draw_gx(const void* verts, uint32_t nverts, const PicaGxLayout* L, const uint16_t* idx, uint32_t nidx,
                  const PicaGxUniforms* u, uint32_t matrices_dirty, const float (*pos_rows)[4], const float (*nrm_rows)[4],
@@ -2846,6 +2898,15 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		if (!s_gxMatricesLoaded) matrices_dirty = (1u << PICA_GX_MTX_ROWS) - 1;
 	}
 	apply_state(st, same);
+	/* The uniforms below as the last GX draw sent them (5 or 6 draws in 7 a frame): none of them
+	 * compared again: a New 3DS's draw spent 5.2 us on its uniforms, 4.1 with this (and gx_unif_same,
+	 * words_same). Only while nothing else wrote these slots
+	 * since: the CPU path's projection (cpu_mode clears s_uSentValid) and anything else (the
+	 * self-test, [vbench]: their s_gxMatricesLoaded = 0) start it again, as do the GPU tests, which
+	 * change F. */
+	const uint8_t proj = s_projShader && st && st->proj0;
+	const int uSame = s_uSentValid && s_gxMatricesLoaded && !s_gpuTest && proj == s_uSentProj &&
+	                  gx_unif_same(u, &s_uSent);
 	if (!s_gxMatricesLoaded) memset(s_lnValid, 0, sizeof s_lnValid);  /* uniforms set elsewhere (self-test, [vbench]) */
 	if (matrices_dirty || !s_gxMatricesLoaded) {
 		/* the rows whose XF words changed (bit r), or all of them when the uniforms were set elsewhere:
@@ -2857,41 +2918,46 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		}
 		s_gxMatricesLoaded = 1;
 	}
-	if (u->lit) {
-		gx_normal_rows(nrm_rows);
-		vunif(s_uAMB, u->AMB[0], u->AMB[1], u->AMB[2], u->AMB[3]);
-		for (int i = 0; i < u->lights; i++) {
-			vunif(s_uLP + i, u->LP[i][0], u->LP[i][1], u->LP[i][2], 1.0f);
-			vunif(s_uLC + i, u->LC[i][0], u->LC[i][1], u->LC[i][2], u->LC[i][3]);
-			vunif(s_uLF + i, u->LF[i][0], u->LF[i][1], u->LF[i][2], 0.0f);
-			if (u->attn & (0x11u << i)) {
-				vunif(s_uLA + i, u->LA[i][0], u->LA[i][1], u->LA[i][2], 0.0f);
-				vunif(s_uLK + i, u->LK[i][0], u->LK[i][1], u->LK[i][2], 0.0f);
-				vunif(s_uLD + i, u->LD[i][0], u->LD[i][1], u->LD[i][2], 0.0f);
+	if (u->lit) gx_normal_rows(nrm_rows); /* (the matrices', not u's) */
+	if (!uSame) {
+		if (u->lit) {
+			vunif(s_uAMB, u->AMB[0], u->AMB[1], u->AMB[2], u->AMB[3]);
+			for (int i = 0; i < u->lights; i++) {
+				vunif(s_uLP + i, u->LP[i][0], u->LP[i][1], u->LP[i][2], 1.0f);
+				vunif(s_uLC + i, u->LC[i][0], u->LC[i][1], u->LC[i][2], u->LC[i][3]);
+				vunif(s_uLF + i, u->LF[i][0], u->LF[i][1], u->LF[i][2], 0.0f);
+				if (u->attn & (0x11u << i)) {
+					vunif(s_uLA + i, u->LA[i][0], u->LA[i][1], u->LA[i][2], 0.0f);
+					vunif(s_uLK + i, u->LK[i][0], u->LK[i][1], u->LK[i][2], 0.0f);
+					vunif(s_uLD + i, u->LD[i][0], u->LD[i][1], u->LD[i][2], 0.0f);
+				}
 			}
 		}
-	}
-	if (s_gpuTest == 2)
-		for (int r = 0; r < 4; r++) vunif(s_uF + r, 0.0f, 0.0f, 0.0f, r == 3 ? 1.0f : 0.0f);
-	else if (s_gpuTest == 4) /* the picture shrunk 8x about the centre: nothing crosses the sides */
-		for (int r = 0; r < 4; r++) {
-			const float k = r < 2 ? 0.125f : 1.0f;
-			vunif(s_uF + r, k * u->F[r][0], k * u->F[r][1], k * u->F[r][2], k * u->F[r][3]);
+		if (s_gpuTest == 2)
+			for (int r = 0; r < 4; r++) vunif(s_uF + r, 0.0f, 0.0f, 0.0f, r == 3 ? 1.0f : 0.0f);
+		else if (s_gpuTest == 4) /* the picture shrunk 8x about the centre: nothing crosses the sides */
+			for (int r = 0; r < 4; r++) {
+				const float k = r < 2 ? 0.125f : 1.0f;
+				vunif(s_uF + r, k * u->F[r][0], k * u->F[r][1], k * u->F[r][2], k * u->F[r][3]);
+			}
+		else
+			for (int r = 0; r < 4; r++) vunif(s_uF + r, u->F[r][0], u->F[r][1], u->F[r][2], u->F[r][3]);
+		s_fIsCpu = 0;
+		for (int r = 0; r < 6; r++) {
+			vunif(s_uT + r, u->T[r][0], u->T[r][1], u->T[r][2], u->T[r][3]);
+			vunif(s_uW + r, u->W[r][0], u->W[r][1], u->W[r][2], u->W[r][3]);
 		}
-	else
-		for (int r = 0; r < 4; r++) vunif(s_uF + r, u->F[r][0], u->F[r][1], u->F[r][2], u->F[r][3]);
-	s_fIsCpu = 0;
-	for (int r = 0; r < 6; r++) {
-		vunif(s_uT + r, u->T[r][0], u->T[r][1], u->T[r][2], u->T[r][3]);
-		vunif(s_uW + r, u->W[r][0], u->W[r][1], u->W[r][2], u->W[r][3]);
+		if (proj) {
+			vunif(s_uTQ, u->TQ[0], u->TQ[1], u->TQ[2], u->TQ[3]);
+			vunif(s_uTQ1, u->TQ1[0], u->TQ1[1], u->TQ1[2], u->TQ1[3]);
+		}
+		vunif(s_uCS, u->CS[0], u->CS[1], u->CS[2], u->CS[3]);
+		vunif(s_uCM, u->CM[0], u->CM[1], u->CM[2], u->CM[3]);
+		gx_shortcuts(u);
+		s_uSent = *u;
+		s_uSentValid = !s_gpuTest;
+		s_uSentProj = proj;
 	}
-	if (s_projShader && st && st->proj0) {
-		vunif(s_uTQ, u->TQ[0], u->TQ[1], u->TQ[2], u->TQ[3]);
-		vunif(s_uTQ1, u->TQ1[0], u->TQ1[1], u->TQ1[2], u->TQ1[3]);
-	}
-	vunif(s_uCS, u->CS[0], u->CS[1], u->CS[2], u->CS[3]);
-	vunif(s_uCM, u->CM[0], u->CM[1], u->CM[2], u->CM[3]);
-	gx_shortcuts(u);
 	set_buffer(verts, L->stride, s_gxEntries, s_gxPerm);
 	return 1;
 }
