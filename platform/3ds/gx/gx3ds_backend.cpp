@@ -213,9 +213,17 @@ static bool s_chunkCull = true;             // chunkCull, below
 // settings.txt tiny_draws (chunkCull; lossy, docs/LOSSY.md): a resident draw with one matrix whose
 // chunks left on screen fit in a box this many drawn pixels from its middle to its side (2: about 4
 // pixels across) is left out, saving the ~16 us each draw costs a New 3DS. Pinna Park skipped ~144
-// draws a frame at 2 (Azahar). Animated (skinned) meshes are never left out: their boxes do not
-// follow their bones. 0: none.
+// draws a frame at 2 (Azahar). Animated (skinned) meshes are not this one's: their boxes do not
+// follow their bones (tiny_skinned, below). 0: none.
 static float s_tinyPx = 2.f;
+// settings.txt tiny_skinned (skinnedHidden): the same for resident meshes whose vertices carry their
+// own matrices (animated characters), with a cutoff of its own; 0: none. Those wholly off screen are
+// left out whatever it is (exact), as chunkCull does for the others.
+static float s_tinySkinPx = 1.f;
+extern "C" void GX3DS_SetTinySkinned(float px) { s_tinySkinPx = px; }
+static double s_skinOut[2], s_skinOutIdx[2];  // a perf window's skinned draws left out: [0] off screen, [1] tiny
+static uint64_t s_skinTicks;
+static size_t skinGeoCount();  // (below)
 extern "C" void pica_render_scale(float* kx, float* ky);
 extern "C" void GX3DS_SetTinyDraws(float px) { s_tinyPx = px; }
 static double s_tinyN[3], s_tinyIdx[3];  // a perf window's draws left out: [0] all, [1] in a viewport under 64 pixels wide, [2] ortho
@@ -670,6 +678,11 @@ static void perfFrameEnd() {
 			far0[0] = GXPC_CullFarRuns;
 			far0[1] = GXPC_CullFarVerts;
 			memcpy(cc0, cc, sizeof cc);
+			fprintf(stderr, "[perf]   skinned draws left out: %.1f off screen (%.0f indices), %.1f smaller than %.2f px (tiny_skinned%s, %.0f) a frame | %u meshes measured, %.2f ms a frame\n",
+			        s_skinOut[0] / frames, s_skinOutIdx[0] / frames, s_skinOut[1] / frames, double(s_tinySkinPx),
+			        s_tinySkinPx > 0.f ? ", lossy" : "", s_skinOutIdx[1] / frames, unsigned(skinGeoCount()), double(s_skinTicks) / frames / kTicksPerMs);
+			memset(s_skinOut, 0, sizeof s_skinOut), memset(s_skinOutIdx, 0, sizeof s_skinOutIdx);
+			s_skinTicks = 0;
 			if (s_tinyPx > 0.f) {
 				fprintf(stderr, "[perf]   tiny draws left out (tiny_draws = %.2f px, lossy): %.1f a frame (%.0f indices) | of them in a viewport under 64 px wide %.1f (%.0f), orthographic %.1f (%.0f)\n",
 				        double(s_tinyPx), s_tinyN[0] / frames, s_tinyIdx[0] / frames, s_tinyN[1] / frames, s_tinyIdx[1] / frames,
@@ -6121,9 +6134,137 @@ static void texReduceLog(double frames) {
 	s_densTicks = 0;
 }
 
+// A resident mesh whose vertices carry matrix indices (skinned: an animated character's), as boxes:
+// one per matrix index its vertices use, around those vertices as stored. Moved by that matrix as it
+// is when drawn, each box holds its vertices wherever the bones put them, so the mesh's place on
+// screen is known without its boxes per chunk (chunkCull's, of the stored positions, which only one
+// matrix moves as a whole). Measured once per mesh, kSkinNewPerFrame a frame.
+struct SkinBox {
+	uint8_t pm;
+	float lo[3], hi[3];
+};
+struct SkinGeo {
+	std::vector<SkinBox> boxes;  // empty: a position not finite, never left out
+	uint32_t frame;
+};
+static std::unordered_map<uint64_t, SkinGeo> s_skinGeo;
+static uint64_t s_skinGen;
+static const uint32_t kSkinNewPerFrame = 8, kSkinMaxMeshes = 2048;
+static size_t skinGeoCount() { return s_skinGeo.size(); }
+static SkinGeo* skinGeoFor() {
+	if (s_skinGen != arenaGeneration()) {  // none of them can be found again
+		std::unordered_map<uint64_t, SkinGeo>().swap(s_skinGeo);
+		s_skinGen = arenaGeneration();
+	}
+	const uint64_t key[5] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
+	                         uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans};
+	const uint64_t h = hashBytes(key, sizeof key);
+	auto it = s_skinGeo.find(h);
+	if (it == s_skinGeo.end()) {
+		static uint32_t s_newFrame, s_newCount;
+		if (s_newFrame != s_rFrames) s_newFrame = s_rFrames, s_newCount = 0;
+		if (s_newCount >= kSkinNewPerFrame) return nullptr;  // measured at a later turn
+		s_newCount++;
+		if (s_skinGeo.size() >= kSkinMaxMeshes)  // the meshes not drawn for 10 s go, else those for 1 s
+			for (uint32_t idle = 600; s_skinGeo.size() >= kSkinMaxMeshes && idle >= 60; idle /= 10)
+				for (auto j = s_skinGeo.begin(); j != s_skinGeo.end();)
+					j = s_rFrames - j->second.frame > idle ? s_skinGeo.erase(j) : std::next(j);
+		SkinGeo g;
+		bool finite = true;
+		const uint32_t mo = r_layout.mtx;
+		forEachIndex([&](uint16_t i) {
+			const uint8_t* v = r_verts + size_t(i) * r_stride;
+			float q[3];
+			memcpy(q, v, 12);
+			SkinBox* b = nullptr;
+			for (SkinBox& s : g.boxes)
+				if (s.pm == v[mo]) {
+					b = &s;
+					break;
+				}
+			if (!b) {
+				g.boxes.push_back(SkinBox{v[mo], {q[0], q[1], q[2]}, {q[0], q[1], q[2]}});
+				b = &g.boxes.back();
+			}
+			for (int k = 0; k < 3; k++) {
+				finite = finite && q[k] >= -FLT_MAX && q[k] <= FLT_MAX;
+				b->lo[k] = std::min(b->lo[k], q[k]), b->hi[k] = std::max(b->hi[k], q[k]);
+			}
+		});
+		if (!finite) g.boxes.clear();
+		it = s_skinGeo.emplace(h, std::move(g)).first;
+	}
+	it->second.frame = s_rFrames;
+	return &it->second;
+}
+
+// 0: drawn; 1: wholly off screen (every box past one edge or behind the camera); 2: smaller on screen
+// than tiny_skinned.
+static int skinnedHidden() {
+	const SkinGeo* g = skinGeoFor();
+	if (!g || g->boxes.empty()) return 0;
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	bool past[5] = {true, true, true, true, true};
+	bool small = s_tinySkinPx > 0.f;
+	float lo[2] = {INFINITY, INFINITY}, hi[2] = {-INFINITY, -INFINITY};
+	float kx, ky;  // drawn pixels per unit of x / w and y / w, halved below
+	pica_render_scale(&kx, &ky);
+	const float pxX = fabsf(xff(XFR_VIEWPORT)) * kx, pxY = fabsf(xff(XFR_VIEWPORT + 1)) / efbRowScale() * ky;
+	for (const SkinBox& b : g->boxes) {
+		const float* m = xfMtx(uint32_t(b.pm) * 4);
+		// Clip x, y, w as rows over the box's model space (GX's perspective: x = p0 vx + p1 vz,
+		// y = p2 vy + p3 vz, w = -vz), then each one's centre and reach over the box.
+		float X[4], Y[4], W[4];
+		for (int k = 0; k < 4; k++) {
+			X[k] = p0 * m[k] + p1 * m[8 + k];
+			Y[k] = p2 * m[4 + k] + p3 * m[8 + k];
+			W[k] = -m[8 + k];
+		}
+		const float c[3] = {0.5f * (b.lo[0] + b.hi[0]), 0.5f * (b.lo[1] + b.hi[1]), 0.5f * (b.lo[2] + b.hi[2])};
+		const float e[3] = {0.5f * (b.hi[0] - b.lo[0]), 0.5f * (b.hi[1] - b.lo[1]), 0.5f * (b.hi[2] - b.lo[2])};
+		auto at = [&](const float* R) { return R[0] * c[0] + R[1] * c[1] + R[2] * c[2] + R[3]; };
+		auto reach = [&](const float* R) { return fabsf(R[0]) * e[0] + fabsf(R[1]) * e[1] + fabsf(R[2]) * e[2]; };
+		const float x = at(X), y = at(Y), w = at(W), rx = reach(X), ry = reach(Y), rw = reach(W);
+		// The box's largest w + x, w - x, w + y, w - y, w: below 0, all of it is past that plane.
+		const float most[5] = {w + x + rw + rx, w - x + rw + rx, w + y + rw + ry, w - y + rw + ry, w + rw};
+		bool anyPast = false;
+		for (int k = 0; k < 5; k++) anyPast |= (past[k] = past[k] && most[k] < 0.f);
+		if (small) {
+			const float wn = w - rw, wf = w + rw;
+			if (!(wn > 1e-3f)) {
+				small = false;  // reaching the camera
+			} else {
+				// x / w over the box lies between these (x and w taken apart: wider, never narrower).
+				const float xl = x - rx, xh = x + rx, yl = y - ry, yh = y + ry;
+				lo[0] = std::min(lo[0], xl < 0.f ? xl / wn : xl / wf), hi[0] = std::max(hi[0], xh > 0.f ? xh / wn : xh / wf);
+				lo[1] = std::min(lo[1], yl < 0.f ? yl / wn : yl / wf), hi[1] = std::max(hi[1], yh > 0.f ? yh / wn : yh / wf);
+				small = std::max(0.5f * (hi[0] - lo[0]) * pxX, 0.5f * (hi[1] - lo[1]) * pxY) < s_tinySkinPx;
+			}
+		}
+		// Drawn whatever the boxes left: too large to leave out, and no plane all of them are past.
+		if (!small && !anyPast) return 0;
+	}
+	if (s_chunkCull && (past[0] || past[1] || past[2] || past[3] || past[4])) return 1;
+	return small ? 2 : 0;  // (not finite: drawn)
+}
+
 static void drawTriangles() {
 	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
 	if (((rs.bp[BP_GENMODE] >> 14) & 3) == 3) return;  // every face culled
+	// A skinned resident mesh off screen or too small to see (skinnedHidden), before any of its work;
+	// under chunkCull's own conditions (clipping on, not the CPU path's tracing or debug colours, not
+	// orthographic, not a map pass, culling not turned off).
+	if (r_arena && (r_fmt & VF_MTX) && r_class == PRIM_TRIS && r_nidx && !s_debugColors && !s_tracing && !s_mapOn &&
+	    !GXPC_CullOff && rs.xfReg[0x05] == 0 && !(rs.xfReg[XFR_PROJ + 6] & 1) && (s_chunkCull || s_tinySkinPx > 0.f)) {
+		const uint64_t t0 = perfTick();
+		const int h = skinnedHidden();
+		s_skinTicks += perfTick() - t0;
+		if (h) {
+			s_skinOut[h - 1] += 1;
+			s_skinOutIdx[h - 1] += r_nidx;
+			return;
+		}
+	}
 	if (s_afterTexCopy) s_drawsAfterCopy++;
 	else s_drawsBeforeCopy++;
 	s_drawsCounted++;

@@ -38,8 +38,8 @@ on a New 3DS, by eye through the same runs. No difference was seen.
 **What changes:** a draw of a stored (resident) mesh with one matrix, whose part on screen fits in a
 box no more than 2 drawn pixels from its middle to its side (about 4 pixels across), is left out.
 The box is the one around the mesh's chunks that are on screen, so a draw counts as tiny only when
-all of it is. Animated (skinned) meshes, such as characters, are never left out, nor draws without
-stored boxes. The game's own data and behaviour do not change; only those draws' pixels do.
+all of it is. Animated (skinned) meshes, such as characters, are left to `tiny_skinned` below; draws
+without stored boxes are never left out. The game's own data and behaviour do not change; only those draws' pixels do.
 
 **Why it should not show:** at that size an object covers a handful of pixels at most, far away.
 
@@ -53,3 +53,25 @@ seen until 12, where far objects visibly went missing. At 2, played by hand whil
 nothing could be caught popping in or out. At 4 (about twice the draws left out in Pinna
 Park) far objects can be caught popping in and out when looked for, so it is not the default, but
 it is the next step if more speed is needed.
+
+## `tiny_skinned = 1`
+
+**What changes:** an animated (skinned) stored mesh, such as a character or an enemy, whose whole
+body on screen fits within 1 drawn pixel of its middle (about 2 pixels across) is left out. Its size
+comes from one box per bone around the vertices that bone moves, each moved by the bone's matrix as
+it is when drawn, so the measure follows the pose; a mesh partly near the camera is always drawn.
+The same boxes also leave out animated meshes wholly off screen, which is exact (nothing on screen
+changes) and is not part of this setting. The game's own data and behaviour do not change; only
+those draws' pixels do.
+
+**Why it should not show:** at that size a character is a dot of one or two pixels, far away; the
+cutoff is half of `tiny_draws`' because a moving thing popping is easier to see than a still one.
+
+**What it gains:** on a New 3DS in Pinna Park (Shadow Mario's chase and the park's crowd), ~60 tiny
+and ~10-20 off-screen animated draws a frame left out: the renderer from ~69.5 to ~65.5 ms a frame,
+measured with this switched on and off every other perf window in one run. The check itself costs
+~1.1 ms a frame there and is counted in that.
+
+**Checked:** by eye on the console in Pinna Park, during the opening chase: no object
+seen popping in or out.
+
