@@ -623,11 +623,12 @@ static const char kDefaultSettings[] =
     "# size everywhere (off: shimmers in the distance, and slower).\n"
     "mipmaps = all\n"
     "\n"
-    "# [lossy] Large textures kept at half or a quarter size while they are drawn too far away for\n"
-    "# the difference to show (auto, the default: frees VRAM, so more textures fit there and the GPU\n"
-    "# draws faster), or at full size as the GameCube does (off). Also: mipmapped textures without\n"
-    "# their largest level (mips: close-up surfaces lose detail), and large textures without levels\n"
-    "# at half size too (all). docs/LOSSY.md lists the defaults that are not exact.\n"
+    "# [lossy] Large textures kept at half or a quarter size while they are drawn far enough away for\n"
+    "# the difference to be hard to see (auto, the default: frees VRAM, so more textures and vertices\n"
+    "# fit there and the GPU draws faster), or at full size as the GameCube does (off). Also:\n"
+    "# mipmapped textures without their largest level (mips: close-up surfaces lose detail), and\n"
+    "# large textures without levels at half size too (all). docs/LOSSY.md lists the defaults that\n"
+    "# are not exact.\n"
     "texture_reduce = auto\n"
     "\n"
     "# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:\n"
@@ -1164,7 +1165,7 @@ static void* game_thread(void*)
 		pica_set_goop_pack(goopPack);
 		fprintf(stderr, "[3ds] maps' copies of one size share a texture, a channel each: %s (goop_pack)\n", goopPack ? "on" : "off");
 		fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce%s)\n",
-		        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
+		        reduce == 3   ? "each while its draws show it at 1 texel a pixel or more"
 		        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
 		        : reduce == 1 ? "mipmapped ones without level 0"
 		                      : "none, as on the GameCube",

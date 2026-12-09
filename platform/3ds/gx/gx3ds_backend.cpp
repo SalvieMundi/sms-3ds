@@ -1131,15 +1131,18 @@ static bool s_hudHalf = true, s_hudRgba4 = true;
 // settings.txt texture_reduce, to free VRAM (auto by default, set by main.cpp; lossy, docs/LOSSY.md). auto (3): each texture
 // that may be (TexEntry::reducible) is kept smaller only while every draw of it shows it at
 // kReduceNear texels a pixel or more for kReduceWait frames, at full size again the frame after a
-// draw shows it under kReduceClose (densityNote): at 2 texels a pixel the GPU skips every other
-// texel of the full one, so the half one shows the same detail. A quarter likewise at twice those
-// (4 texels a pixel), back to half under it. Otherwise: mips leaves out a
+// draw shows it under kReduceClose (densityNote). A quarter likewise at twice those (2 texels a
+// pixel), back to half under it. At 2 texels a pixel the GPU would skip every other texel of the
+// full one, so the half one showed the same detail; from 1 it shows a little less, and the VRAM it
+// frees holds more of the resident vertices (Bianco Hills, Azahar: 49 -> 66% of the bytes its draws
+// read), which the GPU reads faster than from FCRAM. By eye, in Azahar through eight stages: a
+// distant ramp in Ricco Harbor slightly soft until approached, nothing else. Otherwise: mips leaves out a
 // mipmapped texture's level 0. At 400x240 the GPU picks a level about one finer than the GameCube's
 // 640x448 would only where a texture is magnified, so every pixel whose level was 1 or more is the
 // same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
 // a side or more, at half size (box-filtered); not fonts, nor data rewritten in the last second.
 static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
-static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
+static const float kReduceClose = 1.0f, kReduceNear = 1.2f;
 static const uint32_t kReduceWait = 60;
 // Changes of size a frame. A change is a new VRAM copy of other levels (pica_tex_set_vram_skip; the
 // texture's own levels hold every size, made at its upload): once each was a decode and upload of
