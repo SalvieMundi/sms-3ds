@@ -760,11 +760,12 @@ static void perfFrameEnd() {
 		renderThreadPerf(frames);
 		static uint64_t sb0, sd0, sc0;
 		{
-			uint32_t kb, pages, pm, copies, gave;
-			pica_vertex_vram_stats(&kb, &pages, &pm, &copies, &gave);
-			fprintf(stderr, "[perf]   resident vertices in VRAM: %u pages (%u KB), %u.%u%% of the bytes resident draws read | "
-			        "%u copies made, %u given up for textures so far\n", unsigned(pages), unsigned(kb), unsigned(pm / 10),
-			        unsigned(pm % 10), unsigned(copies), unsigned(gave));
+			uint32_t kb, segs, pm, copies, gaveTex, gaveCopies, swaps;
+			pica_vertex_vram_stats(&kb, &segs, &pm, &copies, &gaveTex, &gaveCopies, &swaps);
+			fprintf(stderr, "[perf]   resident vertices in VRAM: %u segments (%u KB), %u.%u%% of the bytes resident draws read | "
+			        "%u copies made, given up so far: %u for textures, %u for EFB copies, %u for vertices read more\n",
+			        unsigned(segs), unsigned(kb), unsigned(pm / 10), unsigned(pm % 10), unsigned(copies), unsigned(gaveTex),
+			        unsigned(gaveCopies), unsigned(swaps));
 		}
 		fprintf(stderr, "[perf]   resident vertices: %.0f drawn from %u pages (%u KB with their indices) per frame, %.0f KB "
 		        "stored per frame | %lu resets, %lu times full%s | resident batches %.0f/frame in %.0f index spans, %.0f "

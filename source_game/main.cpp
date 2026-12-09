@@ -41,6 +41,7 @@ void pica_set_split(int on);
 void pica_set_vram_textures(int on);
 void pica_set_vram_placement(int byUse);
 void pica_set_vram_check(int on);
+void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
 void pica_set_readback_dumps(int on);
 void pica_set_overlap(int on);
@@ -1821,6 +1822,14 @@ int main()
 		pica_set_vram_textures(0);
 		printf("ZL held: textures in FCRAM only\n");
 		fprintf(stderr, "[3ds] ZL held at launch: textures in FCRAM only (no VRAM textures)\n");
+	}
+	// autorun.txt vertex_vram_check = on: the VRAM copies of resident vertices checked ([vmcheck] lines).
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "vertex_vram_check", v, sizeof v) && !strcmp(v, "on")) {
+			pica_set_vertex_vram_check(1);
+			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
+		}
 	}
 	// Holding ZR at launch checks VRAM texture copies against their originals ([vram] lines).
 	if (testHeld & KEY_ZR) {
