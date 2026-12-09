@@ -630,6 +630,11 @@ static const char kDefaultSettings[] =
     "# at half size too (all). docs/LOSSY.md lists the defaults that are not exact.\n"
     "texture_reduce = auto\n"
     "\n"
+    "# [lossy] Objects so small on screen that they could only be a speck left out, saving the time\n"
+    "# each draw costs: the number is their size in pixels from middle to edge (2: about 4 pixels\n"
+    "# across; 4 saves more, but pop-in far away can be seen when looked for). 0: none left out.\n"
+    "tiny_draws = 2\n"
+    "\n"
     "# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:\n"
     "# the GPU reads them faster while the processor uses memory, as it always does in play), or\n"
     "# read from main memory only (off). The same picture either way.\n"
@@ -804,6 +809,7 @@ extern "C" void GX3DS_SetMips(int mode);
 // textures without level 0) or all (also large 3D textures without levels at half size);
 // gx3ds_backend.cpp.
 extern "C" void GX3DS_SetTextureReduce(int mode);
+extern "C" void GX3DS_SetTinyDraws(float px);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
@@ -1157,6 +1163,11 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "texture_reduce", v, sizeof v))
 			reduce = !strcmp(v, "off") ? 0 : !strcmp(v, "mips") ? 1 : !strcmp(v, "all") ? 2 : 3;
 		GX3DS_SetTextureReduce(reduce);
+		float tinyPx = 2.f;  // lossy, but not seen (docs/LOSSY.md)
+		if (setting_value(kSettingsPath, "tiny_draws", v, sizeof v)) tinyPx = float(atof(v));
+		GX3DS_SetTinyDraws(tinyPx);
+		if (tinyPx > 0.f) fprintf(stderr, "[3ds] draws within %.1f pixels of their middle (about %.0f across) left out (tiny_draws, lossy)\n", double(tinyPx), double(2.f * tinyPx));
+		else fprintf(stderr, "[3ds] tiny draws: all drawn (tiny_draws = 0)\n");
 		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
 		pica_set_vertex_vram(vertexVram);
 		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
