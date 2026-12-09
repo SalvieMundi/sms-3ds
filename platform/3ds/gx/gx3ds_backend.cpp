@@ -9642,8 +9642,13 @@ static void renderCopy(const CopyRec* cr) {
 		{  // this copy, for the next frame's map passes; a map pass not ended by it ends here
 			const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
 			const uint32_t f = ((ctrl >> 3) & 1) << 3 | ((ctrl >> 4) & 7);
+			// Not A8 (7): the game's A8 copies are not maps but screens the GPU alone reads (Sirena's
+			// Phantamanta shadow, 640x448; the bath water). As one, Sirena's started a pass at the
+			// first full-screen draw after the copy before it, and everything until its own, the heat haze among it,
+			// was drawn at 512x256's scale on a smaller render_size: the haze's picture came back
+			// enlarged over the scene, doubled.
 			const MapCopySeen m{int(tl & 0x3FF), int((tl >> 10) & 0x3FF), int(wh & 0x3FF) + 1, int((wh >> 10) & 0x3FF) + 1,
-			                    f == 1 || (f >= 7 && f <= 10)};
+			                    f == 1 || (f >= 8 && f <= 10)};
 			if (s_mapOn && (!m.exact || m.x != s_mapX0 || m.y != s_mapY0 || m.x + m.w != s_mapX1 || m.y + m.h != s_mapY1))
 				mapPassEnd(true);
 			const MapCopySeen* p = s_mapCurN < s_mapPrevN ? &s_mapPrev[s_mapCurN] : nullptr;
