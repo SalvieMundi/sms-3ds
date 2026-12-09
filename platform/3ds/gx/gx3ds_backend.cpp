@@ -5124,12 +5124,15 @@ struct IndUnit {
 	// each of the thousands of vertices a split draw adds.
 	struct Level {
 		const uint8_t* at;
+		const float* off; // the level's offsets (indOffsets)
+		const int32_t* offq; // the same in 1/4096 texels of the unit's texture
 		int w, h, maskW, maskH;
 	} lv[11];
 	bool repeat[2];        // its wrap (else clamp)
 	float m[2][3];         // texels of the unit's texture per step of (s, t, u)
 	int bias[3];           // -128 on the components the command biases (8-bit offsets)
 	float size[2];         // the unit's texture size, texels
+	uint64_t hash;         // the indirect texture's (indTexels)
 };
 
 // Levels of a w x h texture's chain (each halved, to 1 x 1), and where level k starts, in texels.
@@ -5147,7 +5150,7 @@ static size_t indLevelStart(uint32_t w, uint32_t h, int k, uint32_t& lw, uint32_
 
 // The indirect texture of map, decoded on the CPU, with its levels each averaged from the one
 // before (2 x 2 texels): kept across frames.
-static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2]) {
+static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2], uint64_t& hashOut) {
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t mode = rs.bp[bpTexReg(BP_TX_MODE0, map)];
 	w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1;
@@ -5172,10 +5175,12 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 		if (c.ptr == ptr && c.img0 == img0 && c.tlut == tlutReg) e = &c;
 	if (e && e->frame == s_rFrames) {
 		e->used = ++clock;
+		hashOut = e->hash;
 		return e->rgba.data();
 	}
 	uint64_t hash = hashBytes(ptr, texLevelBytes(fmt, w, h));
 	if (tlut) hash ^= hashBytes(tlut, fmt == 10 ? 2 * 16384 : fmt == 9 ? 2 * 256 : 2 * 16) * 31;
+	hashOut = hash;
 	if (e && e->hash == hash) {
 		e->frame = s_rFrames, e->used = ++clock;
 		return e->rgba.data();
@@ -5212,6 +5217,49 @@ static bool isShadowMarioSetup(const TevSetup& t) {
 	return t.numStages == 2 && t.colorEnv[0] == 0x08248F && t.colorEnv[1] == 0x08608A;
 }
 
+// Each texel's offset, (s, t) in the unit's normalised coordinates, in every level of d's indirect
+// texture: what indOffset's bilinear read weighs. The matrix, bias and divide are linear, so taking
+// them once a texel rather than at every vertex (thousands a draw) gives the same offsets, rounded
+// in another order. Kept across frames for the texture and matrix it was made from.
+static const float* indOffsets(const IndUnit& d, const int32_t** q) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h, used;
+		float m[2][3], size[2];
+		int bias[3];
+		std::vector<float> off;
+		std::vector<int32_t> offq;
+	};
+	static Entry cache[8];
+	static uint32_t clock;
+	for (Entry& e : cache)
+		if (e.used && e.hash == d.hash && e.w == d.w && e.h == d.h && !memcmp(e.m, d.m, sizeof e.m) &&
+		    !memcmp(e.size, d.size, sizeof e.size) && !memcmp(e.bias, d.bias, sizeof e.bias)) {
+			e.used = ++clock;
+			*q = e.offq.data();
+			return e.off.data();
+		}
+	Entry* e = &cache[0];
+	for (Entry& c : cache)
+		if (c.used < e->used) e = &c;
+	uint32_t lw, lh;
+	const size_t texels = indLevelStart(d.w, d.h, d.levels, lw, lh);
+	e->off.resize(texels * 2);
+	e->offq.resize(texels * 2);
+	for (size_t i = 0; i < texels; i++) {
+		const uint8_t* px = d.texels + i * 4;
+		const float c[3] = {float(px[3]) + float(d.bias[0]), float(px[2]) + float(d.bias[1]), float(px[1]) + float(d.bias[2])};  // a, b, g
+		e->off[i * 2] = (d.m[0][0] * c[0] + d.m[0][1] * c[1] + d.m[0][2] * c[2]) / d.size[0];
+		e->off[i * 2 + 1] = (d.m[1][0] * c[0] + d.m[1][1] * c[1] + d.m[1][2] * c[2]) / d.size[1];
+		e->offq[i * 2] = int32_t(lrintf(e->off[i * 2] * d.size[0] * 4096.f));
+		e->offq[i * 2 + 1] = int32_t(lrintf(e->off[i * 2 + 1] * d.size[1] * 4096.f));
+	}
+	*q = e->offq.data();
+	e->hash = d.hash, e->w = d.w, e->h = d.h, e->used = ++clock;
+	memcpy(e->m, d.m, sizeof e->m), memcpy(e->size, d.size, sizeof e->size), memcpy(e->bias, d.bias, sizeof e->bias);
+	return e->off.data();
+}
+
 // Which units an indirect stage offsets, and how; false when none (or the setting leaves it out).
 // The heat haze: one stage reading a copy of the screen, moved by the indirect stage.
 static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
@@ -5243,7 +5291,7 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		d.coord = int((iref >> (6 * bt + 3)) & 7);
 		d.scale[0] = 1.f / float(1u << ((ss >> (8 * (bt & 1))) & 15));
 		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
-		d.texels = indTexels(map, d.w, d.h, d.repeat);
+		d.texels = indTexels(map, d.w, d.h, d.repeat, d.hash);
 		if (!d.texels) continue;
 		d.levels = std::min(indLevels(d.w, d.h), int(sizeof d.lv / sizeof d.lv[0]));
 		for (int k = 0; k < d.levels; k++) {
@@ -5280,6 +5328,12 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		for (int c = 0; c < 3; c++) d.bias[c] = (bias >> c) & 1 ? -128 : 0;
 		const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, tev.pairMap[pr])];
 		d.size[0] = float((img0 & 0x3FF) + 1), d.size[1] = float(((img0 >> 10) & 0x3FF) + 1);
+		const int32_t* offq;
+		const float* off = indOffsets(d, &offq);
+		for (int k = 0; k < d.levels; k++) {
+			d.lv[k].off = off + (d.lv[k].at - d.texels) / 4 * 2;
+			d.lv[k].offq = offq + (d.lv[k].at - d.texels) / 4 * 2;
+		}
 		d.on = any = true;
 	}
 	return any;
@@ -5304,16 +5358,34 @@ static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot, 
 	};
 	const int xs[2] = {wrap(x0, l.w, l.maskW, d.repeat[0]), wrap(x0 + 1, l.w, l.maskW, d.repeat[0])};
 	const int ys[2] = {wrap(y0, l.h, l.maskH, d.repeat[1]), wrap(y0 + 1, l.h, l.maskH, d.repeat[1])};
-	float c[3] = {0.f, 0.f, 0.f};
+	os = ot = 0.f;
 	for (int j = 0; j < 2; j++)
 		for (int i = 0; i < 2; i++) {
 			const float wt = (i ? ax : 1.f - ax) * (j ? ay : 1.f - ay);
-			const uint8_t* px = l.at + (size_t(ys[j]) * size_t(l.w) + size_t(xs[i])) * 4;
-			c[0] += wt * float(px[3]), c[1] += wt * float(px[2]), c[2] += wt * float(px[1]);  // a, b, g
+			const float* o = l.off + (size_t(ys[j]) * size_t(l.w) + size_t(xs[i])) * 2;
+			os += wt * o[0], ot += wt * o[1];
 		}
-	for (int k = 0; k < 3; k++) c[k] += float(d.bias[k]);
-	os = (d.m[0][0] * c[0] + d.m[0][1] * c[1] + d.m[0][2] * c[2]) / d.size[0];
-	ot = (d.m[1][0] * c[0] + d.m[1][1] * c[1] + d.m[1][2] * c[2]) / d.size[1];
+}
+
+// indOffset in integers (on a New 3DS 0.4 ms a frame less than the float one in Bianco's heat haze,
+// whose VFP waits out each step's result): (x, y) the point in the level's texels, 16.16 fixed point; the table read in 1/4096 texels of the unit's
+// texture, its four texels weighed by 16-bit fractions, and the offset given in the same.
+static inline void indOffsetFx(const IndUnit& d, const IndUnit::Level& l, int32_t x, int32_t y, int32_t& os, int32_t& ot) {
+	int x0 = x >> 16, y0 = y >> 16;
+	const int64_t fx = x & 0xFFFF, fy = y & 0xFFFF;
+	auto wrap = [](int v, int n, int mask, bool rep) {
+		return !rep ? (v < 0 ? 0 : v >= n ? n - 1 : v) : mask >= 0 ? v & mask : ((v % n) + n) % n;
+	};
+	const int xa = wrap(x0, l.w, l.maskW, d.repeat[0]), xb = wrap(x0 + 1, l.w, l.maskW, d.repeat[0]);
+	const int ya = wrap(y0, l.h, l.maskH, d.repeat[1]), yb = wrap(y0 + 1, l.h, l.maskH, d.repeat[1]);
+	const int32_t* r0 = l.offq + size_t(ya) * size_t(l.w) * 2;
+	const int32_t* r1 = l.offq + size_t(yb) * size_t(l.w) * 2;
+	for (int c = 0; c < 2; c++) {
+		const int32_t a = r0[xa * 2 + c], b = r0[xb * 2 + c], e = r1[xa * 2 + c], f = r1[xb * 2 + c];
+		const int32_t top = a + int32_t((int64_t(b - a) * fx) >> 16), bot = e + int32_t((int64_t(f - e) * fx) >> 16);
+		const int32_t v = top + int32_t((int64_t(bot - top) * fy) >> 16);
+		(c ? ot : os) = v;
+	}
 }
 
 // Indirect draws subdivided: GX takes the offset per pixel, this per vertex, so each triangle is
@@ -5482,11 +5554,33 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 	uint64_t totalIdx = 0;
 	for (uint32_t t = 0; t < ntri; t++) totalIdx += 3ull * level[t] * level[t];
 	if (total > 0xFFFF) return false;
+	// Each triangle's lattice point (i, j) gets an output vertex: a new one, or the one a triangle before it
+	// made at the same place, an original corner or a point of an edge both split alike (the same L). A
+	// vertex is made, and its offset taken, once, by the first triangle to reach it, and neighbours take
+	// the same offset where they meet. Made in one pass, straight into the ring's free tail (room taken for
+	// every lattice point, then only what was made claimed): kept aside for a second pass to build, the
+	// offsets and the lattice cost a New 3DS (memory, not arithmetic) about as much again as the work.
+	static std::vector<int32_t> s_cornerAt;  // per input vertex: its output vertex, or -1
+	struct EdgeSlot {
+		uint32_t key, base;  // key: its ends' input vertices, lower first; base: its first inner point's vertex
+		int L;
+	};
+	static std::vector<EdgeSlot> s_edges;
+	static const int kEnds[3][2] = {{0, 1}, {0, 2}, {1, 2}};  // edges (i, 0), (0, j) and i + j = L, by corners
+	s_cornerAt.assign(n, -1);
+	size_t hsize = 64;
+	while (hsize < size_t(ntri) * 4) hsize <<= 1;
+	s_edges.assign(hsize, EdgeSlot{0xFFFFFFFFu, 0, 0});
 	static std::vector<PicaVtx> s_traceSubVtx;
 	static std::vector<uint16_t> s_traceSubIdx;
-	PicaVtx* ov;
-	uint16_t* oi;
-	submit = pica_alloc(uint32_t(total), uint32_t(totalIdx), &ov, &oi);
+	PicaVtx* ov = nullptr;
+	uint16_t* oi = nullptr;
+	submit = pica_alloc(0, uint32_t(totalIdx), &ov, &oi);
+	if (submit) {
+		uint32_t avail = 0;
+		ov = static_cast<PicaVtx*>(pica_ring_tail(&avail));
+		submit = ov && avail >= total * sizeof(PicaVtx);
+	}
 	if (!submit) {
 		if (!s_tracing) return false;
 		s_traceSubVtx.resize(total);
@@ -5494,52 +5588,153 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 		ov = s_traceSubVtx.data();
 		oi = s_traceSubIdx.data();
 	}
+	// The offset table's 1/4096 texels to the unit's normalised coordinates, once a draw.
+	float kq[PICA_MAX_TEX][2];
+	for (int u = 0; u < PICA_MAX_TEX; u++)
+		for (int c = 0; c < 2; c++) kq[u][c] = ind[u].on ? 1.f / (4096.f * ind[u].size[c]) : 0.f;
 	uint32_t nv = 0, ni = 0;
 	for (uint32_t t = 0; t < ntri; t++) {
 		const uint16_t* tri = iidx + 3 * t;
 		const int L = level[t];
-		const uint32_t base = nv;
-		const float lod = lods[t];
-		// The corners copied out first: read through pointers, each store to a new vertex (which might
-		// alias them, as far as the compiler knows) had them read again; the weights i / L once a
-		// triangle. The same arithmetic as before, so the same vertices.
-		struct Corner {
-			float pos[4], tc[PICA_MAX_TEX][2], rgba[4], crd[PICA_MAX_TEX * 2];
-		} P[3];
-		for (int k = 0; k < 3; k++) {
-			const uint32_t vi = tri[k] < n ? tri[k] : 0;
-			const PicaVtx& v = in[vi];
-			P[k].pos[0] = v.x, P[k].pos[1] = v.y, P[k].pos[2] = v.z, P[k].pos[3] = v.w;
-			memcpy(P[k].tc, v.tc, sizeof P[k].tc);
-			for (int c = 0; c < 4; c++) P[k].rgba[c] = float(v.rgba[c]);
-			memcpy(P[k].crd, crd + size_t(vi) * PICA_MAX_TEX * 2, sizeof P[k].crd);
+		uint32_t vi[3];
+		for (int k = 0; k < 3; k++) vi[k] = tri[k] < n ? tri[k] : 0;
+		// Each edge's inner points (L - 1), numbered from its lower-numbered end: an earlier triangle's when
+		// it split the edge alike, else new.
+		uint32_t eb[3] = {0, 0, 0};
+		bool eNew[3] = {true, true, true}, eFwd[3];
+		for (int e = 0; e < 3 && L > 1; e++) {
+			const uint32_t va = vi[kEnds[e][0]], vb = vi[kEnds[e][1]];
+			eFwd[e] = va < vb;
+			eb[e] = nv;
+			if (va != vb) {
+				const uint32_t key = std::min(va, vb) << 16 | std::max(va, vb);
+				size_t h = (key * 2654435761u) & (hsize - 1);
+				while (s_edges[h].key != 0xFFFFFFFFu && s_edges[h].key != key) h = (h + 1) & (hsize - 1);
+				if (s_edges[h].key == key && s_edges[h].L == L) {
+					eb[e] = s_edges[h].base, eNew[e] = false;
+					continue;
+				}
+				if (s_edges[h].key != key) s_edges[h] = EdgeSlot{key, nv, L};
+			}
+			nv += uint32_t(L - 1);
 		}
-		float wt[17];
-		for (int i = 0; i <= L; i++) wt[i] = float(i) / float(L);
-		for (int j = 0; j <= L; j++)
-			for (int i = 0; i + j <= L; i++) {  // vertex (i, j): weights (L - i - j, i, j) / L
-				const float wb = wt[i], wc = wt[j], wa = 1.f - wb - wc;
-				PicaVtx& o = ov[nv++];
-				o.x = wa * P[0].pos[0] + wb * P[1].pos[0] + wc * P[2].pos[0];
-				o.y = wa * P[0].pos[1] + wb * P[1].pos[1] + wc * P[2].pos[1];
-				o.z = wa * P[0].pos[2] + wb * P[1].pos[2] + wc * P[2].pos[2];
-				o.w = wa * P[0].pos[3] + wb * P[1].pos[3] + wc * P[2].pos[3];
-				for (int u = 0; u < PICA_MAX_TEX; u++)
-					for (int c = 0; c < 2; c++) o.tc[u][c] = wa * P[0].tc[u][c] + wb * P[1].tc[u][c] + wc * P[2].tc[u][c];
-				for (int c = 0; c < 4; c++) o.rgba[c] = uint8_t(wa * P[0].rgba[c] + wb * P[1].rgba[c] + wc * P[2].rgba[c] + 0.5f);
+		// The corners' attributes, and their steps for i and j (a lattice point: the first corner, plus i
+		// and j steps), copied out first: read through pointers, each store to a new vertex (which might
+		// alias them, as far as the compiler knows) had them read again.
+		enum { kPos = 0, kTc = 4, kCol = kTc + PICA_MAX_TEX * 2, kAttr = kCol + 4 };
+		float A[kAttr], Di[kAttr], Dj[kAttr];
+		{
+			float P[3][kAttr];
+			for (int k = 0; k < 3; k++) {
+				const PicaVtx& v = in[vi[k]];
+				P[k][0] = v.x, P[k][1] = v.y, P[k][2] = v.z, P[k][3] = v.w;
+				memcpy(&P[k][kTc], v.tc, sizeof v.tc);
+				for (int c = 0; c < 4; c++) P[k][kCol + c] = float(v.rgba[c]);
+			}
+			const float invL = 1.f / float(L);
+			for (int a = 0; a < kAttr; a++)
+				A[a] = P[0][a], Di[a] = (P[1][a] - P[0][a]) * invL, Dj[a] = (P[2][a] - P[0][a]) * invL;
+		}
+		// Units whose coordinates are 0 at every corner (no texture: the transform's zeros) stay 0, and a
+		// colour the corners share stays that colour: what interpolating them gave, without the work.
+		bool live[PICA_MAX_TEX];
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			live[u] = false;
+			for (int k = 0; k < 3; k++) live[u] = live[u] || in[vi[k]].tc[u][0] != 0.f || in[vi[k]].tc[u][1] != 0.f;
+		}
+		const bool oneColour = !memcmp(in[vi[0]].rgba, in[vi[1]].rgba, 4) && !memcmp(in[vi[0]].rgba, in[vi[2]].rgba, 4);
+		// The indirect coordinates likewise (the offsets' fallback, indOffset); and the offset units'
+		// corners in their level's texels, 16.16, with their steps for i and j (indOffsetFx).
+		float Ci[PICA_MAX_TEX * 2], Cj[PICA_MAX_TEX * 2];
+		const float* C0 = crd + size_t(vi[0]) * PICA_MAX_TEX * 2;
+		for (int a = 0; a < PICA_MAX_TEX * 2; a++) {
+			Ci[a] = (crd[size_t(vi[1]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
+			Cj[a] = (crd[size_t(vi[2]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
+		}
+		const IndUnit::Level* fl[PICA_MAX_TEX];
+		int32_t fx0[PICA_MAX_TEX][2], fdi[PICA_MAX_TEX][2], fdj[PICA_MAX_TEX][2];
+		bool fixed = true;
+		for (int u = 0; u < PICA_MAX_TEX && fixed; u++) {
+			if (!ind[u].on) continue;
+			const IndUnit& d = ind[u];
+			const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lods[t] + 0.5f))];
+			fl[u] = &l;
+			for (int c = 0; c < 2; c++) {
+				const float k = d.scale[c] * float(c ? l.h : l.w);
+				float p[3];
+				for (int q = 0; q < 3; q++) p[q] = crd[size_t(vi[q]) * PICA_MAX_TEX * 2 + u * 2 + c] * k - 0.5f;
+				if (d.repeat[c]) {  // moved by whole repeats near 0, so that it fits 16.16
+					const float sz = float(c ? l.h : l.w), sh = floorf(p[0] / sz) * sz;
+					for (float& x : p) x -= sh;
+				}
+				bool ok = true;
+				for (float x : p) ok = ok && fabsf(x) < 16384.f;
+				if (!ok) {
+					fixed = false;
+					break;
+				}
+				const int32_t a = int32_t(p[0] * 65536.f), b = int32_t(p[1] * 65536.f), e = int32_t(p[2] * 65536.f);
+				fx0[u][c] = a, fdi[u][c] = (b - a) / L, fdj[u][c] = (e - a) / L;
+			}
+		}
+		uint16_t lt[17 * 18 / 2];  // the triangle's lattice points' vertices, row by row
+		for (int j = 0, k = 0; j <= L; j++) {
+			float R[kAttr];  // row j's start
+			for (int a = 0; a < kAttr; a++) R[a] = A[a] + float(j) * Dj[a];
+			for (int i = 0; i + j <= L; i++, k++) {
+				uint32_t v;
+				bool mine = true;
+				const int corner = j == 0 ? (i == 0 ? 0 : i == L ? 1 : -1) : (i == 0 && j == L ? 2 : -1);
+				if (corner >= 0) {
+					int32_t& c = s_cornerAt[vi[corner]];
+					if (c >= 0) v = uint32_t(c), mine = false;
+					else c = int32_t(v = nv++);
+				} else if (j == 0 || i == 0 || i + j == L) {
+					const int e = j == 0 ? 0 : i == 0 ? 1 : 2, m = e == 0 ? i : j;  // m: from the edge's first corner
+					v = eb[e] + uint32_t((eFwd[e] ? m : L - m) - 1);
+					mine = eNew[e];
+				} else {
+					v = nv++;
+				}
+				lt[k] = uint16_t(v);
+				if (!mine) continue;
+				PicaVtx& o = ov[v];
+				const float fi = float(i);
+				if (corner >= 0) {  // as it came, exactly
+					o = in[vi[corner]];
+				} else {
+					o.x = R[0] + fi * Di[0], o.y = R[1] + fi * Di[1], o.z = R[2] + fi * Di[2], o.w = R[3] + fi * Di[3];
+					for (int u = 0; u < PICA_MAX_TEX; u++) {
+						if (!live[u]) {
+							o.tc[u][0] = o.tc[u][1] = 0.f;
+							continue;
+						}
+						for (int c = 0; c < 2; c++) o.tc[u][c] = R[kTc + u * 2 + c] + fi * Di[kTc + u * 2 + c];
+					}
+					if (oneColour) memcpy(o.rgba, in[vi[0]].rgba, 4);
+					else
+						for (int c = 0; c < 4; c++) o.rgba[c] = uint8_t(R[kCol + c] + fi * Di[kCol + c] + 0.5f);
+				}
 				for (int u = 0; u < PICA_MAX_TEX; u++) {
 					if (!ind[u].on) continue;
-					const float s = wa * P[0].crd[u * 2] + wb * P[1].crd[u * 2] + wc * P[2].crd[u * 2];
-					const float tt = wa * P[0].crd[u * 2 + 1] + wb * P[1].crd[u * 2 + 1] + wc * P[2].crd[u * 2 + 1];
 					float os, ot;
-					indOffset(ind[u], s, tt, os, ot, lod);
+					if (fixed) {
+						int32_t qs, qt;
+						indOffsetFx(ind[u], *fl[u], fx0[u][0] + i * fdi[u][0] + j * fdj[u][0], fx0[u][1] + i * fdi[u][1] + j * fdj[u][1], qs, qt);
+						os = float(qs) * kq[u][0], ot = float(qt) * kq[u][1];
+					} else {
+						const float fj = float(j);
+						indOffset(ind[u], C0[u * 2] + fi * Ci[u * 2] + fj * Cj[u * 2], C0[u * 2 + 1] + fi * Ci[u * 2 + 1] + fj * Cj[u * 2 + 1],
+						          os, ot, lods[t]);
+					}
 					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
 					o.tc[u][0] += os * q;
 					o.tc[u][1] += ot * q;
 				}
 			}
-		auto at = [&](int i, int j) {  // row j holds L + 1 - j vertices: it starts after j (L + 1) - j (j - 1) / 2
-			return uint16_t(base + uint32_t(j * (L + 1) - j * (j - 1) / 2 + i));
+		}
+		auto at = [&](int i, int j) {  // row j holds L + 1 - j points: it starts after j (L + 1) - j (j - 1) / 2
+			return lt[j * (L + 1) - j * (j - 1) / 2 + i];
 		};
 		for (int j = 0; j < L; j++)
 			for (int i = 0; i + j < L; i++) {
@@ -5547,6 +5742,7 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 				if (i + j < L - 1) oi[ni++] = at(i + 1, j), oi[ni++] = at(i + 1, j + 1), oi[ni++] = at(i, j + 1);
 			}
 	}
+	if (submit) pica_ring_claim(ov, nv * uint32_t(sizeof(PicaVtx)));
 	if (s_tracing) {  // the original vertices' indirect coordinates and offsets (texels of the unit's texture)
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			if (!ind[u].on) continue;
