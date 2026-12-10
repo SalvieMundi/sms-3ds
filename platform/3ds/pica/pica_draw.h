@@ -405,6 +405,9 @@ uint32_t pica_vram_copies(void);
 uint32_t pica_vram_evicted(void);
 uint32_t pica_vram_animated(void);
 void pica_tex_stats(uint32_t* vramKB, uint32_t* vramCount, uint32_t* linKB, uint32_t* linCount, uint32_t* vramFreeKB);
+/* 4-bit grey textures (L4, I4) holding an L8 copy in VRAM (the GPU reads L4 only from FCRAM): how many,
+ * their copies' KB, and KB expanded into such copies so far. */
+void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB);
 /* For a hang report: what the renderer is doing on the game thread, and draws in this frame. */
 const char* pica_where(void);
 uint32_t pica_frame_draws(void);

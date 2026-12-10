@@ -764,6 +764,11 @@ static void perfFrameEnd() {
 			        (unsigned long)pica_vram_moved(),
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), unsigned(pica_copy_region_lent_kb()), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			uint32_t l4N, l4KB, l4Exp;
+			pica_l4_vram_stats(&l4N, &l4KB, &l4Exp);
+			if (l4N || l4Exp)
+				fprintf(stderr, "[perf]   4-bit grey textures with an 8-bit VRAM copy: %u (%u KB), %u KB expanded into such copies so far\n",
+				        unsigned(l4N), unsigned(l4KB), unsigned(l4Exp));
 			texReduceLog(frames);
 			uint32_t pkMaps, pkTex;
 			pica_goop_pack_stats(&pkMaps, &pkTex);
