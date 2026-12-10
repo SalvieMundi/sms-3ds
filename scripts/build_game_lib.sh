@@ -16,6 +16,12 @@
 #                    functions add no hook calls (SAMPLE=1's hooks cost ~43 ms a frame)
 #   AUDIO_SAMPLE=1   instrument JAudio's sequencer and channel code, for the audio thread's sampler
 #                    (platform/3ds/audio_3ds.cpp): their hooks are renamed __audio_prof_enter/_exit
+#   PGO=gen          JAudio and the game's sound code (pgo_unit below) count their branches and calls
+#                    (-fprofile-generate): a run's counts are written to sdmc:/sms/pgo/ at the quit
+#                    (main.cpp); link with make MODE=game PGO=gen
+#   PGO=off          no profile; by default the counts in pgo/jaudio/ (scripts/pgo_jaudio.sh) are
+#                    used when there (-fprofile-use: inlining, branch layout and unrolling chosen by
+#                    them; the same results, only the code's shape changes)
 # The game's side of the sound code (JAInterface, JALibrary, MSound, JAudio's DVD thread) is always
 # instrumented, its hooks renamed __audio_lock_enter/_exit: with settings.txt audio_thread = core2 they
 # take the lock that keeps it apart from JAudio's turns on core 2 (audio_3ds.cpp).
@@ -46,6 +52,8 @@ OPT="${OPT:--O3}"
 
 mkdir -p "$ROOT/build" "$OBJ"
 LIST="$ROOT/build/decomp_sources.cmake"
+# (A unity file left by the last build would be listed as a source, and include itself.)
+rm -f "$DECOMP/libs/JSystem/src/JAudio/JASystem/JASystem_unity.cpp"
 python3 "$PCPORT/tools/gen_sources.py" "$DECOMP" "$LIST" || exit 1
 
 # Emit "kind<TAB>relpath" lines (kind: cxx|c, pch flag as third column).
@@ -108,6 +116,12 @@ if echo 'int x;' | "$CXX" -x c++ -fsyntax-only -finput-charset=UTF-8 -fexec-char
   CP932="-finput-charset=UTF-8 -fexec-charset=CP932"
 fi
 
+# The units PGO profiles: JAudio (its sequencer and voice updates, the game's sound interface) and
+# the game's sound code.
+pgo_unit() {
+  case "$1" in libs/JSystem/src/JAudio/*|src/MSound/*|src/System/MSoundMainSide.cpp) return 0 ;; esac
+  return 1
+}
 compile_one() {
   IFS=$'\t' read -r kind rel pch <<< "$1"
   out="$OBJ/$(echo "$rel" | tr '/' '_').o"
@@ -118,6 +132,13 @@ compile_one() {
     libs/JSystem/src/JAudio/*) [ -n "${AUDIO_SAMPLE:-}" ] && asample=1 ;;
   esac
   [ -n "$asample$alock" ] && extra="$extra -finstrument-functions -finstrument-functions-exclude-file-list=.h"
+  if pgo_unit "$rel"; then
+    case "${PGO:-use}" in
+      gen) extra="$extra -fprofile-generate -fprofile-update=single" ;;
+      use) prof="$PGO_DIR/$(basename "$out" .o).gcda"
+           [ -f "$prof" ] && { cp "$prof" "${out%.o}.gcda"; extra="$extra -fprofile-use -fprofile-correction -Wno-error=coverage-mismatch"; } ;;
+    esac
+  fi
   for pre in ${SAMPLE_ONLY:-}; do
     case "$rel" in "$pre"*) extra="$extra -finstrument-functions -finstrument-functions-exclude-file-list=.h"; break ;; esac
   done
@@ -132,10 +153,19 @@ compile_one() {
     --redefine-sym __cyg_profile_func_exit=__audio_lock_exit "$out" || { echo "FAIL $rel (objcopy)"; return 1; }; }
   rm -f "$out.err"
 }
-export -f compile_one
+export -f compile_one pgo_unit
+PGO_DIR="$ROOT/pgo/jaudio"
+export PGO PGO_DIR
 export CXX CC CXXF CF CP932 INCS OBJ DECOMP OBJCOPY AUDIO_SAMPLE SAMPLE_ONLY
 
-rm -f "$OBJ"/*.o "$OBJ"/*.err
+rm -f "$OBJ"/*.o "$OBJ"/*.err "$OBJ"/*.gcda "$OBJ"/*.gcno
+# PGO=gen: how many leading folders libgcov strips from the counts' file names (each is the object's
+# own path), so that they land in sdmc:/sms/pgo/ (main.cpp).
+if [ "${PGO:-use}" = "gen" ]; then
+  strip=$(echo "$OBJ" | tr -cd '/' | wc -c)
+  printf 'const int SMS3DS_PgoStrip = %d;\nvoid __gcov_dump(void);\nvoid SMS3DS_PgoDump(void) { __gcov_dump(); }\n' "$strip" > "$OBJ/pgo_strip.c"
+  $CC $ARCHFLAGS -c "$OBJ/pgo_strip.c" -o "$OBJ/zz_pgo_strip.o" || exit 1
+fi
 tr '\n' '\0' < "$ROOT/build/units.tsv" | xargs -0 -P "$JOBS" -I{} bash -c 'compile_one "$@"' _ {} | tee "$ROOT/build/compile_failures.txt"
 
 nobj=$(ls "$OBJ"/*.o 2>/dev/null | wc -l | tr -d ' ')

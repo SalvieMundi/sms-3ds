@@ -1637,6 +1637,22 @@ static void status_thread(void*) {
 // thread and the code addresses on its stack, and HID stays mapped (the process's end frees it).
 static u32 s_mainThreadId;
 extern "C" char __start__[], __exidx_start[];  // 3dsx.ld: code and read-only data
+// PGO=gen builds (scripts/build_game_lib.sh): the profile's counts, written to sdmc:/sms/pgo/ while
+// the SD card is still there. The build strips the objects' own folders from their file names.
+extern "C" void SMS3DS_PgoDump(void) __attribute__((weak));
+extern "C" const int SMS3DS_PgoStrip __attribute__((weak));
+static void pgo_dump()
+{
+	if (!SMS3DS_PgoDump || !&SMS3DS_PgoStrip) return;
+	mkdir(SMS_DIR "/pgo", 0777);
+	char strip[16];
+	snprintf(strip, sizeof strip, "%d", SMS3DS_PgoStrip);
+	setenv("GCOV_PREFIX", SMS_DIR "/pgo", 1);
+	setenv("GCOV_PREFIX_STRIP", strip, 1);
+	SMS3DS_PgoDump();
+	fprintf(stderr, "[3ds] PGO counts written to " SMS_DIR "/pgo\n");
+}
+
 extern "C" void __appExit(void)
 {
 	u32 id = 0;
@@ -1654,6 +1670,7 @@ extern "C" void __appExit(void)
 		fputc('\n', stderr);
 		dump_os_threads("at the fatal error");
 	}
+	pgo_dump();
 	// aptExit before the SD card is closed, so that the log says whether it returned (after a close
 	// from the HOME Menu the process did not end, somewhere past graphics).
 	fprintf(stderr, "[3ds] quit: aptExit\n");
