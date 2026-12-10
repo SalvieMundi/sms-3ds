@@ -946,8 +946,7 @@ static void vram_try(PicaTex* t)
 	 * size, alignment, bank, filter, wrap, coordinates (NaN, 1e5, shrunk 20 texels a pixel), unit, two
 	 * or three L4 units in a draw, beside DMA copies and fills, drew without fault, and clearing the
 	 * texture cache around each draw reading one did not help. Azahar draws it right. It took the
-	 * game's own mix of draws: the GPU's texture unit, it seems. (Test code: git history of
-	 * fix/vram-4bit-textures, or ask; the boot-time variant test and vram_l4 modes were removed.) */
+	 * game's own mix of draws: the GPU's texture unit, it seems. */
 	t->v8 = t->tex.fmt == GPU_L4;
 	if (t->vtryFrame && s_frameNo - t->vtryFrame < VRAM_IDLE) return; /* no room lately */
 	t->vtryFrame = s_frameNo;
