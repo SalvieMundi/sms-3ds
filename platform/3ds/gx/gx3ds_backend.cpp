@@ -5133,35 +5133,45 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 				const int i = __builtin_ctz(m);
 				GxLight l;
 				gxLight(i, l);
-				const bool inC = (maskC >> i) & 1, inA = (maskA >> i) & 1;
-				if ((!inC || lightNegligible(cctrl, l, org)) && (!inA || lightNegligible(actrl, l, org))) continue;
-				const uint32_t ctrl = inC ? cctrl : actrl;
-				const int flat = gxLightFlat(ctrl, l);  // 1: no attenuation, 0: no light, -1: attenuated
-				if (inC && inA && (chanAttn(cctrl) != chanAttn(actrl) || gxLightFlat(actrl, l) != flat))
-					return lightFail("colour and alpha attenuation differ", i);
-				if (flat == 0) continue;  // (no light from it)
-				if (inC && inA && chanDiffuse(cctrl) != chanDiffuse(actrl)) return lightFail("colour and alpha diffuse differ", i);
-				if (l.col[0] == 0.f && l.col[1] == 0.f && l.col[2] == 0.f && (!inA || l.col[3] == 0.f)) continue;
-				if (nl == 2) return lightFail("more than 2 lights", i);
-				memcpy(u.LP[nl], l.pos, 12);
-				for (int c = 0; c < 3; c++) u.LC[nl][c] = inC ? l.col[c] : 0.f;
-				u.LC[nl][3] = inA ? l.col[3] : 0.f;
-				const uint32_t dfn = chanDiffuse(ctrl);
-				u.LF[nl][0] = dfn == 2 ? 0.f : -1e20f;
-				u.LF[nl][1] = dfn == 0 ? 0.f : 1.f;
-				u.LF[nl][2] = dfn == 0 ? 1.f : 0.f;
-				if (flat < 0) {  // attenuated: a spot light, or a specular one (its term replaces the diffuse one)
-					const bool spec = chanAttn(ctrl) == 1;
-					if (spec && dfn != 0) return lightFail("specular with a diffuse term", i);  // (GXSetChanCtrl never sets it)
-					u.attn |= uint8_t((spec ? 0x10u : 1u) << nl);
-					memcpy(u.LA[nl], l.cosa, 12);
-					memcpy(u.LK[nl], l.dista, 12);
-					memcpy(u.LD[nl], l.dir, 12);
-					const float m = sqrtf(l.dista[0] * l.dista[0] + l.dista[1] * l.dista[1] + l.dista[2] * l.dista[2]);
-					if (spec && dfn != 0 && m > 0.f)
-						for (int k = 0; k < 3; k++) u.LK[nl][k] /= m;
+				const bool inC = ((maskC >> i) & 1) && !lightNegligible(cctrl, l, org),
+				           inA = ((maskA >> i) & 1) && !lightNegligible(actrl, l, org);
+				if (!inC && !inA) continue;
+				// One slot lights colour, alpha or both with one diffuse function and attenuation. A light the
+				// two channels treat differently (Bowser: colour diffuse sign, alpha clamp) takes a slot for
+				// each, colour's and alpha's: the shader adds each slot's terms to its own components only.
+				const bool same = !(inC && inA) || (chanAttn(cctrl) == chanAttn(actrl) &&
+				                                    gxLightFlat(cctrl, l) == gxLightFlat(actrl, l) &&
+				                                    chanDiffuse(cctrl) == chanDiffuse(actrl));
+				const char* why = nullptr;
+				auto slot = [&](uint32_t ctrl, bool useC, bool useA) {
+					const int flat = gxLightFlat(ctrl, l);  // 1: no attenuation, 0: no light, -1: attenuated
+					if (flat == 0) return;  // (no light from it)
+					const bool blackC = l.col[0] == 0.f && l.col[1] == 0.f && l.col[2] == 0.f;
+					if ((!useC || blackC) && (!useA || l.col[3] == 0.f)) return;  // (adds nothing)
+					if (nl == 2) { why = same ? "more than 2 lights" : "more than 2 lights (colour and alpha apart)"; return; }
+					memcpy(u.LP[nl], l.pos, 12);
+					for (int c = 0; c < 3; c++) u.LC[nl][c] = useC ? l.col[c] : 0.f;
+					u.LC[nl][3] = useA ? l.col[3] : 0.f;
+					const uint32_t dfn = chanDiffuse(ctrl);
+					u.LF[nl][0] = dfn == 2 ? 0.f : -1e20f;
+					u.LF[nl][1] = dfn == 0 ? 0.f : 1.f;
+					u.LF[nl][2] = dfn == 0 ? 1.f : 0.f;
+					if (flat < 0) {  // attenuated: a spot light, or a specular one (its term replaces the diffuse one)
+						const bool spec = chanAttn(ctrl) == 1;
+						if (spec && dfn != 0) { why = "specular with a diffuse term"; return; }  // (GXSetChanCtrl never sets it)
+						u.attn |= uint8_t((spec ? 0x10u : 1u) << nl);
+						memcpy(u.LA[nl], l.cosa, 12);
+						memcpy(u.LK[nl], l.dista, 12);
+						memcpy(u.LD[nl], l.dir, 12);
+					}
+					nl++;
+				};
+				if (same) slot(inC ? cctrl : actrl, inC, inA);
+				else {
+					slot(cctrl, true, false);
+					if (!why) slot(actrl, false, true);
 				}
-				nl++;
+				if (why) return lightFail(why, i);
 			}
 			u.lit = 1;
 			u.lights = uint8_t(nl);
