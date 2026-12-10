@@ -1663,7 +1663,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			e.reduce = uint8_t(lv);
 		}
 	}
-	const bool reduceChange = false;
+	// One kept at half size as a 2D picture and now drawn in a map pass: made again at full size (below).
+	const bool reduceChange = e.tex && e.half && s_mapOn;
 	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
@@ -1697,9 +1698,12 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
 	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
-	// and the intro movie ran at 80 ms a frame instead of 34.
+	// and the intro movie ran at 80 ms a frame instead of 34. Nor a goop map drawn back in its map
+	// pass (2D too, without levels): halved, each 2x2 of its texels came back from the copy as their
+	// average, and the goop's edges went blocky and ragged (Noki Bay: 3716 of the 256x128 map's
+	// texels changed at its first readback, a few hundred more at each one after).
 	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && w <= 256 && h <= 256 &&
-	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
+	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr) && !s_mapOn;
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
 	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
