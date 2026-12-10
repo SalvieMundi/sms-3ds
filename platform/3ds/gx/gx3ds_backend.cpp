@@ -5265,7 +5265,9 @@ static void flattenSpans() {
 enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
 static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
 static int s_hazeMode = 2;  // indirect_heat_haze: 0 off, 1 split (CPU path), 2 GPU (drawHazeGpu)
-static int s_hazeSteps = 2;  // indirect_heat_haze_steps: steps through the noise (drawHazeGpu)
+static int s_hazeSteps = 2;      // indirect_heat_haze_steps: steps through the noise (drawHazeGpu)
+static float s_hazeWarp = 1.f;   // indirect_heat_haze_warp: the offsets' scale (1: the GameCube's)
+static bool s_hazeSharp = false; // indirect_heat_haze_sharp: each step blended over its middle quarter
 // Each kind's split: pieces of at least s_indPiece EFB pixels of the part on screen, and at most
 // s_indCap vertices a frame added by it (settings.txt indirect_heat_haze_piece and _vertices,
 // indirect_water_piece and _vertices; Shadow Mario's fixed). Water's follows screen size only (its
@@ -5276,7 +5278,11 @@ extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water) {
 	s_indOn[IND_SHADOW_MARIO] = shadowMario != 0, s_indOn[IND_HEAT_HAZE] = heatHaze != 0, s_indOn[IND_WATER] = water != 0;
 	s_hazeMode = heatHaze;
 }
-extern "C" void GX3DS_SetHazeSteps(int steps) { s_hazeSteps = steps < 1 ? 1 : steps > 4 ? 4 : steps; }
+extern "C" void GX3DS_SetHaze(int steps, int warpPercent, int sharp) {
+	s_hazeSharp = sharp != 0;
+	s_hazeSteps = steps < 1 ? 1 : steps > 4 ? 4 : steps;
+	s_hazeWarp = float(warpPercent < 0 ? 0 : warpPercent > 100 ? 100 : warpPercent) / 100.f;
+}
 extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices) {
 	if (kind < 0 || kind >= IND_KINDS) return;
 	int p = 4;
@@ -5659,12 +5665,20 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 	auto offAt = [&](float v, float o[2]) {  // as indOffsets
 		for (int r = 0; r < 2; r++)
 			o[r] = (d.m[r][0] * (v + float(d.bias[0])) + d.m[r][1] * (v + float(d.bias[1])) + d.m[r][2] * (v + float(d.bias[2]))) /
-			       d.size[r];
+			       d.size[r] * s_hazeWarp;
 	};
-	// Steps: the noise's range cut in indirect_heat_haze_steps equal parts (two lookups far apart
-	// blended at w near 1/2 show a double image: one step across Sirena Beach's 3 texels was blurred,
-	// two hide it), fewer when a part would be under 8 values of noise (w's gain, 255 / that, within
-	// the stages' scales). Two step passes cost the GPU about 1.6 ms a frame there on a New 3DS.
+	// Steps: the noise's range cut in indirect_heat_haze_steps equal parts, fewer when a part would
+	// be under 8 values of noise (w's gain, 255 / that, within the stages' scales). Each step pass
+	// costs the GPU about 0.8 ms a frame at Sirena Beach on a New 3DS. Two lookups far apart blended
+	// at w near 1/2 show a double image: the default 2 steps across Delfino Plaza's and Ricco Harbor's
+	// 6.4 texels double sharp things a little (the Piantas, in still shots), which blends in well in
+	// play. indirect_heat_haze_sharp blends each step over its middle quarter only, so edges stay
+	// whole, as the GameCube's (which moves pixels, never blends); indirect_heat_haze_warp scales the
+	// offsets (100: the GameCube's). Tried by eye in Azahar and on a New 3DS beside Dolphin
+	// (2026-12-09): 4 sharp steps at 50 percent split the difference most cleanly between accuracy
+	// and what felt right (the closest to the GameCube's crisp warp, the second best by eye; the
+	// GameCube's full warp looked busy at this size), for about 1.6 ms of GPU time more than the
+	// default 2: the setting to take when there is headroom.
 	float o0[2], o1[2];
 	offAt(float(lo), o0), offAt(float(hi), o1);
 	const int maxSteps = std::min(4, (hi - lo) / (room >= 3 ? 8 : 16));
@@ -5710,9 +5724,17 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 	};
 	auto scaleCode = [](int f) { return uint8_t(f == 4 ? 2 : f == 2 ? 1 : 0); };
 	for (int j = 1; j <= steps; j++) {
-		const int v0 = lo + (hi - lo) * (j - 1) / steps, v1 = lo + (hi - lo) * j / steps;
-		const int range = v1 - v0;
+		int v0 = lo + (hi - lo) * (j - 1) / steps, v1 = lo + (hi - lo) * j / steps;
 		offAt(float(v1), adj.off0);
+		// Sharp: the blend over the step's middle quarter (as v moves through it, the two lookups mix
+		// there only), no narrower than the gain allows.
+		const int minRange = room >= 3 ? 8 : 16;
+		int part = s_hazeSharp ? std::max(minRange, (v1 - v0) / 4) : v1 - v0;
+		if (part < v1 - v0) {
+			v0 += (v1 - v0 - part) / 2;
+			v1 = v0 + part;
+		}
+		const int range = v1 - v0;
 		const int s0 = range * 4 <= 255 ? 4 : range * 2 <= 255 ? 2 : 1;
 		float g = 255.f / float(range * s0);  // the rest: c s1 (x 2)
 		const bool dbl = g > 4.f;
@@ -5745,12 +5767,18 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 		drawGpu(L, n, nidx, tev, false, utex2, ucopy2, ucoord2, st2, &adj);
 	}
 	if (++s_stGen == 0) s_stGen = 1;
-	if (s_verbose) {
-		static bool said;
-		if (!said) {
-			said = true;
-			fprintf(stderr, "[haze] GPU: noise %d..%d, offsets (%.3f %.3f)..(%.3f %.3f) texels, %d steps\n", lo, hi, o0[0] * d.size[0],
-			        o0[1] * d.size[1], o1[0] * d.size[0], o1[1] * d.size[1], steps);
+	if (s_verbose) {  // once per noise, matrix and texture size
+		static uint64_t said[16];
+		static int nSaid;
+		uint64_t key = d.hash ^ (uint64_t(d.size[0]) << 20 ^ uint64_t(d.size[1]) << 40);
+		for (int r = 0; r < 2; r++)
+			for (int c = 0; c < 3; c++) key = key * 31 + uint64_t(int64_t(d.m[r][c] * 65536.f));
+		bool seen = false;
+		for (int i = 0; i < nSaid; i++) seen |= said[i] == key;
+		if (!seen && nSaid < 16) {
+			said[nSaid++] = key;
+			fprintf(stderr, "[haze] GPU: noise %d..%d, offsets (%.3f %.3f)..(%.3f %.3f) texels of %gx%g, %d steps, draw %u verts\n", lo, hi,
+			        o0[0] * d.size[0], o0[1] * d.size[1], o1[0] * d.size[0], o1[1] * d.size[1], d.size[0], d.size[1], steps, n);
 		}
 	}
 	return true;
