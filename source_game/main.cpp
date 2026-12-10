@@ -737,7 +737,8 @@ static const char kDefaultSettings[] =
     "\n"
     "# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;\n"
     "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
-    "# faster). Shadow Mario's colours:\n"
+    "# faster). Shadow Mario's colours: on (offsets worked out at his vertices on the CPU, the rest of\n"
+    "# him drawn by the GPU), split (all of him on the CPU path, triangles split finer) or off:\n"
     "indirect_shadow_mario = on\n"
     "# The heat haze's shimmer (with heat_haze on): on (drawn on the GPU), split (as water, on the\n"
     "# CPU path) or off:\n"
@@ -900,6 +901,7 @@ extern "C" void pica_set_heap_flush(int on);  // pica_draw.c (heap_flush)
 extern "C" void pica_set_render_size(int w, int h);  // pica_draw.c (render_size)
 extern "C" void pica_set_aspect_43(int on);          // pica_draw.c (aspect)
 extern "C" void SMS3DS_DumpButtonGlyphs(const char* path);  // prompts_3ds.cpp (autorun glyph_dump)
+extern "C" void GX3DS_SetShadowMarioGpu(int on);  // gx3ds_backend.cpp (settings.txt indirect_shadow_mario)
 extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt profile_low_touch)
 // Sound on the 3DS's DSP (platform/3ds/audio_3ds.cpp; settings.txt audio, audio_cycle): 1 on,
 // 0 off, 2 software mixer, 3 silent.
@@ -1329,6 +1331,11 @@ static void* game_thread(void*)
 				                                                                                                     : def;
 			};
 			const bool sm = on("indirect_shadow_mario");
+			// Shadow Mario: on (his offsets per vertex, drawn on the GPU), split (the CPU path's) or off.
+			const bool smSplit = (setting_value(kAutoPath, "indirect_shadow_mario", v, sizeof v) ||
+			                      setting_value(kSettingsPath, "indirect_shadow_mario", v, sizeof v)) &&
+			                     strcmp(v, "split") == 0;
+			GX3DS_SetShadowMarioGpu(!smSplit);
 			// The heat haze: on (on the GPU), split (as water, on the CPU path) or off.
 			const bool hazeSplit = (setting_value(kAutoPath, "indirect_heat_haze", v, sizeof v) ||
 			                        setting_value(kSettingsPath, "indirect_heat_haze", v, sizeof v)) &&
@@ -1348,7 +1355,7 @@ static void* game_thread(void*)
 			GX3DS_SetIndirectSplit(1, hp, hv);
 			GX3DS_SetIndirectSplit(2, wp, wv);
 			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (GPU: %d steps%s, warp %d%%; split: pieces of %d px, %d vertices a frame), "
-			        "water %s (%d px, %d vertices)\n", sm ? "on" : "off", haze == 2 ? "on (GPU)" : haze ? "split" : "off", hs, hsharp ? " sharp" : "", hw, hp, hv,
+			        "water %s (%d px, %d vertices)\n", !sm ? "off" : smSplit ? "split" : "on (GPU)", haze == 2 ? "on (GPU)" : haze ? "split" : "off", hs, hsharp ? " sharp" : "", hw, hp, hv,
 			        water ? "on" : "off", wp, wv);
 		}
 		// Data nothing reported writing to: hashed again every 8 frames (textures) and 30 (display lists),

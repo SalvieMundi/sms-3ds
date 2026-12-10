@@ -241,6 +241,7 @@ typedef struct {
 	uint16_t stride;
 	int16_t off_nrm, off_clr, off_tex[3], off_mtx;
 	int16_t fixed_idx;
+	uint8_t ind_off; /* unit 0's coordinate moved per vertex: (s, t) floats from pica_gx_ind_off (v7) */
 } PicaGxLayout;
 
 typedef struct {
@@ -287,6 +288,13 @@ void pica_draw_triangles(const PicaVtx* verts, const uint16_t* idx, uint32_t nid
  * for pica_draw_gx its layout) is as it was the last time the caller gave this same number with
  * the same state object. The draw then skips comparing them with what was sent last. */
 extern uint32_t pica_draw_same;
+/* With PicaGxLayout.ind_off: the next pica_draw_gx's per-vertex offsets of unit 0's coordinate, two
+ * floats a vertex, numbered as its vertices (entries no index reaches may lie outside the buffer:
+ * never read). Added after the texgen, times q for a projective one, as the CPU path's split adds
+ * them. */
+extern const float* pica_gx_ind_off;
+/* The start of this frame's vertex ring (pica_ring_tail's memory, and pica_alloc_raw's). */
+const void* pica_ring_start(void);
 
 /* Clears colour (0xRRGGBBAA) and depth (24-bit) of the frame in progress, or of the next one. */
 void pica_clear(uint32_t rgba, uint32_t depth24);

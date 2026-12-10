@@ -4888,10 +4888,17 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 // What the GPU-path heat haze (drawHazeGpu) changes in a draw's texture coordinates: unit 0's
 // lookup moved by a fixed offset (normalised coordinates of its texture, added after the divide),
 // and unit 1's coordinate scaled (the indirect stage's RAS1_SS).
+// With ind: unit 0's coordinate moved per vertex instead (drawIndGpu): offsets from ind's texture at
+// each vertex's indirect coordinate, read at level of detail lod, sent as an attribute (v7).
+struct IndUnit;
 struct GpuUnitAdjust {
 	float off0[2];
 	float scale1[2];
+	const IndUnit* ind;
+	float lod;
 };
+static void indVertexOffsets(const IndUnit& d, float lod, const VtxFmtLayout& L, const uint8_t* v0, uint32_t from, uint32_t to,
+                             const uint8_t defTex[8], const float copyScale[2], float* out);
 static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, bool debug,
                     PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
                     const int ucoord[PICA_MAX_TEX], PicaState& st, const GpuUnitAdjust* adj = nullptr) {
@@ -5025,7 +5032,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		}
 		}
 	efbRect:
-		if (adj && un == 0)  // s / q + o = (s + o q) / q
+		if (adj && adj->ind) {
+			// (unit 0's offsets: per vertex, below)
+		} else if (adj && un == 0)  // s / q + o = (s + o q) / q
 			for (int k = 0; k < 4; k++) R[0][k] += adj->off0[0] * R[2][k], R[1][k] += adj->off0[1] * R[2][k];
 		else if (adj && un == 1)
 			for (int k = 0; k < 4; k++) R[0][k] *= adj->scale1[0], R[1][k] *= adj->scale1[1];
@@ -5067,6 +5076,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	for (int sl = 0; sl < 3; sl++)
 		if (slotAttr[sl] >= 0) lay.off_tex[sl] = int16_t(L.tex[slotAttr[sl]]);
 	if (needNrm && hasNrm) lay.off_nrm = int16_t(L.nrm);
+	if (adj && adj->ind) lay.ind_off = 1;
 
 	// Colour: vertex * CS + CM, shaded when lit.
 	uint8_t dbg[3] = {0, 0, 0};
@@ -5240,9 +5250,32 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		} else {
 			memcpy(ib, r_idx, size_t(nidx) * 2);
 		}
+		if (adj && adj->ind) {
+			// Two floats a vertex, numbered as vb's vertices: the batch's own, [from, to). The buffer
+			// starts `from` entries before the first, inside the ring when the ring holds that much
+			// before it (the GPU never reads there), else at vertex 0.
+			const uint8_t* cpu0 = r_verts + (rebase ? size_t(r_bmin) * r_stride : 0);
+			const uint32_t from = r_spans && !rebase ? r_bmin : 0, to = rebase ? n - r_bmin : n;
+			uint32_t avail;
+			const uint8_t* tail = static_cast<const uint8_t*>(pica_ring_tail(&avail));
+			const uint8_t* start = static_cast<const uint8_t*>(pica_ring_start());
+			const uint32_t first = tail && size_t(tail - start) >= size_t(from) * 8 ? from : 0;
+			void* mem;
+			uint16_t* noIdx;
+			if (to <= from || !pica_alloc_raw((to - first) * 8, 0, &mem, &noIdx)) return true;  // ring full: dropped
+			float* base = static_cast<float*>(mem) - size_t(first) * 2;
+			float cs[2] = {1.f, 1.f};
+			if (const EfbCopy* cp = ucopy[0]) {  // (the offsets are in the GX texture's terms: through the copy's window)
+				float as, bs, at, bt;
+				copyMap(cp, as, bs, at, bt);
+				cs[0] = as, cs[1] = at;
+			}
+			indVertexOffsets(*adj->ind, adj->lod, L, cpu0, from, to, defTex, cs, base);
+			pica_gx_ind_off = base;
+		}
 	}
 	PerfScope ps(PERF_SUBMIT);
-	pica_draw_same = s_stGen;
+	pica_draw_same = adj && adj->ind ? 0 : s_stGen;  // (a layout of its own: compared afresh)
 	if (!pica_draw_gx(vb, n, &lay, ib, nidx, &u, dirty, s_posRows, s_nrmRows, &st)) {
 		if (dirty) {  // the rows' uniforms were not compared: again at the next draw
 			s_posDirty |= dirty;
@@ -5278,6 +5311,7 @@ static void flattenSpans() {
 // indirect_water); off, a kind is drawn without its offsets, on the GPU path.
 enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
 static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
+static bool s_smGpu = true;  // indirect_shadow_mario: on, his offsets per vertex on the GPU path (drawIndGpu); split: the CPU path's
 static int s_hazeMode = 2;  // indirect_heat_haze: 0 off, 1 split (CPU path), 2 GPU (drawHazeGpu)
 static int s_hazeSteps = 2;      // indirect_heat_haze_steps: steps through the noise (drawHazeGpu)
 static float s_hazeWarp = 1.f;   // indirect_heat_haze_warp: the offsets' scale (1: the GameCube's)
@@ -5292,6 +5326,7 @@ extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water) {
 	s_indOn[IND_SHADOW_MARIO] = shadowMario != 0, s_indOn[IND_HEAT_HAZE] = heatHaze != 0, s_indOn[IND_WATER] = water != 0;
 	s_hazeMode = heatHaze;
 }
+extern "C" void GX3DS_SetShadowMarioGpu(int on) { s_smGpu = on != 0; }
 extern "C" void GX3DS_SetHaze(int steps, int warpPercent, int sharp) {
 	s_hazeSharp = sharp != 0;
 	s_hazeSteps = steps < 1 ? 1 : steps > 4 ? 4 : steps;
@@ -5581,6 +5616,76 @@ static inline void indOffsetFx(const IndUnit& d, const IndUnit::Level& l, int32_
 		const int32_t v = top + int32_t((int64_t(bot - top) * fy) >> 16);
 		(c ? ot : os) = v;
 	}
+}
+
+// Unit 0's offsets at vertices [from, to) of v0 (drawGpu, for drawIndGpu): each vertex's indirect
+// coordinate (its texgen, as the CPU path's transform takes it), the offset read there at level lod
+// (indOffset), in the unit's normalised coordinates times copyScale (a screen copy's window).
+static void indVertexOffsets(const IndUnit& d, float lod, const VtxFmtLayout& L, const uint8_t* v0, uint32_t from, uint32_t to,
+                             const uint8_t defTex[8], const float copyScale[2], float* out) {
+	for (uint32_t i = from; i < to; i++) {
+		float s, t, os, ot;
+		texCoord(d.coord, v0 + size_t(i) * r_stride, L, r_fmt, defTex, s, t);
+		indOffset(d, s, t, os, ot, lod);
+		out[i * 2] = os * copyScale[0];
+		out[i * 2 + 1] = ot * copyScale[1];
+	}
+}
+
+// Shadow Mario's indirect stage on the GPU path (indirect_shadow_mario = on): the draw as any other,
+// unit 0's coordinate moved at each vertex by the offset the CPU path's split would add there
+// (indVertexOffsets, an attribute the shader adds). The CPU then reads only each vertex's indirect
+// coordinate and four texels, where the CPU path also skinned, lit and transformed it and planned
+// the split; the split's extra vertices (triangles over 8 pixels cut to one indirect texel a piece)
+// are not made. One level of detail for the draw, from up to 16 of its vertices: indirect texels a
+// pixel across their spread on screen.
+static bool drawIndGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
+                       const EfbCopy* const ucopy[PICA_MAX_TEX], const int ucoord[PICA_MAX_TEX], PicaState& st,
+                       const IndUnit ind[PICA_MAX_TEX]) {
+	const IndUnit& d = ind[0];
+	if (!d.on || ind[1].on || ind[2].on || !utex[0]) return false;
+	const uint32_t tg = rs.xfReg[XFR_TEXGEN + d.coord];
+	if (((tg >> 1) & 1) || ((tg >> 4) & 7) != 0) return false;  // (a projective or colour texgen: the CPU path)
+	const uint32_t from = r_spans ? r_bmin : 0, to = n;
+	if (to <= from) return false;
+	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
+	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
+	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
+	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
+	const bool hasMtx = (r_fmt & VF_MTX) != 0;
+	const uint32_t defPm = rs.xfReg[XFR_MATIDX_A] & 63;
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / efbRowScale();
+	float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, s0 = 1e30f, s1 = -1e30f, t0 = 1e30f, t1 = -1e30f;
+	const uint32_t step = std::max<uint32_t>(1, (to - from) / 16);
+	for (uint32_t i = from; i < to; i += step) {
+		const uint8_t* v = r_verts + size_t(i) * r_stride;
+		float pos[3];
+		memcpy(pos, v, 12);
+		const float* m = xfMtx((hasMtx ? v[L.mtx] : defPm) * 4);
+		const float vx = m[0] * pos[0] + m[1] * pos[1] + m[2] * pos[2] + m[3];
+		const float vy = m[4] * pos[0] + m[5] * pos[1] + m[6] * pos[2] + m[7];
+		const float vz = m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2] + m[11];
+		const float w = ortho ? 1.f : -vz;
+		if (!(w > 0.f)) continue;
+		const float x = vsx * (ortho ? p0 * vx + p1 : p0 * vx + p1 * vz) / w, y = vsy * (ortho ? p2 * vy + p3 : p2 * vy + p3 * vz) / w;
+		float s, t;
+		texCoord(d.coord, v, L, r_fmt, defTex, s, t);
+		s *= d.scale[0] * float(d.w), t *= d.scale[1] * float(d.h);
+		x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+		s0 = std::min(s0, s), s1 = std::max(s1, s), t0 = std::min(t0, t), t1 = std::max(t1, t);
+	}
+	float lod = 0.f;
+	if (x1 >= x0) {
+		const float px = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+		const float tx = sqrtf((s1 - s0) * (s1 - s0) + (t1 - t0) * (t1 - t0));
+		lod = px > 0.f ? log2f(std::max(1.f, tx / px)) : float(d.levels);
+	}
+	GpuUnitAdjust adj{};
+	adj.ind = &d;
+	adj.lod = lod;
+	return drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj);
 }
 
 // The heat haze on the GPU path (indirect_heat_haze = on; split: indSubdivide). GX moves the
@@ -7020,6 +7125,8 @@ static void drawTriangles() {
 	s_lastFb = -1;
 	if (indirect && indKind == IND_HEAT_HAZE && s_hazeMode == 2 && s_gpuTransform &&
 	    drawHazeGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+		return;
+	if (indirect && indKind == IND_SHADOW_MARIO && s_smGpu && s_gpuTransform && drawIndGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
 		return;
 	if (indirect) gpuFail(FB_INDIRECT, n);
 	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
