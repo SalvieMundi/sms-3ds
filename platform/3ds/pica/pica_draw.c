@@ -1074,7 +1074,7 @@ static void vram_unpend(PicaTex* t)
 }
 /* The L8 texels of L4 data (vram_copy), in linear memory the copy reads when the frame's queue runs:
  * one buffer per ring half, reused when the vertex ring's half is (the queue that read it has run). */
-#define STAGE_BYTES (64u << 10)
+#define STAGE_BYTES (256u << 10) /* (a 256x256 L4 with its levels is 170 KB as L8) */
 static void cache_flush(const void* p, uint32_t n);
 static uint8_t* s_stage[2];
 static uint32_t s_stageUsed;
