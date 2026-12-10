@@ -4872,9 +4872,16 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 	r_nidx = vis;
 	return vis;
 }
+// What the GPU-path heat haze (drawHazeGpu) changes in a draw's texture coordinates: unit 0's
+// lookup moved by a fixed offset (normalised coordinates of its texture, added after the divide),
+// and unit 1's coordinate scaled (the indirect stage's RAS1_SS).
+struct GpuUnitAdjust {
+	float off0[2];
+	float scale1[2];
+};
 static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, bool debug,
                     PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
-                    const int ucoord[PICA_MAX_TEX], PicaState& st) {
+                    const int ucoord[PICA_MAX_TEX], PicaState& st, const GpuUnitAdjust* adj = nullptr) {
 	if (s_tracing) return gpuFail(FB_TRACE, n);
 	if (rs.xfReg[0x05] != 0) return gpuFail(FB_NOCLIP, n);
 	if (n == 0 || n > 0xFFFF) return gpuFail(FB_SIZE, n);
@@ -5005,6 +5012,10 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		}
 		}
 	efbRect:
+		if (adj && un == 0)  // s / q + o = (s + o q) / q
+			for (int k = 0; k < 4; k++) R[0][k] += adj->off0[0] * R[2][k], R[1][k] += adj->off0[1] * R[2][k];
+		else if (adj && un == 1)
+			for (int k = 0; k < 4; k++) R[0][k] *= adj->scale1[0], R[1][k] *= adj->scale1[1];
 		if (const EfbCopy* cp = ucopy[un]) {  // through the copy's source rectangle into its texture's window
 			float as, bs, at, bt;
 			copyMap(cp, as, bs, at, bt);
@@ -5253,6 +5264,8 @@ static void flattenSpans() {
 // indirect_water); off, a kind is drawn without its offsets, on the GPU path.
 enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
 static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
+static int s_hazeMode = 2;  // indirect_heat_haze: 0 off, 1 split (CPU path), 2 GPU (drawHazeGpu)
+static int s_hazeSteps = 2;  // indirect_heat_haze_steps: most steps through the noise (drawHazeGpu)
 // Each kind's split: pieces of at least s_indPiece EFB pixels of the part on screen, and at most
 // s_indCap vertices a frame added by it (settings.txt indirect_heat_haze_piece and _vertices,
 // indirect_water_piece and _vertices; Shadow Mario's fixed). Water's follows screen size only (its
@@ -5261,7 +5274,9 @@ static float s_indPiece[IND_KINDS] = {8.f, 8.f, 32.f};
 static uint32_t s_indCap[IND_KINDS] = {24000, 6000, 4000}, s_indUsed[IND_KINDS], s_indFrame;
 extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water) {
 	s_indOn[IND_SHADOW_MARIO] = shadowMario != 0, s_indOn[IND_HEAT_HAZE] = heatHaze != 0, s_indOn[IND_WATER] = water != 0;
+	s_hazeMode = heatHaze;
 }
+extern "C" void GX3DS_SetHazeSteps(int steps) { s_hazeSteps = steps < 1 ? 1 : steps > 4 ? 4 : steps; }
 extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices) {
 	if (kind < 0 || kind >= IND_KINDS) return;
 	int p = 4;
@@ -5291,6 +5306,7 @@ struct IndUnit {
 	int bias[3];           // -128 on the components the command biases (8-bit offsets)
 	float size[2];         // the unit's texture size, texels
 	uint64_t hash;         // the indirect texture's (indTexels)
+	int map;               // its texture map
 };
 
 // Levels of a w x h texture's chain (each halved, to 1 x 1), and where level k starts, in texels.
@@ -5446,6 +5462,7 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 		const uint32_t iref = rs.bp[0x27], ss = rs.bp[0x25 + (bt >> 1)];
 		const int map = int((iref >> (6 * bt)) & 7);
 		IndUnit& d = ind[u];
+		d.map = map;
 		d.coord = int((iref >> (6 * bt + 3)) & 7);
 		d.scale[0] = 1.f / float(1u << ((ss >> (8 * (bt & 1))) & 15));
 		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
@@ -5544,6 +5561,172 @@ static inline void indOffsetFx(const IndUnit& d, const IndUnit::Level& l, int32_
 		const int32_t v = top + int32_t((int64_t(bot - top) * fy) >> 16);
 		(c ? ot : os) = v;
 	}
+}
+
+// The heat haze on the GPU path (indirect_heat_haze = on; split: indSubdivide). GX moves the
+// screen copy's lookup per pixel by an offset read from a noise texture, which the PICA cannot
+// (no dependent reads). With grey noise (one value v a texel, so the offset O(v) = A + B v, along
+// one line) the draw is made on the GPU at the offset of the noise's lowest value, then again at
+// the ends of steps through its range, each blended over the passes before by how far v, read
+// from the noise on unit 1 at each pixel, is through the step: S(p + O(v)) for the screen copy S,
+// piecewise linear in v. Steps about a texel of the copy apart: one step across the whole range
+// (about 3 texels at Sirena Beach) showed a double image, blurred, where w is near 1/2. Against
+// the split, the offset follows the noise at every pixel rather than at vertices 8 px apart, and
+// the draw adds no vertices or CPU transform (about 4 ms a frame at Sirena Beach in Azahar).
+
+// Whether an indirect texture is grey, and its lowest and highest value (level 0; the smaller
+// levels average them, so stay within), cached by its hash.
+static bool hazeNoise(const IndUnit& d, int& lo, int& hi) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h;
+		bool grey;
+		int lo, hi;
+	};
+	static Entry cache[4];
+	static uint32_t next;
+	for (const Entry& c : cache)
+		if (c.w && c.hash == d.hash && c.w == d.w && c.h == d.h) {
+			lo = c.lo, hi = c.hi;
+			return c.grey;
+		}
+	Entry& c = cache[next++ & 3];
+	c.hash = d.hash, c.w = d.w, c.h = d.h, c.grey = true, c.lo = 255, c.hi = 0;
+	for (size_t i = 0; i < size_t(d.w) * d.h; i++) {
+		const uint8_t* px = d.texels + i * 4;
+		if (px[0] != px[3] || px[1] != px[3] || px[2] != px[3]) {
+			c.grey = false;
+			break;
+		}
+		c.lo = std::min(c.lo, int(px[3])), c.hi = std::max(c.hi, int(px[3]));
+	}
+	lo = c.lo, hi = c.hi;
+	return c.grey;
+}
+
+// False when the draw is not one this does (it then takes the split); st is the draw's state.
+static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
+                        const EfbCopy* const ucopy[PICA_MAX_TEX], const int ucoord[PICA_MAX_TEX], PicaState& st,
+                        const IndUnit ind[PICA_MAX_TEX]) {
+	const IndUnit& d = ind[0];
+	if (!d.on || ind[1].on || ind[2].on || !ucopy[0] || utex[1] || utex[2]) return false;
+	// The later passes are blended over the first at source alpha: the draw's own blend must be that
+	// (its alpha then times w) or none, and its alpha not tested.
+	const bool blend = st.blend;
+	if (blend && (st.blend_eq != 0 || st.blend_src != 6 || st.blend_dst != 7)) return false;  // add, srcalpha, 1 - srcalpha
+	const int k = st.nstages;
+	const int room = PICA_MAX_STAGES - k - (blend ? 1 : 0);  // stages left for w
+	if (k < 1 || room < 2 || (blend && k - 1 > 3) || st.buf_rgb || st.buf_alpha) return false;
+	if (st.alpha_test || st.alpha_test2) return false;
+	if (st.depth_test && st.depth_func == 3) return false;  // (not equal: the later passes would fail it)
+	// The noise's coordinate, divided per vertex on unit 1: not a projective one.
+	const uint32_t tg = rs.xfReg[XFR_TEXGEN + d.coord];
+	if (((tg >> 1) & 1) || ((tg >> 4) & 7) != 0) return false;
+	int lo, hi;
+	if (!hazeNoise(d, lo, hi)) return false;
+	const EfbCopy* ncopy = nullptr;
+	PicaTex* noise = textureForMap(d.map, &ncopy);
+	if (!noise || ncopy) return false;
+	auto offAt = [&](float v, float o[2]) {  // as indOffsets
+		for (int r = 0; r < 2; r++)
+			o[r] = (d.m[r][0] * (v + float(d.bias[0])) + d.m[r][1] * (v + float(d.bias[1])) + d.m[r][2] * (v + float(d.bias[2]))) /
+			       d.size[r];
+	};
+	// Steps: the noise's range cut in parts whose offsets lie about a texel of the screen copy apart
+	// (two lookups much further apart blended at w near 1/2 show a double image: blurred), at most
+	// indirect_heat_haze_steps (each a pass over the haze: about 1 ms of GPU time on a New 3DS at
+	// Sirena Beach) and 4, each at least 8 values of noise (w's gain, 255 / that, within the stages'
+	// scales).
+	float o0[2], o1[2];
+	offAt(float(lo), o0), offAt(float(hi), o1);
+	const float span = hypotf((o1[0] - o0[0]) * d.size[0], (o1[1] - o0[1]) * d.size[1]);
+	const int maxSteps = std::min(4, (hi - lo) / (room >= 3 ? 8 : 16));
+	const int steps = std::min(std::min(maxSteps, s_hazeSteps), std::max(1, int(ceilf(span - 0.25f))));
+	GpuUnitAdjust adj{};
+	adj.scale1[0] = d.scale[0], adj.scale1[1] = d.scale[1];
+	if (steps < 1) {  // too little noise to step through: one pass, at the middle (under a texel from the rest)
+		offAt(0.5f * float(lo + hi), adj.off0);
+		return drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj);
+	}
+	adj.off0[0] = o0[0], adj.off0[1] = o0[1];
+	if (!drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj)) return false;
+
+	// Pass j: the lookup at the step's end v1, blended over the passes before at w = (v - v0) / (v1 - v0)
+	// (0 under v0, 1 over v1: S(p + O(v)) piecewise linear in v), times the draw's alpha when it blends.
+	// w from stages after the draw's own: (v - v0) s0, then times c s1 (and doubled, under 16 values).
+	PicaState st2 = st;
+	static const uint8_t kWrap[4] = {0, 2, 3, 2};
+	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, d.map)];
+	const uint32_t minf = (mode0 >> 5) & 7;
+	st2.tex[1] = noise;
+	st2.wrap_s[1] = kWrap[mode0 & 3];
+	st2.wrap_t[1] = kWrap[(mode0 >> 2) & 3];
+	st2.linear[1] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+	st2.lod_bias[1] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);
+	st2.blend = 1;
+	st2.blend_eq = st2.blend_aeq = 0;
+	st2.blend_src = 6, st2.blend_dst = 7;
+	st2.blend_asrc = 0, st2.blend_adst = 1;  // the first pass's alpha kept
+	st2.depth_write = 0;
+	if (st2.depth_func == 4) st2.depth_func = 5;       // less: less or equal (the first pass's own depth)
+	else if (st2.depth_func == 6) st2.depth_func = 7;  // greater: greater or equal
+	if (blend) st2.buf_alpha = uint8_t(1u << (k - 1));  // the draw's alpha, kept from its last stage (read two on)
+	PicaTex* utex2[PICA_MAX_TEX] = {utex[0], noise, nullptr};
+	const EfbCopy* ucopy2[PICA_MAX_TEX] = {ucopy[0], nullptr, nullptr};
+	const int ucoord2[PICA_MAX_TEX] = {ucoord[0], d.coord, 0};
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st2.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = SRC_PREVIOUS;
+		ps.func_rgb = FN_REPLACE;
+		return ps;
+	};
+	auto scaleCode = [](int f) { return uint8_t(f == 4 ? 2 : f == 2 ? 1 : 0); };
+	for (int j = 1; j <= steps; j++) {
+		const int v0 = lo + (hi - lo) * (j - 1) / steps, v1 = lo + (hi - lo) * j / steps;
+		const int range = v1 - v0;
+		offAt(float(v1), adj.off0);
+		const int s0 = range * 4 <= 255 ? 4 : range * 2 <= 255 ? 2 : 1;
+		float g = 255.f / float(range * s0);  // the rest: c s1 (x 2)
+		const bool dbl = g > 4.f;
+		if (dbl) g *= 0.5f;
+		const int s1 = g > 2.f ? 4 : g > 1.f ? 2 : 1;
+		const uint32_t c = uint32_t(std::min(255.f, ceilf(g / float(s1) * 255.f)));
+		int i = k;
+		PicaTevStage& a = stage(i++);
+		a.src_alpha = uint16_t((SRC_TEX0 + 1) | SRC_CONSTANT << 4);
+		a.func_alpha = FN_SUBTRACT;
+		a.scale_alpha = scaleCode(s0);
+		a.color = uint32_t(v0) << 24;
+		PicaTevStage& b = stage(i++);
+		b.src_alpha = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+		b.func_alpha = FN_MODULATE;
+		b.scale_alpha = scaleCode(s1);
+		b.color = c << 24;
+		if (dbl) {
+			PicaTevStage& e = stage(i++);
+			e.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+			e.func_alpha = FN_ADD;
+		}
+		if (blend) {
+			PicaTevStage& m = stage(i++);
+			m.src_alpha = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
+			m.func_alpha = FN_MODULATE;
+		}
+		st2.nstages = uint8_t(i);
+		if (++s_stGen == 0) s_stGen = 1;
+		drawGpu(L, n, nidx, tev, false, utex2, ucopy2, ucoord2, st2, &adj);
+	}
+	if (++s_stGen == 0) s_stGen = 1;
+	if (s_verbose) {
+		static bool said;
+		if (!said) {
+			said = true;
+			fprintf(stderr, "[haze] GPU: noise %d..%d, offsets (%.3f %.3f)..(%.3f %.3f) texels, %d steps\n", lo, hi, o0[0] * d.size[0],
+			        o0[1] * d.size[1], o1[0] * d.size[0], o1[1] * d.size[1], steps);
+		}
+	}
+	return true;
 }
 
 // Indirect draws subdivided: GX takes the offset per pixel, this per vertex, so each triangle is
@@ -6700,6 +6883,9 @@ static void drawTriangles() {
 	}
 	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
 	s_lastFb = -1;
+	if (indirect && indKind == IND_HEAT_HAZE && s_hazeMode == 2 && s_gpuTransform &&
+	    drawHazeGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+		return;
 	if (indirect) gpuFail(FB_INDIRECT, n);
 	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
 	s_cpuBatches++;
