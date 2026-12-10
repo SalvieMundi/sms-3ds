@@ -764,6 +764,11 @@ static void perfFrameEnd() {
 			        (unsigned long)pica_vram_moved(),
 			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
 			        unsigned(aPeak), unsigned(pica_copy_region_lent_kb()), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			uint32_t l4N, l4KB, l4Exp;
+			pica_l4_vram_stats(&l4N, &l4KB, &l4Exp);
+			if (l4N || l4Exp)
+				fprintf(stderr, "[perf]   4-bit grey textures with an 8-bit VRAM copy: %u (%u KB), %u KB expanded into such copies so far\n",
+				        unsigned(l4N), unsigned(l4KB), unsigned(l4Exp));
 			texReduceLog(frames);
 			uint32_t pkMaps, pkTex;
 			pica_goop_pack_stats(&pkMaps, &pkTex);
@@ -1498,9 +1503,9 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 	}
 	// Grey in 4-bit steps (as GX's I4 and IA4 decode): L4 when opaque, intensity (alpha the same as
 	// grey: I4) as L4 with alpha read from red (pica_draw.c's set_stage), with its own alpha LA4.
-	// L4 (and I4 with it) only with texture_4bit on: pica_draw.c keeps L4 textures out of VRAM,
-	// which a New 3DS's GPU hangs on, so they help less there. Otherwise L8 and I8 (alpha from
-	// red), LA8.
+	// L4 (and I4 with it) only with texture_4bit on: their VRAM copies are L8 (pica_draw.c's
+	// vram_try: a New 3DS's GPU breaks down reading L4 from VRAM), FCRAM keeps 4 bits. Otherwise L8
+	// and I8 (alpha from red), LA8.
 	if (grey && grey4 && s_tex4 && (opaque || intensity)) return opaque ? PICA_TF_L4 : PICA_TF_I4;
 	if (grey && intensity && !opaque) return PICA_TF_I8;
 	if (grey && grey4 && !opaque) return PICA_TF_LA4;

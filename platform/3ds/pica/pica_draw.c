@@ -422,6 +422,8 @@ struct PicaTex {
 	uint32_t vbytes, voff;
 	uint32_t vslot; /* the VRAM it takes: vbytes, and room for the levels Azahar adds (vram_try) */
 	uint8_t vskip, vskipNow, level0Only;
+	uint8_t v8; /* L4 (and I4) data whose VRAM copy is L8, expanded on the way (vram_copy): the GPU reads L4 only
+	             * from FCRAM (vram_try) */
 	/* goop_pack: one-byte maps of one size sharing an RGBA8 copy texture, a channel each. A map's
 	 * texture is then a view (pack: the texture it shares, chan1: its channel + 1), whose tex and
 	 * rt are the shared one's; the shared one's packUsed has a bit per channel taken. */
@@ -935,18 +937,26 @@ static void vram_copy(PicaTex* t);
 static void vram_try(PicaTex* t)
 {
 	if (t->noVram || !s_pool) return;
-	/* L4 (and I4, stored as L4): drawn from FCRAM only. Read from a VRAM copy, a New 3DS's GPU
-	 * stopped finishing frames, a few frames after such a copy was first drawn: at any alignment
-	 * (128 B or 4 KB), size (8x8 to 256x32), wrap mode or texture unit, nowhere near VRAM's end or
-	 * the boundary of its two halves (Pianta Village, 2026-12-06). Azahar draws them right. The
-	 * copy and its binding are those of every other format, so the cause looks like the GPU's. */
-	if (t->tex.fmt == GPU_L4) return;
+	/* L4 (and I4, stored as L4) is never read from VRAM: its VRAM copy is L8, twice the size, the
+	 * texels expanded on the way (vram_copy). Read as L4 from VRAM, a New 3DS's GPU broke down within
+	 * seconds of Pianta Village's first L4 copies: frames stopped finishing, or the whole console locked
+	 * up, or garbage showed that stayed in other apps and the HOME menu until a reboot (2026-12-06 and
+	 * 12-10, about 20 console runs). Not the copies (made and never read: no trouble), not our VRAM
+	 * writes (all checked against the pool), and no isolated draw reproduced it: L4 from VRAM at any
+	 * size, alignment, bank, filter, wrap, coordinates (NaN, 1e5, shrunk 20 texels a pixel), unit, two
+	 * or three L4 units in a draw, beside DMA copies and fills, drew without fault, and clearing the
+	 * texture cache around each draw reading one did not help. Azahar draws it right. It took the
+	 * game's own mix of draws: the GPU's texture unit, it seems. */
+	t->v8 = t->tex.fmt == GPU_L4;
 	if (t->vtryFrame && s_frameNo - t->vtryFrame < VRAM_IDLE) return; /* no room lately */
 	t->vtryFrame = s_frameNo;
 	if (s_nvlist >= VRAM_MAX) return;
+	/* voff: where the copied levels start in tex.data; vbytes: their size in VRAM (twice their size in
+	 * tex.data when v8) */
+	const uint32_t size0 = t->tex.size << t->v8; /* level 0's bytes in VRAM */
 	t->voff = t->vskip ? (uint32_t)C3D_TexCalcTotalSize(t->tex.size, t->vskip - 1) : 0;
 	/* (Drawn with one level: only that one.) */
-	t->vbytes = t->level0Only ? (uint32_t)C3D_TexCalcLevelSize(t->tex.size, t->vskip) : t->bytes - t->voff;
+	t->vbytes = t->level0Only ? (uint32_t)C3D_TexCalcLevelSize(size0, t->vskip) : ((t->bytes - t->voff) << t->v8);
 	/* Azahar takes a copy of a texture's lower levels for a texture with as many levels as the
 	 * texture it came from (AccelerateTextureCopy: its destination takes the source surface's level
 	 * count), and writes those levels back into memory later: past the copy, over whatever the pool
@@ -954,7 +964,7 @@ static void vram_try(PicaTex* t)
 	 * a stretched vertex). The slot holds them; a console writes only vbytes. */
 	t->vslot = t->vbytes;
 	if (t->vskip && !t->level0Only) {
-		const uint32_t chain = (uint32_t)C3D_TexCalcTotalSize(C3D_TexCalcLevelSize(t->tex.size, t->vskip), t->tex.maxLevel);
+		const uint32_t chain = (uint32_t)C3D_TexCalcTotalSize(C3D_TexCalcLevelSize(size0, t->vskip), t->tex.maxLevel);
 		if (chain > t->vslot) t->vslot = chain;
 	}
 	t->vskipNow = t->vskip;
@@ -1061,6 +1071,44 @@ static void vram_unpend(PicaTex* t)
 		}
 	t->vpending = 0;
 }
+/* The L8 texels of L4 data (vram_copy), in linear memory the copy reads when the frame's queue runs:
+ * one buffer per ring half, reused when the vertex ring's half is (the queue that read it has run). */
+#define STAGE_BYTES (256u << 10) /* (a 256x256 L4 with its levels is 170 KB as L8) */
+static void cache_flush(const void* p, uint32_t n);
+static uint8_t* s_stage[2];
+static uint32_t s_stageUsed;
+static uint32_t s_stageBytes; /* (for [perf]) bytes expanded */
+static const uint8_t* stage_l4_as_l8(const uint8_t* src, uint32_t bytes8)
+{
+	if (!s_stage[0]) {
+		LIN_LOCK();
+		s_stage[0] = (uint8_t*)linearAlloc(STAGE_BYTES);
+		s_stage[1] = (uint8_t*)linearAlloc(STAGE_BYTES);
+		LIN_UNLOCK();
+		if (!s_stage[0] || !s_stage[1]) return NULL;
+	}
+	if (s_stageUsed + bytes8 > STAGE_BYTES) return NULL;
+	uint8_t* d = s_stage[s_half] + s_stageUsed;
+	/* L4 and L8 lay texels out alike (8x8 tiles, Morton order inside), levels one after another: byte i
+	 * of L4 holds texels 2i (low half) and 2i + 1 */
+	static uint8_t lut[256][2];
+	if (!lut[255][0])
+		for (int b = 0; b < 256; b++) lut[b][0] = (uint8_t)((b & 15) * 17), lut[b][1] = (uint8_t)((b >> 4) * 17);
+	for (uint32_t i = 0; i < bytes8 / 2; i++) memcpy(d + 2 * i, lut[src[i]], 2);
+	cache_flush(d, bytes8);
+	s_stageUsed += (bytes8 + 15u) & ~15u;
+	s_stageBytes += bytes8;
+	return d;
+}
+void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB)
+{
+	uint32_t n = 0, b = 0;
+	for (int i = 0; i < s_nvlist; i++)
+		if (s_vlist[i]->v8) n++, b += s_vlist[i]->vbytes;
+	*count = n;
+	*kb = b >> 10;
+	*expandedKB = s_stageBytes >> 10;
+}
 /* Queues the copy into VRAM if this frame's queue has room, else for the next frame start. */
 static void vram_copy(PicaTex* t)
 {
@@ -1074,14 +1122,20 @@ static void vram_copy(PicaTex* t)
 		s_vramAnimated++;
 		return;
 	}
+	const uint8_t* src = (const uint8_t*)t->tex.data + t->voff;
+	if (s_in_frame && s_ovl && ovl_queue_room() && t->v8) {
+		src = stage_l4_as_l8(src, t->vbytes);
+		if (!src) goto later; /* (this frame's staging is full) */
+	}
 	if (s_in_frame && s_ovl && ovl_queue_room()) {
-		GX_TextureCopy((u32*)((uint8_t*)t->tex.data + t->voff), 0, (u32*)t->vram, 0, t->vbytes, 8);
+		GX_TextureCopy((u32*)src, 0, (u32*)t->vram, 0, t->vbytes, 8);
 		s_texGen++;
 		t->vready = 1;
 		t->vcopyFrame = s_frameNo;
 		s_vramCopies++;
 		if (t->vpending) vram_unpend(t);
 	} else {
+	later:
 		t->vready = 0;
 		if (!t->vpending && s_nvpend < VRAM_PENDING) {
 			t->vpending = 1;
@@ -1622,7 +1676,7 @@ static void vram_verify(void)
 	if (!s_nvlist || !ovl_queue_room()) return;
 	for (int n = 0; n < s_nvlist; n++) {
 		PicaTex* t = s_vlist[(s_vfyNext + n) % s_nvlist];
-		if (!t->vready || t->vskipNow || t->bytes > VFY_BYTES || s_frameNo - t->vcopyFrame <= 2) continue;
+		if (!t->vready || t->vskipNow || t->v8 || t->bytes > VFY_BYTES || s_frameNo - t->vcopyFrame <= 2) continue;
 		s_vfyNext = (s_vfyNext + n + 1) % s_nvlist;
 		GX_TextureCopy((u32*)t->vram, 0, (u32*)s_vfyBuf, 0, t->bytes, 8);
 		s_vfyTex = t;
@@ -2167,6 +2221,40 @@ static int ovl_start(void)
 	return 1;
 }
 
+/* A missing GPU completion (the watchdogs below), the first few times: the stuck queue's commands
+ * and the GPU's registers read back through GSP, to tell which engine stopped and on what. */
+static void hang_report(const gxCmdQueue_s* q)
+{
+	static int n;
+	if (n++ >= 3) return;
+	fprintf(stderr, "[hang] frame %lu, report %d\n", (unsigned long)s_frameNo, n);
+	if (q)
+		for (int i = 0; i < q->numEntries; i++) {
+			const u32* d = q->entries[i].data;
+			static const char* const kType[] = {"DMA", "command list", "memory fill", "display transfer", "texture copy",
+			                                    "flush caches"};
+			const unsigned ty = d[0] & 0xFF;
+			fprintf(stderr, "[hang]   %d %s (%s): %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n", i,
+			        ty < 6 ? kType[ty] : "?", i < q->lastEntry ? "done" : i < q->curEntry ? "sent" : "queued",
+			        (unsigned long)d[1], (unsigned long)d[2], (unsigned long)d[3], (unsigned long)d[4], (unsigned long)d[5],
+			        (unsigned long)d[6], (unsigned long)d[7]);
+		}
+	/* (offsets from 0x1EF00000; GSP takes them from 0x1EB00000, at most 0x80 bytes a read) */
+	static const struct { uint32_t off, bytes; const char* what; } kRegs[] = {
+	    {0x0000, 0x80, "fills, busy"}, {0x0C00, 0x40, "transfer engine"}, {0x18E0, 0x20, "command list"},
+	    {0x1000 + 4 * 0x80, 0x80, "texture units (regs 0x80-0x9f)"}, {0x1000 + 4 * 0x200, 0x80, "vertex buffers (0x200-0x21f)"},
+	    {0x1000 + 4 * 0x110, 0x40, "framebuffer (0x110-0x11f)"}};
+	for (unsigned k = 0; k < sizeof kRegs / sizeof kRegs[0]; k++) {
+		u32 r[32];
+		memset(r, 0, sizeof r);
+		const Result res = GSPGPU_ReadHWRegs(0x400000 + kRegs[k].off, r, (u8)kRegs[k].bytes);
+		fprintf(stderr, "[hang]   %s (+%04lx, %s):", kRegs[k].what, (unsigned long)kRegs[k].off, R_SUCCEEDED(res) ? "read" : "failed");
+		for (uint32_t i = 0; i < kRegs[k].bytes / 4; i++) fprintf(stderr, "%s%08lx", i % 8 ? " " : "\n[hang]     ", (unsigned long)r[i]);
+		fprintf(stderr, "\n");
+	}
+	fflush(stderr);
+}
+
 /* Waits for the queue the GPU runs, with the watchdog of frame_begin_ex. */
 static void ovl_wait_running(void)
 {
@@ -2178,6 +2266,7 @@ static void ovl_wait_running(void)
 		svcSleepThread(200000); /* 0.2 ms */
 		if (svcGetSystemTick() - since > SYSCLOCK_ARM11 / 2) {
 			fprintf(stderr, "[pica] GPU completion missing for 500 ms (%s): supplied it\n", pica_queue_state());
+			hang_report(s_ovRunning);
 			gxCmdQueueInterrupt(GSPGPU_EVENT_P3D);
 			s_lostCompletions++;
 			since = svcGetSystemTick();
@@ -2420,6 +2509,7 @@ static int frame_begin_ex(u8 flags)
 				if (s_queue && svcGetSystemTick() - since > SYSCLOCK_ARM11 / 2) {
 					fprintf(stderr, "[pica] GPU completion missing for 500 ms (%s): supplied it\n",
 					        pica_queue_state());
+					hang_report(s_queue);
 					gxCmdQueueInterrupt(GSPGPU_EVENT_P3D);
 					s_lostCompletions++;
 					since = svcGetSystemTick();
@@ -2443,6 +2533,7 @@ static int frame_begin_ex(u8 flags)
 	s_partEntries = 0;
 	if (s_vused > s_ringPeakNow) s_ringPeakNow = s_vused;
 	s_half ^= 1;
+	s_stageUsed = 0;
 	s_vused = s_iused = s_vflushed = s_iflushed = 0;
 	s_last_valid = 0;
 	if (s_clear_pending) {
@@ -3160,11 +3251,12 @@ static void apply_state(const PicaState* st, uint32_t same)
 			pt->vramUse = s_frameNo;
 			pt->vtex = pt->tex;
 			pt->vtex.data = pt->vram;
+			if (pt->v8) pt->vtex.fmt = GPU_L8, pt->vtex.size = pt->tex.size << 1;
 			if (pt->vskipNow) { /* its level vskipNow onward: the texture at that size */
 				const int k = pt->vskipNow;
 				pt->vtex.width = (u16)(pt->tex.width >> k);
 				pt->vtex.height = (u16)(pt->tex.height >> k);
-				pt->vtex.size = C3D_TexCalcLevelSize(pt->tex.size, k);
+				pt->vtex.size = C3D_TexCalcLevelSize(pt->vtex.size, k);
 				pt->vtex.maxLevel = pt->level0Only ? 0 : (u8)(pt->tex.maxLevel - k);
 			} else if (pt->level0Only) {
 				pt->vtex.maxLevel = 0;

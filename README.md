@@ -95,9 +95,9 @@ The ones a player may want:
   (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
   less memory, banding in smooth colours).
 - `texture_4bit`: `on` (the default) stores grey textures in 4-bit steps (the game's I4 data and
-  the like) in 4 bits a texel, exact, half the memory; the GPU reads them from main memory, as a
-  New 3DS's GPU hangs reading them from its own. `off` stores them in 8 bits, which may go in the
-  GPU's memory.
+  the like) in 4 bits a texel in main memory, exact, half the memory; a copy in the GPU's own memory
+  is 8 bits a texel, as a New 3DS's GPU breaks down reading 4-bit ones there. `off` stores them in 8
+  bits everywhere: as fast, more of the GPU's memory and main memory used.
 - `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
   over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
   widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).
