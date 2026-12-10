@@ -2591,6 +2591,8 @@ static void apply_state(const PicaState* st, uint32_t same);
 static void second_pass(GPU_Primitive_t prim, int count, const void* idx, const PicaState* st);
 static void gpu_check(const char* kind, const PicaGxLayout* L, uint32_t nidx, const PicaState* st);
 
+const void* pica_ring_start(void) { return s_vring[s_half]; }
+
 void* pica_ring_tail(uint32_t* avail)
 {
 	*avail = 0;
@@ -2609,11 +2611,14 @@ int pica_ring_claim(const void* p, uint32_t bytes)
 
 /* GX mode: the vertex shader's registers for each GX vertex field. */
 enum { REG_POS = 0, REG_NRM, REG_CLR, REG_TA, REG_TB, REG_TC, REG_IDX, NUM_GX_REGS };
+enum { REG_IND_OFF = 7 }; /* unit 0's per-vertex offset (PicaGxLayout.ind_off), from a second buffer */
+const float* pica_gx_ind_off;
 
 /* Sets up the attribute loaders for a GX vertex layout: the fields the draw uses are read from the
  * buffer in memory order, gaps skipped with padding entries (4-16 bytes each), absent fields given
  * fixed values. Returns the buffer's attribute count and permutation, or 0 when the layout needs
  * more entries than the PICA's 12. */
+static int s_gxOffAttr = -1; /* the offsets' attribute number (gx_attribs), -1: fixed */
 static int gx_attribs(const PicaGxLayout* L, u64* perm)
 {
 	struct Field { int off, size, reg, fmt, count; } f[NUM_GX_REGS];
@@ -2658,6 +2663,17 @@ static int gx_attribs(const PicaGxLayout* L, u64* perm)
 		p |= (u64)(0xB + chunk / 4) << (4 * entries++);
 		gap -= chunk;
 	}
+	/* v7: unit 0's offsets, from a buffer of their own (gx_setup), or fixed at 0. */
+	int offAttr = -1;
+	if (L->ind_off) {
+		offAttr = AttrInfo_AddLoader(ai, REG_IND_OFF, GPU_FLOAT, 2);
+		if (offAttr < 0) return 0;
+	} else {
+		int attr = AttrInfo_AddFixed(ai, REG_IND_OFF);
+		if (attr < 0) return 0;
+		C3D_FixedAttribSet(attr, 0.0f, 0.0f, 0.0f, 0.0f);
+	}
+	s_gxOffAttr = offAttr;
 	for (int r = 0; r < NUM_GX_REGS; r++)
 		if (offs[r] < 0) {
 			int attr = AttrInfo_AddFixed(ai, r);
@@ -2727,21 +2743,30 @@ static inline void bunif(int id, bool v)
 /* The vertex buffer for the next draws, set only if it changed: touching the setup re-sends the
  * buffer registers. Every draw here sets its buffer through this. */
 static const void* s_bufVerts;
+static const void* s_bufOff;
 static u64 s_bufPerm;
-static int s_bufStride, s_bufEntries, s_bufValid;
-static void set_buffer(const void* verts, int stride, int entries, u64 perm)
+static int s_bufStride, s_bufEntries, s_bufValid, s_bufOffAttr;
+/* off, offAttr: a second buffer of one float-2 attribute (GX mode's v7), or null. */
+static void set_buffer2(const void* verts, int stride, int entries, u64 perm, const void* off, int offAttr)
 {
 	if (!s_skipOff && s_bufValid && verts == s_bufVerts && stride == s_bufStride && entries == s_bufEntries &&
-	    perm == s_bufPerm)
+	    perm == s_bufPerm && off == s_bufOff && (!off || offAttr == s_bufOffAttr))
 		return;
 	C3D_BufInfo* bi = C3D_GetBufInfo();
 	BufInfo_Init(bi);
 	BufInfo_Add(bi, verts, stride, entries, perm);
+	if (off) BufInfo_Add(bi, off, 8, 1, (u64)offAttr);
 	s_bufVerts = verts;
+	s_bufOff = off;
+	s_bufOffAttr = offAttr;
 	s_bufStride = stride;
 	s_bufEntries = entries;
 	s_bufPerm = perm;
 	s_bufValid = 1;
+}
+static void set_buffer(const void* verts, int stride, int entries, u64 perm)
+{
+	set_buffer2(verts, stride, entries, perm, NULL, -1);
 }
 
 /* The shader's shortcuts for this draw (gx_pass.v.pica): each only skips work whose result the
@@ -2820,7 +2845,7 @@ static inline int gx_layout_same(const PicaGxLayout* a, const PicaGxLayout* b)
 {
 	return a->stride == b->stride && a->off_nrm == b->off_nrm && a->off_clr == b->off_clr && a->off_tex[0] == b->off_tex[0] &&
 	       a->off_tex[1] == b->off_tex[1] && a->off_tex[2] == b->off_tex[2] && a->off_mtx == b->off_mtx &&
-	       a->fixed_idx == b->fixed_idx;
+	       a->fixed_idx == b->fixed_idx && a->ind_off == b->ind_off;
 }
 
 static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUniforms* u, uint32_t matrices_dirty,
@@ -2958,7 +2983,9 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		s_uSentValid = !s_gpuTest;
 		s_uSentProj = proj;
 	}
-	set_buffer(verts, L->stride, s_gxEntries, s_gxPerm);
+	if (L->ind_off && (!pica_gx_ind_off || s_gxOffAttr < 0)) return 0;
+	set_buffer2(verts, L->stride, s_gxEntries, s_gxPerm, L->ind_off ? pica_gx_ind_off : NULL, s_gxOffAttr);
+	pica_gx_ind_off = NULL;
 	return 1;
 }
 
@@ -4498,6 +4525,7 @@ static void selftest_quad56(shaderProgram_s* prog, int gx)
 	AttrInfo_AddLoader(ai, 4, GPU_FLOAT, 2);
 	AttrInfo_AddLoader(ai, 5, GPU_FLOAT, 2);
 	AttrInfo_AddLoader(ai, 6, GPU_FLOAT, 1);
+	C3D_FixedAttribSet(AttrInfo_AddFixed(ai, REG_IND_OFF), 0.0f, 0.0f, 0.0f, 0.0f); /* no offsets */
 	s_mode = MODE_NONE; /* the attribute setup is the test's own */
 	s_gxLayoutValid = 0;
 	s_gxMatricesLoaded = 0;
@@ -4643,6 +4671,9 @@ static int vb_attribs(const struct VbField* f, int nf, u64* perm)
 			if (a < 0) return 0;
 			C3D_FixedAttribSet(a, 0.0f, 0.0f, r == REG_NRM ? 1.0f : 0.0f, r == REG_NRM ? 0.0f : 1.0f);
 		}
+	const int a = AttrInfo_AddFixed(ai, REG_IND_OFF); /* no offsets */
+	if (a < 0) return 0;
+	C3D_FixedAttribSet(a, 0.0f, 0.0f, 0.0f, 0.0f);
 	*perm = p;
 	return nf;
 }

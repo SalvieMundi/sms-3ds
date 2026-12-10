@@ -8,7 +8,8 @@
 ;
 ; cpu = false: GameCube vertices as the GX front half decoded them, transformed here.
 ;   v0 position (x, y, z), v1 normal, v2 the colour channel's colour (0..255), v3-v5 up to three
-;   texture coordinate attributes (s, t), v6 the position matrix row index (GX PNMTX: 0, 3, ..27).
+;   texture coordinate attributes (s, t), v6 the position matrix row index (GX PNMTX: 0, 3, ..27),
+;   v7 an offset added to unit 0's coordinate (an indirect stage's, per vertex; else 0).
 ;   P: position matrix rows 0-29 (XF memory words 0-119). N: normal matrix rows (matrix k's are
 ;   N[3k..3k+2], XF words 256 + 3 * row).
 ;   F: view space -> clip (GX projection, viewport and the PICA projection, composed on the CPU).
@@ -242,6 +243,8 @@
 				dp4 r9.y, T[1], r7
 			.end
 		.end
+		; unit 0's per-vertex offset (v7, 0 for most draws: the indirect stage's, PicaGxLayout.ind_off)
+		add r9, r9, v7
 		mov outtc0, r9
 
 		mov r9, k0.yyyy
