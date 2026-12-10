@@ -739,8 +739,12 @@ static const char kDefaultSettings[] =
     "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
     "# faster). Shadow Mario's colours:\n"
     "indirect_shadow_mario = on\n"
-    "# The heat haze's shimmer (with heat_haze on):\n"
+    "# The heat haze's shimmer (with heat_haze on): on (drawn on the GPU), split (as water, on the\n"
+    "# CPU path) or off:\n"
     "indirect_heat_haze = on\n"
+    "# How many steps the GPU's haze takes through its shimmer (1-4): 1 is blurred, more are sharper\n"
+    "# and cost the GPU more.\n"
+    "indirect_heat_haze_steps = 2\n"
     "# Water's ripples (off by default: their draws then take the CPU path, which transforms and\n"
     "# lights their many vertices on the CPU; about 30 ms a frame in Bianco Hills in Azahar):\n"
     "indirect_water = off\n"
@@ -831,6 +835,7 @@ extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.tx
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
 // indirect_water_piece, indirect_water_vertices
 extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
+extern "C" void GX3DS_SetHazeSteps(int steps);
 // sms-pc-port (patch 0055): settings.txt write_check, how often unreported writes are looked for.
 extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists);
 extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices);  // kind 1 heat haze, 2 water
@@ -1318,17 +1323,25 @@ static void* game_thread(void*)
 				return setting_value(kAutoPath, key, v, sizeof v) || setting_value(kSettingsPath, key, v, sizeof v) ? atoi(v)
 				                                                                                                     : def;
 			};
-			const bool sm = on("indirect_shadow_mario"), haze = on("indirect_heat_haze");
+			const bool sm = on("indirect_shadow_mario");
+			// The heat haze: on (on the GPU), split (as water, on the CPU path) or off.
+			const bool hazeSplit = (setting_value(kAutoPath, "indirect_heat_haze", v, sizeof v) ||
+			                        setting_value(kSettingsPath, "indirect_heat_haze", v, sizeof v)) &&
+			                       strcmp(v, "split") == 0;
+			const int haze = !on("indirect_heat_haze") ? 0 : hazeSplit ? 1 : 2;
 			const bool water = (setting_value(kAutoPath, "indirect_water", v, sizeof v) ||
 			                    setting_value(kSettingsPath, "indirect_water", v, sizeof v)) &&
 			                   strcmp(v, "on") == 0;
 			const int hp = num("indirect_heat_haze_piece", 8), hv = num("indirect_heat_haze_vertices", 6000);
 			const int wp = num("indirect_water_piece", 32), wv = num("indirect_water_vertices", 4000);
 			GX3DS_SetIndirect(sm, haze, water);
+			const int hs = num("indirect_heat_haze_steps", 2);
+			GX3DS_SetHazeSteps(hs);
 			GX3DS_SetIndirectSplit(1, hp, hv);
 			GX3DS_SetIndirectSplit(2, wp, wv);
-			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (pieces of %d px, %d vertices a frame), "
-			        "water %s (%d px, %d vertices)\n", sm ? "on" : "off", haze ? "on" : "off", hp, hv, water ? "on" : "off", wp, wv);
+			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (GPU: %d steps; split: pieces of %d px, %d vertices a frame), "
+			        "water %s (%d px, %d vertices)\n", sm ? "on" : "off", haze == 2 ? "on (GPU)" : haze ? "split" : "off", hs, hp, hv,
+			        water ? "on" : "off", wp, wv);
 		}
 		// Data nothing reported writing to: hashed again every 8 frames (textures) and 30 (display lists),
 		// as sms-pc-port does, or every 120 with write_check = seldom.
