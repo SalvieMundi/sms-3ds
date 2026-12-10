@@ -5604,6 +5604,37 @@ static bool hazeNoise(const IndUnit& d, int& lo, int& hi) {
 	return c.grey;
 }
 
+// The noise as an I8 texture (stored as L8, its alpha read from its grey), with its levels down to
+// 8x8, made from the decoded indirect texels and cached by their hash. GX's I4 noise is drawn from
+// FCRAM (L4 has no VRAM copy: vram_try); read from there by the step passes across most of the
+// screen, it cost the GPU about 3.9 ms a frame at Sirena Beach on a New 3DS. L8 gets a VRAM copy.
+static PicaTex* hazeNoiseTex(const IndUnit& d) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h, used;
+		PicaTex* tex;
+	};
+	static Entry cache[4];
+	static uint32_t clock;
+	for (Entry& e : cache)
+		if (e.tex && e.hash == d.hash && e.w == d.w && e.h == d.h) {
+			e.used = ++clock;
+			return e.tex;
+		}
+	if ((d.w & (d.w - 1)) || (d.h & (d.h - 1)) || d.w < 8 || d.h < 8 || d.w > 1024 || d.h > 1024) return nullptr;
+	int levels = 1;
+	while (levels < d.levels && (d.w >> levels) >= 8 && (d.h >> levels) >= 8) levels++;
+	PicaTex* t = pica_tex_create_mip(d.w, d.h, levels, 0.f, PICA_TF_I8);
+	if (!t) return nullptr;
+	for (int k = 0; k < levels; k++) pica_tex_upload_level(t, k, d.lv[k].at);
+	Entry* e = &cache[0];
+	for (Entry& c : cache)
+		if (c.used < e->used) e = &c;
+	pica_tex_free(e->tex);  // (deferred: the GPU may still read it)
+	e->hash = d.hash, e->w = d.w, e->h = d.h, e->used = ++clock, e->tex = t;
+	return t;
+}
+
 // False when the draw is not one this does (it then takes the split); st is the draw's state.
 static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
                         const EfbCopy* const ucopy[PICA_MAX_TEX], const int ucoord[PICA_MAX_TEX], PicaState& st,
@@ -5624,9 +5655,8 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 	if (((tg >> 1) & 1) || ((tg >> 4) & 7) != 0) return false;
 	int lo, hi;
 	if (!hazeNoise(d, lo, hi)) return false;
-	const EfbCopy* ncopy = nullptr;
-	PicaTex* noise = textureForMap(d.map, &ncopy);
-	if (!noise || ncopy) return false;
+	PicaTex* noise = hazeNoiseTex(d);
+	if (!noise) return false;
 	auto offAt = [&](float v, float o[2]) {  // as indOffsets
 		for (int r = 0; r < 2; r++)
 			o[r] = (d.m[r][0] * (v + float(d.bias[0])) + d.m[r][1] * (v + float(d.bias[1])) + d.m[r][2] * (v + float(d.bias[2]))) /
@@ -5641,7 +5671,7 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 	offAt(float(lo), o0), offAt(float(hi), o1);
 	const float span = hypotf((o1[0] - o0[0]) * d.size[0], (o1[1] - o0[1]) * d.size[1]);
 	const int maxSteps = std::min(4, (hi - lo) / (room >= 3 ? 8 : 16));
-	const int steps = std::min(std::min(maxSteps, s_hazeSteps), std::max(1, int(ceilf(span - 0.25f))));
+	const int steps = std::min(maxSteps, s_hazeSteps);
 	GpuUnitAdjust adj{};
 	adj.scale1[0] = d.scale[0], adj.scale1[1] = d.scale[1];
 	if (steps < 1) {  // too little noise to step through: one pass, at the middle (under a texel from the rest)
