@@ -3833,6 +3833,102 @@ static void translateSeaWrap(TevSetup& t, PicaState& st) {
 	st.buf_color = 0;
 }
 
+// The goop on the ground (the map M, I8, at texel for texel, and the goop's colour texture T):
+// stage 0 M + (A0 > M ? C0 : 0), compare R8_GT, unclamped; stage 1 that times T; on some stages
+// (Bianco Hills) a stage 2 times the lit colour; alpha (M + 128) / 2, tested >= 128, so the goop is
+// where M >= 128 and its rim where M is under A0 (160). GX reads a, b and c through their low
+// 8 bits (as Dolphin's TEV): Noki Bay's C0 (207, 216, 260) is added as (207, 216, 4), and stage 1
+// reads the rim's M + C0, 335-420, wrapped: (M - 49, M - 40, M + 4), about 0.4 T, a dark edge.
+// PICA stages clamp, so the general translation drew it at T or brighter, a bright line round
+// every patch. Here, exact for M >= 128 (all that passes the test): each channel of C0 that wraps
+// there (C0 >= 128 after the mask) subtracted as 256 - C0, the rest added; the compare a step from
+// saturating stages, 256 (A0 - M):
+//   R = M + Cadd - Csub; s = [M < A0]; colour = (s ? R : M) T (times the lit colour); alpha M.
+static bool isGoopRimSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if ((t.numStages != 2 && t.numStages != 3) || (t.colorEnv[0] & 0xFFFFFF) != 0x033928 ||
+	    low(t.alphaEnv[0]) != 0x00FFC0 || (t.colorEnv[1] & 0xFFFFFF) != 0x00F08F || low(t.alphaEnv[1]) != 0x31FF80)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0 || t.stagePair[0] == t.stagePair[1]) return false;
+	for (int s = 0; s < 2; s++)
+		if (t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;  // the textures unswizzled
+	// Stage 2: CPREV times RASC (colour channel 0, unswizzled), clamped, alpha as it is; no texture.
+	if (t.numStages == 3 && ((t.colorEnv[2] & 0xFFFFFF) != 0x08FA0F || low(t.alphaEnv[2]) != 0x00FF80 ||
+	                         ((t.order[2] >> 7) & 7) != 0 || t.swap[t.alphaEnv[2] & 3] != 0xE4))
+		return false;
+	return true;
+}
+
+static void translateGoopRim(TevSetup& t, PicaState& st) {
+	const bool lit = t.numStages == 3;
+	t.nUnits = 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	enum : uint16_t { OPC_ALPHA = 2 };
+	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0 (and A0)
+	const int c0[3] = {int(ra & 0xFF), int((bg >> 12) & 0xFF), int(bg & 0xFF)};  // as GX reads c: 8 bits
+	const int a0 = int((ra >> 12) & 0xFF);
+	uint32_t add = 0, sub = 0;
+	for (int c = 0; c < 3; c++) {
+		// (Wraps for every M from 128 at C0 >= 128, for none under 97; between, for part: taken as
+		// wrapping from 112.)
+		if (c0[c] >= 112) sub |= uint32_t(256 - c0[c]) << (8 * c);
+		else add |= uint32_t(c0[c]) << (8 * c);
+	}
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		return ps;
+	};
+	const uint8_t tex0 = SRC_TEX0, tex1 = SRC_TEX0 + 1;
+	// 0: M + Cadd; (A0 - M) * 4.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(tex0 | SRC_CONSTANT << 4);
+	s0.func_rgb = FN_ADD;
+	s0.src_alpha = uint16_t(SRC_CONSTANT | tex0 << 4);
+	s0.func_alpha = FN_SUBTRACT;
+	s0.scale_alpha = 2;
+	s0.color = add | uint32_t(a0) << 24;
+	// 1: R = that - Csub; (A0 - M) * 32.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_SUBTRACT;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_alpha = FN_ADD;
+	s1.scale_alpha = 2;
+	s1.color = sub;
+	// 2: R kept; s = (A0 - M) * 256, saturated: 1 for M under A0, 0 from it.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = SRC_PREVIOUS;
+	s2.func_rgb = FN_REPLACE;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	s2.scale_alpha = 2;
+	// 3: s ? R : M; alpha M.
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(SRC_PREVIOUS | tex0 << 4 | SRC_PREVIOUS << 8);
+	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s3.func_rgb = FN_INTERPOLATE;
+	s3.src_alpha = tex0;
+	s3.func_alpha = FN_REPLACE;
+	// 4: times T; 5: times the lit colour.
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_PREVIOUS | tex1 << 4);
+	s4.func_rgb = FN_MODULATE;
+	s4.src_alpha = SRC_PREVIOUS;
+	s4.func_alpha = FN_REPLACE;
+	if (lit) {
+		PicaTevStage& s5 = stage(5);
+		s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+		s5.func_rgb = FN_MODULATE;
+		s5.src_alpha = SRC_PREVIOUS;
+		s5.func_alpha = FN_REPLACE;
+	}
+	st.nstages = lit ? 6 : 5;
+	st.buf_rgb = st.buf_alpha = 0;
+	st.buf_color = 0;
+}
+
 // Bianco Hills' ground sparkle (two scrolling I4 textures over the paths, added to the screen at
 // source alpha): GX wraps it twice, colour C = (8 T1 ((2 T0) & 255)) & 255 (stage 2 unclamped,
 // the output masked to 8 bits, as Dolphin's TEV) and alpha A = RASA ((255 + T1 T0 RASA) & 255).
@@ -6429,6 +6525,8 @@ static void drawTriangles() {
 			translateStamp(tev, st);
 		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateSeaWrap(tev, st);
+		} else if (isGoopRimSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateGoopRim(tev, st);
 		} else if (isFourTexSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]] &&
 		           ptex[tev.stagePair[3]]) {
 			translateFourTex(tev, st);
