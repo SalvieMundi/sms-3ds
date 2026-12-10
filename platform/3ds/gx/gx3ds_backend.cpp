@@ -5265,7 +5265,7 @@ static void flattenSpans() {
 enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
 static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
 static int s_hazeMode = 2;  // indirect_heat_haze: 0 off, 1 split (CPU path), 2 GPU (drawHazeGpu)
-static int s_hazeSteps = 2;  // indirect_heat_haze_steps: most steps through the noise (drawHazeGpu)
+static int s_hazeSteps = 2;  // indirect_heat_haze_steps: steps through the noise (drawHazeGpu)
 // Each kind's split: pieces of at least s_indPiece EFB pixels of the part on screen, and at most
 // s_indCap vertices a frame added by it (settings.txt indirect_heat_haze_piece and _vertices,
 // indirect_water_piece and _vertices; Shadow Mario's fixed). Water's follows screen size only (its
@@ -5569,10 +5569,9 @@ static inline void indOffsetFx(const IndUnit& d, const IndUnit::Level& l, int32_
 // one line) the draw is made on the GPU at the offset of the noise's lowest value, then again at
 // the ends of steps through its range, each blended over the passes before by how far v, read
 // from the noise on unit 1 at each pixel, is through the step: S(p + O(v)) for the screen copy S,
-// piecewise linear in v. Steps about a texel of the copy apart: one step across the whole range
-// (about 3 texels at Sirena Beach) showed a double image, blurred, where w is near 1/2. Against
-// the split, the offset follows the noise at every pixel rather than at vertices 8 px apart, and
-// the draw adds no vertices or CPU transform (about 4 ms a frame at Sirena Beach in Azahar).
+// piecewise linear in v. Against the split, the offset follows the noise at every pixel rather than
+// at vertices 8 px apart, and the draw adds no vertices or CPU transform: at Sirena Beach on a New
+// 3DS, 1.1 ms a frame faster (CPU fallbacks 2.9 ms less, GPU 1.6 ms more for two steps).
 
 // Whether an indirect texture is grey, and its lowest and highest value (level 0; the smaller
 // levels average them, so stay within), cached by its hash.
@@ -5662,14 +5661,12 @@ static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const 
 			o[r] = (d.m[r][0] * (v + float(d.bias[0])) + d.m[r][1] * (v + float(d.bias[1])) + d.m[r][2] * (v + float(d.bias[2]))) /
 			       d.size[r];
 	};
-	// Steps: the noise's range cut in parts whose offsets lie about a texel of the screen copy apart
-	// (two lookups much further apart blended at w near 1/2 show a double image: blurred), at most
-	// indirect_heat_haze_steps (each a pass over the haze: about 1 ms of GPU time on a New 3DS at
-	// Sirena Beach) and 4, each at least 8 values of noise (w's gain, 255 / that, within the stages'
-	// scales).
+	// Steps: the noise's range cut in indirect_heat_haze_steps equal parts (two lookups far apart
+	// blended at w near 1/2 show a double image: one step across Sirena Beach's 3 texels was blurred,
+	// two hide it), fewer when a part would be under 8 values of noise (w's gain, 255 / that, within
+	// the stages' scales). Two step passes cost the GPU about 1.6 ms a frame there on a New 3DS.
 	float o0[2], o1[2];
 	offAt(float(lo), o0), offAt(float(hi), o1);
-	const float span = hypotf((o1[0] - o0[0]) * d.size[0], (o1[1] - o0[1]) * d.size[1]);
 	const int maxSteps = std::min(4, (hi - lo) / (room >= 3 ? 8 : 16));
 	const int steps = std::min(maxSteps, s_hazeSteps);
 	GpuUnitAdjust adj{};
