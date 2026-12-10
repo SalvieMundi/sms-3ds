@@ -4598,6 +4598,20 @@ static void gxLight(int i, GxLight& l) {
 	memcpy(l.pos, w + 10, 12);
 	memcpy(l.dir, w + 13, 12);
 }
+// The lights as gxLighting reads them, decoded once a draw rather than at every vertex: the CPU
+// path's lit draws (Shadow Mario's, Bowser's) read them per vertex, light and channel.
+// gxLightsChanged marks them stale; the CPU path calls it before each draw, as the XF words
+// change only between draws.
+static GxLight s_lightC[8];
+static uint8_t s_lightOk;  // bit i: s_lightC[i] holds light i
+static inline void gxLightsChanged() { s_lightOk = 0; }
+static inline const GxLight& gxLightCached(int i) {
+	if (!((s_lightOk >> i) & 1)) {
+		gxLight(i, s_lightC[i]);
+		s_lightOk |= uint8_t(1u << i);
+	}
+	return s_lightC[i];
+}
 // A lit part (colour, or alpha) that comes out at 1 whatever the normals: its ambient full (255)
 // and its lights only adding (diffuse none or clamp; attenuation numerators are clamped at 0, so
 // distance coefficients not below 0). J3D materials light the alpha that way (ALPHA0CTRL 0x0706
@@ -4694,8 +4708,7 @@ static void gxLighting(uint32_t cctrl, uint32_t actrl, uint32_t amb, uint32_t aa
 		for (int c = c0; c < c1; c++)
 			out[c] = ((ctrl >> 6) & 1) ? (av ? av[c] * (1.0f / 255.0f) : 1.0f) : float((a >> (24 - 8 * c)) & 0xFF) * (1.0f / 255.0f);
 		for (uint32_t m = chanLights(ctrl); m; m &= m - 1) {
-			GxLight l;
-			gxLight(__builtin_ctz(m), l);
+			const GxLight& l = gxLightCached(__builtin_ctz(m));
 			const float t = gxLightTerm(ctrl, l, p, n);
 			for (int c = c0; c < c1; c++) out[c] += t * l.col[c];
 		}
@@ -5074,6 +5087,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		if (!lit) {
 			float f[4];
 			const float origin[3] = {0, 0, 0};
+			gxLightsChanged();
 			gxLighting(cctrl, actrl, amb, aamb, origin, nullptr, nullptr, nullptr, f);
 			for (int c = 0; c < 4; c++) u.CS[c] *= f[c], u.CM[c] *= f[c];
 		} else {  // (a part litC / litA leaves out comes out at 1: ambient 1, no lights)
@@ -5821,10 +5835,17 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 				default: return (H + G) * v.w - v.y;
 			}
 		};
+		// Tested per vertex where there are fewer vertices than indices (a vertex outside that no
+		// index reaches only sends the draw through the clipping below, which then keeps every triangle
+		// as it is): the same answer for the draws that matter, a third of the work or less.
 		bool clip = false;
-		for (uint32_t i = 0; i < nidx && !clip; i++)
-			if (iidx[i] < n)
-				for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[iidx[i]], pl) < 0.f;
+		if (n < nidx)
+			for (uint32_t i = 0; i < n && !clip; i++)
+				for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[i], pl) < 0.f;
+		else
+			for (uint32_t i = 0; i < nidx && !clip; i++)
+				if (iidx[i] < n)
+					for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[iidx[i]], pl) < 0.f;
 		if (clip) {
 			s_clipVtx.assign(in, in + n);
 			s_clipCrd.assign(crd, crd + size_t(n) * PICA_MAX_TEX * 2);
@@ -5898,30 +5919,46 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 				return;
 			}
 	};
+	// Each vertex's place on screen (EFB pixels, clamped to it; which sides it is off) and in the
+	// indirect texture, once a vertex rather than at each of the triangles that share it.
+	struct VtxPlace {
+		float sx, sy, tx, ty;
+		uint8_t front, outL, outR, outT, outB;
+	};
+	static std::vector<VtxPlace> s_place;
+	s_place.resize(n);
+	for (uint32_t v = 0; v < n; v++) {
+		VtxPlace& p = s_place[v];
+		p.front = !(in[v].w <= 0.f);
+		if (!p.front) continue;
+		const float x = in[v].x / in[v].w, y = in[v].y / in[v].w;
+		p.outL = x < 0.f, p.outR = x > float(PICA_EFB_WIDTH), p.outT = y < 0.f, p.outB = y > float(PICA_EFB_HEIGHT);
+		p.sx = x < 0.f ? 0.f : x > float(PICA_EFB_WIDTH) ? float(PICA_EFB_WIDTH) : x;
+		p.sy = y < 0.f ? 0.f : y > float(PICA_EFB_HEIGHT) ? float(PICA_EFB_HEIGHT) : y;
+		texPos(v, p.tx, p.ty);
+	}
 	uint64_t total = 0;
 	for (uint32_t t = 0; t < ntri; t++) {
 		const uint16_t* tri = iidx + 3 * t;
 		float tl = 0.f, pl = 0.f;
-		bool front = true;
-		// Its corners on screen (EFB pixels), clamped to it: only the part that shows is split, and
-		// none of one wholly off one side.
-		float sx[3], sy[3];
-		int outL = 0, outR = 0, outT = 0, outB = 0;
-		for (int e = 0; e < 3 && front; e++) {
-			if (tri[e] >= n || in[tri[e]].w <= 0.f) { front = false; break; }
-			const float x = in[tri[e]].x / in[tri[e]].w, y = in[tri[e]].y / in[tri[e]].w;
-			outL += x < 0.f, outR += x > float(PICA_EFB_WIDTH), outT += y < 0.f, outB += y > float(PICA_EFB_HEIGHT);
-			sx[e] = x < 0.f ? 0.f : x > float(PICA_EFB_WIDTH) ? float(PICA_EFB_WIDTH) : x;
-			sy[e] = y < 0.f ? 0.f : y > float(PICA_EFB_HEIGHT) ? float(PICA_EFB_HEIGHT) : y;
+		// Its corners on screen, clamped to it: only the part that shows is split, and none of one wholly
+		// off one side.
+		bool front = tri[0] < n && tri[1] < n && tri[2] < n;
+		const VtxPlace* c[3];
+		if (front) {
+			c[0] = &s_place[tri[0]], c[1] = &s_place[tri[1]], c[2] = &s_place[tri[2]];
+			front = c[0]->front && c[1]->front && c[2]->front &&
+			        c[0]->outL + c[1]->outL + c[2]->outL < 3 && c[0]->outR + c[1]->outR + c[2]->outR < 3 &&
+			        c[0]->outT + c[1]->outT + c[2]->outT < 3 && c[0]->outB + c[1]->outB + c[2]->outB < 3;
 		}
-		if (outL == 3 || outR == 3 || outT == 3 || outB == 3) front = false;
-		for (int e = 0; e < 3 && front; e++) {
-			const int f = (e + 1) % 3;
-			float ax, ay, bx, by;
-			texPos(tri[e], ax, ay);
-			texPos(tri[f], bx, by);
-			tl = std::max(tl, sqrtf((ax - bx) * (ax - bx) + (ay - by) * (ay - by)));
-			pl = std::max(pl, sqrtf((sx[e] - sx[f]) * (sx[e] - sx[f]) + (sy[e] - sy[f]) * (sy[e] - sy[f])));
+		if (front) {  // the longest edge in each: sqrtf keeps order, so one root of the largest square
+			float t2 = 0.f, p2 = 0.f;
+			for (int e = 0; e < 3; e++) {
+				const VtxPlace &a = *c[e], &b = *c[(e + 1) % 3];
+				t2 = std::max(t2, (a.tx - b.tx) * (a.tx - b.tx) + (a.ty - b.ty) * (a.ty - b.ty));
+				p2 = std::max(p2, (a.sx - b.sx) * (a.sx - b.sx) + (a.sy - b.sy) * (a.sy - b.sy));
+			}
+			tl = sqrtf(t2), pl = sqrtf(p2);
 		}
 		lods[t] = front && pl > 0.f ? log2f(std::max(1.f, tl / pl)) : 0.f;
 		const float byScreen = pl / s_indPiece[kind];
@@ -6014,6 +6051,75 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 			}
 			nv += uint32_t(L - 1);
 		}
+		const IndUnit::Level* fl[PICA_MAX_TEX];
+		int32_t fx0[PICA_MAX_TEX][2], fdi[PICA_MAX_TEX][2], fdj[PICA_MAX_TEX][2];
+		bool fixed = true;
+		for (int u = 0; u < PICA_MAX_TEX && fixed; u++) {
+			if (!ind[u].on) continue;
+			const IndUnit& d = ind[u];
+			const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lods[t] + 0.5f))];
+			fl[u] = &l;
+			for (int c = 0; c < 2; c++) {
+				const float k = d.scale[c] * float(c ? l.h : l.w);
+				float p[3];
+				for (int q = 0; q < 3; q++) p[q] = crd[size_t(vi[q]) * PICA_MAX_TEX * 2 + u * 2 + c] * k - 0.5f;
+				if (d.repeat[c]) {  // moved by whole repeats near 0, so that it fits 16.16
+					const float sz = float(c ? l.h : l.w), sh = floorf(p[0] / sz) * sz;
+					for (float& x : p) x -= sh;
+				}
+				bool ok = true;
+				for (float x : p) ok = ok && fabsf(x) < 16384.f;
+				if (!ok) {
+					fixed = false;
+					break;
+				}
+				const int32_t a = int32_t(p[0] * 65536.f), b = int32_t(p[1] * 65536.f), e = int32_t(p[2] * 65536.f);
+				fx0[u][c] = a, fdi[u][c] = (b - a) / L, fdj[u][c] = (e - a) / L;
+			}
+		}
+		// A triangle not split (L = 1: Shadow Mario far off, the far parts of water and haze): its corners
+		// as they came, each with its offset taken once, by the same sums as the lattice below takes at
+		// (0, 0), (1, 0) and (0, 1), without the lattice's interpolation set-up. Shadow Mario a few pixels
+		// across at Pinna Park (~8 such draws a frame) cost 12.7 ms of the render thread on a New 3DS,
+		// most of it, by Azahar's count, in this function rather than in their ~80 vertices each.
+		if (L == 1) {
+			uint16_t c3[3];
+			for (int k = 0; k < 3; k++) {
+				int32_t& at = s_cornerAt[vi[k]];
+				if (at >= 0) {
+					c3[k] = uint16_t(at);
+					continue;
+				}
+				at = int32_t(nv);
+				c3[k] = uint16_t(nv);
+				PicaVtx& o = ov[nv++];
+				o = in[vi[k]];
+				const int i = k == 1, j = k == 2;
+				for (int u = 0; u < PICA_MAX_TEX; u++) {
+					if (!ind[u].on) continue;
+					float os, ot;
+					if (fixed) {
+						int32_t qs, qt;
+						indOffsetFx(ind[u], *fl[u], fx0[u][0] + i * fdi[u][0] + j * fdj[u][0], fx0[u][1] + i * fdi[u][1] + j * fdj[u][1], qs, qt);
+						os = float(qs) * kq[u][0], ot = float(qt) * kq[u][1];
+					} else {
+						const float* C0 = crd + size_t(vi[0]) * PICA_MAX_TEX * 2;
+						const float* C1 = crd + size_t(vi[1]) * PICA_MAX_TEX * 2;
+						const float* C2 = crd + size_t(vi[2]) * PICA_MAX_TEX * 2;
+						const float fi = float(i), fj = float(j);
+						float c[2];
+						for (int e = 0; e < 2; e++)
+							c[e] = C0[u * 2 + e] + fi * ((C1[u * 2 + e] - C0[u * 2 + e]) / 1.f) + fj * ((C2[u * 2 + e] - C0[u * 2 + e]) / 1.f);
+						indOffset(ind[u], c[0], c[1], os, ot, lods[t]);
+					}
+					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
+					o.tc[u][0] += os * q;
+					o.tc[u][1] += ot * q;
+				}
+			}
+			oi[ni++] = c3[0], oi[ni++] = c3[1], oi[ni++] = c3[2];
+			continue;
+		}
 		// The corners' attributes, and their steps for i and j (a lattice point: the first corner, plus i
 		// and j steps), copied out first: read through pointers, each store to a new vertex (which might
 		// alias them, as far as the compiler knows) had them read again.
@@ -6046,32 +6152,6 @@ static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool pro
 		for (int a = 0; a < PICA_MAX_TEX * 2; a++) {
 			Ci[a] = (crd[size_t(vi[1]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
 			Cj[a] = (crd[size_t(vi[2]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
-		}
-		const IndUnit::Level* fl[PICA_MAX_TEX];
-		int32_t fx0[PICA_MAX_TEX][2], fdi[PICA_MAX_TEX][2], fdj[PICA_MAX_TEX][2];
-		bool fixed = true;
-		for (int u = 0; u < PICA_MAX_TEX && fixed; u++) {
-			if (!ind[u].on) continue;
-			const IndUnit& d = ind[u];
-			const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lods[t] + 0.5f))];
-			fl[u] = &l;
-			for (int c = 0; c < 2; c++) {
-				const float k = d.scale[c] * float(c ? l.h : l.w);
-				float p[3];
-				for (int q = 0; q < 3; q++) p[q] = crd[size_t(vi[q]) * PICA_MAX_TEX * 2 + u * 2 + c] * k - 0.5f;
-				if (d.repeat[c]) {  // moved by whole repeats near 0, so that it fits 16.16
-					const float sz = float(c ? l.h : l.w), sh = floorf(p[0] / sz) * sz;
-					for (float& x : p) x -= sh;
-				}
-				bool ok = true;
-				for (float x : p) ok = ok && fabsf(x) < 16384.f;
-				if (!ok) {
-					fixed = false;
-					break;
-				}
-				const int32_t a = int32_t(p[0] * 65536.f), b = int32_t(p[1] * 65536.f), e = int32_t(p[2] * 65536.f);
-				fx0[u][c] = a, fdi[u][c] = (b - a) / L, fdj[u][c] = (e - a) / L;
-			}
 		}
 		uint16_t lt[17 * 18 / 2];  // the triangle's lattice points' vertices, row by row
 		for (int j = 0, k = 0; j <= L; j++) {
@@ -6989,6 +7069,7 @@ static void drawTriangles() {
 		oidx = s_traceIdx.data();
 	}
 	const uint64_t perfXform0 = perfTick();
+	gxLightsChanged();
 
 	// Projection (GXSetProjection) and viewport (GXSetViewport), as the GX shader reads them.
 	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3),
@@ -7024,6 +7105,9 @@ static void drawTriangles() {
 		if (type == 2 || type == 3) srtgChan |= 1u << (type - 2);
 	}
 
+	float copyM[PICA_MAX_TEX][4];  // each copy unit's copyMap, the same for every vertex
+	for (int u = 0; u < PICA_MAX_TEX; u++)
+		if (ucopy[u]) copyMap(ucopy[u], copyM[u][0], copyM[u][1], copyM[u][2], copyM[u][3]);
 	for (uint32_t i = 0; i < n; i++) {
 		const uint8_t* v = r_verts + size_t(i) * r_stride;
 		float pos[3];
@@ -7070,11 +7154,10 @@ static void drawTriangles() {
 			}
 			float q = 1.f;
 			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr, chanRG);
-			if (const EfbCopy* c = ucopy[u]) {  // through the copy's source rectangle into its texture's window
-				float as, bs, at, bt;
-				copyMap(c, as, bs, at, bt);
-				tc[0] = tc[0] * as + bs * q;
-				tc[1] = tc[1] * at + bt * q;
+			if (ucopy[u]) {  // through the copy's source rectangle into its texture's window
+				const float* cm = copyM[u];
+				tc[0] = tc[0] * cm[0] + cm[1] * q;
+				tc[1] = tc[1] * cm[2] + cm[3] * q;
 			}
 			if (indirect && ind[u].on) {  // the indirect stage's coordinates here (offsets: indSubdivide)
 				float* ic = &s_indCrd[(size_t(i) * PICA_MAX_TEX + u) * 2];
