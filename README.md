@@ -95,6 +95,9 @@ The ones a player may want:
 - `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
   over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
   widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).
+- `movie_aspect`: the movies' shape, as `aspect` by default: `wide` shows every movie at the
+  widescreen movies' 1.87:1, `4:3` every movie at 4:3, `stretch` fills the whole screen, and
+  `original` shows each at its own file's shape (some are 4:3, most 1.87:1).
 - `render_size`: the pixels the game draws, `400x240` by default (1:1 with the screen), at most
   `512x256`; fewer is less GPU work but less detail.
 - `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).

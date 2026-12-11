@@ -3971,7 +3971,7 @@ void pica_present(void)
 	s_botShown = s_botDrawn;
 	s_botDrawn = 0;
 	/* The EFB texture as one quad over the whole top screen (4:3: its middle, the sides cleared). */
-	if (s_aspect43) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0x000000FF, 0);
+	if (s_aspect43) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB8: 0x000000FF is blue) */
 	draw_on(s_top);
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;

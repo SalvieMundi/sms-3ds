@@ -34,6 +34,7 @@ which script to run again after a change to which folder. Two rules:
 |---|---|
 | `boot_stage = 1-0` | Boot straight into a stage and episode (1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor, ...) |
 | `skip_movies = on` | Skip the movies |
+| `test_movie = N` | Play movie N (0-19, `TMovieDirector`'s table) in place of the first one, at boot |
 | `quit_after = 30` | Quit after that many seconds of play |
 | `buttons = 28:ZR+SUP:4` | Hold buttons at a time, for a while (A B X Y L R ZL ZR START SELECT, D-pad UP DOWN LEFT RIGHT, Circle Pad SUP SDOWN SLEFT SRIGHT, C-stick CUP CDOWN CLEFT CRIGHT) |
 | `shots = 29,31.5` | Save the frame at those times (`sdmc:/sms/shot-<tenths>.ppm`) |
