@@ -98,8 +98,11 @@ SMSLIBS  += -Wl,--wrap=GPUCMD_Add
 # and libstdc++ use variable-size ones. Expected, and checked where structs cross over.
 SMSLIBS  += -Wl,--no-enum-size-warning
 ifeq ($(HEAPMAP),1)
+ifeq ($(HEAPCHECK),1)
+$(error HEAPMAP=1 and HEAPCHECK=1 both wrap free: build one at a time)
+endif
 SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memalign -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj
-SMSLIBS  += -Wl,--wrap=_sbrk_r
+SMSLIBS  += -Wl,--wrap=_sbrk_r -Wl,--wrap=free
 endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj

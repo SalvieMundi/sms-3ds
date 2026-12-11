@@ -11,6 +11,7 @@
 #include <reent.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 extern "C" {
 void* __real_malloc(size_t n);
@@ -20,6 +21,9 @@ void* __real_calloc(size_t a, size_t b);
 void* __real__Znwj(size_t n);
 void* __real__Znaj(size_t n);
 void* __real__sbrk_r(struct _reent* r, ptrdiff_t incr);
+void __real_free(void* p);
+void __malloc_lock(struct _reent*);
+void __malloc_unlock(struct _reent*);
 }
 
 namespace {
@@ -35,6 +39,84 @@ volatile uint32_t s_head, s_tail, s_lost;
 __thread size_t t_req;
 __thread void* t_caller;
 __thread int t_inNew;
+
+// Every live allocation's caller, by address (open addressing, linear probing, deletion by backward
+// shift), in linear memory so the table does not change the heap it describes. newlib's own internal
+// allocations (stdio buffers and the like) do not pass through the wraps and show as unknown.
+const uint32_t kOwners = 1u << 18;
+struct Owner {
+	uintptr_t p;
+	void* caller;
+};
+Owner* s_own;
+uint32_t s_ownN, s_ownFull;
+LightLock s_ownLock = 1;  // (what LightLock_Init stores: unlocked)
+bool s_ownInit;
+// Set while the table itself allocates (linearAlloc's own bookkeeping goes through malloc): those
+// allocations are not recorded, so the wraps never wait on the lock their own thread holds.
+__thread int t_inOwn;
+inline uint32_t ownHash(uintptr_t p) { return uint32_t((p >> 3) * 2654435761u) & (kOwners - 1); }
+void ownPut(void* ptr, void* caller) {
+	if (!ptr || t_inOwn) return;
+	if (!__atomic_load_n(&s_ownInit, __ATOMIC_ACQUIRE)) {  // the table, before taking the lock
+		t_inOwn = 1;
+		Owner* t = (Owner*)linearAlloc(sizeof(Owner) * kOwners);
+		if (t) memset(t, 0, sizeof(Owner) * kOwners);
+		t_inOwn = 0;
+		LightLock_Lock(&s_ownLock);
+		if (!s_ownInit) {
+			s_own = t;
+			__atomic_store_n(&s_ownInit, true, __ATOMIC_RELEASE);
+			t = nullptr;
+		}
+		LightLock_Unlock(&s_ownLock);
+		if (t) {
+			t_inOwn = 1;
+			linearFree(t);
+			t_inOwn = 0;
+		}
+	}
+	LightLock_Lock(&s_ownLock);
+	if (s_own && s_ownN < kOwners * 3 / 4) {
+		uint32_t i = ownHash(uintptr_t(ptr));
+		while (s_own[i].p && s_own[i].p != uintptr_t(ptr)) i = (i + 1) & (kOwners - 1);
+		if (!s_own[i].p) s_ownN++;
+		s_own[i] = Owner{uintptr_t(ptr), caller};
+	} else
+		s_ownFull++;
+	LightLock_Unlock(&s_ownLock);
+}
+void ownDel(void* ptr) {
+	if (!ptr || !s_own || t_inOwn) return;
+	LightLock_Lock(&s_ownLock);
+	uint32_t i = ownHash(uintptr_t(ptr));
+	while (s_own[i].p && s_own[i].p != uintptr_t(ptr)) i = (i + 1) & (kOwners - 1);
+	if (s_own[i].p) {
+		s_ownN--;
+		uint32_t j = i;
+		for (;;) {  // backward shift
+			s_own[i].p = 0;
+			for (;;) {
+				j = (j + 1) & (kOwners - 1);
+				if (!s_own[j].p) {
+					LightLock_Unlock(&s_ownLock);
+					return;
+				}
+				const uint32_t h = ownHash(s_own[j].p);
+				if (i <= j ? (h <= i || h > j) : (h <= i && h > j)) break;
+			}
+			s_own[i] = s_own[j];
+			i = j;
+		}
+	}
+	LightLock_Unlock(&s_ownLock);
+}
+void* ownGet(uintptr_t ptr) {  // (caller holds s_ownLock)
+	uint32_t i = ownHash(ptr);
+	while (s_own[i].p && s_own[i].p != ptr) i = (i + 1) & (kOwners - 1);
+	return s_own[i].p ? s_own[i].caller : nullptr;
+}
+uintptr_t s_base;  // the heap's start (the first growth)
 
 uint32_t threadId() {
 	u32 id = 0;
@@ -65,24 +147,37 @@ void* __wrap__Znaj(size_t n) {
 void* __wrap_calloc(size_t a, size_t b) {
 	t_req = a * b;
 	t_caller = __builtin_return_address(0);
-	return __real_calloc(a, b);
+	void* p = __real_calloc(a, b);
+	ownPut(p, t_caller);
+	return p;
 }
 void* __wrap_malloc(size_t n) {
 	if (!t_inNew) {
 		t_req = n;
 		t_caller = __builtin_return_address(0);
 	}
-	return __real_malloc(n);
+	void* p = __real_malloc(n);
+	ownPut(p, t_caller);
+	return p;
 }
 void* __wrap_realloc(void* p, size_t n) {
 	t_req = n;
 	t_caller = __builtin_return_address(0);
-	return __real_realloc(p, n);
+	void* q = __real_realloc(p, n);
+	if (q || !n) ownDel(p);
+	ownPut(q, t_caller);
+	return q;
 }
 void* __wrap_memalign(size_t a, size_t n) {
 	t_req = n;
 	t_caller = __builtin_return_address(0);
-	return __real_memalign(a, n);
+	void* p = __real_memalign(a, n);
+	ownPut(p, t_caller);
+	return p;
+}
+void __wrap_free(void* p) {
+	ownDel(p);
+	__real_free(p);
 }
 // (Inside malloc's lock: only the ring.)
 void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
@@ -95,7 +190,89 @@ void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
 			s_lost++;
 		}
 	}
-	return __real__sbrk_r(r, incr);
+	void* got = __real__sbrk_r(r, incr);
+	if (!s_base && got != (void*)-1) s_base = uintptr_t(got);
+	return got;
+}
+
+// The holes and what keeps them apart: newlib's chunks walked from the heap's start (each chunk's
+// second word is its size, bit 0 whether the chunk before it is in use), with malloc's lock held.
+// Each allocated chunk next to a free one is counted against its caller, with the free bytes beside
+// it: the allocations that keep the holes from joining.
+namespace {
+struct Pin {
+	void* caller;
+	uint32_t n, bytes, freeBeside;
+};
+Pin s_pins[512];
+uint32_t s_nPins;
+void pinAdd(void* caller, uint32_t bytes, uint32_t freeBeside) {
+	uint32_t i;
+	for (i = 0; i < s_nPins; i++)
+		if (s_pins[i].caller == caller) break;
+	if (i == s_nPins) {
+		if (s_nPins == 512) return;
+		s_pins[s_nPins++] = Pin{caller, 0, 0, 0};
+	}
+	s_pins[i].n++;
+	s_pins[i].bytes += bytes;
+	s_pins[i].freeBeside += freeBeside;
+}
+}  // namespace
+static void holeReport(uint32_t frame) {
+	if (!s_base || !s_own) return;
+	struct _reent* r = _REENT;
+	__malloc_lock(r);
+	LightLock_Lock(&s_ownLock);
+	const uintptr_t end = uintptr_t(__real__sbrk_r(r, 0));
+	uintptr_t c = (s_base + 7) & ~uintptr_t(7);
+	// chunk sizes: (free chunks, not the top) by size class
+	static const uint32_t kCls[] = {256, 4096, 32768, 131072, 524288, 0xFFFFFFFFu};
+	uint32_t clsN[6] = {}, clsB[6] = {};
+	s_nPins = 0;
+	uint32_t prevSize = 0, nChunks = 0, bad = 0;
+	bool prevFree = false;
+	uintptr_t prevC = 0;
+	while (c + 8 <= end) {
+		const uint32_t sz = *(const uint32_t*)(c + 4) & ~7u;
+		if (sz < 16 || c + sz > end) {
+			bad = 1;
+			break;
+		}
+		const uintptr_t next = c + sz;
+		if (next + 8 > end) break;  // the top chunk
+		const bool inuse = *(const uint32_t*)(next + 4) & 1;
+		nChunks++;
+		if (!inuse) {
+			int k = 0;
+			while (sz > kCls[k]) k++;
+			clsN[k]++;
+			clsB[k] += sz;
+			if (prevC && !prevFree) pinAdd(ownGet(prevC + 8), prevSize, sz);  // the chunk before it
+		} else if (prevFree)
+			pinAdd(ownGet(c + 8), sz, prevSize);  // the chunk after a free one
+		prevFree = !inuse;
+		prevSize = sz;
+		prevC = c;
+		c = next;
+	}
+	LightLock_Unlock(&s_ownLock);
+	__malloc_unlock(r);
+	fprintf(stderr, "[holes] f=%lu: %lu chunks%s; free (not the top), by size <=256 B / 4 KB / 32 KB / 128 KB / 512 KB / more:",
+	        (unsigned long)frame, (unsigned long)nChunks, bad ? " (WALK STOPPED: unexpected chunk)" : "");
+	for (int k = 0; k < 6; k++) fprintf(stderr, " %lu (%lu KB)", (unsigned long)clsN[k], (unsigned long)(clsB[k] >> 10));
+	fprintf(stderr, " | %lu owners known, %lu not recorded\n", (unsigned long)s_ownN, (unsigned long)s_ownFull);
+	// the callers bordering the most free space
+	for (int round = 0; round < 25; round++) {
+		uint32_t best = 0xFFFFFFFFu, bestF = 0;
+		for (uint32_t i = 0; i < s_nPins; i++)
+			if (s_pins[i].freeBeside > bestF) best = i, bestF = s_pins[i].freeBeside;
+		if (best == 0xFFFFFFFFu || bestF < (16u << 10)) break;
+		const Pin& q = s_pins[best];
+		fprintf(stderr, "[holes]   caller %p: %lu blocks (%lu KB) beside %lu KB free\n", q.caller, (unsigned long)q.n,
+		        (unsigned long)(q.bytes >> 10), (unsigned long)(q.freeBeside >> 10));
+		s_pins[best].freeBeside = 0;
+	}
 }
 
 // The game thread's stack (kGameStack in main.cpp), painted below the entry's frame so the poll can
@@ -127,6 +304,13 @@ static void stackReport(uint32_t frame) {
 extern uint8_t* port_ar_memory(uint32_t* size, uint32_t** alloc);
 void SMS3DS_HeapMapPoll(uint32_t frame) {
 	stackReport(frame);
+	{
+		static uint32_t last;
+		if (frame - last >= 900) {
+			last = frame;
+			holeReport(frame);
+		}
+	}
 	{  // ARAM's 64 KB blocks holding anything but zeros: its audio part (JKRAram::create(0xF40000, ...)), the rest
 		static uint32_t last;
 		if (frame - last >= 1800) {
