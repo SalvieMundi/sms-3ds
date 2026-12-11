@@ -44,6 +44,10 @@ uint32_t GX3DS_FrameRecording(void);
 uint32_t GX3DS_FramesRendered(void);
 void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v);
 void GX3DS_ForgetMoviePlanes(void);
+int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3]);
+void GX3DS_MovieDirectWritten(void* const planes[3]);
+void GX3DS_MovieDirectDrop(void* const planes[3]);
+void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3]);
 int OSDisableInterrupts(void);
 int OSRestoreInterrupts(int level);
 void* OSGetCurrentThread(void);
@@ -72,6 +76,7 @@ LightEvent s_go;
 OSThreadQueue3ds s_waiters;
 int s_state;  // 0 not started, 1 worker running, -1 no worker (decode in place)
 uint64_t s_ticks, s_frames, s_logTick;
+uint32_t s_directFrames;  // frames written straight into the textures (movie_upload = direct)
 
 // Row pipeline: kSlots row buffers; the worker fills row r into slot r % kSlots once the helper
 // has finished row r - kSlots.
@@ -91,6 +96,9 @@ uint32_t s_renderWaits;               // decodes that had to wait for it (each a
 // second (New 3DS: 47 ms of decoding plus 8-110 ms of waiting, every frame).
 int s_overlap = 1;
 uint32_t s_waitFrame;  // the render side's frame the planes' writer waits for
+// movie_upload = direct: this frame's pixels go straight into the planes' GPU textures (the render
+// side then only flushes them); in place: written to the game's planes after all (no helper).
+bool s_direct, s_inPlace;
 
 void waitRender(uint32_t frame) {
 	// Signed difference (the counters wrap); 100 ms at most, should frames stop being drawn.
@@ -135,11 +143,25 @@ bool startHelper() {
 void worker(void*) {
 	for (;;) {
 		LightEvent_Wait(&s_go);
+		void* const planes[3] = {s_job.y, s_job.u, s_job.v};
+		void* data[3];
+		uint32_t pw[3], ph[3];
+		s_direct = GX3DS_MovieDirect(planes, data, pw, ph) != 0;
+		s_inPlace = false;
+		THP3DS_SetPicaOut(s_direct ? data : nullptr, pw, ph);
+		// (Written straight into the textures too: the set was last drawn a frame before this one at
+		// least, as the player frees a set only after the frame that drew it, and the render side
+		// runs at most a frame ahead of the GPU.)
 		s_waitFrame = s_job.frame;
-		if (!s_overlap) waitRender(s_job.frame);
+		if (!s_overlap) waitRender(s_waitFrame);
 		const uint64_t t0 = svcGetSystemTick();
 		s_result = __real_THPVideoDecode(s_job.file, s_job.y, s_job.u, s_job.v, s_job.work);
 		s_ticks += svcGetSystemTick() - t0;
+		THP3DS_SetPicaOut(nullptr, nullptr, nullptr);
+		if (s_direct) {
+			if (s_inPlace) GX3DS_MovieDirectDrop(planes);
+			else GX3DS_MovieDirectWritten(planes), s_directFrames++;
+		}
 		s_busy.store(0);
 		s_wake.store(1);
 		port_irq_kick();
@@ -171,6 +193,7 @@ bool start() {
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
 	if (s_helper == 0) s_helper = startHelper() ? 1 : -1;
 	const u32 slots = s_overlap ? rows : kSlots;
+	if (s_helper < 0 || rows == 0) s_inPlace = true;
 	if (s_helper < 0 || rows == 0) {
 		if (s_overlap) waitRender(s_waitFrame);  // decoded in place: it writes the planes from the start
 		return 0;
@@ -181,6 +204,7 @@ int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
 		s_capBlocks = s_rowBuf ? slots * blocksPerRow : 0;
 		if (!s_rowBuf) {
 			s_rowBlocks = 0;
+			s_inPlace = true;
 			if (s_overlap) waitRender(s_waitFrame);
 			return 0;
 		}
@@ -229,8 +253,9 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 	void* out[3];
 	u32 len[3];
 	THP3DS_DecodeOutput(out, len);
-	for (int i = 0; i < 3; i++)
-		if (out[i] && len[i]) DCFlushRange(out[i], len[i]);
+	if (!(s_state > 0 && s_direct && !s_inPlace))  // (direct: the game's planes were not written)
+		for (int i = 0; i < 3; i++)
+			if (out[i] && len[i]) DCFlushRange(out[i], len[i]);
 	if (s_state > 0 && s_frames == 0) s_logTick = svcGetSystemTick();
 	if (s_state > 0 && ++s_frames % 150 == 0) {
 		const uint64_t now = svcGetSystemTick();
@@ -238,11 +263,11 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		fprintf(stderr,
 		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, waiting for core 1 %.1f; "
 		        "pixels on core 1 %.1f; %.1f frames decoded per second; %u waited %.1f ms/frame for the "
-		        "render side to finish with their planes\n",
+		        "render side to finish with their planes; %u written straight into their textures\n",
 		        s_ticks / ms, (s_ticks - s_waitTicks) / ms, s_waitTicks / ms, s_helperTicks / ms,
-		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms);
+		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms, s_directFrames);
 		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = 0;
-		s_renderWaits = 0;
+		s_renderWaits = s_directFrames = 0;
 		s_logTick = now;
 	}
 	return result;

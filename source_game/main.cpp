@@ -788,11 +788,12 @@ static const char kDefaultSettings[] =
     "\n"
     "# Movies. movie_overlap (on): a frame's decoding starts at once, and only its last step, which\n"
     "# writes the picture, waits for the frame before to finish drawing (off: the whole decoding waits).\n"
-    "# movie_upload: how each frame's planes become textures: pad (as they are, in a larger\n"
-    "# texture), stretch (resampled up to the next power of two, as before) or half (resampled down\n"
-    "# to the power of two below: fewer bytes, some rows and columns left out).\n"
+    "# movie_upload: how each frame's planes become textures: direct (the decoder writes them in\n"
+    "# the GPU's layout itself), pad (copied as they are into a larger texture), stretch (resampled\n"
+    "# up to the next power of two, as before) or half (lossy: resampled down to the power of two\n"
+    "# below, some rows and columns left out).\n"
     "# movie_overlap = on\n"
-    "# movie_upload = pad\n"
+    "# movie_upload = direct\n"
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
@@ -1256,7 +1257,7 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
 		if (setting_value(kSettingsPath, "movie_overlap", v, sizeof v)) THP3DS_SetOverlap(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "movie_upload", v, sizeof v))
-			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : 1);
+			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : strcmp(v, "pad") == 0 ? 1 : 3);
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
 			SMS3DS_RankCheck = strcmp(v, "on") == 0;
