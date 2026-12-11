@@ -31,6 +31,14 @@ typedef struct {
 // Main thread, after each hidScanInput(): takes a reading. Game thread: the latest reading.
 void pad3ds_poll(void);
 void pad3ds_read(Pad3DSStatus* out);
+// Input recording and replay by game frame (pad_3ds.c): PADRead calls pad3ds_input_frame once a frame.
+int pad3ds_record_start(void);
+int pad3ds_replay_load(const char* path);
+void pad3ds_input_frame(Pad3DSStatus* in);
+void pad3ds_record_flush(const char* path);
+int pad3ds_replay_done(void);
+uint32_t pad3ds_frames(void);
+uint32_t pad3ds_record_lost(void);
 // 3DS KEY_* buttons an autorun script holds now (main.cpp: autorun.txt buttons), as if pressed.
 extern volatile uint32_t pad3ds_script;
 // R as a soft press (1: the trigger's analog value only, so Mario sprays while he moves) or a hard

@@ -65,6 +65,11 @@ endif
 ifeq ($(HEAPCHECK),1)
 CFLAGS   += -DSMS3DS_HEAPCHECK=1
 endif
+# HEAPMAP=1: each growth of the heap's arena logged with the request and its caller
+# (source_game/heapmap_3ds.cpp). A debugging build.
+ifeq ($(HEAPMAP),1)
+CFLAGS   += -DSMS3DS_HEAPMAP=1
+endif
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
@@ -92,6 +97,10 @@ SMSLIBS  += -Wl,--wrap=GPUCMD_Add
 # The game, GX and pc-port platform units use 4-byte enums (GameCube ABI); libctru, newlib
 # and libstdc++ use variable-size ones. Expected, and checked where structs cross over.
 SMSLIBS  += -Wl,--no-enum-size-warning
+ifeq ($(HEAPMAP),1)
+SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memalign -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj
+SMSLIBS  += -Wl,--wrap=_sbrk_r
+endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj
 endif

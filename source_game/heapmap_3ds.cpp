@@ -1,0 +1,120 @@
+// HEAPMAP=1 builds (make MODE=game HEAPMAP=1): where the heap's arena grows. newlib's malloc takes
+// more of the heap (_sbrk_r) only when no free block fits a request, so each growth names an
+// allocation the free pieces left behind could not hold: its size, the code that asked (the caller
+// of operator new, or of malloc), and the thread. After a few stages a console's arena reached 84 of
+// its 84.7 MB with 72-79 MB in use: these say which allocations leave the holes and which outgrow
+// them. Kept in a ring and printed from the status thread (printing inside malloc's lock could
+// allocate). A debugging build: the wraps cost a little on every allocation.
+#if defined(SMS3DS_HEAPMAP)
+#include <3ds.h>
+#include <malloc.h>
+#include <reent.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern "C" {
+void* __real_malloc(size_t n);
+void* __real_realloc(void* p, size_t n);
+void* __real_memalign(size_t a, size_t n);
+void* __real_calloc(size_t a, size_t b);
+void* __real__Znwj(size_t n);
+void* __real__Znaj(size_t n);
+void* __real__sbrk_r(struct _reent* r, ptrdiff_t incr);
+}
+
+namespace {
+
+struct Ev {
+	uint32_t incr, req, thread, ms;
+	void* caller;
+};
+const uint32_t kRing = 4096;
+Ev s_ring[kRing];
+volatile uint32_t s_head, s_tail, s_lost;
+// The request being served on this thread and who asked (set before malloc's lock is taken).
+__thread size_t t_req;
+__thread void* t_caller;
+__thread int t_inNew;
+
+uint32_t threadId() {
+	u32 id = 0;
+	svcGetThreadId(&id, CUR_THREAD_HANDLE);
+	return id;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* __wrap__Znwj(size_t n) {
+	t_req = n;
+	t_caller = __builtin_return_address(0);
+	t_inNew = 1;
+	void* p = __real__Znwj(n);
+	t_inNew = 0;
+	return p;
+}
+void* __wrap__Znaj(size_t n) {
+	t_req = n;
+	t_caller = __builtin_return_address(0);
+	t_inNew = 1;
+	void* p = __real__Znaj(n);
+	t_inNew = 0;
+	return p;
+}
+void* __wrap_calloc(size_t a, size_t b) {
+	t_req = a * b;
+	t_caller = __builtin_return_address(0);
+	return __real_calloc(a, b);
+}
+void* __wrap_malloc(size_t n) {
+	if (!t_inNew) {
+		t_req = n;
+		t_caller = __builtin_return_address(0);
+	}
+	return __real_malloc(n);
+}
+void* __wrap_realloc(void* p, size_t n) {
+	t_req = n;
+	t_caller = __builtin_return_address(0);
+	return __real_realloc(p, n);
+}
+void* __wrap_memalign(size_t a, size_t n) {
+	t_req = n;
+	t_caller = __builtin_return_address(0);
+	return __real_memalign(a, n);
+}
+// (Inside malloc's lock: only the ring.)
+void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
+	if (incr > 0) {
+		const uint32_t h = s_head;
+		if (h - s_tail < kRing) {
+			s_ring[h % kRing] = Ev{uint32_t(incr), uint32_t(t_req), threadId(), uint32_t(osGetTime()), t_caller};
+			s_head = h + 1;
+		} else {
+			s_lost++;
+		}
+	}
+	return __real__sbrk_r(r, incr);
+}
+
+// The status thread, each redraw: the growths since the last, then the heap's state if any.
+void SMS3DS_HeapMapPoll(uint32_t frame) {
+	const uint32_t h = s_head;
+	if (h == s_tail) return;
+	uint32_t total = 0;
+	while (s_tail != h) {
+		const Ev& e = s_ring[s_tail % kRing];
+		total += e.incr;
+		fprintf(stderr, "[heapmap] f=%lu t=%lu ms: arena +%lu KB for %lu bytes, thread %lu, caller %p\n", (unsigned long)frame,
+		        (unsigned long)e.ms, (unsigned long)(e.incr >> 10), (unsigned long)e.req, (unsigned long)e.thread, e.caller);
+		s_tail++;
+	}
+	const struct mallinfo mi = mallinfo();
+	fprintf(stderr, "[heapmap] f=%lu: +%lu KB; arena %lu KB, in use %lu KB, free %lu KB (%lu KB of it at the top), %lu lost\n",
+	        (unsigned long)frame, (unsigned long)(total >> 10), (unsigned long)(mi.arena >> 10), (unsigned long)(mi.uordblks >> 10),
+	        (unsigned long)(mi.fordblks >> 10), (unsigned long)(mi.keepcost >> 10), (unsigned long)s_lost);
+}
+
+}  // extern "C"
+#endif
