@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 
 extern "C" {
 void* __real_malloc(size_t n);
@@ -179,6 +180,52 @@ void __wrap_free(void* p) {
 	ownDel(p);
 	__real_free(p);
 }
+// Linear memory's live blocks by caller (the GPU's heap: textures, rings, movie frames), to find what
+// stays across stage changes.
+struct LinBlk {
+	void* p;
+	uint32_t size;
+	void* caller;
+};
+static const int kLin = 4096;
+static LinBlk s_lin[kLin];
+static LightLock s_linLock = 1;
+static uint32_t s_linLost;
+void* __real_linearAlloc(size_t n);
+void* __real_linearMemAlign(size_t n, size_t a);
+void __real_linearFree(void* p);
+static void linPut(void* p, size_t n, void* caller) {
+	if (!p) return;
+	LightLock_Lock(&s_linLock);
+	int i = 0;
+	while (i < kLin && s_lin[i].p) i++;
+	if (i < kLin) s_lin[i] = LinBlk{p, uint32_t(n), caller};
+	else s_linLost++;
+	LightLock_Unlock(&s_linLock);
+}
+void* __wrap_linearAlloc(size_t n) {
+	void* p = __real_linearAlloc(n);
+	linPut(p, n, __builtin_return_address(0));
+	return p;
+}
+void* __wrap_linearMemAlign(size_t n, size_t a) {
+	void* p = __real_linearMemAlign(n, a);
+	linPut(p, n, __builtin_return_address(0));
+	return p;
+}
+void __wrap_linearFree(void* p) {
+	if (p) {
+		LightLock_Lock(&s_linLock);
+		for (int i = 0; i < kLin; i++)
+			if (s_lin[i].p == p) {
+				s_lin[i].p = nullptr;
+				break;
+			}
+		LightLock_Unlock(&s_linLock);
+	}
+	__real_linearFree(p);
+}
+
 // (Inside malloc's lock: only the ring.)
 void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
 	if (incr > 0) {
@@ -288,6 +335,34 @@ void SMS3DS_StackPaint(size_t size) {
 	s_stackLo = (uint32_t*)(((uintptr_t)sp - size + (64u << 10)) & ~3u);
 	for (uint32_t* q = s_stackLo; q < s_stackHi; q++) *q = kPaint;
 }
+static void linReport(uint32_t frame) {
+	struct Agg {
+		void* caller;
+		uint32_t n, bytes;
+	};
+	static Agg agg[256];
+	int na = 0;
+	uint32_t total = 0, blocks = 0;
+	LightLock_Lock(&s_linLock);
+	for (int i = 0; i < kLin; i++) {
+		if (!s_lin[i].p) continue;
+		blocks++;
+		total += s_lin[i].size;
+		int k = 0;
+		while (k < na && agg[k].caller != s_lin[i].caller) k++;
+		if (k == na && na < 256) agg[na++] = Agg{s_lin[i].caller, 0, 0};
+		if (k < na) agg[k].n++, agg[k].bytes += s_lin[i].size;
+	}
+	LightLock_Unlock(&s_linLock);
+	for (int a = 0; a < na; a++)
+		for (int b = a + 1; b < na; b++)
+			if (agg[b].bytes > agg[a].bytes) std::swap(agg[a], agg[b]);
+	fprintf(stderr, "[linmap] f=%lu: %lu blocks, %lu KB live (%lu not tracked)\n", (unsigned long)frame,
+	        (unsigned long)blocks, (unsigned long)(total >> 10), (unsigned long)s_linLost);
+	for (int a = 0; a < na && a < 14; a++)
+		fprintf(stderr, "[linmap]   caller %p: %lu blocks, %lu KB\n", agg[a].caller, (unsigned long)agg[a].n,
+		        (unsigned long)(agg[a].bytes >> 10));
+}
 static void stackReport(uint32_t frame) {
 	if (!s_stackLo) return;
 	uint32_t* q = s_stackLo;
@@ -309,6 +384,13 @@ void SMS3DS_HeapMapPoll(uint32_t frame) {
 		if (frame - last >= 900) {
 			last = frame;
 			holeReport(frame);
+		}
+	}
+	{
+		static uint32_t last;
+		if (frame - last >= 300) {
+			last = frame;
+			linReport(frame);
 		}
 	}
 	{  // ARAM's 64 KB blocks holding anything but zeros: its audio part (JKRAram::create(0xF40000, ...)), the rest

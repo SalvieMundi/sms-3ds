@@ -103,6 +103,7 @@ $(error HEAPMAP=1 and HEAPCHECK=1 both wrap free: build one at a time)
 endif
 SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memalign -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj
 SMSLIBS  += -Wl,--wrap=_sbrk_r -Wl,--wrap=free
+SMSLIBS  += -Wl,--wrap=linearAlloc -Wl,--wrap=linearMemAlign -Wl,--wrap=linearFree
 endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj
