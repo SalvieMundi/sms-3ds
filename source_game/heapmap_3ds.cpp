@@ -124,8 +124,29 @@ static void stackReport(uint32_t frame) {
 }
 
 // The status thread, each redraw: the growths since the last, then the heap's state if any.
+extern uint8_t* port_ar_memory(uint32_t* size, uint32_t** alloc);
 void SMS3DS_HeapMapPoll(uint32_t frame) {
 	stackReport(frame);
+	{  // ARAM's 64 KB blocks holding anything but zeros: its audio part (JKRAram::create(0xF40000, ...)), the rest
+		static uint32_t last;
+		if (frame - last >= 1800) {
+			last = frame;
+			uint32_t size, *alloc;
+			const uint8_t* a = port_ar_memory(&size, &alloc);
+			uint32_t used[2] = {0, 0}, total[2] = {0, 0};
+			for (uint32_t b = 0; a && b + 65536 <= size; b += 65536) {
+				const uint32_t* w = (const uint32_t*)(a + b);
+				bool nz = false;
+				for (int k = 0; k < 16384 && !nz; k++) nz = w[k] != 0;
+				const int part = b < 0xF40000 + 0x4000 ? 0 : 1;
+				total[part]++;
+				used[part] += nz;
+			}
+			fprintf(stderr, "[aram] f=%lu: blocks of 64 KB holding data: audio part %lu of %lu, the rest %lu of %lu\n",
+			        (unsigned long)frame, (unsigned long)used[0], (unsigned long)total[0], (unsigned long)used[1],
+			        (unsigned long)total[1]);
+		}
+	}
 	const uint32_t h = s_head;
 	if (h == s_tail) return;
 	uint32_t total = 0;

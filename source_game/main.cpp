@@ -1155,6 +1155,9 @@ static bool setting_given(const char* path, const char* name)
 
 #if defined(SMS3DS_HEAPMAP)
 extern "C" void SMS3DS_StackPaint(size_t size);  // heapmap_3ds.cpp
+extern "C" int SMS3DS_GameHeapMeasure = 1;  // the game heaps' least free space (decomp patch 0046)
+#else
+extern "C" int SMS3DS_GameHeapMeasure = 0;
 #endif
 static void* game_thread(void*)
 {
