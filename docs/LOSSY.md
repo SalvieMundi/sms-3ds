@@ -75,3 +75,26 @@ measured with this switched on and off every other perf window in one run. The c
 **Checked:** by eye on the console in Pinna Park, during the opening chase: no object
 seen popping in or out.
 
+
+## `movie_decode = half`
+
+**What changes:** the game's movies (THP) are decoded at half their width and height: each 8x8 block
+of the JPEG picture is turned into 4x4 pixels from its 4x4 lowest frequencies, as JPEG decoders do
+when asked for a smaller picture, and the result is drawn with bilinear filtering instead of the
+player's nearest sampling. A 448-line movie becomes 224 lines, drawn on the 240-line top screen. The
+game's own data and behaviour do not change; only the movie's pixels do. Plaza's warp gates, whose
+movie the game reads back on the CPU, are decoded at full size as before.
+
+**Why it should not show:** the top screen shows the movie at about half its size anyway, so at
+full size every other row and column of pixels was never seen; half-size decoding keeps the blur
+of those pixels instead of picking among them. The bilinear filtering also softens the JPEG blocks
+the movies were made with.
+
+**What it gains:** on a New 3DS, the opening movie decodes at 26-30 frames a second instead of
+21-25.5 (a frame's pixels in 5.6-8.7 ms on core 1 instead of 10-15), so it plays at or near its own
+30 frames a second.
+
+**Checked:** on a New 3DS by eye through the opening movie, against full size: it looked smoother
+and no worse (a little softer, the JPEG blocks less visible). A first version drawn with the
+player's nearest sampling doubled or skipped rows of pixels; drawing it bilinear fixed that. In
+Azahar, the opening movie's frames and Plaza's warp gate by screenshot.

@@ -793,10 +793,11 @@ static const char kDefaultSettings[] =
     "# up to the next power of two, as before) or half (lossy: resampled down to the power of two\n"
     "# below, some rows and columns left out).\n"
     "# movie_decode = half [lossy] (with direct): each frame decoded at half its size, about the size\n"
-    "# the movies are drawn at on the top screen: faster, and a little softer.\n"
+    "# the movies are drawn at on the top screen, and drawn bilinear: full speed, and a little softer.\n"
+    "# full decodes them at their own size (docs/LOSSY.md).\n"
     "# movie_overlap = on\n"
     "# movie_upload = direct\n"
-    "# movie_decode = full\n"
+    "# movie_decode = half\n"
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
@@ -1262,9 +1263,10 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "movie_overlap", v, sizeof v)) THP3DS_SetOverlap(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "movie_upload", v, sizeof v))
 			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : strcmp(v, "pad") == 0 ? 1 : 3);
-		if (setting_value(kSettingsPath, "movie_decode", v, sizeof v) && strcmp(v, "half") == 0) {
-			GX3DS_SetMovieDecode(1);
-			fprintf(stderr, "[3ds] movies decoded at half their size, drawn bilinear (movie_decode = half, lossy)\n");
+		{
+			const bool full = setting_value(kSettingsPath, "movie_decode", v, sizeof v) && strcmp(v, "full") == 0;
+			GX3DS_SetMovieDecode(!full);
+			if (!full) fprintf(stderr, "[3ds] movies decoded at half their size, drawn bilinear (movie_decode = half, lossy)\n");
 		}
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);

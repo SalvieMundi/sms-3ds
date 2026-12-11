@@ -44,7 +44,7 @@ uint32_t GX3DS_FrameRecording(void);
 uint32_t GX3DS_FramesRendered(void);
 void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v);
 void GX3DS_ForgetMoviePlanes(void);
-int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half);
+int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half, uint32_t* freeAt);
 void GX3DS_MovieDirectWritten(void* const planes[3]);
 void GX3DS_MovieDirectDrop(void* const planes[3]);
 void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3], int half);
@@ -178,13 +178,15 @@ void worker(void*) {
 		void* data[3];
 		uint32_t pw[3], ph[3];
 		int half = 0;
-		s_direct = GX3DS_MovieDirect(planes, data, pw, ph, &half) != 0;
+		uint32_t freeAt = 0;
+		s_direct = GX3DS_MovieDirect(planes, data, pw, ph, &half, &freeAt) != 0;
 		s_inPlace = false;
 		THP3DS_SetPicaOut(s_direct ? data : nullptr, pw, ph, half);
-		// (Written straight into the textures too: the set was last drawn a frame before this one at
-		// least, as the player frees a set only after the frame that drew it, and the render side
-		// runs at most a frame ahead of the GPU.)
-		s_waitFrame = s_job.frame;
+		// Written into the game's planes, they wait for the frame being recorded: the player frees a
+		// set only after the frame that drew it, and the render side runs at most a frame ahead of the
+		// GPU. Written straight into textures, into the ones not being drawn (each plane has two), they
+		// wait only for the last frame that drew those.
+		s_waitFrame = s_direct ? freeAt : s_job.frame;
 		if (!s_overlap) waitRender(s_waitFrame);
 		const uint64_t t0 = svcGetSystemTick();
 		s_result = __real_THPVideoDecode(s_job.file, s_job.y, s_job.u, s_job.v, s_job.work);
