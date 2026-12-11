@@ -214,17 +214,6 @@ unsigned long SMS3DS_PrintGlyphs[2];
 unsigned long SMS3DS_WaveChecked, SMS3DS_WaveDiffs;
 void SMS3DS_ProfSetLowTouch(int part);  // the low touch's run: 4 the game thread's steps, 5 by object
 int SMS3DS_ProfSkipOn;  // part 5: an object's drawing is being left out (SMS3DS_ProfSkip; decomp patch 3ds-0021)
-// The lite setting (settings.txt lite, SMS3DS_SetLite): a console-only quality trade for frame rate,
-// off by default. Shadows only near the camera besides Mario's and Yoshi's, half the particles
-// (decomp patch 3ds-0033), nothing drawn wholly past a distance (sms-port patch 0051's
-// GXPC_CullFar), no mirror (its objects and its EFB copy left out through SMS3DS_ProfSkip).
-float SMS3DS_LiteShadowDist2;
-int SMS3DS_LiteParticles;  // one particle in this many (decomp patch 3ds-0033; 0 or 1: all)
-int SMS3DS_LiteMirror;
-float SMS3DS_LiteFar;
-float SMS3DS_LiteActorFar;  // NPCs' and map objects' clip distance cap (decomp patch 3ds-0034; 0: the game's)
-int SMS3DS_LiteSeaStep;     // the sea's grid, every this many columns and rows (decomp patch 3ds-0034)
-int SMS3DS_LiteMantaShadows;  // the Phantamanta's shadow volumes for only this many mantas, those nearest Mario (decomp patch 3ds-0035; 0: all)
 uint64_t GX3DS_GameWaitTicks(void);  // gx3ds_backend.cpp: the game thread's waits for the GX thread
 double port_idle_seconds(void);      // os_thread.cpp: the game's pacing waits so far
 int SMS3DS_ProfSkip(const void* vtable, const char* name);
@@ -778,8 +767,7 @@ struct GameStep {
 	int cacheWay;  // pica_set_cache_way + 1 (0: this build's)
 	int trade;     // kTr*: what of the game is left out (profile_steps = trades)
 	int farCull;   // GXPC_CullFar: draws wholly farther than this left out (0: none)
-	int lite;      // the lite setting: 0 as set, 1 off, 2 on (profile_steps = lite)
-	int litePlus;  // kLp*: more trims on top of it (profile_steps = liteplus)
+	int light;     // kLight*: the shader's lighting simplified (profile_steps = lighting)
 	int rbFull;    // the EFB copies' readbacks fetch their whole texture, as before (profile_steps = readback)
 };
 // A window's role: normal (or the batch off), the batch on, a ceiling (compared with the normal
@@ -872,7 +860,7 @@ const GameStep kContentionSteps[kContentionN] = {
 // autorun.txt profile_steps = readback (main.cpp, SMS3DS_ProfReadbackSteps): the EFB copies'
 // readbacks fetching only the tiles they sample (this build) against the whole texture, in turn.
 #define SMS3DS_STEP(name, full, role) \
-	{name, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, full}
+	{name, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, full}
 enum { kReadbackN = 6 };
 const GameStep kReadbackSteps[kReadbackN] = {
     SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
@@ -994,96 +982,38 @@ const GameStep kTradeSteps[kTradeN] = {
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
-// autorun.txt profile_steps = lite (main.cpp, SMS3DS_ProfLiteSteps): the lite setting off and on in
-// turn, phases untimed (the frame as in normal play); then every check.
-#define SMS3DS_STEP(name, lite, role) {name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, lite}
-enum { kLiteN = 10 };
-const GameStep kLiteSteps[kLiteN] = {
-    SMS3DS_STEP("warm-up (not compared)", 1, kRoleWarm),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    kStdSteps[kGsChecks],
-};
-#undef SMS3DS_STEP
-// autorun.txt profile_steps = liteplus (main.cpp, SMS3DS_ProfLitePlusSteps): the lite setting on
-// throughout, and one more trim at a time between plain lite windows: the Shine's shadow volume
-// left out, the sea's grid at every other column and row (a quarter of its vertices), shadows for
-// Mario and Yoshi only, a quarter of the particles, NPCs and map objects clipped past 2500, nothing
-// drawn past 3000, the HUD not drawn (for reference); then all but the HUD, then all of them.
-// Phases untimed; the game thread's own work is its frame less its waits for the GX thread and the
-// pacing wait. Then every check.
-enum { kLpShine = 1, kLpSea = 2, kLpShadows = 4, kLpParticles = 8, kLpActors = 16, kLpFar = 32, kLpHud = 64,
-       kLpAllButHud = 63 };
-#define SMS3DS_STEP(name, plus, role) \
-	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 2, plus}
-enum { kLitePlusN = 21 };
-const GameStep kLitePlusSteps[kLitePlusN] = {
-    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + no Shine shadow", kLpShine, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + sea at a quarter of its vertices", kLpSea, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + shadows for Mario only", kLpShadows, kRoleCeiling),
-    SMS3DS_STEP("lite + a quarter of the particles", kLpParticles, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + NPCs and objects clipped past 2500", kLpActors, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + nothing drawn past 3000", kLpFar, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + no HUD drawn", kLpHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all but the HUD", kLpAllButHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all of them", kLpAllButHud | kLpHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all but the HUD", kLpAllButHud, kRoleCeiling),
-    kStdSteps[kGsChecks],
-};
-#undef SMS3DS_STEP
 // autorun.txt profile_steps = lighting (main.cpp, SMS3DS_ProfLightingSteps): what GX lighting in
 // the vertex shader costs. Between windows of this build: the shader's attenuated lights drawn
 // without attenuation, and no lighting in the shader (each lit draw's factor flat, as without
-// normals: no normal matrices or per-vertex lights). The lite setting as set (autorun.txt
-// lite = plus for the play settings). Phases untimed; then every check.
-enum { kLpNoAttn = 128, kLpFlatLight = 256 };
-#define SMS3DS_STEP(name, plus, role) \
-	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, plus}
+// normals: no normal matrices or per-vertex lights). Phases untimed; then every check.
+enum { kLightNoAttn = 1, kLightFlat = 2 };
+#define SMS3DS_STEP(name, light, role) \
+	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, light}
 enum { kLightingN = 11 };
 const GameStep kLightingSteps[kLightingN] = {
     SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("lights not attenuated", kLpNoAttn, kRoleCeiling),
+    SMS3DS_STEP("lights not attenuated", kLightNoAttn, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("no lighting in the shader", kLpFlatLight, kRoleCeiling),
+    SMS3DS_STEP("no lighting in the shader", kLightFlat, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("lights not attenuated", kLpNoAttn, kRoleCeiling),
+    SMS3DS_STEP("lights not attenuated", kLightNoAttn, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("no lighting in the shader", kLpFlatLight, kRoleCeiling),
+    SMS3DS_STEP("no lighting in the shader", kLightFlat, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
 int s_trade;  // this window's kTr* (SMS3DS_ProfSkip)
-void litePlusApply(int plus);  // more trims on top of the lite setting (below)
 double s_gameOwn[32], s_gameWaitMs[32], s_gameIdleMs[32];  // untimed steps: the game thread's own work, waits, pacing
 uint64_t s_gameWait0;
 double s_gameIdle0;
 void skipGate();          // SMS3DS_ProfSkipOn from what is left out now (below)
-void liteApply(bool on);  // the lite setting's parts on or off (below)
-bool s_liteOn;            // the lite setting as set (SMS3DS_SetLite)
 double s_gameSkips[32];  // each step's performs left out a frame
 enum { kStepMax2 = kGpuN > kGsN ? kGpuN : kGsN, kStepMax3 = kRvN > kStepMax2 ? kRvN : kStepMax2,
        kStepMax4 = kCacheN > kStepMax3 ? kCacheN : kStepMax3, kStepMax5 = kFixedN > kStepMax4 ? kFixedN : kStepMax4,
-       kStepMax6 = kTradeN > kStepMax5 ? kTradeN : kStepMax5, kStepMax7 = kLiteN > kStepMax6 ? kLiteN : kStepMax6,
-       kStepMax8 = kLitePlusN > kStepMax7 ? kLitePlusN : kStepMax7,
-       kStepMax9 = kLightingN > kStepMax8 ? kLightingN : kStepMax8,
+       kStepMax6 = kTradeN > kStepMax5 ? kTradeN : kStepMax5,
+       kStepMax9 = kLightingN > kStepMax6 ? kLightingN : kStepMax6,
        kStepMax10 = kGxCostN > kStepMax9 ? kGxCostN : kStepMax9,
        kStepMax11 = kContentionN > kStepMax10 ? kContentionN : kStepMax10,
        kGameStepMax = kReadbackN > kStepMax11 ? kReadbackN : kStepMax11 };
@@ -1161,12 +1091,10 @@ void setGameStep(int k) {
 	pica_set_draw_same_off(rv & kRvSame);
 	pica_set_cache_way(g && g->cacheWay ? g->cacheWay - 1 : s_cacheWaySaved);
 	s_trade = g ? g->trade : 0;
-	liteApply(g && g->lite ? g->lite == 2 : s_liteOn);
-	if (g && g->litePlus) litePlusApply(g->litePlus);
-	GX3DS_SetLightMode(g && (g->litePlus & kLpFlatLight) ? 2 : g && (g->litePlus & kLpNoAttn) ? 1 : 0);
+	GX3DS_SetLightMode(g && (g->light & kLightFlat) ? 2 : g && (g->light & kLightNoAttn) ? 1 : 0);
 	skipGate();
 	GX3DS_SetSkipColourCopies(s_trade & kTrMirror);
-	GXPC_CullFar = g && g->farCull ? float(g->farCull) : SMS3DS_LiteFar;
+	GXPC_CullFar = g && g->farCull ? float(g->farCull) : 0.0f;
 	if (g) pica_set_gpu_test(g->gpuTest);
 	if (g && g->hog) {
 		if (!hogStart(g->hog)) fprintf(stderr, "[prof] game thread: no memory or thread for a %lu KB hog\n", (unsigned long)(g->hog >> 10));
@@ -1236,7 +1164,7 @@ void reportGameStep(int k) {
 		snprintf(hog, sizeof hog,
 		         "; J3D's draw buffers %.2f ms, particles %.2f, shadows %.2f, HUD %.2f, the sea %.2f",
 		         s_gameZoneMs[k][5], s_gameZoneMs[k][6], s_gameZoneMs[k][16], s_gameZoneMs[k][9], s_gameZoneMs[k][7]);
-	if (s_steps[k].trade || s_steps[k].lite == 2) {
+	if (s_steps[k].trade) {
 		const size_t at0 = strlen(hog);
 		snprintf(hog + at0, sizeof hog - at0, "; %.1f performs a frame left out", s_gameSkips[k]);
 	}
@@ -1887,66 +1815,10 @@ static bool tradeSkip(const void* vt) {
 	if ((s_trade & kTrNpcHalf) && s_phase == 7 && (s_frame & 1) && isNpcManager(vt)) return true;
 	return false;
 }
-// The lite setting's mirror: its camera, actor, models and map buffer, and the EFB copy into its
-// texture (the EFB copy controller named 鏡描画ステージ, "mirror drawing stage", in Shift-JIS).
-extern "C" const char _ZTVN6JDrama11TEfbCtrlTexE[];
-static bool liteMirrorSkip(const void* vt, const char* name) {
-	static const char kMirrorStage[] = "\x8b\xbe\x95\x60\x89\xe6\x83\x58\x83\x65\x81\x5b\x83\x57";
-	if (isClass(vt, _ZTVN6JDrama11TEfbCtrlTexE) && name && strcmp(name, kMirrorStage) == 0) {
-		static bool s_logged;
-		if (!s_logged) fprintf(stderr, "[3ds] lite: the mirror's EFB copy left out\n");
-		s_logged = true;
-		return true;
-	}
-	return isClass(vt, _ZTV13TMirrorCamera) || isClass(vt, _ZTV12TMirrorActor) || isClass(vt, _ZTV19TMirrorModelManager) ||
-	       isClass(vt, _ZTV17TMirrorMapDrawBuf);
-}
 namespace {
-void skipGate() { SMS3DS_ProfSkipOn = s_trade != 0 || s_skipNow != nullptr || SMS3DS_LiteMirror; }
-// The lite setting's parts, as set by SMS3DS_SetLite (or its defaults when only a profile run turns
-// it on): shadows' distance, particles, mirror, draw distance.
-float s_liteShadowDist = 2000.0f, s_liteFar = 4000.0f, s_liteActorFar = 0.0f;
-int s_liteParticles = 2, s_liteSeaStep = 1;
-// Split into its smallest pieces the Phantamanta is ~70 mantas, and their shadow volumes (each drawn
-// twice: Sirena Beach's first episode) were 75% of a frame's vertices: 82 ms frames on a New 3DS.
-int s_liteMantaShadows = 8;
-bool s_liteShine = true;  // the Shine's shadow volume drawn
-// Stages with a draw distance of their own (settings.txt lite_stage_draw_distance; lite = plus gives
-// Bianco Hills one): -1 none (lite_draw_distance's), 0 no limit. s_stageNow: the stage loaded (main.cpp).
-float s_stageFar[64] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-int s_stageNow = -1;
-float liteFarNow() { return s_stageNow >= 0 && s_stageNow < 64 && s_stageFar[s_stageNow] >= 0.0f ? s_stageFar[s_stageNow] : s_liteFar; }
-void liteApply(bool on) {
-	// (a distance of 0: Mario's and Yoshi's shadows only)
-	SMS3DS_LiteShadowDist2 = !on ? 0.0f : s_liteShadowDist > 1.0f ? s_liteShadowDist * s_liteShadowDist : 1.0f;
-	SMS3DS_LiteParticles = on ? s_liteParticles : 0;
-	SMS3DS_LiteMirror = on;
-	SMS3DS_LiteFar = on ? liteFarNow() : 0.0f;
-	SMS3DS_LiteActorFar = on ? s_liteActorFar : 0.0f;
-	SMS3DS_LiteSeaStep = on ? s_liteSeaStep : 0;
-	SMS3DS_LiteMantaShadows = on ? s_liteMantaShadows : 0;
-	SMS3DS_ProfDrawSkip = (SMS3DS_ProfDrawSkip & ~1) | (on && !s_liteShine ? 1 : 0);  // 1: the Shine's shadow volume
-	GXPC_CullFar = SMS3DS_LiteFar;
-	skipGate();
-}
-void litePlusApply(int plus) {
-	if (plus & kLpShine) SMS3DS_ProfDrawSkip |= 1;
-	if (plus & kLpSea) SMS3DS_LiteSeaStep = 2;
-	if (plus & kLpShadows) SMS3DS_LiteShadowDist2 = 1.0f;
-	if (plus & kLpParticles) SMS3DS_LiteParticles = 4;
-	if (plus & kLpActors) SMS3DS_LiteActorFar = 2500.0f;
-	if (plus & kLpFar) SMS3DS_LiteFar = 3000.0f;
-	if (plus & kLpHud) s_trade |= kTrHud;
-}
+void skipGate() { SMS3DS_ProfSkipOn = s_trade != 0 || s_skipNow != nullptr; }
 }  // namespace
 int SMS3DS_ProfSkip(const void* vtable, const char* name) {
-	if (SMS3DS_LiteMirror && liteMirrorSkip(vtable, name)) {
-		s_skipFired++;
-		return 1;
-	}
 	if (s_trade) {
 		if (!tradeSkip(vtable)) return 0;
 		s_skipFired++;
@@ -2501,54 +2373,6 @@ extern "C" void SMS3DS_ProfGpuSteps(void) {
 	s_stepN = kGpuN;
 	s_stepVerify = kGpuN - 1;
 }
-// settings.txt lite = on (main.cpp): the lite setting, with its draw distance (game units; 0: no
-// limit; negative: the default, 4000) and its shadows' distance (0: Mario's and Yoshi's only;
-// negative: the default, 2000).
-extern "C" void SMS3DS_SetLite(int on, int drawDist, int shadowDist) {
-	if (drawDist >= 0) s_liteFar = float(drawDist);
-	if (shadowDist >= 0) s_liteShadowDist = float(shadowDist);
-	s_liteOn = on != 0;
-	liteApply(s_liteOn);
-	if (s_liteOn)
-		fprintf(stderr, "[3ds] lite: on (shadows only within %.0f besides Mario's and Yoshi's, one particle in %d, nothing "
-		        "drawn wholly past %.0f (0: no limit), no mirror, NPCs and objects clipped past %.0f (0: the game's), the sea's grid every "
-		        "%d, the Shine's shadow %s, the Phantamanta's shadow for the %d mantas nearest Mario (0: all))\n", double(s_liteShadowDist),
-		        s_liteParticles, double(s_liteFar), double(s_liteActorFar), s_liteSeaStep, s_liteShine ? "drawn" : "not drawn",
-		        s_liteMantaShadows);
-}
-// settings.txt lite_stage_draw_distance (main.cpp), before SMS3DS_SetLite: stage's own draw distance
-// (0: no limit; negative: lite_draw_distance's).
-extern "C" void SMS3DS_SetStageFar(int stage, int dist) {
-	if (stage >= 0 && stage < 64) s_stageFar[stage] = dist < 0 ? -1.0f : float(dist);
-}
-// The main thread's scene watch: the stage that loads (its draw distance, with the lite setting on).
-extern "C" void SMS3DS_LiteStage(int stage) {
-	const float before = liteFarNow();
-	s_stageNow = stage;
-	if (!s_liteOn || liteFarNow() == before) return;
-	SMS3DS_LiteFar = liteFarNow();
-	GXPC_CullFar = SMS3DS_LiteFar;
-	fprintf(stderr, "[3ds] lite: stage %d, nothing drawn wholly past %.0f (0: no limit)\n", stage, double(SMS3DS_LiteFar));
-}
-// settings.txt's further lite keys (main.cpp), before SMS3DS_SetLite: lite_particles (one in N),
-// lite_sea_step, lite_actor_distance, lite_shine_shadow (off); a negative value keeps the default.
-extern "C" void SMS3DS_SetLiteParts(int particles, int seaStep, int actorDist, int shineOff) {
-	if (particles >= 0) s_liteParticles = particles;
-	if (seaStep >= 0) s_liteSeaStep = seaStep;
-	if (actorDist >= 0) s_liteActorFar = float(actorDist);
-	if (shineOff >= 0) s_liteShine = !shineOff;
-}
-// settings.txt lite_manta_shadows (main.cpp), before SMS3DS_SetLite: the mantas whose shadow volumes
-// are drawn, the nearest Mario (0: all; negative: the default, 8).
-extern "C" void SMS3DS_SetLiteMantaShadows(int n) {
-	if (n >= 0) s_liteMantaShadows = n;
-}
-// autorun.txt profile_steps = liteplus (main.cpp): more trims on top of lite (kLitePlusSteps).
-extern "C" void SMS3DS_ProfLitePlusSteps(void) {
-	s_steps = kLitePlusSteps;
-	s_stepN = kLitePlusN;
-	s_stepVerify = kLitePlusN - 1;
-}
 // autorun.txt profile_steps = gxcost (main.cpp): what the game thread's GX writes cost it (kGxCostSteps).
 // No verify step: s_stepVerify -1.
 extern "C" void SMS3DS_ProfGxCostSteps(void) {
@@ -2575,12 +2399,6 @@ extern "C" void SMS3DS_ProfLightingSteps(void) {
 	s_steps = kLightingSteps;
 	s_stepN = kLightingN;
 	s_stepVerify = kLightingN - 1;
-}
-// autorun.txt profile_steps = lite (main.cpp): the lite setting off and on in turn (kLiteSteps).
-extern "C" void SMS3DS_ProfLiteSteps(void) {
-	s_steps = kLiteSteps;
-	s_stepN = kLiteN;
-	s_stepVerify = kLiteN - 1;
 }
 // autorun.txt profile_steps = trades (main.cpp): the quality trade-offs' ceilings (kTradeSteps).
 extern "C" void SMS3DS_ProfTradeSteps(void) {

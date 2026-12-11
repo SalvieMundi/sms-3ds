@@ -14,7 +14,7 @@ What works:
 - Saves, as memory card files on the SD card (`SD:/sms/card-a/`).
 - Launching from the Homebrew Launcher, or from the HOME Menu once the CIA is installed.
 
-Speed, measured on a New 3DS with the release's `settings.txt` (its `lite = plus` trades): Delfino
+Speed, measured on a New 3DS for an earlier release, with detail trades since removed: Delfino
 Plaza mostly at the game's own cap of 30 frames a second, Ricco Harbor about 29, Bianco Hills about
 25, and the slowest moments around 24. The final Bowser fight is slower (below).
 
@@ -83,13 +83,7 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 `SD:/sms/settings.txt` is read at start, and each setting there has a comment saying what it does.
 The ones a player may want:
 
-- `lite`: `plus` (the release's) trades some detail for speed: Mario's and Yoshi's shadows only, a
-  quarter of the particles, a coarser sea, no mirror or Shine shadow. Leave it out for the full
-  detail, which is slower.
 - `audio_thread = core2`: JAudio on its own core (the release's).
-- `etc1_textures = on`: compressed textures as ETC1, so more of them fit in the GPU's memory
-  (faster in Bianco Hills and Delfino Plaza; a little colour loss, about a second more per stage
-  load).
 - `texture_16bit`: `cmpr` (the default) keeps every texture's colours exact but the compressed
   (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
   (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
