@@ -33,6 +33,7 @@ which script to run again after a change to which folder. Two rules:
 | Key | What it does |
 |---|---|
 | `boot_stage = 1-0` | Boot straight into a stage and episode (1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor, ...) |
+| `boot_once = on` | `boot_stage` only for the boot: exits and deaths then go where the game sends them, instead of back to the boot stage |
 | `skip_movies = on` | Skip the movies |
 | `test_movie = N` | Play movie N (0-19, `TMovieDirector`'s table) in place of the first one, at boot |
 | `quit_after = 30` | Quit after that many seconds of play |

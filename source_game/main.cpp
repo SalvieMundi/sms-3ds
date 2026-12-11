@@ -344,6 +344,9 @@ public:
 };
 static u32 s_flagsOn[16];
 static int s_nFlagsOn;
+// autorun.txt boot_once = on: boot_stage only for the boot, so a test can leave the stage (an exit
+// or a death goes where the game sends it, as in a hand-played session) rather than back to it.
+static bool s_bootOnce;
 
 static void log_scene(uint32_t frames, uint32_t batches)
 {
@@ -359,6 +362,11 @@ static void log_scene(uint32_t frames, uint32_t batches)
 	// Another stage or scenario: a new stage loads, and the display lists cached for the last one
 	// go (the stages left behind filled the heap: crash dump 41).
 	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) GX3DS_NewStage();
+	if (s_bootOnce && s.state == 5 && s.curr_stage == (unsigned)SMS3DS_DemoStage) {
+		SMS3DS_DemoStage = -1;
+		s_bootOnce = false;
+		fprintf(stderr, "[3ds] boot_once: the boot stage reached; scene changes go where the game sends them\n");
+	}
 	if (!changed && now - last_ms < 1000)
 		return;
 	fprintf(stderr,
@@ -1293,6 +1301,7 @@ static void* game_thread(void*)
 				SMS3DS_DemoScenario = scenario;
 			}
 		}
+		if (setting_value(kAutoPath, "boot_once", v, sizeof v)) s_bootOnce = strcmp(v, "on") == 0;
 		if (setting_value(kAutoPath, "test_movie", v, sizeof v)) SMS3DS_TestMovie = atoi(v);
 		if (setting_value(kAutoPath, "skip_movies", v, sizeof v) && strcmp(v, "on") == 0)
 			setenv("SMS_SKIP_MOVIES", "1", 1);
