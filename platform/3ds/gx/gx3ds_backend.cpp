@@ -1219,8 +1219,20 @@ struct EfbCopy {
 	uint32_t fmt;    // copy texture format (1, 7-10: one byte a texel, a map such as the goop's)
 	bool reduced;    // at half its size: no VRAM was left for its own (see the copy below)
 	uint32_t triedFrame;  // when a coarser texture than its own last tried for its own size
+	uint32_t copiedFrame;  // the render frame of its latest copy
 };
 static std::vector<EfbCopy> s_efbCopies;
+// A new stage (GX3DS_NewStage): kept, the stages left behind's copies held the copy arena, so after a
+// few stages a console's new stage found it full and its own copies got half-size textures (blurry
+// water and haze; Plaza after four stages: 16 copies, 778 KB, against 2 and 422 fresh), and their
+// textures held VRAM and the texture cache. Stages share next to nothing but the HUD and Mario, so
+// the copies and cached textures not drawn in the frame the GX thread found the new stage at go
+// when the render thread has drawn it (made again when next copied or drawn), and kStageLateFrames
+// on, those not drawn since (that frame may have been the stage before's last).
+static std::atomic<uint32_t> s_stageFrame{0};  // the GX thread's frame count at the new stage (0: none)
+static uint32_t s_stageLate;                    // the render frame of the second sweep (0: none)
+static uint32_t s_stageLateFrom;                // and the frame its things must have been drawn since
+static const uint32_t kStageLateFrames = 60;
 // Bianco Hills copies to 7 destinations a frame (5 goop maps, a 256x256 RGB5A3 copy, the screen
 // texture), Noki Bay to 11 (8 goop maps of 32x32 to 256x256): with fewer kept, some were replaced
 // every frame, and a goop map whose copy texture goes is drawn from its memory, two frames behind
@@ -1315,6 +1327,37 @@ static void evictTextures() {
 		pica_tex_free(victim->second.tex);
 		s_texCache.erase(victim);
 	}
+}
+
+// A new stage (s_stageFrame): the copies and cached textures not drawn (copies: nor copied) since
+// render frame `from` freed (pica_tex_free: once no frame the GPU may still draw reads them).
+static void stageSweep(uint32_t from, const char* when) {
+	uint32_t nc = 0, kc = 0, nt = 0, kt = 0;
+	for (size_t i = 0; i < s_efbCopies.size();) {
+		const EfbCopy& e = s_efbCopies[i];
+		if (e.usedFrame < from && e.copiedFrame < from) {
+			kc += pica_tex_bytes(e.tex) >> 10;
+			nc++;
+			pica_tex_free(e.tex);
+			s_efbCopies.erase(s_efbCopies.begin() + i);
+		} else {
+			i++;
+		}
+	}
+	for (auto it = s_texCache.begin(); it != s_texCache.end();) {
+		if (it->second.usedFrame < from && !movieHolds(it->second.tex)) {
+			const uint32_t b = pica_tex_bytes(it->second.tex);
+			s_texBytes -= b;
+			kt += b >> 10;
+			nt++;
+			pica_tex_free(it->second.tex);
+			it = s_texCache.erase(it);
+		} else {
+			++it;
+		}
+	}
+	fprintf(stderr, "[gx] new stage, %s: %u copy textures (%u KB) and %u cached textures (%u KB) of the stages before freed, "
+	        "%u and %u kept\n", when, nc, kc, nt, kt, unsigned(s_efbCopies.size()), unsigned(s_texCache.size()));
 }
 
 // GX I8 (8x4 tiles of 8-bit intensity) straight into a PICA I8 texture of pw x ph (nearest
@@ -10286,10 +10329,12 @@ void executeCopy(uint32_t ctrl) {
 		// Out of heap (main.cpp's out-of-memory handler gave its reserve back): the same, and the reserve
 		// taken again.
 		const bool relief = SMS3DS_MemReserveSpent && SMS3DS_MemReserveSpent();
-		if (s_newStage.load(std::memory_order_relaxed) || relief) {
+		const bool newStage = s_newStage.load(std::memory_order_relaxed);
+		if (newStage || relief) {
 			const uint32_t n = GXPC_DlEntryCount(), kb = uint32_t(GXPC_DlCacheBytes() >> 10);
 			if (GXPC_DlCacheClearNow()) {
 				s_newStage.store(false);
+				if (newStage) s_stageFrame.store(s_gFrames, std::memory_order_release);
 				s_aresetDue = fresh = true;
 				fprintf(stderr, "[gx] %s: the display-list cache (%lu lists, %lu KB) and the resident vertex pages (%lu KB) emptied\n",
 				        relief ? "out of heap" : "new stage", (unsigned long)n, (unsigned long)kb, (unsigned long)(s_abytes >> 10));
@@ -10586,6 +10631,7 @@ static void renderCopy(const CopyRec* cr) {
 			}
 		}
 		if (c) {
+			c->copiedFrame = s_rFrames;
 			c->x = rx;
 			c->y = ry;
 			c->w = rw;
@@ -10669,6 +10715,16 @@ static void renderCopy(const CopyRec* cr) {
 	if (disp) {
 		s_rFrames++;
 		s_rDone.store(s_rFrames);
+		const uint32_t sf = s_stageFrame.load(std::memory_order_acquire);
+		if (sf && s_rFrames >= sf) {  // the frame the new stage was found at (its index sf - 1) drawn
+			s_stageFrame.store(0, std::memory_order_relaxed);
+			stageSweep(sf - 1, "the new stage's first frame");
+			s_stageLate = s_rFrames + kStageLateFrames;
+			s_stageLateFrom = sf;
+		} else if (s_stageLate && s_rFrames >= s_stageLate) {
+			s_stageLate = 0;
+			stageSweep(s_stageLateFrom, "2 s on");
+		}
 		movieFreeRetired();
 		s_stats.frames++;
 		s_stats.batches += s_frame.batches;
