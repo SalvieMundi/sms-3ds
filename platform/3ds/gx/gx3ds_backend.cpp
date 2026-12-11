@@ -7667,11 +7667,15 @@ static void gameWaitFor(uint64_t& acc, F ready) {
 static void renderDrain();
 static void renderMain(void*);
 
+// settings.txt render_queue_kb (1024 by default; 2048 measured no different on a New 3DS, where no stage
+// filled 1 MB once Bowser's lit draws moved to the GPU). A "queue full" wait in the [perf] line says when
+// a bigger one would help.
+static uint32_t s_ringWant = 1u << 20;
 static void rcInit() {
 	if (s_ring) return;
 	// Small enough to stay in the New 3DS's 2 MB L2 cache: the game thread writes each byte and the
 	// render thread reads it moments later (an 8 MB ring went to memory and back every frame).
-	for (uint32_t cap = 1u << 20; cap >= (1u << 20) && !s_ring; cap >>= 1) {  // (the first state record is ~0.5 MB)
+	for (uint32_t cap = s_ringWant; cap >= (1u << 20) && !s_ring; cap >>= 1) {  // (the first state record is ~0.5 MB)
 		s_ring = static_cast<uint8_t*>(memalign(64, cap));
 		s_ringCap = cap;
 	}
@@ -10477,6 +10481,11 @@ void GXPC_StreamDrain(void) {
 void GX3DS_SetGxThread(int on) { gx::s_gxWanted = on != 0; }
 void GX3DS_SetPerfTimers(int on) { gx::s_perfTimers = on != 0; }  // settings.txt perf_timers
 void GX3DS_SetGxPoll(int on) { gx::s_gxPoll = on != 0; }  // settings.txt gx_poll
+void GX3DS_SetRenderQueueKB(int kb) {  // settings.txt render_queue_kb, before the first frame
+	uint32_t cap = 1u << 20;
+	while (cap < uint32_t(kb) << 10 && cap < (8u << 20)) cap <<= 1;
+	gx::s_ringWant = cap;
+}
 void GX3DS_SetQueueKB(int kb) {  // settings.txt gx_queue_kb, before GXInit
 	const int chunk = std::min(std::max(kb / int(gx::kStreamChunks), 8), 64);
 	gx::s_sChunkBytes = uint32_t(chunk) << 10;
