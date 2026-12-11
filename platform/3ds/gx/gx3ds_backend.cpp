@@ -10102,6 +10102,7 @@ static bool streamOn() { return s_streamOn; }
 // Game thread (or the threads taking turns with it): the frame it records, counted there (the GX
 // thread's s_gFrames lags while it parses the queue).
 uint32_t gameFrameRecording() { return (s_streamOn ? s_sFramesSent : s_gFrames) + 1; }
+extern "C" uint32_t GX3DS_GameFramesSent(void) { return gameFrameRecording() - 1; }  // (THPPlayer's PlayControl)
 extern "C" uint64_t GXPC_OpTicks[10];
 extern uint32_t GXPC_WrAll[2][3], GXPC_WrSame[2][3], GXPC_BpSame[256], GXPC_CpSame[256];  // patch 0022
 extern uint32_t GXPC_WrFilter[2][3];

@@ -1,0 +1,75 @@
+--- a/libs/THPPlayer/src/THPPlayer.c
++++ b/libs/THPPlayer/src/THPPlayer.c
+@@ -17,6 +17,9 @@
+ #include <JSystem/JAudio/JASystem/JASAiCtrl.hpp>
+ #ifdef TARGET_PC
+ #include <sms_modhook.h>
++#if defined(__3DS__)
++extern "C" u32 GX3DS_GameFramesSent(void); // frames the game thread has sent (gx3ds_backend)
++#endif
+ #endif
+ 
+ #pragma opt_strength_reduction off
+@@ -442,6 +445,25 @@
+ 			    < 0) {
+ 				return FALSE;
+ 			}
++#if defined(__3DS__)
++			{
++				// Each frame's header (next size, previous size, component sizes) in the host's byte
++				// order, as THPRead's ReadThread does for a frame read from the disc.
++				u8* p    = ActivePlayer.movieData;
++				u32 size = ActivePlayer.header.firstFrameSize;
++				u32 i, k;
++				for (i = 0; i < ActivePlayer.header.numFrames; i++) {
++					u32* w = (u32*)p;
++					if (p + 4 * (2 + ActivePlayer.compInfo.numComponents)
++					    > ActivePlayer.movieData + ActivePlayer.header.movieDataSize)
++						break;
++					for (k = 0; k < 2 + ActivePlayer.compInfo.numComponents; k++)
++						w[k] = port_be32(&w[k]);
++					p += size;
++					size = w[0];
++				}
++			}
++#endif
+ 
+ 			threadData = ActivePlayer.movieData + ActivePlayer.initOffset
+ 			             - ActivePlayer.header.movieDataOffsets;
+@@ -612,7 +634,21 @@
+ 						ActivePlayer.curVideoNumber++;
+ 					}
+ 				} else {
++#if defined(__3DS__)
++					// A movie without sound (the gates') takes at most one new frame a game frame:
++					// the retraces come from the wall clock, so with the game below 30 frames a second
++					// the player asked for frames no game frame drew, each decoded on the game's core
++					// for nothing (twice a game frame at 15). With sound, the picture keeps to it.
++					static u32 lastFrame = ~0u;
++					const u32 frame = GX3DS_GameFramesSent();
++					if (frame != lastFrame) {
++						decodedTexture = (THPTextureSet*)PopDecodedTextureSet(0);
++						if (decodedTexture != NULL)
++							lastFrame = frame;
++					}
++#else
+ 					decodedTexture = (THPTextureSet*)PopDecodedTextureSet(0);
++#endif
+ 				}
+ 			}
+ 		}
+--- a/src/System/MarDirectorLoadResource.cpp
++++ b/src/System/MarDirectorLoadResource.cpp
+@@ -480,6 +480,12 @@
+ 		}
+ 		if (!THPPlayerOpen(path, FALSE))
+ 			return 1;
++#elif defined(__3DS__)
++		// The gates' movie (838 KB) read into memory once, here: read a frame at a time, its read
++		// thread's file reads ran on the game's core with the game's threads, ~5 ms a frame decoded
++		// (New 3DS, Delfino Plaza), and memory is plentiful in every stage.
++		if (!THPPlayerOpen("/data/ex128x144_q0.thp", TRUE))
++			return 1;
+ #else
+ 		if (!THPPlayerOpen("/data/ex128x144_q0.thp", FALSE))
+ 			return 1;
