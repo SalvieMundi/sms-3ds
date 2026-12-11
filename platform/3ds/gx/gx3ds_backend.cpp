@@ -9380,6 +9380,11 @@ static void arenaFrameEnd(bool force) {
 // commands as soon as the first chunk fills, and 64 KB ones left it idle longer at each frame's
 // start, on the frame's critical path in Azahar (41.5 -> 38.6 ms a frame with 16 KB ones).
 static const uint32_t kStreamChunk = 8u << 10, kStreamChunks = 32;
+// Each chunk's size (settings.txt gx_queue_kb, the whole queue: 32 chunks of it), fixed at GXInit.
+// 1 MB by default: the game writes a frame's draws in bursts faster than the GX thread parses them, and
+// with 256 KB it waited for a free chunk (9 ms a frame in Gelato on a New 3DS) while the GX thread then
+// sat idle through the game's logic. With room for the burst the two overlap: Gelato 53.7 -> 47.5 ms.
+static uint32_t s_sChunkBytes = 4 * kStreamChunk;
 static uint8_t* s_sChunk[kStreamChunks];
 static uint32_t s_sLen[kStreamChunks];
 // Which buffer each chunk fills (by chunk number), and the buffers free. Taken in turn, or with
@@ -9450,7 +9455,7 @@ uint32_t GXPC_StreamPuts;
 extern "C" uint64_t GX3DS_StreamWritten(void) { return s_sBytesSent + GXPC_PipeLen; }
 
 static uint8_t* streamSwap(uint8_t* buf, uint32_t len, uint32_t* cap) {
-	*cap = kStreamChunk;
+	*cap = s_sChunkBytes;
 	if (buf) {
 		s_sBytesSent += len;
 		s_sLen[s_sHead.load(std::memory_order_relaxed) % kStreamChunks] = len;
@@ -9789,7 +9794,7 @@ static void gxMain(void*) {
 static void streamStart() {
 	if (!s_gxWanted || !s_rtWanted) return;
 	for (uint32_t i = 0; i < kStreamChunks; i++) {
-		s_sChunk[i] = static_cast<uint8_t*>(memalign(64, kStreamChunk));
+		s_sChunk[i] = static_cast<uint8_t*>(memalign(64, s_sChunkBytes));
 		if (!s_sChunk[i]) {
 			fprintf(stderr, "[gx3ds] no memory for the GX thread's buffers: GX on the game thread\n");
 			return;
@@ -9815,7 +9820,7 @@ static void streamStart() {
 	s_streamOn = true;
 	GXPC_SetStream(streamSwap, streamToken);
 	fprintf(stderr, "[gx3ds] GX thread on core 1: the game thread only writes commands (%u KB of buffers)\n",
-	        unsigned(kStreamChunk * kStreamChunks >> 10));
+	        unsigned(s_sChunkBytes * kStreamChunks >> 10));
 }
 
 static bool streamOn() { return s_streamOn; }
@@ -10472,6 +10477,10 @@ void GXPC_StreamDrain(void) {
 void GX3DS_SetGxThread(int on) { gx::s_gxWanted = on != 0; }
 void GX3DS_SetPerfTimers(int on) { gx::s_perfTimers = on != 0; }  // settings.txt perf_timers
 void GX3DS_SetGxPoll(int on) { gx::s_gxPoll = on != 0; }  // settings.txt gx_poll
+void GX3DS_SetQueueKB(int kb) {  // settings.txt gx_queue_kb, before GXInit
+	const int chunk = std::min(std::max(kb / int(gx::kStreamChunks), 8), 64);
+	gx::s_sChunkBytes = uint32_t(chunk) << 10;
+}
 void GX3DS_SetGamePoll(int on) { gx::s_gamePoll = on != 0; }
 void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
