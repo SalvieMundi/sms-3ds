@@ -1178,6 +1178,10 @@ static void* game_thread(void*)
 	// writes settings.txt with the 3DS's defaults when there is none, so they can be seen and changed).
 	const char* const kSettingsPath = s_settingsPath;
 	setenv("SMS_SETTINGS", kSettingsPath, 0);
+	{  // settings.txt game_memory = full: the GameCube's 24 MB of main memory, not 21 (sms-port patch 0059)
+		char gm[16];
+		if (setting_value(kSettingsPath, "game_memory", gm, sizeof gm) && strcmp(gm, "full") == 0) setenv("SMS_MEM_MB", "24", 1);
+	}
 	// Gameplay at the game's own 30 fps unless settings.txt says otherwise. sms-pc-port defaults
 	// to 60, which runs the game's logic twice as often: on a New 3DS that doubled the CPU work
 	// per second of play and halved the speed of a game that already cannot keep up. (An
@@ -1757,18 +1761,24 @@ void __libctru_exit(int rc)
 static const size_t kMemReserve = 4u << 20;
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
+// The reserve given back, if it is held (1): operator new's handler, and a thread start that found no
+// room for its stack (sms-port patch 0058, os_thread.cpp).
+extern "C" int SMS3DS_MemReserveGiveBack(const char* why)
+{
+	if (!s_memReserve) return 0;
+	const struct mallinfo mi = mallinfo();
+	free(s_memReserve);
+	s_memReserve = nullptr;
+	s_memReserveSpent = 1;
+	fprintf(stderr, "[mem] out of memory for %s (%lu KB in use, arena %lu of %lu KB): the %lu KB reserve given back, the "
+	        "caches to be emptied\n", why, (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10,
+	        (unsigned long)__ctru_heap_size >> 10, (unsigned long)(kMemReserve >> 10));
+	return 1;
+}
 static void out_of_memory()
 {
+	if (SMS3DS_MemReserveGiveBack("an allocation")) return;  // (operator new tries again)
 	const struct mallinfo mi = mallinfo();
-	if (s_memReserve) {
-		free(s_memReserve);
-		s_memReserve = nullptr;
-		s_memReserveSpent = 1;
-		fprintf(stderr, "[mem] out of memory (%lu KB in use, arena %lu of %lu KB): the %lu KB reserve given back, the caches "
-		        "to be emptied\n", (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10,
-		        (unsigned long)__ctru_heap_size >> 10, (unsigned long)(kMemReserve >> 10));
-		return;  // (operator new tries again)
-	}
 	fprintf(stderr, "[mem] out of memory: %lu KB in use, arena %lu of %lu KB (the rest free in pieces too small), no reserve left\n",
 	        (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10, (unsigned long)__ctru_heap_size >> 10);
 	fflush(stderr);

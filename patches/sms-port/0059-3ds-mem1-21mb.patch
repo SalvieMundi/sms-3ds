@@ -1,0 +1,15 @@
+--- a/platform/port_runtime.cpp
++++ b/platform/port_runtime.cpp
+@@ -554,6 +554,12 @@
+ 	// 64-bit hosts: objects holding pointers are larger, and the fixed-size
+ 	// heaps grow with them (PORT_HEAP64), so give the game more MEM1.
+ 	u32 mb = sizeof(void*) == 8 ? 64 : 24;
++#if defined(__3DS__)
++	// 3DS port: 21 MB. The game's fixed 5 MB heap is 2 MB there (decomp patch 0047), measured to use
++	// 0.7 MB; the 3 MB it gave back are the 3DS heap's (~85 MB in all, ~75 MB in use). settings.txt
++	// game_memory = full sets SMS_MEM_MB=24 (source_game/main.cpp).
++	mb = 21;
++#endif
+ 	if (const char* e = getenv("SMS_MEM_MB"))
+ 		mb = (u32)atoi(e);
+ 	port_mem1_size = mb << 20;

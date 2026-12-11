@@ -92,6 +92,10 @@ The ones a player may want:
   the like) in 4 bits a texel in main memory, exact, half the memory; a copy in the GPU's own memory
   is 8 bits a texel, as a New 3DS's GPU breaks down reading 4-bit ones there. `off` stores them in 8
   bits everywhere: as fast, more of the GPU's memory and main memory used.
+- `game_memory`: `reduced` (the default) gives the game 21 MB of main memory instead of the
+  GameCube's 24: its fixed 5 MB heap is 2 MB, measured in play to use about 0.7 MB, and the 3 MB
+  saved go to the 3DS's own heap, which was running out in long sessions. `full` gives back the
+  GameCube's 24 MB, should a stage ever run short.
 - `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
   over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
   widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).
