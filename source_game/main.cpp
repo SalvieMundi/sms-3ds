@@ -786,6 +786,14 @@ static const char kDefaultSettings[] =
     "# helps only if the [perf] lines show the GX thread waiting on a full queue.\n"
     "# render_queue_kb = 1024\n"
     "\n"
+    "# Movies. movie_overlap (on): a frame's decoding starts at once, and only its last step, which\n"
+    "# writes the picture, waits for the frame before to finish drawing (off: the whole decoding waits).\n"
+    "# movie_upload: how each frame's planes become textures: pad (as they are, in a larger\n"
+    "# texture), stretch (resampled up to the next power of two, as before) or half (resampled down\n"
+    "# to the power of two below: fewer bytes, some rows and columns left out).\n"
+    "# movie_overlap = on\n"
+    "# movie_upload = pad\n"
+    "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
     "# vertex paths or starts a profile run), L + SELECT (cycles the colours) and buttons held at\n"
@@ -883,6 +891,8 @@ extern "C" void SMS3DS_ProfGxCostSteps(void);    // ... profile_steps = gxcost
 extern "C" void SMS3DS_ProfContentionSteps(void);  // ... profile_steps = contention
 extern "C" void SMS3DS_ProfReadbackSteps(void);  // ... profile_steps = readback
 extern "C" void GX3DS_SetGxPoll(int on);        // gx3ds_backend.cpp: settings.txt gx_poll
+extern "C" void THP3DS_SetOverlap(int on);       // thp_3ds.cpp: settings.txt movie_overlap
+extern "C" void GX3DS_SetMovieUpload(int mode);  // gx3ds_backend.cpp: settings.txt movie_upload
 extern "C" void GX3DS_SetQueueKB(int kb);       // gx3ds_backend.cpp: settings.txt gx_queue_kb
 extern "C" void GX3DS_SetRenderQueueKB(int kb); // gx3ds_backend.cpp: settings.txt render_queue_kb
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
@@ -1244,6 +1254,9 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "gx_poll", v, sizeof v)) GX3DS_SetGxPoll(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "gx_queue_kb", v, sizeof v)) GX3DS_SetQueueKB(atoi(v));
 		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
+		if (setting_value(kSettingsPath, "movie_overlap", v, sizeof v)) THP3DS_SetOverlap(strcmp(v, "off") != 0);
+		if (setting_value(kSettingsPath, "movie_upload", v, sizeof v))
+			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : 1);
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
 			SMS3DS_RankCheck = strcmp(v, "on") == 0;

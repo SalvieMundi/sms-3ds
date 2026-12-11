@@ -1129,6 +1129,7 @@ struct TexEntry {
 	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
 	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
 	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
+	int8_t movie = -1;                           // made as a movie plane: movie_upload's mode then; -1 not one
 	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
 	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
 	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
@@ -1321,31 +1322,68 @@ static inline uint32_t morton8(uint32_t x, uint32_t y) {
 	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
 }
 
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph);
-static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph) {
+// Movie planes (THP's Y, U and V, I8, rewritten every frame), named by the decoder
+// (thp_3ds.cpp) so their upload can differ: movie_upload 0 (stretch) resamples them, nearest, up
+// to the next power of two (640x448 to 1024x512: 786 KB written a frame for 430 KB of planes);
+// 1 (pad) copies them at their own size into that texture's corner, the draw scaling its
+// coordinates to match (pica_tex_set_uv_scale): exact, and only the planes' bytes written; 2
+// (half) resamples them down to the power of two below (512x256 and 256x128): the fewest bytes,
+// rows and columns left out.
+static std::atomic<const void*> s_moviePlanes[12];
+static std::atomic<uint32_t> s_moviePlaneNext;
+static int s_movieUpload = 1;
+extern "C" void GX3DS_SetMovieUpload(int mode) { s_movieUpload = mode >= 0 && mode <= 2 ? mode : 1; }
+extern "C" void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v) {
+	for (const void* p : {y, u, v}) {
+		bool known = false;
+		for (auto& m : s_moviePlanes) known = known || m.load(std::memory_order_relaxed) == p;
+		if (!known) s_moviePlanes[s_moviePlaneNext.fetch_add(1) % 12].store(p, std::memory_order_relaxed);
+	}
+}
+extern "C" void GX3DS_ForgetMoviePlanes(void) {  // the player frees them: their memory may become anything
+	for (auto& m : s_moviePlanes) m.store(nullptr, std::memory_order_relaxed);
+}
+static bool moviePlane(const void* p) {
+	for (auto& m : s_moviePlanes)
+		if (m.load(std::memory_order_relaxed) == p) return true;
+	return false;
+}
+static inline uint32_t pow2Below(uint32_t v) {
+	uint32_t p = 8;
+	while (p * 2 <= v && p < kMaxTexSide) p <<= 1;
+	return p;
+}
+
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad);
+static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph, bool pad = false) {
 	uint8_t* dst = static_cast<uint8_t*>(pica_tex_data(t));
 	if (!dst) return;
-	i8ToL8(src, w, h, dst, pw, ph);
+	i8ToL8(src, w, h, dst, pw, ph, pad);
+	pica_tex_set_uv_scale(t, pad ? float(w) / pw : 0.f, pad ? float(h) / ph : 0.f);
 	pica_tex_written(t);
 }
 // An I8 texture as PICA_TF_I8 (I in L8; the combiner reads its alpha from red) in the PICA's
 // layout, resampled (nearest) to pw x ph.
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph) {
+// pad: the image at its own size from the corner where image row 0 is (as a full one's), with one
+// more row and column repeating its last, which bilinear filtering at its edge reads.
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad) {
 	const uint32_t tileCols = (w + 7) / 8;
+	const uint32_t cw = pad ? std::min(pw, w + 1) : pw, ch = pad ? std::min(ph, h + 1) : ph;  // columns, rows written
 	static std::vector<uint32_t> colSrc, colDst;  // per output column: source offset within a tile row, destination
-	colSrc.resize(pw);
-	colDst.resize(pw);
-	for (uint32_t x = 0; x < pw; x++) {
-		const uint32_t sx = x * w / pw;
+	colSrc.resize(cw);
+	colDst.resize(cw);
+	for (uint32_t x = 0; x < cw; x++) {
+		const uint32_t sx = pad ? std::min(x, w - 1) : x * w / pw;
 		colSrc[x] = (sx >> 3) * 32 + (sx & 7);
 		colDst[x] = (x >> 3) * 64;
 	}
-	for (uint32_t ry = 0; ry < ph; ry++) {
-		const uint32_t sy = (ph - 1 - ry) * h / ph;  // stored row ry holds image row ph - 1 - ry
+	for (uint32_t ry = ph - ch; ry < ph; ry++) {
+		const uint32_t iy = ph - 1 - ry;  // stored row ry holds image row ph - 1 - ry
+		const uint32_t sy = pad ? std::min(iy, h - 1) : iy * h / ph;
 		const uint8_t* srow = src + size_t(sy >> 2) * tileCols * 32 + (sy & 3) * 8;
 		uint8_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
 		const uint32_t my = ry & 7;
-		for (uint32_t x = 0; x < pw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
+		for (uint32_t x = 0; x < cw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
 	}
 }
 
@@ -1583,6 +1621,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) return e.tex;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
+	const int movie = fmt == 1 && moviePlane(ptr) ? s_movieUpload : -1;  // (movie_upload)
+	if (movie == 2) pw = pow2Below(w), ph = pow2Below(h);
 	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
 	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
 	// and the intro movie ran at 80 ms a frame instead of 34. Nor a goop map drawn back in its map
@@ -1600,7 +1640,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
 	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
 	const bool half3d = shrink > 0;
-	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat);
+	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
@@ -1650,6 +1690,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
 	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.extra != extra ||
+	              e.movie != movie ||
 	              (s_texReduce != 3 && e.reduce != applied))) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
@@ -1660,6 +1701,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.half = half;
 		e.top = uint8_t(top);
 		e.extra = uint8_t(extra);
+		e.movie = int8_t(movie);
 		if (s_texReduce != 3) e.reduce = uint8_t(applied);
 		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
 		                                 : pica_tex_create_fmt(pw, ph, tf);
@@ -1672,14 +1714,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_texBytes += pica_tex_bytes(e.tex);
 	}
 	if (i8Direct) {
-		uploadI8(ptr, w, h, e.tex, pw, ph);
-		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
+		uploadI8(ptr, w, h, e.tex, pw, ph, movie == 1);
+		uint64_t sum = 0;  // average intensity (texel order does not matter for it); a movie's from every 16th
 		uint8_t lo = 255;
-		for (uint32_t i = 0; i < w * h; i++) {
+		const uint32_t step = movie >= 0 ? 16 : 1, n = (w * h + step - 1) / step;
+		for (uint32_t i = 0; i < w * h; i += step) {
 			sum += ptr[i];
 			lo = ptr[i] < lo ? ptr[i] : lo;
 		}
-		const uint32_t avg = uint32_t(sum / (uint64_t(w) * h));
+		const uint32_t avg = uint32_t(sum / n);
 		s_texAvg[e.tex] = avg * 0x01010101u;
 		s_texMinA[e.tex] = lo;
 		e.dataHash = dh;
@@ -1796,7 +1839,8 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 	uint32_t diff, bytes, first;
 	if (fmt == 1 && pica_tex_format(t) == PICA_TF_I8) {
 		i8.assign(size_t(pw) * ph, 0);
-		i8ToL8(ptr, w, h, i8.data(), pw, ph);
+		float us, ut;
+		i8ToL8(ptr, w, h, i8.data(), pw, ph, pica_tex_uv_scale(t, &us, &ut) != 0);
 		diff = pica_tex_check(t, nullptr, i8.data(), &bytes, &first);
 	} else {
 		rgba.resize(size_t(w) * h * 4);
@@ -4918,6 +4962,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 				R[1][k] = R[1][k] * at + R[2][k] * bt;
 			}
 		}
+		float us, ut;
+		if (pica_tex_uv_scale(utex[un], &us, &ut))  // an image in the texture's corner (movie_upload pad)
+			for (int k = 0; k < 4; k++) R[0][k] *= us, R[1][k] *= ut;
 		memcpy(u.T[2 * un], R[0], 16);
 		memcpy(u.T[2 * un + 1], R[1], 16);
 		if (un == 0) memcpy(u.TQ, R[2], 16);
@@ -7146,6 +7193,8 @@ static void drawTriangles() {
 				tc[0] = tc[0] * cm[0] + cm[1] * q;
 				tc[1] = tc[1] * cm[2] + cm[3] * q;
 			}
+			float us, ut;
+			if (pica_tex_uv_scale(utex[u], &us, &ut)) tc[0] *= us, tc[1] *= ut;  // (movie_upload pad)
 			if (indirect && ind[u].on) {  // the indirect stage's coordinates here (offsets: indSubdivide)
 				float* ic = &s_indCrd[(size_t(i) * PICA_MAX_TEX + u) * 2];
 				texCoord(ind[u].coord, v, L, r_fmt, defTex, ic[0], ic[1], nullptr, chanRG);
