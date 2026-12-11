@@ -178,6 +178,16 @@ void pica_efb_readback_tag(const void* dest, uint32_t tag);
 /* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
  * one less (two copies in a row came out the same); *tag: the latest one's tag. */
 int pica_efb_readback_same(const void* dest, uint32_t* tag);
+/* Goop maps read in place (pica_draw.c, before readback_arrived): the game registers a map's
+ * memory; its readbacks may be kept as fetched (pica_efb_readback_lazy) and read a byte at a time
+ * (pica_goop_read); pica_goop_flush writes the kept one into the memory first. */
+void pica_goop_register(const void* dest, uint32_t bytes);
+void pica_goop_forget_all(void);
+int pica_goop_is_map(const void* dest);
+void pica_goop_flush(const void* p);
+uint8_t pica_goop_read(const uint8_t* dest, uint32_t i);
+void pica_goop_stats(uint32_t* reads, uint32_t* flushes, uint32_t* kept);
+void pica_efb_readback_lazy(const void* dest, int ok);
 /* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
  * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
 void pica_bottom_pass(int mode);

@@ -4027,6 +4027,7 @@ typedef struct {
 	volatile uint32_t* done; /* set to doneVal once written (pica_efb_readback_flag), else NULL */
 	uint32_t doneVal;
 	uint32_t tag; /* pica_efb_readback_tag, 0: none */
+	uint8_t lazy; /* pica_efb_readback_lazy: kept as fetched, read in place (pica_goop_read) */
 } Readback;
 /* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
  * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
@@ -4079,6 +4080,7 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->done = NULL;
 	r->doneVal = 0;
 	r->tag = 0;
+	r->lazy = 0;
 }
 
 /* What each map's readbacks wrote, as a hash: a goop map drawn from its own last copy with the
@@ -4322,6 +4324,149 @@ static void readback_rows_z24(const Readback* r)
 	}
 }
 
+/* Goop maps read in place. The game's CPU reads a goop map's memory a texel at a time
+ * (TPollutionLayer: isPolluted, getPollutedPos, getPollutedPosNear, the cleanup check; decomp
+ * patch 3ds-0048), while converting a whole 512x512 map into GX's layout every frame took the
+ * render thread ~7.4 ms on a New 3DS (Pianta Village). So a registered map's readback is kept as
+ * fetched, and each read finds its texel there with readback_rows' arithmetic: the byte the
+ * conversion would have written, at the same moment. Anything else that needs the memory itself
+ * (a draw from it, a full conversion for the same-as-last check) converts it whole first
+ * (pica_goop_flush). The memory keeps whatever the last full conversion wrote. */
+#define GOOP_MAX 16
+typedef struct {
+	const uint8_t* dest; /* the map's memory (null: a free slot) */
+	uint32_t bytes;
+	Readback r;          /* its latest readback, r.buf owned here (null: none kept) */
+	int invalidated;     /* r.buf's cache lines dropped since it arrived */
+} GoopMap;
+static GoopMap s_goop[GOOP_MAX];
+static LightLock s_goopLock = 1; /* (LightLock_Init's unlocked value) */
+static uint32_t s_goopReads, s_goopFlushes, s_goopKept;
+static GoopMap* goop_find(const void* p)
+{
+	for (int i = 0; i < GOOP_MAX; i++)
+		if (s_goop[i].dest && (const uint8_t*)p >= s_goop[i].dest && (const uint8_t*)p < s_goop[i].dest + s_goop[i].bytes)
+			return &s_goop[i];
+	return NULL;
+}
+static void goop_drop_buf(GoopMap* g) /* (s_goopLock held) */
+{
+	if (g->r.buf) {
+		LIN_LOCK();
+		linearFree(g->r.buf);
+		LIN_UNLOCK();
+		g->r.buf = NULL;
+	}
+}
+static void goop_convert(GoopMap* g) /* its kept readback into the memory (s_goopLock held) */
+{
+	if (!g->r.buf) return;
+	if (!g->invalidated) cache_invalidate(g->r.buf, (uint32_t)g->r.ncols * 256 * g->r.nrows);
+	readback_rows(&g->r);
+	goop_drop_buf(g);
+	s_goopFlushes++;
+}
+/* The game: a map's memory, set up (TPollutionLayer::initTex). Anything kept for that memory goes. */
+void pica_goop_register(const void* dest, uint32_t bytes)
+{
+	LightLock_Lock(&s_goopLock);
+	GoopMap* g = NULL;
+	for (int i = 0; i < GOOP_MAX && !g; i++)
+		if (s_goop[i].dest == dest) g = &s_goop[i];
+	for (int i = 0; i < GOOP_MAX && !g; i++)
+		if (!s_goop[i].dest) g = &s_goop[i];
+	for (int i = 0; i < GOOP_MAX; i++)  /* registrations its memory overlaps are stale */
+		if (&s_goop[i] != g && s_goop[i].dest && s_goop[i].dest < (const uint8_t*)dest + bytes &&
+		    (const uint8_t*)dest < s_goop[i].dest + s_goop[i].bytes) {
+			goop_drop_buf(&s_goop[i]);
+			s_goop[i].dest = NULL;
+		}
+	if (g) {
+		goop_drop_buf(g);
+		g->dest = (const uint8_t*)dest;
+		g->bytes = bytes;
+		g->invalidated = 0;
+	}
+	LightLock_Unlock(&s_goopLock);
+}
+/* A new stage: every map's memory may be gone (the stage's heap is freed). */
+void pica_goop_forget_all(void)
+{
+	LightLock_Lock(&s_goopLock);
+	for (int i = 0; i < GOOP_MAX; i++) {
+		goop_drop_buf(&s_goop[i]);
+		s_goop[i].dest = NULL;
+	}
+	LightLock_Unlock(&s_goopLock);
+}
+int pica_goop_is_map(const void* dest)
+{
+	LightLock_Lock(&s_goopLock);
+	const int yes = goop_find(dest) != NULL;
+	LightLock_Unlock(&s_goopLock);
+	return yes;
+}
+/* Before anything reads the memory itself: the kept readback written into it. */
+void pica_goop_flush(const void* p)
+{
+	LightLock_Lock(&s_goopLock);
+	GoopMap* g = goop_find(p);
+	if (g) goop_convert(g);
+	LightLock_Unlock(&s_goopLock);
+}
+/* The game's read of byte i of the map at dest (GX's one-byte layout: 8x4 tiles of 32 bytes). */
+uint8_t pica_goop_read(const uint8_t* dest, uint32_t i)
+{
+	LightLock_Lock(&s_goopLock);
+	GoopMap* g = goop_find(dest);
+	uint8_t v;
+	if (!g || !g->r.buf || g->dest != dest) {
+		v = dest[i];
+	} else {
+		const Readback* r = &g->r;
+		const uint32_t tileRow = (uint32_t)r->tilesPerRow * 32;
+		const uint32_t y = (i / tileRow) * 4 + (i % 32) / 8;
+		const uint32_t x = ((i % tileRow) / 32) * 8 + (i % 8);
+		const int dw = r->dw < RB_MAX_W ? r->dw : RB_MAX_W;
+		if ((int)x >= dw || (int)y >= r->dh) {
+			v = dest[i];
+		} else {
+			if (!g->invalidated) {
+				cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
+				g->invalidated = 1;
+			}
+			/* readback_rows' arithmetic for column x and row y */
+			static const int byteOf[4] = {3, 2, 1, 0};
+			const int lum = r->chan > 3, tw = r->tw, th = r->th;
+			const float sx = r->w / r->dw, sy = r->h / r->dh, ku = tw / r->ww, kv = th / r->wh;
+			int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
+			u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
+			int vv = (int)((r->y + (y + 0.5f) * sy - r->wy) * kv);
+			vv = vv < 0 ? 0 : vv > th - 1 ? th - 1 : vv;
+			const int ux = u & 7, vy = vv & 7;
+			const uint8_t* trow = r->buf + (uint32_t)((vv >> 3) - r->tr0) * ((uint32_t)r->ncols * 256) +
+			                      (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
+			const uint8_t* px = trow + ((uint32_t)((u >> 3) - r->tc0) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4;
+			v = lum ? (uint8_t)((px[3] * 77 + px[2] * 150 + px[1] * 29) >> 8) : px[byteOf[r->chan]];
+		}
+		s_goopReads++;
+	}
+	LightLock_Unlock(&s_goopLock);
+	return v;
+}
+void pica_goop_stats(uint32_t* reads, uint32_t* flushes, uint32_t* kept)
+{
+	*reads = s_goopReads, *flushes = s_goopFlushes, *kept = s_goopKept;
+}
+/* The backend, after asking for dest's readback this frame: it may be kept as fetched (not while
+ * the same-as-last check needs it converted). */
+void pica_efb_readback_lazy(const void* dest, int ok)
+{
+	if (!ok || !pica_goop_is_map(dest)) return;
+	for (int i = 0; i < s_nrbCur; i++)
+		if (s_rbCur[i].dest == (const uint8_t*)dest && !s_rbCur[i].done) s_rbCur[i].lazy = 1;
+}
+
 /* The queue that ran the last frame has finished: its copies are in their buffers. */
 static void readback_arrived(void)
 {
@@ -4350,6 +4495,27 @@ static void readback_finish(void)
 			r->buf = NULL;
 			s_rbDone++;
 			continue;
+		}
+		if (r->lazy) {  /* a goop map: kept as fetched, read in place */
+			LightLock_Lock(&s_goopLock);
+			GoopMap* g = goop_find(r->dest);
+			if (g && g->dest == r->dest) {
+				goop_drop_buf(g);
+				g->r = *r;
+				g->invalidated = 0;
+				r->buf = NULL;
+				s_goopKept++;
+			}
+			LightLock_Unlock(&s_goopLock);
+			if (!r->buf) {
+				s_rbDone++;
+				continue;
+			}
+		} else if (r->tag) {  /* converted whole: a kept one is older */
+			LightLock_Lock(&s_goopLock);
+			GoopMap* g = goop_find(r->dest);
+			if (g && g->dest == r->dest) goop_drop_buf(g);
+			LightLock_Unlock(&s_goopLock);
 		}
 		const uint32_t bytes = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
 		uint32_t before = 0, after = 0, maxv = 0;
