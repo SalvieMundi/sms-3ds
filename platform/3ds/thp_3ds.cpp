@@ -108,11 +108,38 @@ void waitRender(uint32_t frame) {
 	s_renderWaitTicks += svcGetSystemTick() - w0;
 }
 
+// movie_overlap: rows turned into pixels by whichever core is free (THP3DS_IdctRow's output is per
+// thread). The helper on core 1 takes rows as the worker reads them; the worker on core 2, once the
+// whole frame's bit stream is read (a third of the pixels' time), takes rows too: alone, core 1 held
+// a frame to its 22-27 ms of pixels while core 2 waited ~20 ms of it (New 3DS, opening movie).
+std::atomic<u32> s_nextRow(0);   // the next row to claim
+std::atomic<int> s_renderOk(0);  // the helper's wait for the render side is over: planes writable
+uint64_t s_workerPixTicks;       // pixels on the worker's core
+
+// One claimed row into pixels; false when none is left.
+bool pixelsOfNextRow(u32 rows, uint64_t& ticks) {
+	const u32 r = s_nextRow.fetch_add(1);
+	if (r >= rows) return false;
+	while (s_read.load(std::memory_order_acquire) <= r) LightEvent_Wait(&s_rowRead);
+	const uint64_t t0 = svcGetSystemTick();
+	THP3DS_IdctRow(s_rowBuf + (r % s_curSlots) * s_rowBlocks * 64, r);
+	ticks += svcGetSystemTick() - t0;
+	s_built.fetch_add(1, std::memory_order_release);
+	LightEvent_Signal(&s_rowBuilt);
+	return true;
+}
+
 void helper(void*) {
 	for (;;) {
 		LightEvent_Wait(&s_helperGo);
 		const u32 rows = s_rows;
-		if (s_overlap) waitRender(s_waitFrame);
+		if (s_overlap) {
+			waitRender(s_waitFrame);
+			s_renderOk.store(1, std::memory_order_release);
+			while (pixelsOfNextRow(rows, s_helperTicks)) {
+			}
+			continue;
+		}
 		for (u32 r = 0; r < rows; r++) {
 			while (s_read.load(std::memory_order_acquire) <= r) LightEvent_Wait(&s_rowRead);
 			const uint64_t t0 = svcGetSystemTick();
@@ -214,6 +241,8 @@ int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
 	s_curSlots = slots;
 	s_read.store(0);
 	s_built.store(0);
+	s_nextRow.store(0);
+	s_renderOk.store(0);
 	LightEvent_Signal(&s_helperGo);
 	for (u32 r = 0; r < rows; r++) {
 		if (r >= slots && s_built.load(std::memory_order_acquire) <= r - slots) {
@@ -225,6 +254,13 @@ int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
 		THP3DS_HuffRow(blocks);
 		s_read.store(r + 1, std::memory_order_release);
 		LightEvent_Signal(&s_rowRead);
+	}
+	if (s_overlap) {  // the rest of the rows shared with the helper, once the planes are writable
+		const uint64_t w0 = svcGetSystemTick();
+		while (!s_renderOk.load(std::memory_order_acquire)) svcSleepThread(200000);
+		s_waitTicks += svcGetSystemTick() - w0;
+		while (pixelsOfNextRow(rows, s_workerPixTicks)) {
+		}
 	}
 	const uint64_t t0 = svcGetSystemTick();
 	while (s_built.load(std::memory_order_acquire) < rows) LightEvent_Wait(&s_rowBuilt);
@@ -261,12 +297,12 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		const uint64_t now = svcGetSystemTick();
 		const double ms = 150.0 * (SYSCLOCK_ARM11 / 1000.0);
 		fprintf(stderr,
-		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, waiting for core 1 %.1f; "
+		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, pixels there %.1f, waiting for core 1 %.1f; "
 		        "pixels on core 1 %.1f; %.1f frames decoded per second; %u waited %.1f ms/frame for the "
 		        "render side to finish with their planes; %u written straight into their textures\n",
-		        s_ticks / ms, (s_ticks - s_waitTicks) / ms, s_waitTicks / ms, s_helperTicks / ms,
+		        s_ticks / ms, (s_ticks - s_waitTicks - s_workerPixTicks) / ms, s_workerPixTicks / ms, s_waitTicks / ms, s_helperTicks / ms,
 		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms, s_directFrames);
-		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = 0;
+		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = s_workerPixTicks = 0;
 		s_renderWaits = s_directFrames = 0;
 		s_logTick = now;
 	}
