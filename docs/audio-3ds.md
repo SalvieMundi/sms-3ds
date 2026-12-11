@@ -376,8 +376,29 @@ subframe; JAudio divides its envelope and slide rates by the interval, so their 
 Measured (`log-audio-6.txt`, interval 2, against `log-audio-5.txt`, interval 1; Plaza, per frame): channel
 updates 1.16 ms instead of 1.77, JAudio 4.02 instead of 4.51, the audio thread 4.54 instead of 4.97. About
 0.5-0.6 ms a frame saved: less than half of the channel updates, because `TDSPChannel::updateAll` still
-walks all 64 voice slots every subframe. It sounded the same, so 2 is the default since 2026-10-21
-(`SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT` in `source_game/main.cpp`); 1 gives the game's own updates.
+walks all 64 voice slots every subframe. It sounded the same, and 2 was the default from 2026-10-21
+until the default went back to the game's own 1 (`SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT` in
+`source_game/main.cpp`); 2 stays a setting.
+
+Measured again 2026-12-10 (New 3DS, Pianta Village 8-0 standing still, 40 s of free play, after section
+9's changes): interval 2 saved 1.3 ms of JAudio a frame (6.85 to 5.52; channel updates 3.38 to 2.11),
+but the game thread only 0.5 ms (49.7 to 49.2) and the frame nothing (53.5 both): at Pianta the game
+thread waits for the GX and render threads, so the saving became waiting. Gelato Beach 4-0, where
+the game thread is the limit and the other threads had room, the same way: JAudio 4.73 to 3.85, the
+game thread 42.2 to 41.7, the frame 45.6 to 45.5, and the game's wait for the GX thread up from 2.3 to
+2.8 ms. On the console it sounded
+the same as 1; in Azahar, which runs below full speed there and stretches its audio, the music
+audibly wavered in tempo with 2. The default stays 1; worth trying again where the game thread is
+clearly the limit.
+
+**JASystem as one unit** (2026-12-06, `scripts/build_game_lib.sh`, `UNITY_AUDIO=0` turns it off): the
+profile's small functions above (`isOsc`, `getUpdateInterval`, `JASDSPChannelGetLogicalChannel`, ...) are
+called across files, which GCC cannot inline one object at a time. Built as one unit (all of JASystem but
+the DVD thread, `JASCallback.cpp` and `JASDSPBuf.cpp`, which the Makefile's `--wrap`s need apart), the
+same code ran about 9 % faster in Azahar (Delfino Plaza standing still, 8 windows of 5 s each, at
+22.2 fps both): JAudio's blocks 88 ms a second instead of 97 (sequencer 41 instead of 44, channel updates
+28 instead of 33). About 0.4 ms a frame at that speed. Unused voice slots were never the cost:
+`TDSPChannel::updateAll` skips free ones; the channel updates are the playing voices' own.
 
 ## 7. Next steps
 
@@ -474,3 +495,90 @@ the same path in both, within noise), and JAudio cost 5.2-6.1 ms a frame on the 
 game's sound code made about 3,000 calls a frame through the lock hooks. Fixed by `thp_mix` (above);
 the `[audio]` line now says why the blocks are with the audio thread (`for a movie's sound`, `for a
 stream`).
+
+Run 2 (build 2026-12-05 09:15 UTC, New 3DS, Bianco Hills standing still, `aspect = wide`,
+`render_size = 400x240`, the standard profile run): the blocks stayed on core 2 all through play (none
+for the audio thread), and the sound was clean by ear in both modes. No gain:
+
+| | `game` | `core2` |
+| --- | --- | --- |
+| frame | 40.8 / 41.0 ms | 40.7 / 40.9 ms |
+| game thread's work | 40.4 / 40.6 ms | 40.3 / 40.5 ms |
+| movement list | 11.5 / 11.6 ms | 13.9 / 14.1 ms |
+| last-tick list | 5.8 ms | 3.5 ms |
+| JAudio's blocks | 5.45 ms/frame (game's core) | 6.71 ms/frame (core 2) |
+| the game's sound code waiting for turns | | 1.94 ms/frame |
+
+What core 2 takes off the game's core (in the last-tick list, where the audio thread got its turns) comes
+back in the movement list: the actors' sound calls (rolling, footsteps, animation sounds) wait for the
+lock while a block holds it, and the blocks are slower on core 2, which the render thread shares (27 ms of
+a 41 ms frame there). The default stays `game`. Gaining from (a) would need the game's sound code to wait
+far less (a finer lock, or queueing its calls for the next turn), which changes the one guarantee the lock
+gives: not worth a few ms.
+
+Runs 3 and 4 (2026-12-10, New 3DS, Pianta Village 8-0 standing still, 40 s of free play), with two
+experiments that are not in the code: a "window" that held the blocks back while the game was in a
+phase that makes sound calls (movement, animation, last tick, fader), and `core1`, the blocks and ndsp's
+thread on core 1. All on one build, against the blocks on the game's core:
+
+| | game's core | core 2 + window | core 2 | core 1 + window | core 1 |
+| --- | --- | --- | --- | --- | --- |
+| frame | 54.5 ms | 55.7 | 56.3 | 57.2 | 56.7 |
+| game thread | 50.8 ms | 48.5 | 48.0 | 42.7 | 44.4 |
+| game waiting for turns | | 7.5 ms | 7.9-9.3 | 0.12 | 2.65 |
+| game waiting for the GX thread | 1.7 ms | | | 20.2 | 17.4 |
+| sound output ran dry (40 s) | 0 | 294 | 92 | 0 | 0 |
+
+The window works (0.12 ms of waiting instead of 2.65 on core 1), but no core has room for JAudio's
+~9 ms: the render thread fills core 2 (the blocks ran 1.7 times slower there, fell behind, and the music
+stopped and started), and core 1 gives the app 80 % of its time, which the GX thread already nearly
+used (5 ms idle). The game thread gains 6-8 ms and the frame loses 1-3. The one benefit heard: on core
+1 the sound did not stutter through the long frames of a loading cutscene. The default stays `game`.
+
+## 9. JAudio cheaper on the game's core (2026-12-10)
+
+**Profile-guided optimization.** `scripts/build_game_lib.sh` builds JAudio (`libs/JSystem/src/JAudio`),
+`src/MSound` and `MSoundMainSide.cpp` with GCC's `-fprofile-use` and the counts in `pgo/jaudio/`
+(committed: generated data, about 240 KB). The code's results are unchanged; inlining, branch layout and
+unrolling follow the counts. `PGO=off` builds without them. To gather new counts after changing this
+code:
+
+1. `PGO=gen scripts/build_game_lib.sh -j12`, then `make MODE=game PGO=gen` (adds `-lgcov`).
+2. Run it (Azahar is fine: only which paths run matters, not their timing); at a normal quit the game
+   writes its counts to `sdmc:/sms/pgo/` (`[3ds] PGO counts written`). Runs add up, so one per stage
+   (the nine tour presets) gives a wide sample.
+3. Copy `sdmc:/sms/pgo/*.gcda` into `pgo/jaudio/` and build normally. Counts that no longer match a
+   changed function are ignored for it (`-Wno-error=coverage-mismatch`), so stale counts cost speed,
+   never correctness.
+
+**Track masks** (decomp patch `3ds-0039`). The sequencer walked each track's 16 child slots and 18
+timed parameters every subframe; across the nine stages 94 % of the slots were empty and almost no
+parameter was moving. Each track now keeps a mask of its filled slots and of its moving parameters, set
+wherever either is written, in 16 bytes of padding (the track's size is unchanged), and the walks visit
+only those, in the same order. A temporary check compared both masks with the slots and move times at
+every walk on six stages: over a million checks each, no difference.
+
+New 3DS, Pianta 8-0 standing still, 40 s of free play:
+
+| | neither | PGO | PGO + masks |
+| --- | --- | --- | --- |
+| JAudio | 8.2 ms | 7.6 | 6.8 |
+| sequencer | 3.65 ms | 3.55 | 2.55 |
+| channel updates | 3.6 ms | 3.2 | 3.3 |
+| game thread | 51.2 ms | 50.2 | 50.0 |
+| frame | 54.9 ms | 53.9 | 54.2 |
+
+**What is left, and why it stays.** A line-count profile (gcov over the counts above) of the channel
+updates has no hot spot: the largest function (`updatecallDSPChannel`) is 7 % of JAudio's executed lines,
+then the mixer 6.7 %, the oscillators 6 and 3.8 %, the DSP writes 5.2 %. About 21 voices are playing in
+each subframe, and each recomputes its envelope, pan, effect sends and six mixer volumes. Ruled out:
+
+- Caching a voice's mix: a probe found its mixer inputs equal to the previous update's only ~10 % of the
+  time (envelopes and vibrato keep moving).
+- Skipping repeated DSP writes: repeats 64 % of the time, but each is a few stores (~0.1-0.2 ms in all),
+  and our DSP emulation writes the same buffers from its own thread.
+- The two scans of all 64 voice slots per subframe (`TDSPChannel::updateAll`, `DSP_CreateMap`), ~6 % of
+  the lines: one of the flags they read is set by the DSP emulation on another thread; ~0.2-0.3 ms at most.
+- Assembly: with no function above 7 %, hand-written code would save a tenth of a millisecond at most.
+
+The remaining lever is `audio_update_interval` (lossy): 2 halves the voice updates.

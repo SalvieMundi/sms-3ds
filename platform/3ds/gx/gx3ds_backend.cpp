@@ -16,6 +16,8 @@
 #include "gx_internal.h"
 #include "../pica/pica_draw.h"
 #include "gx3ds_tevsym.h"
+#include "slab_alloc.h"
+#include <float.h>
 #include <malloc.h>
 
 #include <math.h>
@@ -48,14 +50,12 @@ static Stats s_frame;  // the frame in progress
 static bool s_ready;
 // Small mipmapped textures uploaded with their mip levels (the texture cache; GX3DS_SetMips,
 // settings.txt mipmaps).
-static bool s_mipsOn = true;
-extern "C" void GX3DS_SetMips(int on) { s_mipsOn = on != 0; }
-static bool s_etc1On;  // settings.txt etc1_textures (textureForMap)
-extern "C" void GX3DS_SetEtc1(int on) { s_etc1On = on != 0; }
-// The ETC1 worker's queues (etcWorker: s_etcIn, then s_etcOut) and whether it runs: 1, or -1 when
-// none could start (the encodes then run in place, as before).
-static std::atomic<uint32_t> s_etcInHead{0}, s_etcInTail{0}, s_etcOutHead{0}, s_etcOutTail{0};
-static int s_etcWorker;
+static int s_mips = 2;  // 0 level 0 only, 1 small ones (3+ levels, at most 256x256), 2 all
+extern "C" void GX3DS_SetMips(int mode) { s_mips = mode; }
+static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
+extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
+static bool s_tex4 = true;  // settings.txt texture_4bit (smallTexFormat): L4 for 4-bit grey (I4 too)
+extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
 static bool s_tevSymOn = true;  // settings.txt tev_compiler (tevSymImprove)
 extern "C" void GX3DS_SetTevCompiler(int on) { s_tevSymOn = on != 0; }
 static uint64_t s_arenaDrawVerts, s_arenaUploadBytes; // resident vertices drawn, stored (display-list arena)
@@ -175,9 +175,16 @@ static PrimClass s_bclass = PRIM_TRIS;
 
 // A resident batch's indices: its runs' 16-bit indices where the arena stored them (GPU-readable,
 // relative to the page), runs stored one after another making one span. Nothing is copied per frame.
+// Off-screen culling within a run (chunkCull): a box per kChunk indices of a block, the stored
+// order's, made when runs are stored. Runs start at multiples of 6 indices (each is padded to one),
+// so a chunk's edges are triangles' edges; a chunk holding the end of one run and the start of the
+// next has a box holding both, still a box of each.
+static const uint32_t kChunk = 96;
 struct IdxSpan {
 	const uint16_t* idx;
 	uint32_t n;
+	const float* box;  // its block's chunk boxes (chunkCull), null: none
+	uint32_t at;       // idx's place in its block (indices)
 };
 static std::vector<IdxSpan> s_bSpans;
 static uint32_t s_bSpanIdx;        // indices in s_bSpans
@@ -197,6 +204,25 @@ static const uint16_t* r_idx;      // r_nidx indices (null while r_spans holds t
 static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indices relative to its page,
 static uint32_t r_nspans, r_bmin;  // r_verts the page's first vertex; its vertices from r_bmin are drawn
 static uint64_t s_spanBatches, s_spansDrawn, s_spanCopies;  // render side: resident batches, their spans, those copied
+static bool s_chunkCull = true;             // chunkCull, below
+// settings.txt tiny_draws (chunkCull; lossy, docs/LOSSY.md): a resident draw with one matrix whose
+// chunks left on screen fit in a box this many drawn pixels from its middle to its side (2: about 4
+// pixels across) is left out, saving the ~16 us each draw costs a New 3DS. Pinna Park skipped ~144
+// draws a frame at 2 (Azahar). Animated (skinned) meshes are not this one's: their boxes do not
+// follow their bones (tiny_skinned, below). 0: none.
+static float s_tinyPx = 2.f;
+// settings.txt tiny_skinned (skinnedHidden): the same for resident meshes whose vertices carry their
+// own matrices (animated characters), with a cutoff of its own; 0: none. Those wholly off screen are
+// left out whatever it is (exact), as chunkCull does for the others.
+static float s_tinySkinPx = 1.f;
+extern "C" void GX3DS_SetTinySkinned(float px) { s_tinySkinPx = px; }
+static double s_skinOut[2], s_skinOutIdx[2];  // a perf window's skinned draws left out: [0] off screen, [1] tiny
+static uint64_t s_skinTicks;
+static size_t skinGeoCount();  // (below)
+extern "C" void pica_render_scale(float* kx, float* ky);
+extern "C" void GX3DS_SetTinyDraws(float px) { s_tinyPx = px; }
+static double s_tinyN[3], s_tinyIdx[3];  // a perf window's draws left out: [0] all, [1] in a viewport under 64 pixels wide, [2] ortho
+static uint64_t s_ccIdx[2], s_ccBatches[2];
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
 // its first vertex, as before they were stored (the GPU took ~8 ms more a frame drawing them in
 // place on Delfino Plaza; to compare).
@@ -209,6 +235,7 @@ static const uint8_t* r_arena;     // non-null: r_verts is in a resident page (d
 static bool r_amtx;                // a resident batch with matrix indices: its runs' matrices follow
 static uint8_t r_pnMax, r_texMtx[8];
 static uint32_t s_rFrames;         // display copies the render side has done
+static std::atomic<uint32_t> s_rDone{0};  // the same, for other threads
 
 // ---- profiler -------------------------------------------------------------------------------
 // Per-frame time of each renderer phase, in ARM11 system ticks (268,111,856 Hz), averaged over
@@ -228,7 +255,6 @@ extern const int GX3DS_ZoneCount = gx::GZ_COUNT;
 int GX3DS_ZoneSampling;  // prof_3ds.cpp: the sampler runs
 }  // prof_3ds.cpp: decomp patch 3ds-0031's check (checked, differing)
 extern "C" uint64_t svcGetSystemTick(void);
-extern "C" uint64_t etc1_encode_tex(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int alpha);  // pica/etc1_enc.c
 // The "other" breakdown: GX command parsing and display-list calls (gx_fifo.cpp, patch 0006; it
 // includes our draw work done inside them), the emulated OS's idle time (no game thread runnable:
 // waiting for the retrace), and beside them the main thread's bottom-screen status redraw, which
@@ -362,25 +388,35 @@ struct PerfScopeExcl {
 // logged with the [perf] lines.
 enum GpuFallback {
 	FB_TRACE, FB_NOCLIP, FB_SIZE, FB_PNMTX, FB_TWOCOLOURS, FB_TEXGEN_TYPE, FB_TEXGEN_PROJ, FB_TEXGEN_SRC,
-	FB_TEXMTX_VARIES, FB_POST_NORMALISE, FB_POST_PROJ, FB_LAYOUT, FB_LIGHTS, FB_COUNT
+	FB_TEXMTX_VARIES, FB_POST_NORMALISE, FB_POST_PROJ, FB_LAYOUT, FB_LIGHTS, FB_INDIRECT, FB_COUNT
 };
 static const char* const kFallbackName[FB_COUNT] = {
 	"trace", "clip-off", "size", "pos-matrix>27", "two-colours", "texgen-type", "texgen-proj", "texgen-src",
-	"texmtx-varies", "post-normalise", "post-proj", "layout", "lights"};
+	"texmtx-varies", "post-normalise", "post-proj", "layout", "lights", "indirect"};
 static uint32_t s_fbBatches[FB_COUNT], s_fbVerts[FB_COUNT];
+// With perf_timers on: the CPU path's time per reason (its transform to its submit), and the
+// vertices indirect draws' splitting added; s_lastFb is the reason of the batch being drawn.
+static uint64_t s_fbTicks[FB_COUNT];
+static uint32_t s_fbSplitVerts;
+static int s_lastFb = -1;
 
 static bool gpuFail(GpuFallback why, uint32_t n) {
+	s_lastFb = why;
 	s_fbBatches[why]++;
 	s_fbVerts[why] += n;
 	return false;
 }
 
 static size_t arenaPageCount();
+static void texReduceLog(double frames);  // texture_reduce = auto's [perf] line (below)
 static size_t arenaBytes();
 static uint32_t arenaResets();
 static uint32_t arenaFullCount();
 static void arenaFrameEnd(bool force = false);
 static int debugColorMode();  // SELECT's mode: 0 material, 1 debug colours, 2 opaque
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped);  // (map passes, below)
+static void mapPassDraw();  // a draw starts or ends a map pass (below)
+static uint32_t s_mapSameN, s_mapSameSkips;  // map copies left out as the same as the last (mapSame, below)
 static bool renderThreaded();    // the render thread runs (else records are drawn as they are queued)
 static uint64_t gameWaitTicks(); // the profiler window's game-thread wait for the render thread
 static void renderThreadPerf(double frames);
@@ -494,12 +530,13 @@ static void perfFrameEnd() {
 		m0 = s_tevMisses;
 		c0 = s_tevClears;
 	}
-	char fb[256];
+	char fb[512];
 	int at = 0;
-	for (int i = 0; i < FB_COUNT && at < int(sizeof fb) - 48; i++)
+	for (int i = 0; i < FB_COUNT && at < int(sizeof fb) - 64; i++)
 		if (s_fbBatches[i])
-			at += snprintf(fb + at, sizeof fb - at, " %s %.1f/%.0fv", kFallbackName[i], s_fbBatches[i] / frames,
-			               s_fbVerts[i] / frames);
+			at += snprintf(fb + at, sizeof fb - at, s_perfTimers ? " %s %.1f/%.0fv %.2fms" : " %s %.1f/%.0fv", kFallbackName[i],
+			               s_fbBatches[i] / frames, s_fbVerts[i] / frames, double(s_fbTicks[i]) / frames / kTicksPerMs);
+	if (s_fbSplitVerts) at += snprintf(fb + at, sizeof fb - at, " (indirect split +%.0fv)", s_fbSplitVerts / frames);
 	if (at) fprintf(stderr, "[perf]   cpu fallbacks per frame (batches/verts):%s\n", fb);
 	{
 		// other = idle + GX commands outside our phases + status screen + the game itself
@@ -625,13 +662,28 @@ static void perfFrameEnd() {
 		}
 		{
 			static uint32_t far0[2];
+			static uint64_t cc0[4];
+			const uint64_t cc[4] = {s_ccIdx[0], s_ccIdx[1], s_ccBatches[0], s_ccBatches[1]};
 			fprintf(stderr, "[perf]   off-screen culling: %.1f display-list draws (%.0f verts) skipped per frame%s | farther than "
-			        "%.0f: %.1f (%.0f verts)\n",
+			        "%.0f: %.1f (%.0f verts) | within batches%s: %.0f of %.0f indices left out, %.1f of %.1f batches whole\n",
 			        (GXPC_CullRuns - s_perfCullRuns0) / frames, (GXPC_CullVerts - s_perfCullVerts0) / frames,
 			        GXPC_CullOff ? " (off: L held at launch)" : "", double(GXPC_CullFar), (GXPC_CullFarRuns - far0[0]) / frames,
-			        (GXPC_CullFarVerts - far0[1]) / frames);
+			        (GXPC_CullFarVerts - far0[1]) / frames, s_chunkCull ? "" : " (off: chunk_cull)", (cc[1] - cc0[1]) / frames,
+			        (cc[0] - cc0[0]) / frames, (cc[3] - cc0[3]) / frames, (cc[2] - cc0[2]) / frames);
 			far0[0] = GXPC_CullFarRuns;
 			far0[1] = GXPC_CullFarVerts;
+			memcpy(cc0, cc, sizeof cc);
+			fprintf(stderr, "[perf]   skinned draws left out: %.1f off screen (%.0f indices), %.1f smaller than %.2f px (tiny_skinned%s, %.0f) a frame | %u meshes measured, %.2f ms a frame\n",
+			        s_skinOut[0] / frames, s_skinOutIdx[0] / frames, s_skinOut[1] / frames, double(s_tinySkinPx),
+			        s_tinySkinPx > 0.f ? ", lossy" : "", s_skinOutIdx[1] / frames, unsigned(skinGeoCount()), double(s_skinTicks) / frames / kTicksPerMs);
+			memset(s_skinOut, 0, sizeof s_skinOut), memset(s_skinOutIdx, 0, sizeof s_skinOutIdx);
+			s_skinTicks = 0;
+			if (s_tinyPx > 0.f) {
+				fprintf(stderr, "[perf]   tiny draws left out (tiny_draws = %.2f px, lossy): %.1f a frame (%.0f indices) | of them in a viewport under 64 px wide %.1f (%.0f), orthographic %.1f (%.0f)\n",
+				        double(s_tinyPx), s_tinyN[0] / frames, s_tinyIdx[0] / frames, s_tinyN[1] / frames, s_tinyIdx[1] / frames,
+				        s_tinyN[2] / frames, s_tinyIdx[2] / frames);
+				memset(s_tinyN, 0, sizeof s_tinyN), memset(s_tinyIdx, 0, sizeof s_tinyIdx);
+			}
 		}
 		static const char* const kFail[7] = {"not-valid", "size", "vcd", "vat", "mtx", "array", "changed"};
 		char fl[160];
@@ -700,24 +752,40 @@ static void perfFrameEnd() {
 			pica_tex_stats(&vKB, &vN, &lKB, &lN, &vFree);
 			pica_copy_arena(&aUsed, &aPeak, &aSize);
 			fprintf(stderr, "[perf]   textures: %u with a VRAM copy (%u KB), %u in FCRAM only (%u KB) | VRAM free %u KB | "
-			        "%lu copies into VRAM, %lu evicted, %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
-			        "%lu KB of texture VRAM given to them so far\n",
+			        "%lu copies into VRAM, %lu evicted (%lu for textures drawn more, %lu moved for room), %lu animated kept in FCRAM so far | EFB copies %u KB of %u (peak %u), "
+			        "%u KB of it lent to textures, %lu KB of texture VRAM given to them so far\n",
 			        unsigned(vN), unsigned(vKB), unsigned(lN), unsigned(lKB), unsigned(vFree), (unsigned long)pica_vram_copies(),
-			        (unsigned long)pica_vram_evicted(), (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
-			        unsigned(aPeak), (unsigned long)(pica_vram_given_to_copies() >> 10));
-			uint32_t eN, eKB, eEnc;
-			float eMs, eDb;
-			pica_etc1_stats(&eN, &eKB, &eEnc, &eMs, &eDb);
-			if (eN || eEnc)
-				fprintf(stderr, "[perf]   ETC1 textures: %u (%u KB) | %lu encoded so far, in %.0f ms (%s), %.1f dB against the decoded "
-				        "texels | %lu waiting for it\n",
-				        unsigned(eN), unsigned(eKB), (unsigned long)eEnc, double(eMs),
-				        s_etcWorker > 0 ? "on the worker, core 2, its waits included" : "in the render thread", double(eDb),
-				        (unsigned long)(s_etcInHead.load() - s_etcInTail.load()));
+			        (unsigned long)(pica_vram_evicted() + pica_vram_displaced()), (unsigned long)pica_vram_displaced(),
+			        (unsigned long)pica_vram_moved(),
+			        (unsigned long)pica_vram_animated(), unsigned(aUsed), unsigned(aSize),
+			        unsigned(aPeak), unsigned(pica_copy_region_lent_kb()), (unsigned long)(pica_vram_given_to_copies() >> 10));
+			uint32_t l4N, l4KB, l4Exp;
+			pica_l4_vram_stats(&l4N, &l4KB, &l4Exp);
+			if (l4N || l4Exp)
+				fprintf(stderr, "[perf]   4-bit grey textures with an 8-bit VRAM copy: %u (%u KB), %u KB expanded into such copies so far\n",
+				        unsigned(l4N), unsigned(l4KB), unsigned(l4Exp));
+			texReduceLog(frames);
+			uint32_t pkMaps, pkTex;
+			pica_goop_pack_stats(&pkMaps, &pkTex);
+			if (pkMaps) fprintf(stderr, "[perf]   maps' copies packed: %u maps in %u textures (goop_pack)\n", unsigned(pkMaps), unsigned(pkTex));
+			uint32_t mapN, mapMiss, mapSkip;
+			mapPassStats(&mapN, &mapMiss, &mapSkip);
+			if (mapN || mapMiss || mapSkip)
+				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
+				        "map copies left out, %lu copies left out as the same as the last (%u maps)\n", (unsigned long)mapN,
+				        (unsigned long)mapMiss, (unsigned long)mapSkip, (unsigned long)s_mapSameSkips, unsigned(s_mapSameN));
 			texInventory(frames);
 		}
 		renderThreadPerf(frames);
 		static uint64_t sb0, sd0, sc0;
+		{
+			uint32_t kb, segs, pm, copies, gaveTex, gaveCopies, swaps;
+			pica_vertex_vram_stats(&kb, &segs, &pm, &copies, &gaveTex, &gaveCopies, &swaps);
+			fprintf(stderr, "[perf]   resident vertices in VRAM: %u segments (%u KB), %u.%u%% of the bytes resident draws read | "
+			        "%u copies made, given up so far: %u for textures, %u for EFB copies, %u for vertices read more\n",
+			        unsigned(segs), unsigned(kb), unsigned(pm / 10), unsigned(pm % 10), unsigned(copies), unsigned(gaveTex),
+			        unsigned(gaveCopies), unsigned(swaps));
+		}
 		fprintf(stderr, "[perf]   resident vertices: %.0f drawn from %u pages (%u KB with their indices) per frame, %.0f KB "
 		        "stored per frame | %lu resets, %lu times full%s | resident batches %.0f/frame in %.0f index spans, %.0f "
 		        "copied into the ring (more than one span)\n", double(s_arenaDrawVerts - s_perfArenaDraw0) / frames,
@@ -821,6 +889,8 @@ static void perfFrameEnd() {
 	}
 	memset(s_fbBatches, 0, sizeof s_fbBatches);
 	memset(s_fbVerts, 0, sizeof s_fbVerts);
+	memset(s_fbTicks, 0, sizeof s_fbTicks);
+	s_fbSplitVerts = 0;
 	s_perfWindowStart = now;
 	memset(s_perfAcc, 0, sizeof s_perfAcc);
 	s_perfFrames = s_perfBatches = s_perfVerts = 0;
@@ -833,11 +903,51 @@ static inline float xff(int r) {
 	return f;
 }
 
+// Map passes (pica_efb_map_pass). Each frame the game draws a goop map into the EFB (filled, its
+// last copy drawn back, the frame's stamps), copies it as one byte a texel and the CPU reads it
+// back: at render_size's scale (400x240: a 256x256 map on 160x137 texels) the map was kept coarser
+// than the game's, so the goop was blockier, and where Mario stands in it and what the counters
+// count went by that grain. Such a pass is drawn texel for texel at the EFB texture's top instead
+// (512x256: Pianta Village's 512x512 map gets every column and half its rows).
+// Which draws make one is known only at its copy: a draw whose scissor is the rectangle of the
+// one-byte copy at the same place in the last frame's copies starts one, and that copy ends it.
+// Anything else first (another scissor, another copy, a peek, the frame's end) ends it too, its
+// draws left at the texture's top: one frame wrong, counted in s_mapMiss.
+struct MapCopySeen {
+	int x, y, w, h;
+	bool exact;
+};
+static const uint32_t kMapCopies = 24;
+static MapCopySeen s_mapPrev[kMapCopies], s_mapCur[kMapCopies];
+static uint32_t s_mapPrevN, s_mapCurN;
+static bool s_mapOn;
+static int s_mapX0, s_mapY0, s_mapX1, s_mapY1;
+static uint32_t s_mapPasses, s_mapMiss, s_mapSkipped;
+static bool s_mapPassesOn = true;  // settings.txt map_passes (GX3DS_SetMapPasses)
+extern "C" void GX3DS_SetMapPasses(int on) { s_mapPassesOn = on != 0; }
+static void mapPassStats(uint32_t* passes, uint32_t* missed, uint32_t* skipped) {
+	*passes = s_mapPasses;
+	*missed = s_mapMiss;
+	*skipped = s_mapSkipped;
+}
+static void mapPassEnd(bool miss) {
+	if (!s_mapOn) return;
+	s_mapOn = false;
+	pica_efb_map_pass(0.f, 0.f);
+	if (miss) s_mapMiss++;
+}
 // GX rows per EFB row: 1, except in a pass whose viewport reaches past the EFB's last row, which
 // is drawn squeezed into the EFB's rows (the goop maps, 512 rows tall in Pianta Village and on
 // Delfino Airstrip, drawn in a 512x512 viewport and copied back texel for texel: the GameCube's
-// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way.
+// EFB has 528 rows). Its scissor, copy and clear rectangles are squeezed the same way. A map pass
+// has its own scale (pica_efb_map_pass). Only when the scissor reaches past the EFB too: the
+// screen wipes (hx_wiper.c) set a 640x480 viewport with the scissor at the EFB's 448 rows, and
+// their last 32 rows fall off the bottom as on the console (squeezed, they left the bottom 18
+// rows of the screen uncovered).
 static float efbRowScale() {
+	if (s_mapOn) return 1.0f;
+	const int scissorBottom = int(rs.bp[BP_SCISSOR_BR] & 0x7FF) - 342 + 1;
+	if (scissorBottom <= PICA_EFB_HEIGHT + 2) return 1.0f;
 	const float bottom = xff(XFR_VIEWPORT + 4) - 342.0f + fabsf(xff(XFR_VIEWPORT + 1));
 	return bottom > PICA_EFB_HEIGHT + 2.0f ? bottom / float(PICA_EFB_HEIGHT) : 1.0f;
 }
@@ -863,11 +973,6 @@ static void currentPicaState(PicaState& st) {
 	st.depth_test = z & 1;
 	st.depth_func = kTestFunc[(z >> 1) & 7];
 	st.depth_write = (z & 1) && ((z >> 4) & 1);
-	// A perspective surface tested (less / lequal) but not written lies on what is under it (the
-	// sea over the seabed, decals): moved toward the camera a little, as it fights in distant bands
-	// with the PICA's coarser float24 depth otherwise.
-	if ((z & 1) && !((z >> 4) & 1) && (((z >> 1) & 7) == 1 || ((z >> 1) & 7) == 3) && !(rs.xfReg[XFR_PROJ + 6] & 1))
-		st.depth_bias = 1;
 	// Culling (BP 0x00 bits 14-15, hardware encoding: 1 back, 2 front, 3 all). GX front faces are
 	// clockwise on screen: clockwise in the PICA's y-up clip space, where its front is
 	// counter-clockwise.
@@ -889,8 +994,10 @@ static void currentPicaState(PicaState& st) {
 		int top = int(float(int(tl & 0x7FF) - 342) / rows), left = int((tl >> 12) & 0x7FF) - 342;
 		int bottom = int(ceilf(float(int(br & 0x7FF) - 342 + 1) / rows)), right = int((br >> 12) & 0x7FF) - 342 + 1;
 		auto clampi = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
-		left = clampi(left, PICA_EFB_WIDTH), right = clampi(right, PICA_EFB_WIDTH);
-		top = clampi(top, PICA_EFB_HEIGHT), bottom = clampi(bottom, PICA_EFB_HEIGHT);
+		// (a map pass may reach past the EFB: 512 rows, texel for texel)
+		const int hiX = s_mapOn ? 1024 : PICA_EFB_WIDTH, hiY = s_mapOn ? 1024 : PICA_EFB_HEIGHT;
+		left = clampi(left, hiX), right = clampi(right, hiX);
+		top = clampi(top, hiY), bottom = clampi(bottom, hiY);
 		if (right < left) right = left;
 		if (bottom < top) bottom = top;
 		st.scissor = !(left == 0 && top == 0 && right == PICA_EFB_WIDTH && bottom >= PICA_EFB_HEIGHT);
@@ -1020,115 +1127,84 @@ struct TexEntry {
 	int levels = 1;                              // mip levels uploaded
 	uint32_t draws = 0, draws0 = 0;              // draws that sampled it, so far and at the last report
 	uint32_t uploadFrame = 0;                    // when it was last uploaded
-	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
+	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
+	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
+	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
+	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
+	int8_t movie = -1;                           // made as a movie plane: movie_upload's mode then; -1 not one
+	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
+	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
+	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
+	// gw x gh its GX size.
+	bool reducible = false;
+	uint32_t closeFrame[2] = {0, 0}, nearFrame[2] = {0, 0}, gw = 0, gh = 0;
 };
+// The HUD's and menus' pictures (2D draws: orthographic, without mip levels) are made for 640x480
+// and shown at about half that: kept at half size, box-filtered, they take a quarter of the memory
+// and look smoother than the GPU's own sampling of the full ones, which skips texels (settings.txt
+// hud_textures). Not the fonts' sheets (JUTResFont reports them, decomp patch 3ds-0037): they pack
+// their glyphs edge to edge, and halved, neighbouring glyphs ran into each other. In RGBA4 where
+// they would take RGBA8 (hud_texture_format): their 32 bits a texel were mostly RGB5A3's mix of
+// opaque and translucent texels, which no 16-bit format holds exactly; no difference seen.
+static bool s_hudHalf = true, s_hudRgba4 = true;
+// settings.txt texture_reduce, to free VRAM (auto by default, set by main.cpp; lossy, docs/LOSSY.md). auto (3): each texture
+// that may be (TexEntry::reducible) is kept smaller only while every draw of it shows it at
+// kReduceNear texels a pixel or more for kReduceWait frames, at full size again the frame after a
+// draw shows it under kReduceClose (densityNote): at 2 texels a pixel the GPU skips every other
+// texel of the full one, so the half one shows the same detail. A quarter likewise at twice those
+// (4 texels a pixel), back to half under it. Otherwise: mips leaves out a
+// mipmapped texture's level 0. At 400x240 the GPU picks a level about one finer than the GameCube's
+// 640x448 would only where a texture is magnified, so every pixel whose level was 1 or more is the
+// same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
+// a side or more, at half size (box-filtered); not fonts, nor data rewritten in the last second.
+static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
+static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
+static const uint32_t kReduceWait = 60;
+// Changes of size a frame. A change is a new VRAM copy of other levels (pica_tex_set_vram_skip; the
+// texture's own levels hold every size, made at its upload): once each was a decode and upload of
+// its own, ~50 ms in Azahar for a large one, and a camera sweeping a stage (Bianco Hills' intro)
+// made dozens at once, a hitch. Getting larger draws from FCRAM at full size at once, its copy
+// following; the counts still spread the copies. New meshes measured a frame likewise (the rest
+// count as close until their turn).
+static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDensNewPerFrame = 2;
+static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
+// Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
+// place in it) so each frame does as much: a texture shown close is at full size again within as
+// many frames.
+static const uint32_t kDensEvery = 4;
+// The cache entry of each map's texture for the draw being set up (textureForMap; null for EFB
+// copies and the rest), for densityNote.
+static TexEntry* s_mapEntry[8];
+extern "C" void GX3DS_SetTextureReduce(int mode) { s_texReduce = mode; }
+extern "C" void GX3DS_SetHudTextures(int half, int rgba4) { s_hudHalf = half != 0, s_hudRgba4 = rgba4 != 0; }
+// Game thread when a font loads, render thread at uploads: each range is written before it counts.
+static const uint32_t kFontSheetsMax = 32;
+static uintptr_t s_fontSheet[kFontSheetsMax][2];
+static std::atomic<uint32_t> s_fontSheets{0};
+extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes) {
+	const uintptr_t a = uintptr_t(block), e = a + bytes;
+	const uint32_t n = s_fontSheets.load(std::memory_order_relaxed);
+	for (uint32_t i = 0; i < n; i++)
+		if (s_fontSheet[i][0] == a && s_fontSheet[i][1] == e) return;
+	// (more fonts than places: the oldest place is taken again; a font no longer loaded then has none)
+	const uint32_t i = n < kFontSheetsMax ? n : (a >> 5) % kFontSheetsMax;
+	s_fontSheet[i][0] = a, s_fontSheet[i][1] = e;
+	if (n < kFontSheetsMax) s_fontSheets.store(n + 1, std::memory_order_release);
+	fprintf(stderr, "[gx3ds] font sheets at %p (%lu KB) kept at full size (hud_textures)\n", block, bytes >> 10);
+}
+static bool fontSheet(const void* p) {
+	const uint32_t n = s_fontSheets.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++)
+		if (uintptr_t(p) >= s_fontSheet[i][0] && uintptr_t(p) < s_fontSheet[i][1]) return true;
+	return false;
+}
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
-static std::vector<uint8_t> s_decodeBuf, s_scaleBuf;
-static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
+static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
+static uint32_t s_texUploads, s_copyTexDraws;
 
-// settings.txt etc1_textures: the ETC1 encodes, ~20 ms a texture on a New 3DS, ran here in the
-// render thread as each stage's textures were first drawn, 30 to 70 of them (1-1.7 s): every stage
-// started with seconds of 60-100 ms frames (issue #1). They run on a worker thread instead (core 2
-// at the lowest priority, the render thread's idle time), from the game's texels; the texture is
-// drawn in its plain format meanwhile and swapped for its ETC1 version at a later draw (etcApply).
-struct EtcJob {
-	TexKey key;
-	uint32_t pw, ph, serial;
-	uint64_t dataHash;  // the upload's: its result counts only while the entry holds that upload
-	bool alpha;         // ETC1A4
-	uint8_t* out;       // the encode (the worker's malloc), null: none
-	uint64_t err, ticks;
-};
-static const uint32_t kEtcJobs = 128;
-static EtcJob s_etcIn[kEtcJobs], s_etcOut[kEtcJobs];  // render thread -> worker -> render thread
-
-static void etcWorker(void*) {
-	for (;;) {
-		const uint32_t t = s_etcInTail.load(std::memory_order_relaxed);
-		if (t == s_etcInHead.load(std::memory_order_acquire)) {
-			pica_worker_wait();
-			continue;
-		}
-		EtcJob j = s_etcIn[t % kEtcJobs];
-		s_etcInTail.store(t + 1, std::memory_order_release);
-		j.out = nullptr;
-		// The texels as the upload hashed them, before the decode and after the encode: a new stage
-		// may have put something else there meanwhile.
-		const uint8_t* ptr = j.key.ptr;
-		const uint32_t w = j.key.w, h = j.key.h, bytes = texLevelBytes(14, w, h);
-		uint8_t* rgba = hashBytes(ptr, bytes) == j.dataHash ? (uint8_t*)malloc(size_t(w) * h * 4) : nullptr;
-		uint8_t* scaled = nullptr;
-		if (rgba) {
-			decodeTexture(ptr, 14, w, h, nullptr, 0, rgba);
-			const uint8_t* src = rgba;
-			if (j.pw != w || j.ph != h) {  // nearest resample to the power-of-two size, as textureForMap
-				scaled = (uint8_t*)malloc(size_t(j.pw) * j.ph * 4);
-				src = scaled;
-				for (uint32_t y = 0; scaled && y < j.ph; y++) {
-					const uint8_t* row = rgba + size_t(y * h / j.ph) * w * 4;
-					for (uint32_t x = 0; x < j.pw; x++) memcpy(scaled + (size_t(y) * j.pw + x) * 4, row + (x * w / j.pw) * 4, 4);
-				}
-			}
-			if (src) j.out = (uint8_t*)malloc(size_t(j.pw) * j.ph / (j.alpha ? 1 : 2));
-			if (j.out) {
-				const uint64_t t0 = svcGetSystemTick();
-				j.err = etc1_encode_tex(j.out, j.pw, j.ph, src, j.alpha);
-				j.ticks = svcGetSystemTick() - t0;
-				if (hashBytes(ptr, bytes) != j.dataHash) {
-					free(j.out);
-					j.out = nullptr;
-				}
-			}
-		}
-		free(scaled);
-		free(rgba);
-		const uint32_t o = s_etcOutHead.load(std::memory_order_relaxed);
-		if (o - s_etcOutTail.load(std::memory_order_acquire) < kEtcJobs) {
-			s_etcOut[o % kEtcJobs] = j;
-			s_etcOutHead.store(o + 1, std::memory_order_release);
-		} else {
-			free(j.out);
-		}
-	}
-}
-
-// Whether a texture's encode can go to the worker (started the first time it is asked).
-static bool etcRoom() {
-	if (!s_etcWorker) s_etcWorker = pica_worker_start(etcWorker) ? 1 : -1;
-	return s_etcWorker > 0 && s_etcInHead.load(std::memory_order_relaxed) - s_etcInTail.load(std::memory_order_acquire) < kEtcJobs;
-}
-
-static void etcQueue(const TexKey& key, uint32_t pw, uint32_t ph, uint64_t dataHash, uint32_t serial, bool alpha) {
-	const uint32_t i = s_etcInHead.load(std::memory_order_relaxed);
-	s_etcIn[i % kEtcJobs] = EtcJob{key, pw, ph, serial, dataHash, alpha, nullptr, 0, 0};
-	s_etcInHead.store(i + 1, std::memory_order_release);
-	pica_worker_signal();
-}
-
-// The worker's encodes into the texture cache (before a draw looks its textures up): each entry
-// still holding the upload it was made from gets its ETC1 texture, the plain one freed.
-static void etcApply() {
-	const uint32_t head = s_etcOutHead.load(std::memory_order_acquire);
-	for (uint32_t i = s_etcOutTail.load(std::memory_order_relaxed); i != head; i++) {
-		EtcJob& j = s_etcOut[i % kEtcJobs];
-		auto it = s_texCache.find(j.key);
-		if (j.out && it != s_texCache.end() && it->second.serial == j.serial && it->second.dataHash == j.dataHash) {
-			TexEntry& e = it->second;
-			if (PicaTex* t = pica_tex_create_fmt(j.pw, j.ph, j.alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1)) {
-				pica_tex_upload_raw(t, j.out);
-				pica_etc1_note(j.pw, j.ph, j.alpha, j.err, j.ticks);
-				s_texBytes -= pica_tex_bytes(e.tex);
-				pica_tex_free(e.tex);
-				e.tex = t;
-				s_texBytes += pica_tex_bytes(t);
-			}
-		}
-		free(j.out);
-		s_etcOutTail.store(i + 1, std::memory_order_release);
-	}
-}
-static std::unordered_map<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
+static SlabMap<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
+static SlabMap<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
 
 // EFB copies: each destination address the game copies the EFB to gets a texture holding a
 // window of the EFB around the source rectangle of its latest copy (platform/3ds/pica,
@@ -1144,8 +1220,20 @@ struct EfbCopy {
 	uint32_t fmt;    // copy texture format (1, 7-10: one byte a texel, a map such as the goop's)
 	bool reduced;    // at half its size: no VRAM was left for its own (see the copy below)
 	uint32_t triedFrame;  // when a coarser texture than its own last tried for its own size
+	uint32_t copiedFrame;  // the render frame of its latest copy
 };
 static std::vector<EfbCopy> s_efbCopies;
+// A new stage (GX3DS_NewStage): kept, the stages left behind's copies held the copy arena, so after a
+// few stages a console's new stage found it full and its own copies got half-size textures (blurry
+// water and haze; Plaza after four stages: 16 copies, 778 KB, against 2 and 422 fresh), and their
+// textures held VRAM and the texture cache. Stages share next to nothing but the HUD and Mario, so
+// the copies and cached textures not drawn in the frame the GX thread found the new stage at go
+// when the render thread has drawn it (made again when next copied or drawn), and kStageLateFrames
+// on, those not drawn since (that frame may have been the stage before's last).
+static std::atomic<uint32_t> s_stageFrame{0};  // the GX thread's frame count at the new stage (0: none)
+static uint32_t s_stageLate;                    // the render frame of the second sweep (0: none)
+static uint32_t s_stageLateFrom;                // and the frame its things must have been drawn since
+static const uint32_t kStageLateFrames = 60;
 // Bianco Hills copies to 7 destinations a frame (5 goop maps, a 256x256 RGB5A3 copy, the screen
 // texture), Noki Bay to 11 (8 goop maps of 32x32 to 256x256): with fewer kept, some were replaced
 // every frame, and a goop map whose copy texture goes is drawn from its memory, two frames behind
@@ -1227,11 +1315,12 @@ static inline uint32_t pow2Side(uint32_t v, uint32_t most = kMaxTexSide) {
 	return p;
 }
 
+static bool movieHolds(const PicaTex* t);
 static void evictTextures() {
 	while (s_texBytes > kTexBudget) {
 		auto victim = s_texCache.end();
 		for (auto it = s_texCache.begin(); it != s_texCache.end(); ++it)
-			if (it->second.usedFrame != s_rFrames &&
+			if (it->second.usedFrame != s_rFrames && !movieHolds(it->second.tex) &&
 			    (victim == s_texCache.end() || it->second.usedFrame < victim->second.usedFrame))
 				victim = it;
 		if (victim == s_texCache.end()) return;  // everything is in use this frame
@@ -1241,63 +1330,341 @@ static void evictTextures() {
 	}
 }
 
-// GX I8 (8x4 tiles of 8-bit intensity) straight into a PICA LA8 texture of pw x ph (nearest
+// A new stage (s_stageFrame): the copies and cached textures not drawn (copies: nor copied) since
+// render frame `from` freed (pica_tex_free: once no frame the GPU may still draw reads them).
+static void stageSweep(uint32_t from, const char* when) {
+	uint32_t nc = 0, kc = 0, nt = 0, kt = 0;
+	for (size_t i = 0; i < s_efbCopies.size();) {
+		const EfbCopy& e = s_efbCopies[i];
+		if (e.usedFrame < from && e.copiedFrame < from) {
+			kc += pica_tex_bytes(e.tex) >> 10;
+			nc++;
+			pica_tex_free(e.tex);
+			s_efbCopies.erase(s_efbCopies.begin() + i);
+		} else {
+			i++;
+		}
+	}
+	for (auto it = s_texCache.begin(); it != s_texCache.end();) {
+		if (it->second.usedFrame < from && !movieHolds(it->second.tex)) {
+			const uint32_t b = pica_tex_bytes(it->second.tex);
+			s_texBytes -= b;
+			kt += b >> 10;
+			nt++;
+			pica_tex_free(it->second.tex);
+			it = s_texCache.erase(it);
+		} else {
+			++it;
+		}
+	}
+	fprintf(stderr, "[gx] new stage, %s: %u copy textures (%u KB) and %u cached textures (%u KB) of the stages before freed, "
+	        "%u and %u kept\n", when, nc, kc, nt, kt, unsigned(s_efbCopies.size()), unsigned(s_texCache.size()));
+}
+
+// GX I8 (8x4 tiles of 8-bit intensity) straight into a PICA I8 texture of pw x ph (nearest
 // resample), one pass, no RGBA step: the PICA's tiles are 8x8 in Morton order with rows from the
-// image's bottom (as pica_tex_upload stores them). L = A = I is how GX samples I8 (I, I, I, I).
+// image's bottom (as pica_tex_upload stores them). GX samples I8 as (I, I, I, I).
 static inline uint32_t morton8(uint32_t x, uint32_t y) {
 	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
 }
 
-static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, uint32_t pw, uint32_t ph);
-static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph) {
-	uint16_t* dst = static_cast<uint16_t*>(pica_tex_data(t));
+// Movie planes (THP's Y, U and V, I8, rewritten every frame), named by the decoder
+// (thp_3ds.cpp) so their upload can differ: movie_upload 0 (stretch) resamples them, nearest, up
+// to the next power of two (640x448 to 1024x512: 786 KB written a frame for 430 KB of planes);
+// 1 (pad) copies them at their own size into that texture's corner, the draw scaling its
+// coordinates to match (pica_tex_set_uv_scale): exact, and only the planes' bytes written; 2
+// (half) resamples them down to the power of two below (512x256 and 256x128): the fewest bytes,
+// rows and columns left out.
+static std::atomic<const void*> s_moviePlanes[12];
+static std::atomic<uint32_t> s_moviePlaneNext;
+// 3 (direct): as pad for a plane's first frame; its texture is then handed to the decoder, whose
+// pixel writer fills it in the GPU's own layout (decomp patch 0010, THP3DS_SetPicaOut), and the
+// render side only flushes it and refreshes its VRAM copy (movieServe): no upload at all. Planes
+// whose memory a draw reads on the CPU (thpRgbTexture: Delfino Plaza's gates) stay with pad.
+static int s_movieUpload = 3;
+extern "C" void GX3DS_SetMovieUpload(int mode) { s_movieUpload = mode >= 0 && mode <= 3 ? mode : 3; }
+// movie_decode = half (lossy, with direct): the decoder makes each plane at half its size (a block's
+// 4x4 lowest frequencies), about the size the movies are drawn at on the top screen; their textures
+// are made at that size, from every other texel of the plane at its first frame.
+static int s_movieHalf = 1;
+extern "C" void GX3DS_SetMovieDecode(int half) { s_movieHalf = half != 0; }
+// Each plane has two textures, drawn in turn: the decoder writes the one not being drawn, so it waits
+// only for the render side to finish the last frame that drew that one, not the frame being recorded.
+struct MovieDirect {
+	const void* plane;  // the game's plane (null: a free slot)
+	PicaTex* tex;       // its texture from the texture cache (null: only gx set)
+	PicaTex* alt;       // the second texture, the registry's own
+	uint8_t* data[2];
+	uint32_t w, h, pw, ph;
+	uint32_t gen, seen;  // frames the decoder wrote / the render side flushed
+	uint32_t freeAt[2];  // the render side's frame count by which each texture's last draw is done
+	uint8_t cur;         // the texture drawn (0: tex, 1: alt)
+	bool gx;             // its memory is read on the CPU: the decoder writes the game's plane
+};
+static MovieDirect s_md[12];
+struct MovieRetired {
+	PicaTex* tex;
+	uint32_t at;  // freed once the render side has done this many frames
+};
+static MovieRetired s_mdRetired[12];
+extern "C" {  // libctru (3ds/synchronization.h; LightLock is newlib's _LOCK_T): sleeps while held, where a
+              // spin would starve the decoder, which shares core 2 with the render thread
+void LightLock_Lock(int32_t* lock);
+void LightLock_Unlock(int32_t* lock);
+}
+static int32_t s_mdLock = 1;  // (what LightLock_Init stores: unlocked)
+
+static MovieDirect* mdFind(const void* plane) {
+	for (MovieDirect& m : s_md)
+		if (m.plane == plane) return &m;
+	return nullptr;
+}
+static MovieDirect* mdSlot(const void* plane) {
+	if (MovieDirect* m = mdFind(plane)) return m;
+	for (MovieDirect& m : s_md)
+		if (!m.plane) return &(m = MovieDirect{plane});
+	return nullptr;
+}
+struct MdLock {
+	MdLock() { LightLock_Lock(&s_mdLock); }
+	~MdLock() { LightLock_Unlock(&s_mdLock); }
+};
+extern "C" uint32_t GX3DS_FrameRecording(void);
+static void movieRetire(PicaTex* t, uint32_t at) {  // (s_mdLock held)
+	if (!t) return;
+	for (MovieRetired& r : s_mdRetired)
+		if (!r.tex) {
+			r = {t, at};
+			return;
+		}
+	for (MovieRetired& r : s_mdRetired) r.at = std::max(r.at, at);  // (full: kept until all can go)
+}
+// Render side, each frame: second textures whose last draw is done are freed.
+static void movieFreeRetired() {
+	MdLock l;
+	for (MovieRetired& r : s_mdRetired)
+		if (r.tex && int32_t(s_rFrames - r.at) >= 0) {
+			s_texBytes -= pica_tex_bytes(r.tex);
+			pica_tex_free(r.tex);
+			r.tex = nullptr;
+		}
+}
+// Render side: a plane's texture after a pad upload, for the decoder from its next frame; its second
+// texture starts as a copy of it.
+static void movieRegister(const void* plane, PicaTex* t, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
+	MdLock l;
+	MovieDirect* m = mdSlot(plane);
+	if (!m || m->gx) return;
+	if (m->alt && (m->pw != pw || m->ph != ph)) movieRetire(m->alt, s_rFrames + 2), m->alt = nullptr;
+	if (!m->alt) {
+		m->alt = pica_tex_create_fmt(pw, ph, PICA_TF_I8);
+		if (m->alt) s_texBytes += pica_tex_bytes(m->alt);
+		m->freeAt[1] = 0;
+	}
+	if (!m->alt) {
+		m->tex = nullptr;
+		return;
+	}
+	float us = 0.f, ut = 0.f;
+	pica_tex_uv_scale(t, &us, &ut);
+	pica_tex_set_uv_scale(m->alt, us, ut);
+	m->tex = t, m->w = w, m->h = h, m->pw = pw, m->ph = ph;
+	m->data[0] = static_cast<uint8_t*>(pica_tex_data(t));
+	m->data[1] = static_cast<uint8_t*>(pica_tex_data(m->alt));
+	memcpy(m->data[1], m->data[0], pica_tex_bytes(t));
+	pica_tex_written(m->alt);
+	m->gen = m->seen = 0;
+	m->cur = 0;
+}
+// Render side: the texture to draw when the decoder fills t's plane itself (null otherwise); a frame
+// it wrote since is flushed here.
+static PicaTex* movieServe(const void* plane, PicaTex* t) {
+	bool fresh;
+	PicaTex* use;
+	{
+		MdLock l;
+		MovieDirect* m = mdFind(plane);
+		if (!m || m->gx || m->tex != t) return nullptr;
+		fresh = m->gen != m->seen;
+		m->seen = m->gen;
+		use = m->cur ? m->alt : m->tex;
+		m->freeAt[m->cur] = s_rFrames + 1;
+	}
+	if (fresh) pica_tex_written(use);
+	return use;
+}
+static bool movieHolds(const PicaTex* t) {
+	MdLock l;
+	for (const MovieDirect& m : s_md)
+		if (m.plane && m.tex == t) return true;
+	return false;
+}
+static void movieWantGx(const void* plane) {
+	MdLock l;
+	if (MovieDirect* m = mdSlot(plane)) m->gx = true, m->tex = nullptr;
+}
+// Decoder side (thp_3ds.cpp): the three planes' textures, when all three are the decoder's to fill.
+// Decoder side: the textures to write (those not being drawn), and in *freeAt the render side's frame
+// count by which their last draw is done.
+extern "C" int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half,
+                                 uint32_t* freeAt) {
+	if (s_movieUpload != 3) return 0;
+	*half = s_movieHalf;
+	MdLock l;
+	uint32_t at = 0;
+	for (int i = 0; i < 3; i++) {
+		const MovieDirect* m = mdFind(planes[i]);
+		if (!m || m->gx || !m->tex) return 0;
+		const int w = m->cur ^ 1;
+		data[i] = m->data[w], pw[i] = m->pw, ph[i] = m->ph;
+		if (i == 0 || int32_t(m->freeAt[w] - at) > 0) at = m->freeAt[w];
+	}
+	*freeAt = at;
+	return 1;
+}
+// Decoder side, the frame written: the row and column past the image repeat its last (bilinear
+// filtering at the edge reads them), and the render side flushes it at its next draw.
+extern "C" void GX3DS_MovieDirectWritten(void* const planes[3]) {
+	MdLock l;
+	for (int i = 0; i < 3; i++) {
+		MovieDirect* m = mdFind(planes[i]);
+		if (!m || !m->tex) continue;
+		uint8_t* const d = m->data[m->cur ^ 1];
+		auto at = [m, d](uint32_t x, uint32_t y) -> uint8_t& {  // image (x, y)
+			const uint32_t ry = m->ph - 1 - y;
+			return d[((ry >> 3) * (m->pw >> 3) + (x >> 3)) * 64 + morton8(x & 7, ry & 7)];
+		};
+		if (m->w < m->pw)
+			for (uint32_t y = 0; y < m->h; y++) at(m->w, y) = at(m->w - 1, y);
+		if (m->h < m->ph)
+			for (uint32_t x = 0; x < std::min(m->w + 1, m->pw); x++) at(x, m->h) = at(std::min(x, m->w - 1), m->h - 1);
+		m->cur ^= 1;
+		m->gen++;
+	}
+}
+// Decoder side: a frame written to the game's planes after all (no helper core): uploaded again.
+extern "C" void GX3DS_MovieDirectDrop(void* const planes[3]) {
+	MdLock l;
+	for (int i = 0; i < 3; i++)
+		if (MovieDirect* m = mdFind(planes[i])) m->tex = nullptr, m->cur = 0;
+}
+extern "C" void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v) {
+	for (const void* p : {y, u, v}) {
+		bool known = false;
+		for (auto& m : s_moviePlanes) known = known || m.load(std::memory_order_relaxed) == p;
+		if (!known) s_moviePlanes[s_moviePlaneNext.fetch_add(1) % 12].store(p, std::memory_order_relaxed);
+	}
+}
+extern "C" void GX3DS_ForgetMoviePlanes(void) {  // the player frees them: their memory may become anything
+	for (auto& m : s_moviePlanes) m.store(nullptr, std::memory_order_relaxed);
+	MdLock l;
+	for (MovieDirect& m : s_md) {
+		movieRetire(m.alt, GX3DS_FrameRecording() + 1);  // (drawn up to the frame being recorded)
+		m = MovieDirect{};
+	}
+}
+static bool moviePlane(const void* p) {
+	for (auto& m : s_moviePlanes)
+		if (m.load(std::memory_order_relaxed) == p) return true;
+	return false;
+}
+static inline uint32_t pow2Below(uint32_t v) {
+	uint32_t p = 8;
+	while (p * 2 <= v && p < kMaxTexSide) p <<= 1;
+	return p;
+}
+
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift = 0);
+static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph, bool pad = false,
+                     int shift = 0) {
+	uint8_t* dst = static_cast<uint8_t*>(pica_tex_data(t));
 	if (!dst) return;
-	i8ToLa8(src, w, h, dst, pw, ph);
+	i8ToL8(src, w, h, dst, pw, ph, pad, shift);
+	pica_tex_set_uv_scale(t, pad ? float(w >> shift) / pw : 0.f, pad ? float(h >> shift) / ph : 0.f);
 	pica_tex_written(t);
 }
-// An I8 texture as LA8 (I, I) in the PICA's layout, resampled (nearest) to pw x ph.
-static void i8ToLa8(const uint8_t* src, uint32_t w, uint32_t h, uint16_t* dst, uint32_t pw, uint32_t ph) {
+// An I8 texture as PICA_TF_I8 (I in L8; the combiner reads its alpha from red) in the PICA's
+// layout, resampled (nearest) to pw x ph.
+// pad: the image at its own size from the corner where image row 0 is (as a full one's), with one
+// more row and column repeating its last, which bilinear filtering at its edge reads; shift 1: at
+// half its size, every other texel (movie_decode = half's first frame).
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift) {
 	const uint32_t tileCols = (w + 7) / 8;
+	const uint32_t iw = pad ? w >> shift : w, ih = pad ? h >> shift : h;  // the image's size in the texture
+	const uint32_t cw = pad ? std::min(pw, iw + 1) : pw, ch = pad ? std::min(ph, ih + 1) : ph;  // columns, rows written
 	static std::vector<uint32_t> colSrc, colDst;  // per output column: source offset within a tile row, destination
-	colSrc.resize(pw);
-	colDst.resize(pw);
-	for (uint32_t x = 0; x < pw; x++) {
-		const uint32_t sx = x * w / pw;
+	colSrc.resize(cw);
+	colDst.resize(cw);
+	for (uint32_t x = 0; x < cw; x++) {
+		const uint32_t sx = pad ? std::min(x, iw - 1) << shift : x * w / pw;
 		colSrc[x] = (sx >> 3) * 32 + (sx & 7);
 		colDst[x] = (x >> 3) * 64;
 	}
-	for (uint32_t ry = 0; ry < ph; ry++) {
-		const uint32_t sy = (ph - 1 - ry) * h / ph;  // stored row ry holds image row ph - 1 - ry
+	for (uint32_t ry = ph - ch; ry < ph; ry++) {
+		const uint32_t iy = ph - 1 - ry;  // stored row ry holds image row ph - 1 - ry
+		const uint32_t sy = pad ? std::min(iy, ih - 1) << shift : iy * h / ph;
 		const uint8_t* srow = src + size_t(sy >> 2) * tileCols * 32 + (sy & 3) * 8;
-		uint16_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
+		uint8_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
 		const uint32_t my = ry & 7;
-		for (uint32_t x = 0; x < pw; x++) {
-			const uint16_t i = srow[colSrc[x]];
-			drow[colDst[x] + morton8(x & 7, my)] = uint16_t(i | i << 8);
-		}
+		for (uint32_t x = 0; x < cw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
 	}
 }
 
-// The smallest PICA texel format that holds decoded RGBA8 texels as they are (L8 and LA8 when
-// grey, 565 when opaque, 5551 when alpha is only 0 or 255), or with no loss beyond the GX data's
-// own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
+// The smallest PICA texel format that holds decoded RGBA8 texels as they are (I8 when grey with
+// alpha the same, L8 and LA8 when grey, 565 when opaque, 5551 when alpha is only 0 or 255), or
+// with no loss beyond the GX data's own precision (RGBA4 for RGB5A3 data with translucent texels, whose colour is 4 bits there).
 // RGBA8 when nothing smaller fits.
+// The smallest PICA format that holds every texel of the RGBA8 decode exactly: the GPU widens 4-,
+// 5- and 6-bit channels by repeating their bits (as GX does), so a texel fits a narrower format when
+// each channel is such a widened value (RGB565 and RGB5A3 decodes fit 16 bits; CMPR's blends and
+// RGBA8 mostly do not). Opaque ones that fit no 16-bit format take RGB8 (24 bits). With
+// texture_16bit (s_tex16) on, as the port drew them before: colour in 16 bits whatever it holds
+// (RGB565 opaque, RGBA5551 with alpha 0 or 255, RGBA4 for RGB5A3 and its palettes), with banding;
+// with cmpr (the default) only CMPR textures so: their blended colours (a third and two thirds of
+// the way between each block's two RGB565 ones) are off by at most 4 of 255, and exact they took
+// 2.4 MB more in Delfino Plaza (Azahar), 7.8 -> 5.4 MB of linear memory free.
 static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tlutFmt) {
-	bool grey = true, opaque = true, alpha1 = true;
+	const bool in16 = s_tex16 == 2 || (s_tex16 == 1 && fmt == 14);
+	bool grey = true, opaque = true, alpha1 = true, fit565 = !in16, fit5551 = !in16, fit4 = !in16, intensity = true, grey4 = true;
+	auto w5 = [](uint8_t v) { return uint8_t((v & 0xF8) | v >> 5) == v; };
 	for (size_t i = 0; i < n; i++, px += 4) {
-		const uint8_t a = px[3];
+		const uint8_t r = px[0], g = px[1], b = px[2], a = px[3];
 		if (a != 255) {
 			opaque = false;
 			if (a != 0) alpha1 = false;
 		}
-		if (px[0] != px[1] || px[1] != px[2]) grey = false;
-		if (!grey && !opaque && !alpha1) break;
+		if (r != g || g != b) grey = false;
+		if (a != r) intensity = false;
+		if (grey4 && (r % 17 || a % 17)) grey4 = false;
+		if (fit5551 || fit565) {
+			const bool rb = w5(r) && w5(b);
+			fit565 = fit565 && rb && uint8_t((g & 0xFC) | g >> 6) == g;
+			fit5551 = fit5551 && rb && w5(g);
+		}
+		fit4 = fit4 && r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0;
+		if (!grey && !opaque && !alpha1 && !fit4) break;
 	}
+	// Grey in 4-bit steps (as GX's I4 and IA4 decode): L4 when opaque, intensity (alpha the same as
+	// grey: I4) as L4 with alpha read from red (pica_draw.c's set_stage), with its own alpha LA4.
+	// L4 (and I4 with it) only with texture_4bit on: their VRAM copies are L8 (pica_draw.c's
+	// vram_try: a New 3DS's GPU breaks down reading L4 from VRAM), FCRAM keeps 4 bits. Otherwise L8
+	// and I8 (alpha from red), LA8.
+	if (grey && grey4 && s_tex4 && (opaque || intensity)) return opaque ? PICA_TF_L4 : PICA_TF_I4;
+	if (grey && intensity && !opaque) return PICA_TF_I8;
+	if (grey && grey4 && !opaque) return PICA_TF_LA4;
 	if (grey) return opaque ? PICA_TF_L8 : PICA_TF_LA8;
-	if (opaque) return PICA_TF_RGB565;
-	if (alpha1) return PICA_TF_RGBA5551;
-	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
-	if (fmt == 5 || (ci && tlutFmt == 2)) return PICA_TF_RGBA4;
+	if (in16) {
+		if (opaque) return PICA_TF_RGB565;
+		if (alpha1) return PICA_TF_RGBA5551;
+		const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
+		if (fmt == 5 || (ci && tlutFmt == 2)) return PICA_TF_RGBA4;
+		return PICA_TF_RGBA8;
+	}
+	if (opaque) return fit565 ? PICA_TF_RGB565 : fit5551 ? PICA_TF_RGBA5551 : fit4 ? PICA_TF_RGBA4 : PICA_TF_RGB8;
+	if (alpha1 && fit5551) return PICA_TF_RGBA5551;
+	if (fit4) return PICA_TF_RGBA4;
 	return PICA_TF_RGBA8;
 }
 
@@ -1305,7 +1672,7 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 // and the ones drawn most (draws a frame, with their size): which ones a VRAM copy would help.
 // Render thread (perfFrameEnd).
 static void texInventory(double frames) {
-	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4"};
+	static const char* const kFmt[] = {"RGBA8", "RGB565", "RGBA5551", "RGBA4", "LA8", "L8", "ETC1", "ETC1A4", "RGB8", "LA4", "L4", "I8", "I4"};
 	const int kFmts = int(sizeof kFmt / sizeof kFmt[0]);  // (PICA_TF_*: the ETC1 two overran a table of six, crash dump 48)
 	struct Row {
 		uint32_t w, h, kb, gxFmt;
@@ -1313,7 +1680,7 @@ static void texInventory(double frames) {
 		double draws;
 	};
 	std::vector<Row> rows;
-	double kb[8][2] = {}, n[8][2] = {}, kept = 0, keptKB = 0;
+	double kb[13][2] = {}, n[13][2] = {}, kept = 0, keptKB = 0, read = 0;
 	static_assert(sizeof kb / sizeof kb[0] == sizeof kFmt / sizeof kFmt[0], "a row per PICA_TF_* format");
 	for (auto& kv : s_texCache) {
 		TexEntry& e = kv.second;
@@ -1331,6 +1698,7 @@ static void texInventory(double frames) {
 		}
 		kb[f][e.levels > 1] += k;
 		n[f][e.levels > 1]++;
+		read += d / frames * k;
 		rows.push_back(Row{kv.first.w, kv.first.h, k, kv.first.fmt, f, e.levels, where, d / frames});
 	}
 	char line[600];
@@ -1340,8 +1708,8 @@ static void texInventory(double frames) {
 			if (n[f][m])
 				at += snprintf(line + at, sizeof line - at, "%s %s%s %.0f (%.0f KB)", at ? "," : "", kFmt[f],
 				               m ? " mipmapped" : "", n[f][m], kb[f][m]);
-	fprintf(stderr, "[perf]   textures drawn from outside VRAM:%s | %.0f of them (%.0f KB) kept out (rewritten often)\n",
-	        at ? line : " none", kept, keptKB);
+	fprintf(stderr, "[perf]   textures drawn from outside VRAM:%s | %.0f of them (%.0f KB) kept out (rewritten often) | "
+	        "draws x size %.0f KB a frame\n", at ? line : " none", kept, keptKB, read);
 	std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.draws * a.kb > b.draws * b.kb; });
 	at = 0;
 	for (size_t i = 0; i < rows.size() && i < 14; i++)
@@ -1354,6 +1722,7 @@ static void texInventory(double frames) {
 // The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
 // when the map is an EFB copy.
 static PicaTex* textureForMap(int map, const EfbCopy** copy) {
+	s_mapEntry[map & 7] = nullptr;
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1;
 	const uint32_t fmt = (img0 >> 20) & 15;
@@ -1396,13 +1765,16 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 	}
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
-	// PICA's 8x8, the levels the GPU may pick. Uploaded with them when level 0 is blank (the sea's
-	// distant waves in sea.bmd, seen only through the smaller levels), and (s_mipsOn) when it has 3
-	// levels or more and is at most 128x256: a tiled texture seen far off at level 0 thrashes the
-	// GPU's texture cache (Delfino Plaza's wave.bti, 128x256 I4 with 5 levels: ~11 ms of GPU a frame
-	// with the sea in view, drawn twice for its two alpha ranges) and shimmers. The bigger ones
-	// (map.bmd's 128x1024 with 2 levels) stay at one: mip textures are RGBA8, and linear memory runs
-	// short in the bigger stages (Delfino Plaza's 39 mipmapped textures would take 4.5 MB).
+	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
+	// mipmaps = all). Without them a tiled texture seen far off at level 0 thrashes the GPU's texture
+	// cache (Delfino Plaza's wave.bti, 128x256 I4 with 5 levels: ~11 ms of GPU a frame with the sea
+	// in view) and shimmers, and some levels are not averages of level 0 (the file select sea's
+	// sparkle, 256x256 I4: level 0 two-thirds 0, the smaller levels about 100 everywhere, so without
+	// them its plane draws white to the horizon; translateSeaWrap). Once mip textures were RGBA8 and
+	// only the small ones fitted (s_mips 1: 3 levels or more, at most 256x256); now in the smallest
+	// format that holds them, all of them cost Delfino Plaza, Bianco Hills, Noki Bay and
+	// Gelato Beach at most 4 KB of linear memory and no frame time in Azahar. Level 0 blank (the sea's
+	// distant waves in sea.bmd, seen only through the smaller levels): always with its levels.
 	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, map)], mode1 = rs.bp[bpTexReg(BP_TX_MODE1, map)];
 	int mipLevels = 1;
 	if (((mode0 >> 5) & 3) != 0 && fmt != 1 && fmt <= 6 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
@@ -1418,7 +1790,34 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	TexEntry& e = s_texCache[key];
 	e.usedFrame = s_rFrames;
 	e.draws++;
-	if (e.tex && e.checkedFrame == s_rFrames) return e.tex;
+	s_mapEntry[map & 7] = &e;
+	if (e.tex && s_movieUpload == 3 && fmt == 1 && moviePlane(ptr))
+		if (PicaTex* mt = movieServe(ptr, e.tex)) return mt;
+	if (!e.tex) e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
+	// Down a step at once when a draw showed it closer than its step allows; up one when every draw
+	// has shown it far enough for the next for kReduceWait frames (and as long since its last upload).
+	int wantLevel = 0;
+	if (s_texReduce == 3 && e.reducible) {
+		int lv = e.reduce;
+		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
+		// (Straight to the smallest its draws allow: each step is a VRAM copy.)
+		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait)
+			while (lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
+		if (e.tex && lv != e.reduce) {
+			if (s_reduceFrame != s_rFrames) s_reduceFrame = s_rFrames, s_reduceSmaller = s_reduceLarger = 0;
+			uint32_t& used = lv > e.reduce ? s_reduceSmaller : s_reduceLarger;
+			if (used < (lv > e.reduce ? kReduceSmallerPerFrame : kReduceLargerPerFrame)) used++;
+			else lv = e.reduce;  // its turn comes later
+		}
+		wantLevel = lv;
+		if (e.tex && lv != e.reduce) {
+			pica_tex_set_vram_skip(e.tex, lv);
+			e.reduce = uint8_t(lv);
+		}
+	}
+	// One kept at half size as a 2D picture and now drawn in a map pass: made again at full size (below).
+	const bool reduceChange = e.tex && e.half && s_mapOn;
+	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
 	// since it was last hashed, trust it, but still hash every kRecheckFrames frames for writes
@@ -1428,7 +1827,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.checkedFrame = s_rFrames;
 	const bool stamps = trustWriteStamps();
 	if (e.tex && th == e.tlutHash && stamps && s_rFrames - e.hashedFrame < kRecheckFrames &&
-	    unwrittenSince(ptr, bytes, e.hashedClock))
+	    unwrittenSince(ptr, bytes, e.hashedClock) && !reduceChange)
 		return e.tex;
 	// Data the write stamps say the game rewrote (streamed textures, such as THP movie frames every
 	// frame) is uploaded without hashing it first: it has almost always changed. Memory outside the
@@ -1446,24 +1845,58 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			if (uintptr_t(ptr) + bytes > s_texOutHi) s_texOutHi = uintptr_t(ptr) + bytes;
 		}
 	}
-	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash) return e.tex;
+	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) return e.tex;
 
-	const uint32_t pw = pow2Side(w), ph = pow2Side(h);
-	const bool la8 = fmt == 1;  // I8: decoded straight into an LA8 texture (I, I), as GX samples it
-	int levels = 1;
+	uint32_t pw = pow2Side(w), ph = pow2Side(h);
+	const int movie = fmt == 1 && moviePlane(ptr) ? s_movieUpload : -1;  // (movie_upload)
+	if (movie == 2) pw = pow2Below(w), ph = pow2Below(h);
+	const int movieShift = movie == 3 && s_movieHalf ? 1 : 0;  // (movie_decode = half)
+	if (movieShift) pw = pow2Side(w >> 1), ph = pow2Side(h >> 1);
+	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
+	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
+	// and the intro movie ran at 80 ms a frame instead of 34. Nor a goop map drawn back in its map
+	// pass (2D too, without levels): halved, each 2x2 of its texels came back from the copy as their
+	// average, and the goop's edges went blocky and ragged (Noki Bay: 3716 of the 256x128 map's
+	// texels changed at its first readback, a few hundred more at each one after).
+	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && w <= 256 && h <= 256 &&
+	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr) && !s_mapOn;
+	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
+	// decoded as the rest, for the box filter.
+	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
+	const bool recentUpload = e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
+	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
+	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
+	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
+	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
+	const bool half3d = shrink > 0;
+	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
+	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
-		if (blank || (s_mipsOn && mipLevels >= 3 && w * h <= 128u * 256u)) levels = mipLevels;
+		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
+		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
+		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : 0;
+		top = std::min(top, levels - 1);
+		e.reducible = levels > 1 && !blank;
+		e.maxReduce = uint8_t(std::min(2, levels - 1));
+	} else {
+		e.reducible = bigFlat;
+		int mr = 0;
+		while (mr < 2 && (pow2Side(w) >> (mr + 1)) >= 8 && (pow2Side(h) >> (mr + 1)) >= 8) mr++;
+		e.maxReduce = uint8_t(mr);
 	}
+	e.gw = w, e.gh = h;
+	// texture_reduce = auto: a large one without levels gets e.maxReduce of them (2x2 averages, made
+	// here once), drawn whole with level 0 alone, the rest for its smaller VRAM copies.
+	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
 	const uint8_t* src = nullptr;
 	int tf = PICA_TF_RGBA8;
 	size_t levelOff[16] = {0};
-	bool etcLater = false, etcAlpha = false;  // its ETC1 encode on the worker (etcQueue, after the upload)
-	if (!la8) {
+	if (!i8Direct) {
 		size_t total = 0;
 		for (int l = 0; l < levels; l++) {
 			levelOff[l] = total;
@@ -1477,45 +1910,83 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		src = s_decodeBuf.data();
 		tf = smallTexFormat(src, total / 4, fmt, key.tlutFmt);
-		// settings.txt etc1_textures = on: CMPR textures (already 4 bits a texel, lossy) as ETC1, a
-		// quarter of RGB565's memory, or ETC1A4 with alpha, half of RGBA5551's: more of them fit in
-		// VRAM, at a second lossy step. Not for data rewritten lately (each upload is an encode). On
-		// the worker when it has room, the plain format until its encode is in; in place without one.
-		if (s_etc1On && fmt == 14 && (!e.tex || s_rFrames - e.uploadFrame > 300)) {
-			etcAlpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_L8);
-			if (dh && levels == 1 && etcRoom()) etcLater = true;
-			else if (s_etcWorker < 0) tf = etcAlpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
-		}
 	} else {
-		tf = PICA_TF_LA8;
+		tf = PICA_TF_I8;
 	}
-	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf)) {
+	const bool half = ((picture2d && s_hudHalf) || half3d) && !i8Direct && pw >= 16 && ph >= 16;
+	if (half) pw >>= half3d ? shrink : 1, ph >>= half3d ? shrink : 1;
+	const int applied = half && half3d ? shrink : top;  // the halvings this upload makes
+	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
+	if (picture2d && s_hudRgba4 && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
+	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.extra != extra ||
+	              e.movie != movie ||
+	              (s_texReduce != 3 && e.reduce != applied))) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
 		e.tex = nullptr;
 	}
 	if (!e.tex) {
 		e.levels = levels;
-		e.tex = levels > 1 ? pica_tex_create_mip(pw, ph, levels, 0.f, tf)
-		        : la8      ? pica_tex_create_la8(pw, ph)
-		                   : pica_tex_create_fmt(pw, ph, tf);
+		e.half = half;
+		e.top = uint8_t(top);
+		e.extra = uint8_t(extra);
+		e.movie = int8_t(movie);
+		if (s_texReduce != 3) e.reduce = uint8_t(applied);
+		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
+		                                 : pica_tex_create_fmt(pw, ph, tf);
+		if (e.tex && extra) pica_tex_level0_only(e.tex);
+		if (e.tex && s_texReduce == 3) pica_tex_set_vram_skip(e.tex, e.reduce);
 		if (!e.tex) {
 			s_texCache.erase(key);
 			return nullptr;
 		}
 		s_texBytes += pica_tex_bytes(e.tex);
 	}
-	if (la8) {
-		uploadI8(ptr, w, h, e.tex, pw, ph);
+	if (i8Direct) {
+		uploadI8(ptr, w, h, e.tex, pw, ph, movie == 1 || movie == 3, movieShift);
+		if (movie == 3) movieRegister(ptr, e.tex, w >> movieShift, h >> movieShift, pw, ph);
+		uint64_t sum = 0;  // average intensity (texel order does not matter for it); a movie's from every 16th
+		uint8_t lo = 255;
+		const uint32_t step = movie >= 0 ? 16 : 1, n = (w * h + step - 1) / step;
+		for (uint32_t i = 0; i < w * h; i += step) {
+			sum += ptr[i];
+			lo = ptr[i] < lo ? ptr[i] : lo;
+		}
+		const uint32_t avg = uint32_t(sum / n);
+		s_texAvg[e.tex] = avg * 0x01010101u;
+		s_texMinA[e.tex] = lo;
 		e.dataHash = dh;
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
-		e.serial = ++s_texSerial;
 		s_texUploads++;
 		evictTextures();
 		return e.tex;
 	}
-	if (pw != w || ph != h) {  // nearest resample to the power-of-two size
+	if (half) {
+		// Box filter down, but the outermost rows and columns as the picture's own: frames stretch
+		// them along their sides (J2DWindow draws each edge from its corner's last column, at
+		// u = 1.0), and averaged with the next ones, the corners' dots drew lines (the file select's
+		// boxes).
+		s_scaleBuf.resize(size_t(pw) * ph * 4);
+		for (uint32_t y = 0; y < ph; y++) {
+			uint32_t y0 = y * h / ph, y1 = std::max(y0 + 1, (y + 1) * h / ph);
+			if (y == 0 && !half3d) y1 = 1;
+			if (y == ph - 1 && !half3d) y0 = h - 1, y1 = h;
+			for (uint32_t x = 0; x < pw; x++) {
+				uint32_t x0 = x * w / pw, x1 = std::max(x0 + 1, (x + 1) * w / pw);
+				if (x == 0 && !half3d) x1 = 1;
+				if (x == pw - 1 && !half3d) x0 = w - 1, x1 = w;
+				uint32_t sum[4] = {0, 0, 0, 0}, n = 0;
+				for (uint32_t yy = y0; yy < y1; yy++)
+					for (uint32_t xx = x0; xx < x1; xx++, n++)
+						for (int c = 0; c < 4; c++) sum[c] += s_decodeBuf[(size_t(yy) * w + xx) * 4 + c];
+				for (int c = 0; c < 4; c++) s_scaleBuf[(size_t(y) * pw + x) * 4 + c] = uint8_t((sum[c] + n / 2) / n);
+			}
+		}
+		src = s_scaleBuf.data();
+	} else if (top) {
+		src = s_decodeBuf.data() + levelOff[top];
+	} else if (pw != w || ph != h) {  // nearest resample to the power-of-two size
 		s_scaleBuf.resize(size_t(pw) * ph * 4);
 		for (uint32_t y = 0; y < ph; y++) {
 			const uint8_t* row = s_decodeBuf.data() + size_t(y * h / ph) * w * 4;
@@ -1524,29 +1995,45 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		src = s_scaleBuf.data();
 	}
-	if (s_tracing || s_traceArm) {  // average colour, for the draw trace
+	{  // average colour: the trace's, and the stand-in when the TEV fallback reads a texture as one
 		uint64_t sum[4] = {0, 0, 0, 0};
+		uint8_t lo = 255;
 		const size_t px = size_t(pw) * ph;
-		for (size_t i = 0; i < px; i++)
+		for (size_t i = 0; i < px; i++) {
 			for (int c = 0; c < 4; c++) sum[c] += src[i * 4 + c];
+			lo = src[i * 4 + 3] < lo ? src[i * 4 + 3] : lo;
+		}
+		s_texMinA[e.tex] = lo;
 		s_texAvg[e.tex] = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 |
 		                  uint32_t(sum[3] / px);
 	}
-	if (levels > 1) {
+	if (levels - top > 1) {
 		pica_tex_upload_level(e.tex, 0, src);
-		for (int l = 1; l < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l]);
+		for (int l = 1; l + top < levels; l++) pica_tex_upload_level(e.tex, l, s_decodeBuf.data() + levelOff[l + top]);
+	} else if (extra) {
+		pica_tex_upload_level(e.tex, 0, src);
+		const uint8_t* lv = src;
+		for (int l = 1; l <= extra; l++) {  // each level the 2x2 averages of the one before
+			const uint32_t lw = pw >> l, lh = ph >> l, sw = pw >> (l - 1);
+			std::vector<uint8_t>& out = s_chainBuf[(l - 1) & 1];
+			out.resize(size_t(lw) * lh * 4);
+			for (uint32_t y = 0; y < lh; y++) {
+				const uint8_t* r0 = lv + size_t(2 * y) * sw * 4;
+				const uint8_t* r1 = r0 + size_t(sw) * 4;
+				uint8_t* o = out.data() + size_t(y) * lw * 4;
+				for (uint32_t x = 0; x < lw; x++, r0 += 8, r1 += 8, o += 4)
+					for (int c = 0; c < 4; c++) o[c] = uint8_t((r0[c] + r0[4 + c] + r1[c] + r1[4 + c] + 2) >> 2);
+			}
+			pica_tex_upload_level(e.tex, l, out.data());
+			lv = out.data();
+		}
 	} else {
 		pica_tex_upload(e.tex, src);
 	}
 	e.dataHash = dh;
 	e.tlutHash = th;
 	e.uploadFrame = s_rFrames;
-	e.serial = ++s_texSerial;
 	s_texUploads++;
-	if (etcLater) {  // drawn from FCRAM until then: a VRAM copy given back seconds later left gaps in VRAM
-		pica_tex_fcram_only(e.tex);
-		etcQueue(key, pw, ph, dh, e.serial, etcAlpha);
-	}
 	evictTextures();
 	return e.tex;
 }
@@ -1578,12 +2065,13 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 		                                                                         : "DATA CHANGED since upload";
 	const uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	static std::vector<uint8_t> rgba, scaled;
-	static std::vector<uint16_t> la8;
+	static std::vector<uint8_t> i8;
 	uint32_t diff, bytes, first;
-	if (fmt == 1 && pica_tex_format(t) == PICA_TF_LA8) {
-		la8.assign(size_t(pw) * ph, 0);
-		i8ToLa8(ptr, w, h, la8.data(), pw, ph);
-		diff = pica_tex_check(t, nullptr, la8.data(), &bytes, &first);
+	if (fmt == 1 && pica_tex_format(t) == PICA_TF_I8) {
+		i8.assign(size_t(pw) * ph, 0);
+		float us, ut;
+		i8ToL8(ptr, w, h, i8.data(), pw, ph, pica_tex_uv_scale(t, &us, &ut) != 0);
+		diff = pica_tex_check(t, nullptr, i8.data(), &bytes, &first);
 	} else {
 		rgba.resize(size_t(w) * h * 4);
 		decodeTexture(ptr, fmt, w, h, tlut, key.tlutFmt, rgba.data());
@@ -1609,8 +2097,10 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 // For the draw trace: the average colour (and smallest alpha) of map's texture as the game's data
 // decodes now.
 static uint8_t s_traceMinA;
+static uint32_t s_traceMax;  // the highest value of each channel (rgba), for ranges a stage's scale may wrap
 static uint32_t traceTexAvg(int map) {
 	s_traceMinA = 0;
+	s_traceMax = 0;
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* ptr = rs.texImage[map];
@@ -1621,13 +2111,14 @@ static uint32_t traceTexAvg(int map) {
 	buf.resize(size_t(w) * h * 4);
 	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, buf.data());
 	uint64_t sum[4] = {0, 0, 0, 0};
-	uint8_t minA = 255;
+	uint8_t minA = 255, hi[4] = {0, 0, 0, 0};
 	const size_t px = size_t(w) * h;
 	for (size_t i = 0; i < px; i++) {
-		for (int c = 0; c < 4; c++) sum[c] += buf[i * 4 + c];
+		for (int c = 0; c < 4; c++) sum[c] += buf[i * 4 + c], hi[c] = std::max(hi[c], buf[i * 4 + c]);
 		minA = std::min(minA, buf[i * 4 + 3]);
 	}
 	s_traceMinA = minA;
+	s_traceMax = uint32_t(hi[0]) << 24 | uint32_t(hi[1]) << 16 | uint32_t(hi[2]) << 8 | hi[3];
 	return uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 | uint32_t(sum[3] / px);
 }
 
@@ -2105,6 +2596,7 @@ struct TevSetup {
 	int16_t pairConst[kMaxPairs][4];  // a pair read as a constant (pairWhite): its rgba (white, or its average)
 	uint32_t pairTexels[kMaxPairs];   // texture size of each pair (0: none or an EFB copy)
 	uint8_t pairFmt[kMaxPairs];       // its GX texture format
+	uint8_t pairMinA[kMaxPairs];      // its lowest texel alpha (0: none, or not known)
 	int nUnits;              // set by the translation
 	int unitPair[PICA_MAX_TEX];
 	int16_t symErrOld, symErrNew;  // tevSymImprove's checks (-1: none): the translation's error, the compiled one's
@@ -2185,6 +2677,11 @@ struct TevLoc {
 };
 
 static inline int sext11(uint32_t v) { return int(v << 21) >> 21; }
+// TEV register r (0 PREV, 1-3 C0-C2) component comp (0-2: r, g, b; 3: a), as signed 11 bits.
+static inline int tevRegComp(int r, int comp) {
+	const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
+	return sext11(comp == 0 ? ra & 0x7FF : comp == 1 ? (bg >> 12) & 0x7FF : comp == 2 ? bg & 0x7FF : (ra >> 12) & 0x7FF);
+}
 
 static inline uint8_t clampByte(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
@@ -2385,7 +2882,9 @@ static bool translateTev(TevSetup& t, const bool pairWhite[kMaxPairs], PicaState
 		// (255 + lerp) * 2, unclamped, read only through its low 8 bits: on the console 510 + 2 lerp
 		// wraps to 2 lerp - 2, which water surfaces rely on (the file select's sea and Bianco Hills'
 		// river compute their alpha as (1 + a) * 2 for 2a). PICA stages clamp it to 1, which washes
-		// the water out white; drawn as 2 lerp (exact for lerp 1-128). d: the stage's d input.
+		// the water out white; drawn as 2 lerp (exact for lerp 1-128). The same at scale 1, 255 +
+		// lerp wrapping to lerp - 1, is how FLUDD's tank gets its half alpha (drawn as lerp, for
+		// lerp 1-255; opaque before). d: the stage's d input.
 		auto rasIs255 = [&](int comp) {  // the vertex colour input is 255 for the whole draw
 			if (chan > 1) return false;
 			const int sw[4] = {int(rasSwap & 3), int((rasSwap >> 2) & 3), int((rasSwap >> 4) & 3), int((rasSwap >> 6) & 3)};
@@ -2397,11 +2896,20 @@ static bool translateTev(TevSetup& t, const bool pairWhite[kMaxPairs], PicaState
 		};
 		auto wrapD = [&](uint32_t env, int ch, TevSrc d) {
 			const uint32_t dArg = ch == CH_A ? (env >> 4) & 7 : env & 15;
-			if ((env >> 16 & 0x3F) != 0x10 || (dReadAfter[s] >> (2 * ((env >> 22) & 3) + ch) & 1)) return d;
+			const uint32_t mode = env >> 16 & 0x3F;  // bias, subtract, clamp, scale: only 0 and scale 2
+			if ((mode != 0x10 && mode != 0) || (dReadAfter[s] >> (2 * ((env >> 22) & 3) + ch) & 1)) return d;
+			if (mode == 0) {  // a lerp that is always 0 leaves 255 unwrapped (a plain pass of d)
+				const int n = ch == CH_A ? 1 : 3;
+				const TevSrc a = ch == CH_A ? alphaIn((env >> 13) & 7) : colorIn((env >> 12) & 15);
+				const TevSrc b = ch == CH_A ? alphaIn((env >> 10) & 7) : colorIn((env >> 8) & 15);
+				const TevSrc c = ch == CH_A ? alphaIn((env >> 7) & 7) : colorIn((env >> 4) & 15);
+				if ((tsAll(a, n, 0) && (tsAll(b, n, 0) || tsAll(c, n, 0))) || (tsAll(b, n, 0) && tsAll(c, n, 255)))
+					return d;
+			}
 			const bool is255 = tsAll(d, ch == CH_A ? 1 : 3, 255) ||
 			                   (ch == CH_A ? dArg == 5 && rasIs255(3) : (dArg == 10 && rasIs255(4)) || (dArg == 11 && rasIs255(3)));
 			if (!is255) return d;
-			tevLogOnce("(255 + x) * 2 wraps: drawn as 2x", s, N, ce, ae);
+			tevLogOnce(mode ? "(255 + x) * 2 wraps: drawn as 2x" : "255 + x wraps: drawn as x", s, N, ce, ae);
 			return tsConst1(0);
 		};
 
@@ -2774,6 +3282,66 @@ static void resetTev(PicaState& st, TevSetup& t) {
 	t.nUnits = 0;
 }
 
+static int konstScalar(uint32_t kc);
+
+// A mask's step that is the same everywhere, folded: a stage compares a texture's alpha with a
+// konst (REG = TA > K ? 1 : 0), which with K 255 is 0 everywhere and with K below the texture's
+// lowest alpha 1. The stage becomes that constant, and pairs left unread are marked in unread:
+// the mask itself, and a texture every stage weights by the side that is then 0 (lerp(tex, x, REG)
+// with REG 1, lerp(x, tex, REG) with REG 0), its alpha, if read, replaced by the next stage's.
+// Mario's goop and the Piantas' (Bianco Hills): four textures, two of them unread while the goop
+// is all on or all off. False (t unchanged) when there is no such step.
+static bool foldConstantStep(TevSetup& t, bool unread[kMaxPairs]) {
+	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
+		const uint32_t ce = t.colorEnv[s0];
+		const int pm = t.stagePair[s0];
+		if (((ce >> 16) & 3) != 3 || (ce >> 18) & 1 || pm < 0) continue;  // compare, greater than
+		if ((ce & 0xFFFF) != 0x9ECF) continue;                             // texa > konst ? one : zero
+		if (t.swap[(t.alphaEnv[s0] >> 2) & 3] != 0xE4) continue;          // texa: the texture's own alpha
+		const int k = konstScalar(t.ksel[s0] & 31);
+		if (k < 0) continue;
+		const int v = k >= 255 ? 0 : t.pairMinA[pm] > k ? 1 : -1;
+		if (v < 0) continue;
+		const uint32_t reg = (ce >> 22) & 3, regIn = reg ? 2 * reg : 0;
+		t.colorEnv[s0] = reg << 22 | 0x08FFF0 | (v ? 0xC : 0xF);  // REG = one or zero
+		bool any = false;
+		for (int p = 0; p < t.nPairs; p++) {
+			bool seen = false, ok = true, regLive = false;
+			for (uint32_t s = 0; s < t.numStages && ok; s++) {
+				const uint32_t c = t.colorEnv[s], a = t.alphaEnv[s];
+				if (t.stagePair[s] == p) {
+					seen = true;
+					const uint32_t ia = (c >> 12) & 15, ib = (c >> 8) & 15, ic = (c >> 4) & 15, id = c & 15;
+					const bool texA = ia == 8 || ia == 9, texB = ib == 8 || ib == 9;
+					if (id == 8 || id == 9 || ic == 8 || ic == 9 || ((c >> 16) & 3) == 3) ok = false;
+					else if (texA || texB) ok = regLive && ic == regIn && !(texA && texB) && (texA ? v == 1 : v == 0);
+					const uint32_t aa = (a >> 13) & 7, ab = (a >> 10) & 7, ac = (a >> 7) & 7, ad = (a >> 4) & 7;
+					if (ok && (aa == 4 || ab == 4 || ac == 4 || ad == 4)) {  // its alpha: overwritten next
+						const uint32_t dst = (a >> 22) & 3;
+						if (s + 1 >= t.numStages) {
+							ok = false;
+						} else {
+							const uint32_t c2 = t.colorEnv[s + 1], a2 = t.alphaEnv[s + 1];
+							bool readsDst = ((a2 >> 22) & 3) != dst;
+							for (int i = 0; i < 4; i++) {
+								readsDst |= ((a2 >> (4 + 3 * i)) & 7) == dst;
+								readsDst |= ((c2 >> (4 * i)) & 15) == 2 * dst + 1;
+							}
+							if (readsDst) ok = false;
+						}
+					}
+				}
+				if (((c >> 22) & 3) == reg) regLive = s == s0;  // the step's register, from s0 until written over
+			}
+			unread[p] = seen && ok;
+			any |= unread[p];
+		}
+		if (any) return true;
+		t.colorEnv[s0] = ce;
+	}
+	return false;
+}
+
 // translateTev, and when the setup cannot be expressed, approximations of it, in order: scale
 // 1/2 drawn at 1; past three textures, one of them read as white; the first k stages in full
 // and the rest passing the colour through (keeping their alpha, then not), for the largest k.
@@ -2901,7 +3469,7 @@ static bool translateTevFallback(TevSetup& tev, const bool pwhite[kMaxPairs], Pi
 // (tevStructKey): later setups that differ only there (colours animated every frame) reuse the
 // translation without a check, or compile with the variant chosen, without the search.
 static const int kTevSymAccept = 24, kTevSymMargin = 8;  // thousandths (as tevSymError)
-static std::unordered_map<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
+static SlabMap<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
 
 static uint64_t tevStructKey(const TevSetup& t, const bool pwhite[kMaxPairs]) {
 	uint64_t h = 1469598103934665603ull;
@@ -3099,16 +3667,128 @@ static bool isThpPrefix(const TevSetup& t) {
 // The frame of the planes isThpPrefix's stages read, as an RGB texture the size of the Y plane:
 // out = y + off + cu * u + cv * v per component (as translateThp), clamped. Converted when the
 // planes or the constants change, once a frame at most; the last few frames' textures are kept
-// (the player's three texture sets take turns).
+// (the player's three texture sets take turns). A small movie's frame (Delfino Plaza's gates) comes
+// converted on the decoder's side (thp_3ds.cpp) when the constants fit Y2R's formula: then it
+// is only copied in, at its own size in the texture's corner.
 struct ThpRgb {
 	const uint8_t* y;
 	uint64_t hash;
 	uint32_t frame, pw, ph;
+	uint32_t gen;  // the decoder's picture copied in (RgbVer::id), 0: converted here
 	PicaTex* tex;
 };
 static ThpRgb s_thpRgb[4];
 static std::vector<uint8_t> s_thpPlane[3], s_thpOut;
 
+// The decoder's RGB pictures by Y plane (s_mdLock). The player frees a plane set once the game has
+// drawn it for the last time, while the render side draws those frames up to a frame later; with the
+// decoder no longer waiting for it, a set's next picture can come before the render side has drawn
+// the last (the gates' frames jumping ahead and back on a New 3DS). So each picture keeps the first
+// game frame that may draw it, and a set keeps its pictures until the render side is past them: it
+// draws the newest its frame may show. That frame is set on the game's core, in the game's own order
+// (GX3DS_MovieRgbShow): the game draws only the set on display, never a freed one, so its draws of the
+// old picture all came before the set was freed and those of the new one come after the decode
+// thread has it back, both there. (The retrace that switches sets comes from a timer, anywhere in a
+// frame; the GX thread's count of frames can be most of one behind the game's.)
+struct RgbVer {
+	const uint16_t* buf;
+	uint32_t from, w, h, ver, id;
+	bool shown;  // from set (until then no frame draws it)
+};
+struct MovieRgb {
+	const void* y;
+	RgbVer v[4];  // oldest first
+	uint32_t n, used;
+};
+static MovieRgb s_mrgb[4];
+static uint32_t s_mrgbUse, s_mrgbId;
+static uint16_t* s_mrgbBuf[16];  // the decoder's buffers
+static uint32_t s_mrgbBytes[16];
+static uint16_t s_mrgbCoef[8];  // Y2R-form coefficients of the last gate material seen
+static uint32_t s_mrgbVer;      // their version, 0: none (or not in Y2R's form)
+static MovieRgb* mrgbFind(const void* y) {
+	for (MovieRgb& m : s_mrgb)
+		if (m.y && m.y == y) return &m;
+	return nullptr;
+}
+static void mrgbPrune(MovieRgb& m) {  // pictures every frame still to be drawn is past
+	const uint32_t r = s_rDone.load() + 1;
+	while (m.n >= 2 && m.v[1].shown && int32_t(r - m.v[1].from) >= 0) {
+		memmove(&m.v[0], &m.v[1], (m.n - 1) * sizeof m.v[0]);
+		m.n--;
+	}
+}
+extern "C" uint32_t GX3DS_MovieRgbCoeffs(uint16_t c[8]) {
+	MdLock l;
+	memcpy(c, s_mrgbCoef, sizeof s_mrgbCoef);
+	return s_mrgbVer;
+}
+// Decoder side: a buffer no picture still to be drawn uses (null: none).
+extern "C" uint16_t* GX3DS_MovieRgbBuffer(uint32_t bytes) {
+	MdLock l;
+	for (MovieRgb& m : s_mrgb) mrgbPrune(m);
+	for (int i = 0; i < 16; i++) {
+		bool held = false;
+		for (const MovieRgb& m : s_mrgb)
+			for (uint32_t k = 0; k < m.n; k++) held = held || m.v[k].buf == s_mrgbBuf[i];
+		if (held) continue;
+		if (s_mrgbBuf[i] && s_mrgbBytes[i] >= bytes) return s_mrgbBuf[i];
+		free(s_mrgbBuf[i]);
+		s_mrgbBuf[i] = static_cast<uint16_t*>(malloc(bytes));
+		s_mrgbBytes[i] = s_mrgbBuf[i] ? bytes : 0;
+		return s_mrgbBuf[i];
+	}
+	return nullptr;
+}
+// Decoder side: buf holds y's set's new picture, handed back to the player now.
+extern "C" void GX3DS_MovieRgbPublish(const void* y, const uint16_t* buf, uint32_t w, uint32_t h, uint32_t ver) {
+	MdLock l;
+	MovieRgb* m = mrgbFind(y);
+	if (!m) {
+		m = &s_mrgb[0];
+		for (MovieRgb& c : s_mrgb)
+			if (!c.y || c.used < m->used) m = &c;
+		*m = MovieRgb{};
+		m->y = y;
+	}
+	m->used = ++s_mrgbUse;
+	mrgbPrune(*m);
+	if (m->n == 4) memmove(&m->v[0], &m->v[1], 3 * sizeof m->v[0]), m->n--;
+	m->v[m->n++] = RgbVer{buf, 0, w, h, ver, ++s_mrgbId, false};
+}
+uint32_t gameFrameRecording();
+// Game's core, the decode thread having y's set back: its new picture is drawn from the next frame
+// the game records (this one's draws of the set, if any, were before it was freed).
+extern "C" void GX3DS_MovieRgbShow(const void* y) {
+	const uint32_t from = gameFrameRecording() + 1;
+	MdLock l;
+	if (MovieRgb* m = mrgbFind(y))
+		for (uint32_t k = 0; k < m->n; k++)
+			if (!m->v[k].shown) m->v[k].from = from, m->v[k].shown = true;
+}
+extern "C" void GX3DS_MovieRgbForget(void) {
+	MdLock l;
+	for (MovieRgb& m : s_mrgb) m = MovieRgb{};
+}
+// The conversion's constants as Y2R coefficients (2.8 fixed-point factors per unit of Y, U and V;
+// 11.5 offsets; R = trunc(Y + r_V V + 0.75 + r_offset), as libctru's y2r.h): false when they do not
+// fit its form (R without U, B without V, G with both subtracted).
+static bool y2rCoeffs(const float off[3], const float cu[3], const float cv[3], uint16_t c[8]) {
+	auto fac = [](float f, uint16_t& o) {
+		const long v = lroundf(f * 256.f);
+		o = uint16_t(v);
+		return v >= 0 && v < 1024;
+	};
+	auto offs = [](float f, uint16_t& o) {  // (+0.5 - 0.75: rounded where Y2R truncates after its 0.75)
+		const long v = lroundf((f * 255.f - 0.25f) * 32.f);
+		o = uint16_t(int16_t(v));
+		return v > -32768 && v < 32768;
+	};
+	if (fabsf(cu[0]) > 1e-4f || fabsf(cv[2]) > 1e-4f) return false;
+	c[0] = 256;
+	return fac(cv[0], c[1]) && fac(-cv[1], c[2]) && fac(-cu[1], c[3]) && fac(cu[2], c[4]) && offs(off[0], c[5]) &&
+	       offs(off[1], c[6]) && offs(off[2], c[7]);
+}
 static PicaTex* thpRgbTexture(const TevSetup& t) {
 	const int map[3] = {t.pairMap[t.stagePair[0]], t.pairMap[t.stagePair[1]], t.pairMap[t.stagePair[2]]};  // U, V, Y
 	const uint8_t* src[3];
@@ -3119,6 +3799,7 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 		w[i] = (img0 & 0x3FF) + 1;
 		h[i] = ((img0 >> 10) & 0x3FF) + 1;
 		if (!src[i] || ((img0 >> 20) & 15) != 1) return nullptr;  // I8 planes
+		if (moviePlane(src[i])) movieWantGx(src[i]);  // (read here on the CPU: the decoder writes the game's plane)
 	}
 	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0
 	const uint32_t konst[4] = {rs.kreg[0], rs.kreg[1], rs.kreg[2], rs.kreg[3]};
@@ -3126,37 +3807,6 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 	for (ThpRgb& c : s_thpRgb)
 		if (c.tex && c.y == src[2]) e = &c;
 	if (e && e->frame == s_rFrames) return e->tex;
-	uint64_t hash = hashBytes(konst, sizeof konst) ^ (uint64_t(ra) << 32 | bg);
-	for (int i = 0; i < 3; i++) hash = hash * 0x100000001B3ull ^ hashBytes(src[i], texLevelBytes(1, w[i], h[i]));
-	const uint32_t pw = pow2Side(w[2], kMaxThpSide), ph = pow2Side(h[2], kMaxThpSide);
-	if (e && e->hash == hash && e->pw == pw && e->ph == ph) {
-		e->frame = s_rFrames;
-		return e->tex;
-	}
-	if (!e) {  // the least recently used
-		e = &s_thpRgb[0];
-		for (ThpRgb& c : s_thpRgb)
-			if (!c.tex || c.frame < e->frame) e = &c;
-	}
-	if (e->tex && (e->pw != pw || e->ph != ph)) {
-		s_texBytes -= pica_tex_bytes(e->tex);
-		pica_tex_free(e->tex);
-		e->tex = nullptr;
-	}
-	if (!e->tex) {
-		e->tex = pica_tex_create_fmt(pw, ph, PICA_TF_RGB565);
-		if (!e->tex) return nullptr;
-		s_texBytes += pica_tex_bytes(e->tex);
-	}
-	e->y = src[2];
-	e->hash = hash;
-	e->frame = s_rFrames;
-	e->pw = pw;
-	e->ph = ph;
-	for (int i = 0; i < 3; i++) {
-		s_thpPlane[i].resize(size_t(w[i]) * h[i] * 4);
-		decodeTexture(src[i], 1, w[i], h[i], nullptr, 0, s_thpPlane[i].data());
-	}
 	auto kc = [&](uint32_t i, int comp) {  // konst i, comp 0-3: r, g, b, a (0..1)
 		const uint32_t kra = konst[2 * i], kbg = konst[2 * i + 1];
 		return float(comp == 0 ? kra & 0xFF : comp == 1 ? (kbg >> 12) & 0xFF : comp == 2 ? kbg & 0xFF : (kra >> 12) & 0xFF) /
@@ -3166,6 +3816,93 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 	const float off[3] = {2 * c0r, a0, 2 * c0b};
 	const float cu[3] = {2 * kc(0, 0), -kc(0, 3), 2 * kc(0, 2)};
 	const float cv[3] = {2 * kc(1, 0), -kc(1, 3), 2 * kc(1, 2)};
+	const uint32_t pw = pow2Side(w[2], kMaxThpSide), ph = pow2Side(h[2], kMaxThpSide);
+	auto entry = [&]() -> ThpRgb* {  // e, or the least recently used, with a pw x ph texture
+		if (!e) {
+			e = &s_thpRgb[0];
+			for (ThpRgb& c : s_thpRgb)
+				if (!c.tex || c.frame < e->frame) e = &c;
+		}
+		if (e->tex && (e->pw != pw || e->ph != ph)) {
+			s_texBytes -= pica_tex_bytes(e->tex);
+			pica_tex_free(e->tex);
+			e->tex = nullptr;
+		}
+		if (!e->tex) {
+			e->tex = pica_tex_create_fmt(pw, ph, PICA_TF_RGB565);
+			if (!e->tex) return nullptr;
+			s_texBytes += pica_tex_bytes(e->tex);
+		}
+		e->y = src[2];
+		e->frame = s_rFrames;
+		e->pw = pw;
+		e->ph = ph;
+		return e;
+	};
+	{
+		MdLock l;
+		uint16_t c[8];
+		if (!y2rCoeffs(off, cu, cv, c)) {
+			s_mrgbVer = 0;
+		} else if (!s_mrgbVer || memcmp(c, s_mrgbCoef, sizeof c) != 0) {
+			memcpy(s_mrgbCoef, c, sizeof c);
+			static uint32_t ver;
+			s_mrgbVer = ++ver;
+		}
+		const MovieRgb* mr = mrgbFind(src[2]);
+		const RgbVer* m = nullptr;  // the newest picture this frame may show
+		if (mr)
+			for (uint32_t k = 0; k < mr->n; k++)
+				if (mr->v[k].shown && int32_t(s_rFrames + 1 - mr->v[k].from) >= 0) m = &mr->v[k];
+		if (m && m->ver == s_mrgbVer && m->w == w[2] && m->h == h[2] && m->w <= pw && m->h <= ph) {
+			if (e && e->gen == m->id && e->pw == pw && e->ph == ph) {
+				e->frame = s_rFrames;
+				return e->tex;
+			}
+			if (!entry()) return nullptr;
+			// The decoder's blocks have rows from the bottom: the image's last row
+			// first, at the texture's row ph - h from the bottom, so image row 0 is the top one, where a
+			// full texture has it.
+			uint16_t* d = static_cast<uint16_t*>(pica_tex_data(e->tex));
+			if (!d) return nullptr;
+			const uint32_t iw = m->w, ih = m->h;
+			if (iw == pw) {
+				memcpy(d + size_t(ph - ih) * pw, m->buf, size_t(iw) * ih * 2);
+			} else {  // (block rows of iw / 8 blocks into rows of pw / 8)
+				for (uint32_t by = 0; by < ih / 8; by++)
+					memcpy(d + (size_t((ph - ih) / 8 + by) * (pw / 8)) * 64, m->buf + size_t(by) * (iw / 8) * 64,
+					       size_t(iw / 8) * 128);
+			}
+			auto at = [&](uint32_t x, uint32_t y) -> uint16_t& {  // image (x, y)
+				const uint32_t ry = ph - 1 - y;
+				return d[((ry >> 3) * (pw >> 3) + (x >> 3)) * 64 + morton8(x & 7, ry & 7)];
+			};
+			// The row and column past the image repeat its last (bilinear filtering at the edge reads them).
+			if (iw < pw)
+				for (uint32_t y = 0; y < ih; y++) at(iw, y) = at(iw - 1, y);
+			if (ih < ph)
+				for (uint32_t x = 0; x < std::min(iw + 1, pw); x++) at(x, ih) = at(std::min(x, iw - 1), ih - 1);
+			pica_tex_set_uv_scale(e->tex, iw == pw && ih == ph ? 0.f : float(iw) / pw, iw == pw && ih == ph ? 0.f : float(ih) / ph);
+			pica_tex_written(e->tex);
+			e->gen = m->id;
+			e->hash = 0;
+			s_texUploads++;
+			return e->tex;
+		}
+	}
+	uint64_t hash = hashBytes(konst, sizeof konst) ^ (uint64_t(ra) << 32 | bg);
+	for (int i = 0; i < 3; i++) hash = hash * 0x100000001B3ull ^ hashBytes(src[i], texLevelBytes(1, w[i], h[i]));
+	if (e && !e->gen && e->hash == hash && e->pw == pw && e->ph == ph) {
+		e->frame = s_rFrames;
+		return e->tex;
+	}
+	if (!entry()) return nullptr;
+	e->hash = hash;
+	e->gen = 0;
+	for (int i = 0; i < 3; i++) {
+		s_thpPlane[i].resize(size_t(w[i]) * h[i] * 4);
+		decodeTexture(src[i], 1, w[i], h[i], nullptr, 0, s_thpPlane[i].data());
+	}
 	// Per component, the u and v terms by texel value (with the offset and rounding in the u
 	// table), in 1/255 units: out = y + tu[u] + tv[v].
 	int16_t tu[3][256], tv[3][256];
@@ -3195,6 +3932,7 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 			o[3] = 255;
 		}
 	}
+	pica_tex_set_uv_scale(e->tex, 0.f, 0.f);  // (stretched to fill it)
 	pica_tex_upload(e->tex, s_thpOut.data());
 	s_texUploads++;
 	return e->tex;
@@ -3316,6 +4054,485 @@ static void translateStamp(TevSetup& t, PicaState& st) {
 	st.buf_color = 0;
 }
 
+// The file select's sea (a plane in its stage's model, over the sea's own colour): alpha
+// ((RASA + T1A * T0A) * 2), unclamped, then times RASA, with RASA 255. GX keeps the 510 + Lx of
+// stage 1 (Lx = 2 T0A T1A, the lerp at scale 2) in an 11-bit register and stage 2 reads it as c
+// through its low 8 bits (as Dolphin's TEV, verified against it): W = Lx - 2, or 254 + Lx for Lx
+// 0-1. The sparkle texture is mostly 0, so the plane is white where it is 0 at level 0 (near the
+// shore, in streaks) and clear where its smaller levels average it above 0 (out to the horizon).
+// PICA stages clamp, so the general translation draws it white everywhere (or as 2 Lx, clear
+// everywhere); here the wrap is a step built from saturating stages:
+//   Lx; m = [Lx >= 2] from 256 (Lx - 1); W = m ? Lx - 2 : Lx + 254; alpha = W * RASA.
+// Colour: (RASC + C1 * C0) * 2, clamped (C0 from stage 0), exact.
+static bool isSeaWrapSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 3 || t.colorEnv[0] != 0x08FFF2 || low(t.alphaEnv[0]) != 0x08FFC0 || t.colorEnv[1] != 0x18F40A ||
+	    low(t.alphaEnv[1]) != 0x10F050 || (t.colorEnv[2] & 0xFFFFFF) != 0x00FFF0 || low(t.alphaEnv[2]) != 0x00F470)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0) return false;
+	// The rasterized colour: channel 0 in stages 1-2, unswizzled, its alpha the material's 255.
+	for (int s = 1; s <= 2; s++)
+		if (((t.order[s] >> 7) & 7) != 0 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	return !t.aVarying[0] && t.rasConst[0][3] == 255;
+}
+
+static void translateSeaWrap(TevSetup& t, PicaState& st) {
+	const bool one = t.stagePair[0] == t.stagePair[1];
+	t.nUnits = one ? 1 : 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	const uint8_t tex0 = SRC_TEX0, tex1 = one ? SRC_TEX0 : SRC_TEX0 + 1;
+	enum : uint16_t { OPC_ALPHA = 2, OPA_RED = 2 };
+	// C1 * C0 at stage 1's scale 2, as GX rounds it (C0 clamped by stage 0, C1 read as 8 bits).
+	auto reg = [](int r, int comp) {  // comp 0-2: r, g, b
+		const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
+		return sext11(comp == 0 ? ra & 0x7FF : comp == 1 ? (bg >> 12) & 0x7FF : bg & 0x7FF);
+	};
+	uint32_t k = 0;
+	for (int c = 0; c < 3; c++) {
+		const int c0 = clampByte(reg(1, c)), c1 = reg(2, c) & 255;
+		k |= uint32_t(clampByte((c1 * (c0 + (c0 >> 7)) * 2 + 128) >> 8)) << (8 * c);
+	}
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		return ps;
+	};
+	// 0: Lx = 2 T0A T1A in both halves (the alpha kept in the buffer for stage 2).
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(tex0 | tex1 << 4);
+	s0.op_rgb = uint16_t(OPC_ALPHA | OPC_ALPHA << 4);
+	s0.src_alpha = uint16_t(tex0 | tex1 << 4);
+	s0.func_rgb = s0.func_alpha = FN_MODULATE;
+	s0.scale_rgb = s0.scale_alpha = 1;
+	// 1: (Lx - 1) * 4; Lx + 254 (kept in the buffer for stage 4).
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_SUBTRACT;
+	s1.scale_rgb = 2;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_alpha = FN_ADD;
+	s1.color = 0x010101u | 254u << 24;
+	// 2: (Lx - 1) * 32; Lx - 2 (Lx from the buffer).
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_rgb = FN_ADD;
+	s2.scale_rgb = 2;
+	s2.src_alpha = uint16_t(SRC_BUFFER | SRC_CONSTANT << 4);
+	s2.func_alpha = FN_SUBTRACT;
+	s2.color = 2u << 24;
+	// 3: m = (Lx - 1) * 256, saturated: 0 for Lx 0-1, 1 from 2.
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s3.func_rgb = FN_ADD;
+	s3.scale_rgb = 2;
+	s3.src_alpha = SRC_PREVIOUS;
+	s3.func_alpha = FN_REPLACE;
+	// 4: W = m ? Lx - 2 : Lx + 254; colour RASC * 2.
+	PicaTevStage& s4 = stage(4);
+	s4.src_alpha = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4 | SRC_PREVIOUS << 8);
+	s4.op_alpha = uint16_t(OPA_RED << 8);
+	s4.func_alpha = FN_INTERPOLATE;
+	s4.src_rgb = uint16_t(SRC_PRIMARY | SRC_PRIMARY << 4);
+	s4.func_rgb = FN_ADD;
+	// 5: alpha W * RASA; colour + C1 * C0.
+	PicaTevStage& s5 = stage(5);
+	s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s5.func_rgb = FN_ADD;
+	s5.color = k;
+	s5.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+	s5.func_alpha = FN_MODULATE;
+	st.nstages = 6;
+	st.buf_rgb = 0;
+	st.buf_alpha = uint8_t(1u << 0 | 1u << 1);
+	st.buf_color = 0;
+}
+
+// The goop on the ground (the map M, I8, at texel for texel, and the goop's colour texture T):
+// stage 0 M + (A0 > M ? C0 : 0), compare R8_GT, unclamped; stage 1 that times T; on some stages
+// (Bianco Hills) a stage 2 times the lit colour; alpha (M + 128) / 2, tested >= 128, so the goop is
+// where M >= 128 and its rim where M is under A0 (160). GX reads a, b and c through their low
+// 8 bits (as Dolphin's TEV): Noki Bay's C0 (207, 216, 260) is added as (207, 216, 4), and stage 1
+// reads the rim's M + C0, 335-420, wrapped: (M - 49, M - 40, M + 4), about 0.4 T, a dark edge.
+// PICA stages clamp, so the general translation drew it at T or brighter, a bright line round
+// every patch. Here, exact for M >= 128 (all that passes the test): each channel of C0 that wraps
+// there (C0 >= 128 after the mask) subtracted as 256 - C0, the rest added; the compare a step from
+// saturating stages, 256 (A0 - M):
+//   R = M + Cadd - Csub; s = [M < A0]; colour = (s ? R : M) T (times the lit colour); alpha M.
+static bool isGoopRimSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if ((t.numStages != 2 && t.numStages != 3) || (t.colorEnv[0] & 0xFFFFFF) != 0x033928 ||
+	    low(t.alphaEnv[0]) != 0x00FFC0 || (t.colorEnv[1] & 0xFFFFFF) != 0x00F08F || low(t.alphaEnv[1]) != 0x31FF80)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0 || t.stagePair[0] == t.stagePair[1]) return false;
+	for (int s = 0; s < 2; s++)
+		if (t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;  // the textures unswizzled
+	// Stage 2: CPREV times RASC (colour channel 0, unswizzled), clamped, alpha as it is; no texture.
+	if (t.numStages == 3 && ((t.colorEnv[2] & 0xFFFFFF) != 0x08FA0F || low(t.alphaEnv[2]) != 0x00FF80 ||
+	                         ((t.order[2] >> 7) & 7) != 0 || t.swap[t.alphaEnv[2] & 3] != 0xE4))
+		return false;
+	return true;
+}
+
+static void translateGoopRim(TevSetup& t, PicaState& st) {
+	const bool lit = t.numStages == 3;
+	t.nUnits = 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	enum : uint16_t { OPC_ALPHA = 2 };
+	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0 (and A0)
+	const int c0[3] = {int(ra & 0xFF), int((bg >> 12) & 0xFF), int(bg & 0xFF)};  // as GX reads c: 8 bits
+	const int a0 = int((ra >> 12) & 0xFF);
+	uint32_t add = 0, sub = 0;
+	for (int c = 0; c < 3; c++) {
+		// (Wraps for every M from 128 at C0 >= 128, for none under 97; between, for part: taken as
+		// wrapping from 112.)
+		if (c0[c] >= 112) sub |= uint32_t(256 - c0[c]) << (8 * c);
+		else add |= uint32_t(c0[c]) << (8 * c);
+	}
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		return ps;
+	};
+	const uint8_t tex0 = SRC_TEX0, tex1 = SRC_TEX0 + 1;
+	// 0: M + Cadd; (A0 - M) * 4.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(tex0 | SRC_CONSTANT << 4);
+	s0.func_rgb = FN_ADD;
+	s0.src_alpha = uint16_t(SRC_CONSTANT | tex0 << 4);
+	s0.func_alpha = FN_SUBTRACT;
+	s0.scale_alpha = 2;
+	s0.color = add | uint32_t(a0) << 24;
+	// 1: R = that - Csub; (A0 - M) * 32.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_SUBTRACT;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_alpha = FN_ADD;
+	s1.scale_alpha = 2;
+	s1.color = sub;
+	// 2: R kept; s = (A0 - M) * 256, saturated: 1 for M under A0, 0 from it.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = SRC_PREVIOUS;
+	s2.func_rgb = FN_REPLACE;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	s2.scale_alpha = 2;
+	// 3: s ? R : M; alpha M.
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(SRC_PREVIOUS | tex0 << 4 | SRC_PREVIOUS << 8);
+	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s3.func_rgb = FN_INTERPOLATE;
+	s3.src_alpha = tex0;
+	s3.func_alpha = FN_REPLACE;
+	// 4: times T; 5: times the lit colour.
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_PREVIOUS | tex1 << 4);
+	s4.func_rgb = FN_MODULATE;
+	s4.src_alpha = SRC_PREVIOUS;
+	s4.func_alpha = FN_REPLACE;
+	if (lit) {
+		PicaTevStage& s5 = stage(5);
+		s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+		s5.func_rgb = FN_MODULATE;
+		s5.src_alpha = SRC_PREVIOUS;
+		s5.func_alpha = FN_REPLACE;
+	}
+	st.nstages = lit ? 6 : 5;
+	st.buf_rgb = st.buf_alpha = 0;
+	st.buf_color = 0;
+}
+
+// Bianco Hills' ground sparkle (two scrolling I4 textures over the paths, added to the screen at
+// source alpha): GX wraps it twice, colour C = (8 T1 ((2 T0) & 255)) & 255 (stage 2 unclamped,
+// the output masked to 8 bits, as Dolphin's TEV) and alpha A = RASA ((255 + T1 T0 RASA) & 255).
+// PICA stages clamp, so the general translation adds C and A at 255: the paths came out white.
+// Wraps of a product cannot be built from PICA's stages; this draws C A as
+// clamp(T0 + T1 - 1) RASA^3 at alpha 1: within about 10/255 of GX's on the stage's own texture
+// (texels 51-136, where GX adds a faint flicker of at most 30), and about 20 on brighter ones
+// (where GX's glints are, T0 >= 136 and T1 high).
+static bool isGroundGlintSetup(const TevSetup& t, const PicaState& st) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 3 || t.colorEnv[0] != 0x10FFF8 || low(t.alphaEnv[0]) != 0x00F2F0 || t.colorEnv[1] != 0x20F80F ||
+	    low(t.alphaEnv[1]) != 0x00F010 || t.colorEnv[2] != 0x10FFF0 || low(t.alphaEnv[2]) != 0x08F470)
+		return false;
+	if (t.stagePair[0] < 0 || t.stagePair[1] < 0) return false;
+	// Added at source alpha (GX blend src alpha, dst one), so only the product C A shows.
+	if (!st.blend || st.blend_eq != 0 || st.blend_src != 6 || st.blend_dst != 1) return false;
+	// The rasterized alpha: channel 0's, unswizzled (stages 0 and 2); textures unswizzled.
+	for (int s : {0, 2})
+		if (((t.order[s] >> 7) & 7) != 0 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	for (int s : {0, 1})
+		if (t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;
+	return (rs.bp[BP_TEV_REG + 2] >> 12 & 0x7FF) == 255;  // A0, the 255 that stage 1 wraps
+}
+
+static void translateGroundGlint(TevSetup& t, PicaState& st) {
+	tevLogOnce("ground sparkle: GX's 8-bit wraps approximated", 0, t.numStages, t.colorEnv[0], t.alphaEnv[0]);
+	t.nUnits = 2;
+	t.unitPair[0] = t.stagePair[0];
+	t.unitPair[1] = t.stagePair[1];
+	enum : uint16_t { OPC_ONE_MINUS = 1, OPC_ALPHA = 2 };
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_alpha = SRC_PREVIOUS;
+		ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: (1 - T0) + (1 - T1), saturated; alpha 1.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_TEX0 | (SRC_TEX0 + 1) << 4);
+	s0.op_rgb = uint16_t(OPC_ONE_MINUS | OPC_ONE_MINUS << 4);
+	s0.func_rgb = FN_ADD;
+	s0.src_alpha = SRC_CONSTANT;
+	s0.color = 0xFFu << 24;
+	// 1-3: clamp(T0 + T1 - 1) RASA^3.
+	for (int i = 1; i <= 3; i++) {
+		PicaTevStage& si = stage(i);
+		si.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+		si.op_rgb = uint16_t((i == 1 ? OPC_ONE_MINUS : 0) | OPC_ALPHA << 4);
+		si.func_rgb = FN_MODULATE;
+	}
+	st.nstages = 4;
+	st.buf_rgb = st.buf_alpha = 0;
+	st.buf_color = 0;
+}
+
+// The coins' gold (no texture; channel 1 is their specular highlight, S): stage 0 makes
+// (2 S + 128) 4 unclamped and stage 1 reads it as c through its low 8 bits (as Dolphin's TEV), so
+// w = (8 S) & 255 below S 64 and 255 from there; the colour is S + lerp(C1, C0, w), clamped: for
+// the yellow coins the dark gold C1 away from the highlight, two bands of the yellow C0 into it,
+// then C0 + S (the blue coins likewise in blue). PICA
+// stages clamp, so the general translation drew w as 255, solid yellow. Here w is built from
+// saturating stages in the alpha lanes (the alpha is the channel's, kept for the last stage):
+//   a = 8 S; b = 8 (S - 32); s = [S >= 32] from 256 (S - 31); w = a (1 - s) + b.
+static bool isCoinSpecSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 2 || t.colorEnv[0] != 0x21FAEA || low(t.alphaEnv[0]) != 0x08FFD0 || t.colorEnv[1] != 0x08420A ||
+	    low(t.alphaEnv[1]) != 0x00FF80 || (t.ksel[0] & 31) != 0)
+		return false;
+	for (int s = 0; s < 2; s++)
+		if (((t.order[s] >> 7) & 7) != 1 || t.swap[t.alphaEnv[s] & 3] != 0xE4) return false;
+	if (t.rasRgbChan != 1 || !t.rgbVarying[1]) return false;
+	for (int c = 0; c < 3; c++)  // C0 and C1, the lerp's ends, in 0-255 (C1 is read through its low 8 bits)
+		if (tevRegComp(1, c) < 0 || tevRegComp(1, c) > 255 || tevRegComp(2, c) < 0 || tevRegComp(2, c) > 255)
+			return false;
+	return true;
+}
+
+static void translateCoinSpec(TevSetup& t, PicaState& st) {
+	t.nUnits = 0;
+	enum : uint16_t { OPC_ALPHA = 2, OPA_RED = 2, OPA_ONE_MINUS_RED = 3 };
+	uint32_t c0 = 0, c1 = 0;
+	for (int c = 0; c < 3; c++) {
+		c0 |= uint32_t(tevRegComp(1, c)) << (8 * c);
+		c1 |= uint32_t(tevRegComp(2, c)) << (8 * c);
+	}
+	// The alpha: stage 1's, the channel's (RASA), from the vertex colour or the material.
+	const bool aVtx = t.rasAChan == 1 && t.aVarying[1];
+	const uint32_t aConst = uint32_t(clampByte(t.rasConst[1][3]));
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = ps.src_alpha = SRC_PREVIOUS;
+		ps.func_rgb = ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: (S - 31) * 4; a = 8 S (kept in the buffer for stage 3).
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_PRIMARY | SRC_CONSTANT << 4);
+	s0.func_rgb = FN_SUBTRACT;
+	s0.scale_rgb = 2;
+	s0.src_alpha = uint16_t(SRC_PRIMARY | SRC_PRIMARY << 4);
+	s0.op_alpha = uint16_t(OPA_RED | OPA_RED << 4);
+	s0.func_alpha = FN_ADD;
+	s0.scale_alpha = 2;
+	s0.color = 0x1F1F1Fu;
+	// 1: (S - 31) * 32; (S - 32) * 4.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_rgb = FN_ADD;
+	s1.scale_rgb = 2;
+	s1.src_alpha = uint16_t(SRC_PRIMARY | SRC_CONSTANT << 4);
+	s1.op_alpha = uint16_t(OPA_RED);
+	s1.func_alpha = FN_SUBTRACT;
+	s1.scale_alpha = 2;
+	s1.color = 32u << 24;
+	// 2: s = (S - 31) * 256, saturated; b = (S - 32) * 8.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_rgb = FN_ADD;
+	s2.scale_rgb = 2;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	// 3: w = a (1 - s) + b.
+	PicaTevStage& s3 = stage(3);
+	s3.src_alpha = uint16_t(SRC_BUFFER | SRC_PREVIOUS << 4 | SRC_PREVIOUS << 8);
+	s3.op_alpha = uint16_t(OPA_ONE_MINUS_RED << 4);
+	s3.func_alpha = FN_MULTIPLY_ADD;
+	// 4: lerp(C1, C0, w), C1 the buffer's colour (its rgb never updated).
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_CONSTANT | SRC_BUFFER << 4 | SRC_PREVIOUS << 8);
+	s4.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s4.func_rgb = FN_INTERPOLATE;
+	s4.color = c0;
+	// 5: + S; the alpha RASA.
+	PicaTevStage& s5 = stage(5);
+	s5.src_rgb = uint16_t(SRC_PREVIOUS | SRC_PRIMARY << 4);
+	s5.func_rgb = FN_ADD;
+	s5.src_alpha = aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s5.color = aConst << 24;
+	st.nstages = 6;
+	st.buf_rgb = 0;
+	st.buf_alpha = uint8_t(1u << 0);
+	st.buf_color = c1;
+}
+
+// The characters' and FLUDD's material (Mario's, in every stage): four textures and both colour
+// channels. As GX computes it:
+//   step = [TM.a > K] (a GR16 compare of the mask with a konst), P = step ? TA : TB,
+//   L = clamp(C0 + lerp(TD, RAS0, k3) - 128) (TD the shading ramp, a colour texgen's lookup),
+//   out = clamp(P + lerp(L, SPEC, k4) - 128) (SPEC channel 1's specular).
+// PICA has three texture units and one colour per vertex: one texture is read as its average
+// (s_fourTexDrop: 0 the mask, 1 TA, 2 TB, 3 the ramp) and SPEC as 0 (the highlights left out).
+// TB by default: on Mario TA is his colours and TB what the mask lets through below K (konst,
+// set by the game: the goop on him, as it looks), so only goop patches lose their pattern; the
+// mask's average scrambled his colours, TA's whitened him, and the ramp's lost the cel shading.
+// The rest is exact: the step from saturating stages in the alpha lanes, L in the colour lanes,
+// the dropped texture's average from the combiner buffer's colour (read before stage 4).
+static int s_fourTexDrop = 2;
+extern "C" void GX3DS_SetFourTexDrop(int which) { s_fourTexDrop = which >= 0 && which <= 3 ? which : 2; }
+
+static int konstScalar(uint32_t kc) {  // a konst selector's value when it is one value for r, g, b (else -1)
+	static const int k8[8] = {255, 223, 191, 159, 127, 95, 63, 31};
+	if (kc < 8) return k8[kc];
+	if (kc < 16) return -1;
+	const uint32_t i = kc & 3, comp = (kc - 16) >> 2;  // r, g, b, a
+	const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
+	return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
+}
+
+// The material's alpha: 0, channel 1's (its alpha stages all zero but the last, RASA); 1, the
+// ramp's alpha times two konsts (TD.a k3a in stage 3, times k4a in stage 4: a see-through part);
+// -1 another.
+static int fourTexAlpha(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };
+	const uint32_t a0 = low(t.alphaEnv[0]), a1 = low(t.alphaEnv[1]), a2 = low(t.alphaEnv[2]), a3 = low(t.alphaEnv[3]),
+	               a4 = low(t.alphaEnv[4]);
+	if (a0 == 0x08FFF0 && a1 == 0x08FFF0 && a2 == 0x08FFF0 && a3 == 0x00FFF0 && a4 == 0x00FFD0) return 0;
+	if (a0 == 0x08FFF0 && a1 == 0x08F370 && a2 == 0x08E370 && a3 == 0x00E370 && a4 == 0x00F870 &&
+	    konstScalar((t.ksel[3] >> 5) & 31) >= 0 && konstScalar((t.ksel[4] >> 5) & 31) >= 0)
+		return 1;
+	return -1;
+}
+
+static bool isFourTexSetup(const TevSetup& t) {
+	auto low = [](uint32_t env) { return env & 0xFFFFF0; };  // the swap selects left out
+	if (t.numStages != 5 || t.colorEnv[0] != 0xDB9ECF || t.colorEnv[1] != 0x08F86F || t.colorEnv[2] != 0x088F60 ||
+	    t.colorEnv[3] != 0x8A8AE2 || t.colorEnv[4] != 0x0A4AE0)
+		return false;
+	if (fourTexAlpha(t) < 0) return false;
+	int pr[4];
+	for (int s = 0; s < 4; s++) {
+		pr[s] = t.stagePair[s];
+		if (pr[s] < 0) return false;
+		for (int k = 0; k < s; k++)
+			if (pr[k] == pr[s]) return false;  // four different textures (else the general translation fits)
+	}
+	if (((t.order[3] >> 7) & 7) != 0 || ((t.order[4] >> 7) & 7) != 1 || t.rasRgbChan != 0) return false;
+	for (int s = 0; s < 5; s++)
+		if (t.swap[t.alphaEnv[s] & 3] != 0xE4 || t.swap[(t.alphaEnv[s] >> 2) & 3] != 0xE4) return false;
+	return konstScalar(t.ksel[0] & 31) >= 0 && konstScalar(t.ksel[3] & 31) >= 0 && konstScalar(t.ksel[4] & 31) >= 0;
+}
+
+static void translateFourTex(TevSetup& t, PicaState& st) {
+	tevLogOnce("four textures: one read as its average, the specular left out", 0, t.numStages, t.colorEnv[0],
+	           t.alphaEnv[0]);
+	enum : uint16_t { OPC_ALPHA = 2 };
+	const int pr[4] = {t.stagePair[0], t.stagePair[1], t.stagePair[2], t.stagePair[3]};  // mask, TA, TB, ramp
+	// K 255: the step is never set (no mask texel is above it), TA is not shown and reading it as
+	// its average is exact (Bianco Hills' piranha plants, all TB). The see-through variant (the
+	// plants) below 255, while being cleaned, drops the ramp instead: both textures stay, its goop
+	// swirled and the plant showing through, which looked best there, and the ramp's average alpha
+	// passes the alpha test as all its texels do. Mario's material keeps s_fourTexDrop (TB).
+	const int drop = konstScalar(t.ksel[0] & 31) >= 255 ? 1 : fourTexAlpha(t) == 1 ? 3 : s_fourTexDrop;
+	uint8_t src[4];
+	t.nUnits = 0;
+	uint32_t bufColor = 0;
+	for (int i = 0; i < 4; i++) {
+		if (i == drop) {
+			src[i] = SRC_BUFFER;
+			for (int c = 0; c < 4; c++) bufColor |= uint32_t(clampByte(t.pairConst[pr[i]][c])) << (8 * c);
+		} else {
+			src[i] = uint8_t(SRC_TEX0 + t.nUnits);
+			t.unitPair[t.nUnits++] = pr[i];
+		}
+	}
+	const int K = konstScalar(t.ksel[0] & 31), k3 = konstScalar(t.ksel[3] & 31), k4 = konstScalar(t.ksel[4] & 31);
+	const uint32_t k3c = uint32_t(k3 + (k3 >> 7)) * 255 / 256;  // GX's lerp factor (c + c>>7) / 256, in PICA's / 255
+	const uint32_t keep = uint32_t(256 - (k4 + (k4 >> 7))) * 255 / 256;  // lerp(L, 0, k4) = L (256 - k4') / 256
+	uint32_t c0 = 0;
+	for (int c = 0; c < 3; c++) c0 |= uint32_t(clampByte(tevRegComp(1, c))) << (8 * c);
+	const bool aVtx = t.rasAChan == 1 && t.aVarying[1];
+	const uint32_t aConst = uint32_t(clampByte(t.rasConst[1][3]));
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = ps.src_alpha = SRC_PREVIOUS;
+		ps.func_rgb = ps.func_alpha = FN_REPLACE;
+		return ps;
+	};
+	// 0: lerp(TD, RAS0, k3); (TM.a - K) * 4.
+	PicaTevStage& s0 = stage(0);
+	s0.src_rgb = uint16_t(SRC_PRIMARY | src[3] << 4 | SRC_CONSTANT << 8);
+	s0.func_rgb = FN_INTERPOLATE;
+	s0.src_alpha = uint16_t(src[0] | SRC_CONSTANT << 4);
+	s0.func_alpha = FN_SUBTRACT;
+	s0.scale_alpha = 2;
+	s0.color = k3c * 0x010101u | uint32_t(K) << 24;
+	// 1: L = C0 + that - 1/2, clamped; * 8.
+	PicaTevStage& s1 = stage(1);
+	s1.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s1.func_rgb = FN_ADD_SIGNED;
+	s1.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s1.func_alpha = FN_ADD;
+	s1.scale_alpha = 2;
+	s1.color = c0;
+	// 2: L (256 - k4') / 256 (kept in the buffer for stage 4); step = (TM.a - K) * 256, saturated.
+	PicaTevStage& s2 = stage(2);
+	s2.src_rgb = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+	s2.func_rgb = FN_MODULATE;
+	s2.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+	s2.func_alpha = FN_ADD;
+	s2.scale_alpha = 2;
+	s2.color = keep * 0x010101u;
+	// 3: P = step ? TA : TB; (the alpha of a see-through part: TD.a k3a k4a).
+	PicaTevStage& s3 = stage(3);
+	s3.src_rgb = uint16_t(src[1] | src[2] << 4 | SRC_PREVIOUS << 8);
+	s3.op_rgb = uint16_t(OPC_ALPHA << 8);
+	s3.func_rgb = FN_INTERPOLATE;
+	const bool rampAlpha = fourTexAlpha(t) == 1;
+	if (rampAlpha) {
+		auto kf = [](int k) { return k + (k >> 7); };  // GX's lerp factor, / 256
+		const int ka = kf(konstScalar((t.ksel[3] >> 5) & 31)) * kf(konstScalar((t.ksel[4] >> 5) & 31)) * 255 / 65536;
+		s3.src_alpha = uint16_t(src[3] | SRC_CONSTANT << 4);
+		s3.func_alpha = FN_MODULATE;
+		s3.color = uint32_t(ka) << 24;
+	}
+	// 4: P + that - 1/2, clamped; the alpha: channel 1's, or stage 3's.
+	PicaTevStage& s4 = stage(4);
+	s4.src_rgb = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
+	s4.func_rgb = FN_ADD_SIGNED;
+	s4.src_alpha = rampAlpha ? SRC_PREVIOUS : aVtx ? SRC_PRIMARY : SRC_CONSTANT;
+	s4.color = aConst << 24;
+	st.nstages = 5;
+	st.buf_rgb = uint8_t(1u << 2);
+	st.buf_alpha = 0;
+	st.buf_color = bufColor;
+}
+
 // Logs each distinct TEV setup once (sdmc log), with its textures and translation, to find
 // what the game draws with.
 // Returns the setup's number in the dump (0: not numbered).
@@ -3372,6 +4589,21 @@ static unsigned tevDump(const TevSetup& t, const PicaState& st, bool ok, PicaTex
 		fprintf(out, "[tevdump]   texture %d: map %d coord %d fmt %u %ux%u%s, unit %d\n", p, t.pairMap[p], t.pairCoord[p],
 		        (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1,
 		        pcopy[p] ? " EFB copy" : ptex[p] ? "" : " MISSING", unit);
+	}
+	// Indirect texturing (drawn per vertex, planIndirect): each stage's command, the indirect
+	// stages' maps, coords and scales, the three matrices and the indirect textures.
+	if (const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7) {
+		fprintf(out, "[tevdump]   indirect: %u stages, iref %06x ss %06x %06x, cmd", numInd, rs.bp[0x27] & 0xFFFFFF,
+		        rs.bp[0x25] & 0xFFFFFF, rs.bp[0x26] & 0xFFFFFF);
+		for (uint32_t s = 0; s < t.numStages; s++) fprintf(out, " %06x", rs.bp[0x10 + s] & 0xFFFFFF);
+		fprintf(out, ", mtx");
+		for (int m = 0; m < 9; m++) fprintf(out, " %06x", rs.bp[0x06 + m] & 0xFFFFFF);
+		for (uint32_t i = 0; i < numInd; i++) {  // each indirect stage's texture
+			const uint32_t map = (rs.bp[0x27] >> (6 * i)) & 7, img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, int(map))];
+			fprintf(out, ", map %u fmt %u %ux%u mode %06x", map, (img0 >> 20) & 15, (img0 & 0x3FF) + 1,
+			        ((img0 >> 10) & 0x3FF) + 1, rs.bp[bpTexReg(BP_TX_MODE0, int(map))] & 0xFFFFFF);
+		}
+		fprintf(out, "\n");
 	}
 	fprintf(out, "[tevdump]   regs");
 	for (int r = 0; r < 4; r++)
@@ -3482,11 +4714,45 @@ static void alphaTestCompute(PicaState& st, uint32_t r) {
 	}
 }
 
+// Colour channel c's lit red and green (0-1) at a vertex (view-space position vp, matrix pm), as
+// the TEV would get them: the material (register or vertex colour) times GX's lighting.
+static void gxLighting(uint32_t cctrl, uint32_t actrl, uint32_t amb, uint32_t aamb, const float* p, const float* n,
+                       const uint8_t* ambVtx, const uint8_t* aambVtx, float out[4]);
+static void chanLitRG(int c, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const float vp[3], uint32_t pm,
+                      float out[2]) {
+	const uint32_t cctrl = rs.xfReg[XFR_COLOR0CTRL + c], mat = rs.xfReg[XFR_MAT0 + c];
+	const bool hasClr = (fmt & (VF_CLR0 << c)) != 0;
+	const uint8_t matRGB[2] = {uint8_t(mat >> 24), uint8_t(mat >> 16)};
+	const uint8_t* src = (cctrl & 1) && hasClr ? v + L.clr[c] : matRGB;
+	float f[4] = {1.f, 1.f, 1.f, 1.f};
+	if ((cctrl >> 1) & 1) {
+		float vn[3];
+		const float* np = nullptr;
+		if (fmt & VF_NRM) {
+			float nrm[3];
+			memcpy(nrm, v + L.nrm, 12);
+			const float* nm = xfMtx(kXfNrm + pm * 3);
+			vn[0] = nm[0] * nrm[0] + nm[1] * nrm[1] + nm[2] * nrm[2];
+			vn[1] = nm[3] * nrm[0] + nm[4] * nrm[1] + nm[5] * nrm[2];
+			vn[2] = nm[6] * nrm[0] + nm[7] * nrm[1] + nm[8] * nrm[2];
+			const float len = sqrtf(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]);
+			for (int k = 0; k < 3; k++) vn[k] = len > 0.f ? vn[k] / len : 0.f;
+			np = vn;
+		}
+		gxLighting(cctrl, 0, rs.xfReg[XFR_AMB0 + c], 0, vp, np, hasClr ? v + L.clr[c] : nullptr, nullptr, f);
+	}
+	for (int k = 0; k < 2; k++) {
+		const float x = src[k] * f[k] / 255.f;
+		out[k] = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+	}
+}
+
 // Texture coordinate `coord` of a vertex: texgen (XF 0x1040 + coord) with its texture matrix,
 // and the dual-texture post matrix when enabled, as sms-pc-port's vertex shader computes it.
 // q: a projective coordinate is left undivided, (s q, t q), and q stored there (1 for others).
+// chanRG: colour channels 0 and 1's lit red and green (0-1), for colour texgens (null: none).
 static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_t fmt, const uint8_t defTex[8],
-                     float& u, float& w, float* q = nullptr) {
+                     float& u, float& w, float* q = nullptr, const float (*chanRG)[2] = nullptr) {
 	const uint32_t tg = rs.xfReg[XFR_TEXGEN + coord];
 	const uint32_t proj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
 	float sv[4] = {0, 0, 1, 1};
@@ -3498,7 +4764,14 @@ static void texCoord(int coord, const uint8_t* v, const VtxFmtLayout& L, uint32_
 		memcpy(sv, v + L.tex[row - 5], 8);
 	}
 	if (form == 0 && row < 5) sv[2] = 1.0f;  // AB11
-	if (type != 0) {  // emboss and colour texgens: not supported, pass the source through
+	// Colour texgens (types 2 and 3: channel 0 or 1's lit colour, the cel-shading ramps' lookup):
+	// (red, green), no texture matrix, as Dolphin's vertex shader makes them.
+	if ((type == 2 || type == 3) && chanRG) {
+		u = chanRG[type - 2][0];
+		w = chanRG[type - 2][1];
+		return;
+	}
+	if (type != 0) {  // emboss texgens: not supported, pass the source through
 		u = sv[0];
 		w = sv[1];
 		return;
@@ -3544,7 +4817,7 @@ struct TevCacheEntry {
 	unsigned dumpId;
 	uint32_t usedFrame;  // the render frame it was last found in (s_rFrames)
 };
-static std::unordered_map<uint64_t, TevCacheEntry> s_tevCache;
+static SlabMap<uint64_t, TevCacheEntry> s_tevCache;
 
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
@@ -3639,6 +4912,20 @@ static void gxLight(int i, GxLight& l) {
 	memcpy(l.dista, w + 7, 12);
 	memcpy(l.pos, w + 10, 12);
 	memcpy(l.dir, w + 13, 12);
+}
+// The lights as gxLighting reads them, decoded once a draw rather than at every vertex: the CPU
+// path's lit draws (Shadow Mario's, Bowser's) read them per vertex, light and channel.
+// gxLightsChanged marks them stale; the CPU path calls it before each draw, as the XF words
+// change only between draws.
+static GxLight s_lightC[8];
+static uint8_t s_lightOk;  // bit i: s_lightC[i] holds light i
+static inline void gxLightsChanged() { s_lightOk = 0; }
+static inline const GxLight& gxLightCached(int i) {
+	if (!((s_lightOk >> i) & 1)) {
+		gxLight(i, s_lightC[i]);
+		s_lightOk |= uint8_t(1u << i);
+	}
+	return s_lightC[i];
 }
 // A lit part (colour, or alpha) that comes out at 1 whatever the normals: its ambient full (255)
 // and its lights only adding (diffuse none or clamp; attenuation numerators are clamped at 0, so
@@ -3736,8 +5023,7 @@ static void gxLighting(uint32_t cctrl, uint32_t actrl, uint32_t amb, uint32_t aa
 		for (int c = c0; c < c1; c++)
 			out[c] = ((ctrl >> 6) & 1) ? (av ? av[c] * (1.0f / 255.0f) : 1.0f) : float((a >> (24 - 8 * c)) & 0xFF) * (1.0f / 255.0f);
 		for (uint32_t m = chanLights(ctrl); m; m &= m - 1) {
-			GxLight l;
-			gxLight(__builtin_ctz(m), l);
+			const GxLight& l = gxLightCached(__builtin_ctz(m));
 			const float t = gxLightTerm(ctrl, l, p, n);
 			for (int c = c0; c < c1; c++) out[c] += t * l.col[c];
 		}
@@ -3804,14 +5090,140 @@ static void logLighting(int ch, int cha, bool hasNrm, bool hasClr, const VtxFmtL
 	}
 }
 
+// Off-screen culling within a resident batch (render side): the chunks (kChunk indices) of its spans
+// whose boxes lie wholly outside the clip volume (past one edge of the view, or behind the camera) are
+// left out of its index list; the rest are drawn as one list, as several spans are. Exact: the GPU
+// draws nothing outside the clip volume. The front half leaves out whole runs only, with a quarter of
+// the view as a margin (gx_fifo.cpp's dlRunOffscreen), so a map piece with a corner on screen was drawn
+// whole: 14-28% of the triangles drawn in Bianco Hills, Delfino Plaza and Pianta Village (Azahar) were
+// in chunks of 32 triangles wholly off screen. Not batches with per-vertex matrices.
+// Off: autorun.txt chunk_cull = off, or L held at launch (as gx_fifo.cpp's culling).
+extern "C" void GX3DS_SetChunkCull(int on) { s_chunkCull = on != 0; }
+extern "C" int GXPC_CullOff;  // gx_fifo.cpp (patch 0014): culling off
+static std::vector<IdxSpan> r_vis;
+// The indices of the batch left to draw; r_spans and r_nspans point at r_vis when some were left out.
+static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
+	if (!s_chunkCull || GXPC_CullOff || !r_spans || r_amtx || r_class != PRIM_TRIS) return nidx;
+	// Clip-space x, y and w as rows over (x, y, z, 1) in model space (GX's projection: perspective
+	// x = P0 vx + P1 vz, y = P2 vy + P3 vz, w = -vz; orthographic x = P0 vx + P1, y = P2 vy + P3, w = 1).
+	float m[12], P[6];
+	memcpy(m, &rs.xfMem[4 * pm], sizeof m);
+	memcpy(P, &rs.xfReg[XFR_PROJ], sizeof P);
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	float X[4], Y[4], W[4];
+	for (int k = 0; k < 4; k++) {
+		if (!ortho) {
+			X[k] = P[0] * m[k] + P[1] * m[8 + k];
+			Y[k] = P[2] * m[4 + k] + P[3] * m[8 + k];
+			W[k] = -m[8 + k];
+		} else {
+			X[k] = P[0] * m[k] + (k == 3 ? P[1] : 0.f);
+			Y[k] = P[2] * m[4 + k] + (k == 3 ? P[3] : 0.f);
+			W[k] = k == 3 ? 1.f : 0.f;
+		}
+	}
+	// A point is off screen past an edge when one of these is negative: w + x, w - x, w + y, w - y, w.
+	float E[5][4], A[5][3];
+	for (int k = 0; k < 4; k++) {
+		E[0][k] = W[k] + X[k];
+		E[1][k] = W[k] - X[k];
+		E[2][k] = W[k] + Y[k];
+		E[3][k] = W[k] - Y[k];
+		E[4][k] = W[k];
+	}
+	for (int e = 0; e < 5; e++)
+		for (int k = 0; k < 3; k++) A[e][k] = fabsf(E[e][k]);
+	r_vis.clear();
+	uint32_t vis = 0;
+	const bool tiny = s_tinyPx > 0.f;
+	float ulo[3] = {INFINITY, INFINITY, INFINITY}, uhi[3] = {-INFINITY, -INFINITY, -INFINITY};  // the chunks left (tiny_draws)
+	for (uint32_t si = 0; si < r_nspans; si++) {
+		const IdxSpan& sp = r_spans[si];
+		for (uint32_t k = 0; k < sp.n;) {
+			const uint32_t c = (sp.at + k) / kChunk;
+			const uint32_t end = std::min(sp.n, (c + 1) * kChunk - sp.at);
+			bool off = false;
+			if (sp.box) {
+				const float* b = sp.box + 6 * c;
+				const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]), cz = 0.5f * (b[2] + b[5]);
+				const float ex = 0.5f * (b[3] - b[0]), ey = 0.5f * (b[4] - b[1]), ez = 0.5f * (b[5] - b[2]);
+				for (int e = 0; e < 5 && !off; e++) {
+					// the box's largest value of the plane's expression: below 0, every point is past it
+					const float d = E[e][0] * cx + E[e][1] * cy + E[e][2] * cz + E[e][3];
+					const float r = A[e][0] * ex + A[e][1] * ey + A[e][2] * ez;
+					off = d + r < 0.f;  // (not finite: false)
+				}
+			}
+			if (!off) {
+				if (tiny) {
+					if (sp.box) {
+						const float* b = sp.box + 6 * c;
+						for (int a = 0; a < 3; a++) ulo[a] = std::min(ulo[a], b[a]), uhi[a] = std::max(uhi[a], b[3 + a]);
+					} else {
+						ulo[0] = -INFINITY;  // (no box: never tiny)
+					}
+				}
+				if (!r_vis.empty() && r_vis.back().idx + r_vis.back().n == sp.idx + k) r_vis.back().n += end - k;
+				else r_vis.push_back(IdxSpan{sp.idx + k, end - k, sp.box, sp.at + k});
+				vis += end - k;
+			}
+			k = end;
+		}
+	}
+	s_ccIdx[0] += nidx;
+	s_ccIdx[1] += nidx - vis;
+	s_ccBatches[0]++;
+	s_ccBatches[1] += vis == 0;
+	if (tiny && vis) {
+		// The chunks left as one box: its half-size across and down over its nearest w, in drawn pixels.
+		const float cx = 0.5f * (ulo[0] + uhi[0]), cy = 0.5f * (ulo[1] + uhi[1]), cz = 0.5f * (ulo[2] + uhi[2]);
+		const float ex = 0.5f * (uhi[0] - ulo[0]), ey = 0.5f * (uhi[1] - ulo[1]), ez = 0.5f * (uhi[2] - ulo[2]);
+		const float wNear = W[0] * cx + W[1] * cy + W[2] * cz + W[3] - (fabsf(W[0]) * ex + fabsf(W[1]) * ey + fabsf(W[2]) * ez);
+		const float hx = fabsf(X[0]) * ex + fabsf(X[1]) * ey + fabsf(X[2]) * ez;
+		const float hy = fabsf(Y[0]) * ex + fabsf(Y[1]) * ey + fabsf(Y[2]) * ez;
+		if (wNear > 0.f && hx >= 0.f && hy >= 0.f) {  // (not finite: drawn)
+			float kx, ky;
+			pica_render_scale(&kx, &ky);
+			const float vw = fabsf(xff(XFR_VIEWPORT)), vh = fabsf(xff(XFR_VIEWPORT + 1)) / efbRowScale();
+			const float px = std::max(hx * vw * kx, hy * vh * ky) / wNear;
+			if (px < s_tinyPx) {
+				s_tinyN[0] += 1, s_tinyIdx[0] += vis;
+				if (2.f * vw < 64.f) s_tinyN[1] += 1, s_tinyIdx[1] += vis;
+				if (ortho) s_tinyN[2] += 1, s_tinyIdx[2] += vis;
+				return 0;
+			}
+		}
+	}
+	if (vis == nidx) return nidx;
+	r_spans = r_vis.data();
+	r_nspans = uint32_t(r_vis.size());
+	r_nidx = vis;
+	return vis;
+}
+// What the GPU-path heat haze (drawHazeGpu) changes in a draw's texture coordinates: unit 0's
+// lookup moved by a fixed offset (normalised coordinates of its texture, added after the divide),
+// and unit 1's coordinate scaled (the indirect stage's RAS1_SS).
+// With ind: unit 0's coordinate moved per vertex instead (drawIndGpu): offsets from ind's texture at
+// each vertex's indirect coordinate, read at level of detail lod, sent as an attribute (v7).
+struct IndUnit;
+struct GpuUnitAdjust {
+	float off0[2];
+	float scale1[2];
+	const IndUnit* ind;
+	float lod;
+};
+static void indVertexOffsets(const IndUnit& d, float lod, const VtxFmtLayout& L, const uint8_t* v0, uint32_t from, uint32_t to,
+                             const uint8_t defTex[8], const float copyScale[2], float* out);
 static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, bool debug,
                     PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
-                    const int ucoord[PICA_MAX_TEX], PicaState& st) {
+                    const int ucoord[PICA_MAX_TEX], PicaState& st, const GpuUnitAdjust* adj = nullptr) {
 	if (s_tracing) return gpuFail(FB_TRACE, n);
 	if (rs.xfReg[0x05] != 0) return gpuFail(FB_NOCLIP, n);
 	if (n == 0 || n > 0xFFFF) return gpuFail(FB_SIZE, n);
 	const bool hasMtx = (r_fmt & VF_MTX) != 0, hasNrm = (r_fmt & VF_NRM) != 0;
 	const uint32_t defPm = rs.xfReg[XFR_MATIDX_A] & 63;
+	nidx = chunkCull(nidx, defPm);
+	if (nidx == 0) return true;  // wholly off screen
 	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
 	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
 	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
@@ -3865,6 +5277,11 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		// texcoord0w, divided per pixel; units 1 and 2's are divided per vertex, by one q row.
 		const bool projQ = proj && type == 0;
 		if (projQ && !pica_gx_projective()) return gpuFail(FB_TEXGEN_PROJ, n);
+		// A colour texgen: the shader's lit colour (W[2u+1].y) is the channel's whose rgb it computes.
+		if (type == 2 || type == 3) {
+			if (int(type - 2) != ch) return gpuFail(FB_TEXGEN_TYPE, n);
+			u.W[2 * un + 1][1] = 1;
+		}
 
 		float* w0 = u.W[2 * un];
 		if (row == 0) {
@@ -3883,12 +5300,12 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		} else if (type == 0) {
 			return gpuFail(FB_TEXGEN_SRC, n);  // a constant through the texture matrix: not expressible here
 		}
-		// (Emboss and colour texgens with any other source: the CPU path passes its default (0, 0)
-		// through, as zero weights do here.)
+		// (Emboss texgens with any other source: the CPU path passes its default (0, 0) through, as
+		// zero weights do here.)
 		float R[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}};  // s, t, q
 		if (type != 0) {
-			// Emboss and colour texgens: the CPU path passes the source's (s, t) through (texCoord), so
-			// does this, with no texture or post matrix.
+			// Emboss and colour texgens: the source's (s, t), with no texture or post matrix (texCoord;
+			// a colour texgen's source is the channel's lit red and green).
 			const float id[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
 			memcpy(R, id, sizeof id);
 			goto efbRect;
@@ -3930,6 +5347,12 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		}
 		}
 	efbRect:
+		if (adj && adj->ind) {
+			// (unit 0's offsets: per vertex, below)
+		} else if (adj && un == 0)  // s / q + o = (s + o q) / q
+			for (int k = 0; k < 4; k++) R[0][k] += adj->off0[0] * R[2][k], R[1][k] += adj->off0[1] * R[2][k];
+		else if (adj && un == 1)
+			for (int k = 0; k < 4; k++) R[0][k] *= adj->scale1[0], R[1][k] *= adj->scale1[1];
 		if (const EfbCopy* cp = ucopy[un]) {  // through the copy's source rectangle into its texture's window
 			float as, bs, at, bt;
 			copyMap(cp, as, bs, at, bt);
@@ -3939,6 +5362,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 				R[1][k] = R[1][k] * at + R[2][k] * bt;
 			}
 		}
+		float us, ut;
+		if (pica_tex_uv_scale(utex[un], &us, &ut))  // an image in the texture's corner (movie_upload pad)
+			for (int k = 0; k < 4; k++) R[0][k] *= us, R[1][k] *= ut;
 		memcpy(u.T[2 * un], R[0], 16);
 		memcpy(u.T[2 * un + 1], R[1], 16);
 		if (un == 0) memcpy(u.TQ, R[2], 16);
@@ -3968,6 +5394,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	for (int sl = 0; sl < 3; sl++)
 		if (slotAttr[sl] >= 0) lay.off_tex[sl] = int16_t(L.tex[slotAttr[sl]]);
 	if (needNrm && hasNrm) lay.off_nrm = int16_t(L.nrm);
+	if (adj && adj->ind) lay.ind_off = 1;
 
 	// Colour: vertex * CS + CM, shaded when lit.
 	uint8_t dbg[3] = {0, 0, 0};
@@ -3988,6 +5415,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		if (!lit) {
 			float f[4];
 			const float origin[3] = {0, 0, 0};
+			gxLightsChanged();
 			gxLighting(cctrl, actrl, amb, aamb, origin, nullptr, nullptr, nullptr, f);
 			for (int c = 0; c < 4; c++) u.CS[c] *= f[c], u.CM[c] *= f[c];
 		} else {  // (a part litC / litA leaves out comes out at 1: ambient 1, no lights)
@@ -4023,35 +5451,45 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 				const int i = __builtin_ctz(m);
 				GxLight l;
 				gxLight(i, l);
-				const bool inC = (maskC >> i) & 1, inA = (maskA >> i) & 1;
-				if ((!inC || lightNegligible(cctrl, l, org)) && (!inA || lightNegligible(actrl, l, org))) continue;
-				const uint32_t ctrl = inC ? cctrl : actrl;
-				const int flat = gxLightFlat(ctrl, l);  // 1: no attenuation, 0: no light, -1: attenuated
-				if (inC && inA && (chanAttn(cctrl) != chanAttn(actrl) || gxLightFlat(actrl, l) != flat))
-					return lightFail("colour and alpha attenuation differ", i);
-				if (flat == 0) continue;  // (no light from it)
-				if (inC && inA && chanDiffuse(cctrl) != chanDiffuse(actrl)) return lightFail("colour and alpha diffuse differ", i);
-				if (l.col[0] == 0.f && l.col[1] == 0.f && l.col[2] == 0.f && (!inA || l.col[3] == 0.f)) continue;
-				if (nl == 2) return lightFail("more than 2 lights", i);
-				memcpy(u.LP[nl], l.pos, 12);
-				for (int c = 0; c < 3; c++) u.LC[nl][c] = inC ? l.col[c] : 0.f;
-				u.LC[nl][3] = inA ? l.col[3] : 0.f;
-				const uint32_t dfn = chanDiffuse(ctrl);
-				u.LF[nl][0] = dfn == 2 ? 0.f : -1e20f;
-				u.LF[nl][1] = dfn == 0 ? 0.f : 1.f;
-				u.LF[nl][2] = dfn == 0 ? 1.f : 0.f;
-				if (flat < 0) {  // attenuated: a spot light, or a specular one (its term replaces the diffuse one)
-					const bool spec = chanAttn(ctrl) == 1;
-					if (spec && dfn != 0) return lightFail("specular with a diffuse term", i);  // (GXSetChanCtrl never sets it)
-					u.attn |= uint8_t((spec ? 0x10u : 1u) << nl);
-					memcpy(u.LA[nl], l.cosa, 12);
-					memcpy(u.LK[nl], l.dista, 12);
-					memcpy(u.LD[nl], l.dir, 12);
-					const float m = sqrtf(l.dista[0] * l.dista[0] + l.dista[1] * l.dista[1] + l.dista[2] * l.dista[2]);
-					if (spec && dfn != 0 && m > 0.f)
-						for (int k = 0; k < 3; k++) u.LK[nl][k] /= m;
+				const bool inC = ((maskC >> i) & 1) && !lightNegligible(cctrl, l, org),
+				           inA = ((maskA >> i) & 1) && !lightNegligible(actrl, l, org);
+				if (!inC && !inA) continue;
+				// One slot lights colour, alpha or both with one diffuse function and attenuation. A light the
+				// two channels treat differently (Bowser: colour diffuse sign, alpha clamp) takes a slot for
+				// each, colour's and alpha's: the shader adds each slot's terms to its own components only.
+				const bool same = !(inC && inA) || (chanAttn(cctrl) == chanAttn(actrl) &&
+				                                    gxLightFlat(cctrl, l) == gxLightFlat(actrl, l) &&
+				                                    chanDiffuse(cctrl) == chanDiffuse(actrl));
+				const char* why = nullptr;
+				auto slot = [&](uint32_t ctrl, bool useC, bool useA) {
+					const int flat = gxLightFlat(ctrl, l);  // 1: no attenuation, 0: no light, -1: attenuated
+					if (flat == 0) return;  // (no light from it)
+					const bool blackC = l.col[0] == 0.f && l.col[1] == 0.f && l.col[2] == 0.f;
+					if ((!useC || blackC) && (!useA || l.col[3] == 0.f)) return;  // (adds nothing)
+					if (nl == 2) { why = same ? "more than 2 lights" : "more than 2 lights (colour and alpha apart)"; return; }
+					memcpy(u.LP[nl], l.pos, 12);
+					for (int c = 0; c < 3; c++) u.LC[nl][c] = useC ? l.col[c] : 0.f;
+					u.LC[nl][3] = useA ? l.col[3] : 0.f;
+					const uint32_t dfn = chanDiffuse(ctrl);
+					u.LF[nl][0] = dfn == 2 ? 0.f : -1e20f;
+					u.LF[nl][1] = dfn == 0 ? 0.f : 1.f;
+					u.LF[nl][2] = dfn == 0 ? 1.f : 0.f;
+					if (flat < 0) {  // attenuated: a spot light, or a specular one (its term replaces the diffuse one)
+						const bool spec = chanAttn(ctrl) == 1;
+						if (spec && dfn != 0) { why = "specular with a diffuse term"; return; }  // (GXSetChanCtrl never sets it)
+						u.attn |= uint8_t((spec ? 0x10u : 1u) << nl);
+						memcpy(u.LA[nl], l.cosa, 12);
+						memcpy(u.LK[nl], l.dista, 12);
+						memcpy(u.LD[nl], l.dir, 12);
+					}
+					nl++;
+				};
+				if (same) slot(inC ? cctrl : actrl, inC, inA);
+				else {
+					slot(cctrl, true, false);
+					if (!why) slot(actrl, false, true);
 				}
-				nl++;
+				if (why) return lightFail(why, i);
 			}
 			u.lit = 1;
 			u.lights = uint8_t(nl);
@@ -4067,7 +5505,6 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
-	const float kInvZ = 1.0f / 16777215.0f;
 	float C[4][4];
 	if (!ortho) {
 		const float c[4][4] = {{p0, 0, p1, 0}, {0, p2, p3, 0}, {0, 0, p4, p5}, {0, 0, -1, 0}};
@@ -4080,7 +5517,8 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	for (int k = 0; k < 4; k++) {
 		O[0][k] = vsx * C[0][k] + vcx * C[3][k];
 		O[1][k] = vsy * C[1][k] + vcy * C[3][k];
-		O[2][k] = (vsz * C[2][k] + vcz * C[3][k]) * kInvZ;
+		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
+		O[2][k] = float((double(vsz) * C[2][k] + double(vcz) * C[3][k]) / 16777215.0 - C[3][k]);
 		O[3][k] = C[3][k];
 	}
 	pica_gx_projection(O, &u);
@@ -4119,6 +5557,11 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		if (!pica_alloc_raw(inPlace ? 0 : n * r_stride, oneSpan ? 0 : nidx, &vb, &ib)) return true;  // ring full: dropped
 		if (inPlace) vb = const_cast<uint8_t*>(r_verts) + (rebase ? size_t(r_bmin) * r_stride : 0);
 		else memcpy(vb, r_verts, size_t(n) * r_stride);
+		if (inPlace) {  // the GPU reads the page's VRAM copy if it has one (the CPU above, the page)
+			const uint8_t* at = static_cast<const uint8_t*>(
+			    pica_vertex_vram(r_arena, arenaGeneration(), r_bmin * r_stride, r_count * r_stride));
+			vb = const_cast<uint8_t*>(at) + (static_cast<uint8_t*>(vb) - r_arena);
+		}
 		if (oneSpan) {
 			ib = const_cast<uint16_t*>(r_spans[0].idx);
 		} else if (rebase) {
@@ -4135,9 +5578,32 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		} else {
 			memcpy(ib, r_idx, size_t(nidx) * 2);
 		}
+		if (adj && adj->ind) {
+			// Two floats a vertex, numbered as vb's vertices: the batch's own, [from, to). The buffer
+			// starts `from` entries before the first, inside the ring when the ring holds that much
+			// before it (the GPU never reads there), else at vertex 0.
+			const uint8_t* cpu0 = r_verts + (rebase ? size_t(r_bmin) * r_stride : 0);
+			const uint32_t from = r_spans && !rebase ? r_bmin : 0, to = rebase ? n - r_bmin : n;
+			uint32_t avail;
+			const uint8_t* tail = static_cast<const uint8_t*>(pica_ring_tail(&avail));
+			const uint8_t* start = static_cast<const uint8_t*>(pica_ring_start());
+			const uint32_t first = tail && size_t(tail - start) >= size_t(from) * 8 ? from : 0;
+			void* mem;
+			uint16_t* noIdx;
+			if (to <= from || !pica_alloc_raw((to - first) * 8, 0, &mem, &noIdx)) return true;  // ring full: dropped
+			float* base = static_cast<float*>(mem) - size_t(first) * 2;
+			float cs[2] = {1.f, 1.f};
+			if (const EfbCopy* cp = ucopy[0]) {  // (the offsets are in the GX texture's terms: through the copy's window)
+				float as, bs, at, bt;
+				copyMap(cp, as, bs, at, bt);
+				cs[0] = as, cs[1] = at;
+			}
+			indVertexOffsets(*adj->ind, adj->lod, L, cpu0, from, to, defTex, cs, base);
+			pica_gx_ind_off = base;
+		}
 	}
 	PerfScope ps(PERF_SUBMIT);
-	pica_draw_same = s_stGen;
+	pica_draw_same = adj && adj->ind ? 0 : s_stGen;  // (a layout of its own: compared afresh)
 	if (!pica_draw_gx(vb, n, &lay, ib, nidx, &u, dirty, s_posRows, s_nrmRows, &st)) {
 		if (dirty) {  // the rows' uniforms were not compared: again at the next draw
 			s_posDirty |= dirty;
@@ -4165,12 +5631,1494 @@ static void flattenSpans() {
 	r_bmin = 0;
 }
 
+// Indirect texturing, per vertex. GX offsets a stage's texture coordinates per pixel by a
+// texel of another texture through a 2x3 matrix (water, Shadow Mario's colours); the PICA has
+// no dependent reads, so the offset is taken at each vertex (the CPU path) and interpolated:
+// right where the indirect texture is smooth across a triangle, coarser where it is not.
+// Each kind has its own setting (settings.txt indirect_shadow_mario, indirect_heat_haze,
+// indirect_water); off, a kind is drawn without its offsets, on the GPU path.
+enum IndKind { IND_SHADOW_MARIO, IND_HEAT_HAZE, IND_WATER, IND_KINDS };
+static bool s_indOn[IND_KINDS] = {true, true, false};  // water: off until it is cheaper (the CPU path)
+static bool s_smGpu = true;  // indirect_shadow_mario: on, his offsets per vertex on the GPU path (drawIndGpu); split: the CPU path's
+static int s_hazeMode = 2;  // indirect_heat_haze: 0 off, 1 split (CPU path), 2 GPU (drawHazeGpu)
+static int s_hazeSteps = 2;      // indirect_heat_haze_steps: steps through the noise (drawHazeGpu)
+static float s_hazeWarp = 1.f;   // indirect_heat_haze_warp: the offsets' scale (1: the GameCube's)
+static bool s_hazeSharp = false; // indirect_heat_haze_sharp: each step blended over its middle quarter
+// Each kind's split: pieces of at least s_indPiece EFB pixels of the part on screen, and at most
+// s_indCap vertices a frame added by it (settings.txt indirect_heat_haze_piece and _vertices,
+// indirect_water_piece and _vertices; Shadow Mario's fixed). Water's follows screen size only (its
+// indirect textures repeat many times across a surface), the others' also one indirect texel a piece.
+static float s_indPiece[IND_KINDS] = {8.f, 8.f, 32.f};
+static uint32_t s_indCap[IND_KINDS] = {24000, 6000, 4000}, s_indUsed[IND_KINDS], s_indFrame;
+extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water) {
+	s_indOn[IND_SHADOW_MARIO] = shadowMario != 0, s_indOn[IND_HEAT_HAZE] = heatHaze != 0, s_indOn[IND_WATER] = water != 0;
+	s_hazeMode = heatHaze;
+}
+extern "C" void GX3DS_SetShadowMarioGpu(int on) { s_smGpu = on != 0; }
+extern "C" void GX3DS_SetHaze(int steps, int warpPercent, int sharp) {
+	s_hazeSharp = sharp != 0;
+	s_hazeSteps = steps < 1 ? 1 : steps > 4 ? 4 : steps;
+	s_hazeWarp = float(warpPercent < 0 ? 0 : warpPercent > 100 ? 100 : warpPercent) / 100.f;
+}
+extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices) {
+	if (kind < 0 || kind >= IND_KINDS) return;
+	int p = 4;
+	while (p < piecePx && p < 128) p *= 2;  // a power of 2, 4..128
+	s_indPiece[kind] = float(p);
+	s_indCap[kind] = uint32_t(maxVertices < 0 ? 0 : maxVertices);
+}
+
+struct IndUnit {
+	bool on;
+	int coord;             // the indirect stage's texture coordinate
+	float scale[2];        // its 2^-n (RAS1_SS)
+	const uint8_t* texels; // the indirect texture, decoded RGBA, its smaller levels after it (indTexels)
+	uint32_t w, h;
+	int levels;            // levels held: w x h, then halved each to 1 x 1
+	// Each level's size and first texel, and its wrap masks (size - 1 when a power of 2, else -1:
+	// wrapped by division, which the ARM11 does in software), worked out once a draw rather than at
+	// each of the thousands of vertices a split draw adds.
+	struct Level {
+		const uint8_t* at;
+		const float* off; // the level's offsets (indOffsets)
+		const int32_t* offq; // the same in 1/4096 texels of the unit's texture
+		int w, h, maskW, maskH;
+	} lv[11];
+	bool repeat[2];        // its wrap (else clamp)
+	float m[2][3];         // texels of the unit's texture per step of (s, t, u)
+	int bias[3];           // -128 on the components the command biases (8-bit offsets)
+	float size[2];         // the unit's texture size, texels
+	uint64_t hash;         // the indirect texture's (indTexels)
+	int map;               // its texture map
+};
+
+// Levels of a w x h texture's chain (each halved, to 1 x 1), and where level k starts, in texels.
+static int indLevels(uint32_t w, uint32_t h) {
+	int n = 1;
+	while (w > 1 || h > 1) w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1, n++;
+	return n;
+}
+static size_t indLevelStart(uint32_t w, uint32_t h, int k, uint32_t& lw, uint32_t& lh) {
+	size_t at = 0;
+	lw = w, lh = h;
+	for (int i = 0; i < k; i++) at += size_t(lw) * lh, lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1;
+	return at;
+}
+
+// The indirect texture of map, decoded on the CPU, with its levels each averaged from the one
+// before (2 x 2 texels): kept across frames.
+static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2], uint64_t& hashOut) {
+	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
+	const uint32_t mode = rs.bp[bpTexReg(BP_TX_MODE0, map)];
+	w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1;
+	const uint32_t fmt = (img0 >> 20) & 15;
+	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
+	const uint8_t* ptr = rs.texImage[map];
+	if (!ptr || findEfbCopy(ptr)) return nullptr;
+	// Kept across frames (a stage's few indirect textures, drawn many times a frame); the data is
+	// hashed again once a frame, decoded again only when it changed.
+	struct Entry {
+		const uint8_t* ptr;
+		uint32_t frame, img0, tlut, used;
+		uint64_t hash;
+		std::vector<uint8_t> rgba;
+	};
+	static Entry cache[16];
+	static uint32_t clock;
+	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
+	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
+	Entry* e = nullptr;
+	for (Entry& c : cache)
+		if (c.ptr == ptr && c.img0 == img0 && c.tlut == tlutReg) e = &c;
+	if (e && e->frame == s_rFrames) {
+		e->used = ++clock;
+		hashOut = e->hash;
+		return e->rgba.data();
+	}
+	uint64_t hash = hashBytes(ptr, texLevelBytes(fmt, w, h));
+	if (tlut) hash ^= hashBytes(tlut, fmt == 10 ? 2 * 16384 : fmt == 9 ? 2 * 256 : 2 * 16) * 31;
+	hashOut = hash;
+	if (e && e->hash == hash) {
+		e->frame = s_rFrames, e->used = ++clock;
+		return e->rgba.data();
+	}
+	if (!e) {  // the least recently used
+		e = &cache[0];
+		for (Entry& c : cache)
+			if (c.used < e->used) e = &c;
+	}
+	uint32_t lw, lh;
+	const int nl = indLevels(w, h);
+	e->rgba.resize((indLevelStart(w, h, nl, lw, lh)) * 4);
+	decodeTexture(ptr, fmt, w, h, tlut, (tlutReg >> 10) & 3, e->rgba.data());
+	for (int k = 1; k < nl; k++) {
+		uint32_t pw, ph;
+		const uint8_t* src = e->rgba.data() + indLevelStart(w, h, k - 1, pw, ph) * 4;
+		uint8_t* dst = e->rgba.data() + indLevelStart(w, h, k, lw, lh) * 4;
+		for (uint32_t y = 0; y < lh; y++)
+			for (uint32_t x = 0; x < lw; x++)
+				for (int c = 0; c < 4; c++) {
+					const uint32_t x0 = std::min(2 * x, pw - 1), x1 = std::min(2 * x + 1, pw - 1);
+					const uint32_t y0 = std::min(2 * y, ph - 1), y1 = std::min(2 * y + 1, ph - 1);
+					dst[(y * lw + x) * 4 + c] = uint8_t((src[(y0 * pw + x0) * 4 + c] + src[(y0 * pw + x1) * 4 + c] +
+					                                     src[(y1 * pw + x0) * 4 + c] + src[(y1 * pw + x1) * 4 + c] + 2) / 4);
+				}
+	}
+	e->ptr = ptr, e->frame = s_rFrames, e->img0 = img0, e->tlut = tlutReg, e->hash = hash, e->used = ++clock;
+	return e->rgba.data();
+}
+
+// Shadow Mario's material: two stages, a halftone between two colours whose lookup the
+// indirect stage moves (settings.txt indirect_shadow_mario).
+static bool isShadowMarioSetup(const TevSetup& t) {
+	return t.numStages == 2 && t.colorEnv[0] == 0x08248F && t.colorEnv[1] == 0x08608A;
+}
+
+// Each texel's offset, (s, t) in the unit's normalised coordinates, in every level of d's indirect
+// texture: what indOffset's bilinear read weighs. The matrix, bias and divide are linear, so taking
+// them once a texel rather than at every vertex (thousands a draw) gives the same offsets, rounded
+// in another order. Kept across frames for the texture and matrix it was made from.
+static const float* indOffsets(const IndUnit& d, const int32_t** q) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h, used;
+		float m[2][3], size[2];
+		int bias[3];
+		std::vector<float> off;
+		std::vector<int32_t> offq;
+	};
+	static Entry cache[8];
+	static uint32_t clock;
+	for (Entry& e : cache)
+		if (e.used && e.hash == d.hash && e.w == d.w && e.h == d.h && !memcmp(e.m, d.m, sizeof e.m) &&
+		    !memcmp(e.size, d.size, sizeof e.size) && !memcmp(e.bias, d.bias, sizeof e.bias)) {
+			e.used = ++clock;
+			*q = e.offq.data();
+			return e.off.data();
+		}
+	Entry* e = &cache[0];
+	for (Entry& c : cache)
+		if (c.used < e->used) e = &c;
+	uint32_t lw, lh;
+	const size_t texels = indLevelStart(d.w, d.h, d.levels, lw, lh);
+	e->off.resize(texels * 2);
+	e->offq.resize(texels * 2);
+	for (size_t i = 0; i < texels; i++) {
+		const uint8_t* px = d.texels + i * 4;
+		const float c[3] = {float(px[3]) + float(d.bias[0]), float(px[2]) + float(d.bias[1]), float(px[1]) + float(d.bias[2])};  // a, b, g
+		e->off[i * 2] = (d.m[0][0] * c[0] + d.m[0][1] * c[1] + d.m[0][2] * c[2]) / d.size[0];
+		e->off[i * 2 + 1] = (d.m[1][0] * c[0] + d.m[1][1] * c[1] + d.m[1][2] * c[2]) / d.size[1];
+		e->offq[i * 2] = int32_t(lrintf(e->off[i * 2] * d.size[0] * 4096.f));
+		e->offq[i * 2 + 1] = int32_t(lrintf(e->off[i * 2 + 1] * d.size[1] * 4096.f));
+	}
+	*q = e->offq.data();
+	e->hash = d.hash, e->w = d.w, e->h = d.h, e->used = ++clock;
+	memcpy(e->m, d.m, sizeof e->m), memcpy(e->size, d.size, sizeof e->size), memcpy(e->bias, d.bias, sizeof e->bias);
+	return e->off.data();
+}
+
+// Which units an indirect stage offsets, and how; false when none (or the setting leaves it out).
+// The heat haze: one stage reading a copy of the screen, moved by the indirect stage.
+static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
+                         IndUnit ind[PICA_MAX_TEX], IndKind& kind) {
+	for (int u = 0; u < PICA_MAX_TEX; u++) ind[u].on = false;
+	const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7;
+	if (!numInd) return false;
+	kind = isShadowMarioSetup(tev) ? IND_SHADOW_MARIO : tev.numStages == 1 && ucopy[0] ? IND_HEAT_HAZE : IND_WATER;
+	if (!s_indOn[kind]) return false;
+	bool any = false;
+	for (uint32_t s = 0; s < tev.numStages; s++) {
+		const uint32_t cmd = rs.bp[0x10 + s];
+		const uint32_t bt = cmd & 3, fmt = (cmd >> 2) & 3, bias = (cmd >> 4) & 7, mid = (cmd >> 9) & 15;
+		const uint32_t sw = (cmd >> 13) & 7, tw = (cmd >> 16) & 7, fb = (cmd >> 20) & 1;
+		if (mid == 0) continue;  // no offset (wraps of the coordinate alone: not drawn)
+		const int pr = tev.stagePair[s];
+		int u = -1;
+		for (int k = 0; k < tev.nUnits && u < 0; k++)
+			if (utex[k] && tev.unitPair[k] == pr) u = k;
+		if (u < 0 || ind[u].on || bt >= numInd) continue;
+		if (mid > 3 || fmt != 0 || sw || tw || fb) {  // dynamic matrices, 3-5 bit offsets, wraps, sums
+			tevLogOnce("indirect texturing this draws without (dynamic matrix, small format, wrap or sum)", s,
+			           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
+			continue;
+		}
+		const uint32_t iref = rs.bp[0x27], ss = rs.bp[0x25 + (bt >> 1)];
+		const int map = int((iref >> (6 * bt)) & 7);
+		IndUnit& d = ind[u];
+		d.map = map;
+		d.coord = int((iref >> (6 * bt + 3)) & 7);
+		d.scale[0] = 1.f / float(1u << ((ss >> (8 * (bt & 1))) & 15));
+		d.scale[1] = 1.f / float(1u << ((ss >> (8 * (bt & 1) + 4)) & 15));
+		d.texels = indTexels(map, d.w, d.h, d.repeat, d.hash);
+		if (!d.texels) continue;
+		d.levels = std::min(indLevels(d.w, d.h), int(sizeof d.lv / sizeof d.lv[0]));
+		for (int k = 0; k < d.levels; k++) {
+			uint32_t lw, lh;
+			IndUnit::Level& l = d.lv[k];
+			l.at = d.texels + indLevelStart(d.w, d.h, k, lw, lh) * 4;
+			l.w = int(lw), l.h = int(lh);
+			l.maskW = (lw & (lw - 1)) == 0 ? int(lw) - 1 : -1;
+			l.maskH = (lh & (lh - 1)) == 0 ? int(lh) - 1 : -1;
+		}
+		if (s_tracing) {  // the indirect texture's channels: (s, t, u) come from (a, b, g)
+			int lo[4] = {255, 255, 255, 255}, hi[4] = {0, 0, 0, 0};
+			uint64_t sum[4] = {0, 0, 0, 0};
+			for (size_t i = 0; i < size_t(d.w) * d.h; i++)
+				for (int c = 0; c < 4; c++) {
+					const int x = d.texels[i * 4 + c];
+					lo[c] = std::min(lo[c], x), hi[c] = std::max(hi[c], x), sum[c] += uint64_t(x);
+				}
+			const double px = double(d.w) * d.h;
+			fprintf(tf(), "[trace]   indirect map %d %ux%u: r %d..%d (%.0f) g %d..%d (%.0f) b %d..%d (%.0f) a %d..%d (%.0f)\n", map,
+			        unsigned(d.w), unsigned(d.h), lo[0], hi[0], sum[0] / px, lo[1], hi[1], sum[1] / px, lo[2], hi[2],
+			        sum[2] / px, lo[3], hi[3], sum[3] / px);
+		}
+		const uint32_t r0 = rs.bp[0x06 + 3 * (mid - 1)], r1 = rs.bp[0x07 + 3 * (mid - 1)], r2 = rs.bp[0x08 + 3 * (mid - 1)];
+		const int scale = int(((r0 >> 22) & 3) | ((r1 >> 22) & 3) << 2 | ((r2 >> 22) & 3) << 4);
+		// Shadow Mario's offsets at an eighth: GX's own size (±64 texels of his 8x8 screen texture, as
+		// Dolphin computes it too) pushes most lookups out to its light rim, where the GameCube (by
+		// Dolphin's screenshots) shows him mostly in the dark base colour. Measured, not derived: the
+		// cause is still unknown; the eighth matched the screenshots' colour spread best of 1/2-1/8.
+		const float k = ldexpf(1.f / 1024.f, scale - 17) * (kind == IND_SHADOW_MARIO ? 0.125f : 1.f);
+		d.m[0][0] = sext11(r0 & 0x7FF) * k, d.m[1][0] = sext11((r0 >> 11) & 0x7FF) * k;
+		d.m[0][1] = sext11(r1 & 0x7FF) * k, d.m[1][1] = sext11((r1 >> 11) & 0x7FF) * k;
+		d.m[0][2] = sext11(r2 & 0x7FF) * k, d.m[1][2] = sext11((r2 >> 11) & 0x7FF) * k;
+		for (int c = 0; c < 3; c++) d.bias[c] = (bias >> c) & 1 ? -128 : 0;
+		const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, tev.pairMap[pr])];
+		d.size[0] = float((img0 & 0x3FF) + 1), d.size[1] = float(((img0 >> 10) & 0x3FF) + 1);
+		const int32_t* offq;
+		const float* off = indOffsets(d, &offq);
+		for (int k = 0; k < d.levels; k++) {
+			d.lv[k].off = off + (d.lv[k].at - d.texels) / 4 * 2;
+			d.lv[k].offq = offq + (d.lv[k].at - d.texels) / 4 * 2;
+		}
+		d.on = any = true;
+	}
+	return any;
+}
+
+// The offset, in the unit's normalised coordinates, at indirect coordinates (s, t), its texture read
+// bilinear from the level nearest lod (indirect texels a pixel of the draw, as a power of 2, as the
+// GameCube picks it): the GameCube reads it each pixel, filtered, from its levels, so far away its
+// texels average out; read once a piece from the finest level, a piece took whichever texel it
+// landed on, another each frame, and distant water (Noki Bay's) shimmered.
+static void indOffset(const IndUnit& d, float s, float t, float& os, float& ot, float lod = 0.f) {
+	const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lod + 0.5f))];
+	const float fx = s * d.scale[0] * float(l.w) - 0.5f, fy = t * d.scale[1] * float(l.h) - 0.5f;
+	// floor without the library call (the VFPv2 has no rounding to minus infinity): the same for any
+	// coordinate an int holds.
+	int x0 = int(fx), y0 = int(fy);
+	x0 -= float(x0) > fx, y0 -= float(y0) > fy;
+	const float ax = fx - float(x0), ay = fy - float(y0);
+	// The same texels as ((v % n) + n) % n: a power-of-2 mask is that remainder in two's complement.
+	auto wrap = [](int v, int n, int mask, bool rep) {
+		return !rep ? (v < 0 ? 0 : v >= n ? n - 1 : v) : mask >= 0 ? v & mask : ((v % n) + n) % n;
+	};
+	const int xs[2] = {wrap(x0, l.w, l.maskW, d.repeat[0]), wrap(x0 + 1, l.w, l.maskW, d.repeat[0])};
+	const int ys[2] = {wrap(y0, l.h, l.maskH, d.repeat[1]), wrap(y0 + 1, l.h, l.maskH, d.repeat[1])};
+	os = ot = 0.f;
+	for (int j = 0; j < 2; j++)
+		for (int i = 0; i < 2; i++) {
+			const float wt = (i ? ax : 1.f - ax) * (j ? ay : 1.f - ay);
+			const float* o = l.off + (size_t(ys[j]) * size_t(l.w) + size_t(xs[i])) * 2;
+			os += wt * o[0], ot += wt * o[1];
+		}
+}
+
+// indOffset in integers (on a New 3DS 0.4 ms a frame less than the float one in Bianco's heat haze,
+// whose VFP waits out each step's result): (x, y) the point in the level's texels, 16.16 fixed point; the table read in 1/4096 texels of the unit's
+// texture, its four texels weighed by 16-bit fractions, and the offset given in the same.
+static inline void indOffsetFx(const IndUnit& d, const IndUnit::Level& l, int32_t x, int32_t y, int32_t& os, int32_t& ot) {
+	int x0 = x >> 16, y0 = y >> 16;
+	const int64_t fx = x & 0xFFFF, fy = y & 0xFFFF;
+	auto wrap = [](int v, int n, int mask, bool rep) {
+		return !rep ? (v < 0 ? 0 : v >= n ? n - 1 : v) : mask >= 0 ? v & mask : ((v % n) + n) % n;
+	};
+	const int xa = wrap(x0, l.w, l.maskW, d.repeat[0]), xb = wrap(x0 + 1, l.w, l.maskW, d.repeat[0]);
+	const int ya = wrap(y0, l.h, l.maskH, d.repeat[1]), yb = wrap(y0 + 1, l.h, l.maskH, d.repeat[1]);
+	const int32_t* r0 = l.offq + size_t(ya) * size_t(l.w) * 2;
+	const int32_t* r1 = l.offq + size_t(yb) * size_t(l.w) * 2;
+	for (int c = 0; c < 2; c++) {
+		const int32_t a = r0[xa * 2 + c], b = r0[xb * 2 + c], e = r1[xa * 2 + c], f = r1[xb * 2 + c];
+		const int32_t top = a + int32_t((int64_t(b - a) * fx) >> 16), bot = e + int32_t((int64_t(f - e) * fx) >> 16);
+		const int32_t v = top + int32_t((int64_t(bot - top) * fy) >> 16);
+		(c ? ot : os) = v;
+	}
+}
+
+// Unit 0's offsets at vertices [from, to) of v0 (drawGpu, for drawIndGpu): each vertex's indirect
+// coordinate (its texgen, as the CPU path's transform takes it), the offset read there at level lod
+// (indOffset), in the unit's normalised coordinates times copyScale (a screen copy's window).
+static void indVertexOffsets(const IndUnit& d, float lod, const VtxFmtLayout& L, const uint8_t* v0, uint32_t from, uint32_t to,
+                             const uint8_t defTex[8], const float copyScale[2], float* out) {
+	for (uint32_t i = from; i < to; i++) {
+		float s, t, os, ot;
+		texCoord(d.coord, v0 + size_t(i) * r_stride, L, r_fmt, defTex, s, t);
+		indOffset(d, s, t, os, ot, lod);
+		out[i * 2] = os * copyScale[0];
+		out[i * 2 + 1] = ot * copyScale[1];
+	}
+}
+
+// Shadow Mario's indirect stage on the GPU path (indirect_shadow_mario = on): the draw as any other,
+// unit 0's coordinate moved at each vertex by the offset the CPU path's split would add there
+// (indVertexOffsets, an attribute the shader adds). The CPU then reads only each vertex's indirect
+// coordinate and four texels, where the CPU path also skinned, lit and transformed it and planned
+// the split; the split's extra vertices (triangles over 8 pixels cut to one indirect texel a piece)
+// are not made. One level of detail for the draw, from up to 16 of its vertices: indirect texels a
+// pixel across their spread on screen.
+static bool drawIndGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
+                       const EfbCopy* const ucopy[PICA_MAX_TEX], const int ucoord[PICA_MAX_TEX], PicaState& st,
+                       const IndUnit ind[PICA_MAX_TEX]) {
+	const IndUnit& d = ind[0];
+	if (!d.on || ind[1].on || ind[2].on || !utex[0]) return false;
+	const uint32_t tg = rs.xfReg[XFR_TEXGEN + d.coord];
+	if (((tg >> 1) & 1) || ((tg >> 4) & 7) != 0) return false;  // (a projective or colour texgen: the CPU path)
+	const uint32_t from = r_spans ? r_bmin : 0, to = n;
+	if (to <= from) return false;
+	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
+	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
+	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
+	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
+	const bool hasMtx = (r_fmt & VF_MTX) != 0;
+	const uint32_t defPm = rs.xfReg[XFR_MATIDX_A] & 63;
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / efbRowScale();
+	float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, s0 = 1e30f, s1 = -1e30f, t0 = 1e30f, t1 = -1e30f;
+	const uint32_t step = std::max<uint32_t>(1, (to - from) / 16);
+	for (uint32_t i = from; i < to; i += step) {
+		const uint8_t* v = r_verts + size_t(i) * r_stride;
+		float pos[3];
+		memcpy(pos, v, 12);
+		const float* m = xfMtx((hasMtx ? v[L.mtx] : defPm) * 4);
+		const float vx = m[0] * pos[0] + m[1] * pos[1] + m[2] * pos[2] + m[3];
+		const float vy = m[4] * pos[0] + m[5] * pos[1] + m[6] * pos[2] + m[7];
+		const float vz = m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2] + m[11];
+		const float w = ortho ? 1.f : -vz;
+		if (!(w > 0.f)) continue;
+		const float x = vsx * (ortho ? p0 * vx + p1 : p0 * vx + p1 * vz) / w, y = vsy * (ortho ? p2 * vy + p3 : p2 * vy + p3 * vz) / w;
+		float s, t;
+		texCoord(d.coord, v, L, r_fmt, defTex, s, t);
+		s *= d.scale[0] * float(d.w), t *= d.scale[1] * float(d.h);
+		x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+		s0 = std::min(s0, s), s1 = std::max(s1, s), t0 = std::min(t0, t), t1 = std::max(t1, t);
+	}
+	float lod = 0.f;
+	if (x1 >= x0) {
+		const float px = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+		const float tx = sqrtf((s1 - s0) * (s1 - s0) + (t1 - t0) * (t1 - t0));
+		lod = px > 0.f ? log2f(std::max(1.f, tx / px)) : float(d.levels);
+	}
+	GpuUnitAdjust adj{};
+	adj.ind = &d;
+	adj.lod = lod;
+	return drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj);
+}
+
+// The heat haze on the GPU path (indirect_heat_haze = on; split: indSubdivide). GX moves the
+// screen copy's lookup per pixel by an offset read from a noise texture, which the PICA cannot
+// (no dependent reads). With grey noise (one value v a texel, so the offset O(v) = A + B v, along
+// one line) the draw is made on the GPU at the offset of the noise's lowest value, then again at
+// the ends of steps through its range, each blended over the passes before by how far v, read
+// from the noise on unit 1 at each pixel, is through the step: S(p + O(v)) for the screen copy S,
+// piecewise linear in v. Against the split, the offset follows the noise at every pixel rather than
+// at vertices 8 px apart, and the draw adds no vertices or CPU transform: at Sirena Beach on a New
+// 3DS, 1.1 ms a frame faster (CPU fallbacks 2.9 ms less, GPU 1.6 ms more for two steps).
+
+// Whether an indirect texture is grey, and its lowest and highest value (level 0; the smaller
+// levels average them, so stay within), cached by its hash.
+static bool hazeNoise(const IndUnit& d, int& lo, int& hi) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h;
+		bool grey;
+		int lo, hi;
+	};
+	static Entry cache[4];
+	static uint32_t next;
+	for (const Entry& c : cache)
+		if (c.w && c.hash == d.hash && c.w == d.w && c.h == d.h) {
+			lo = c.lo, hi = c.hi;
+			return c.grey;
+		}
+	Entry& c = cache[next++ & 3];
+	c.hash = d.hash, c.w = d.w, c.h = d.h, c.grey = true, c.lo = 255, c.hi = 0;
+	for (size_t i = 0; i < size_t(d.w) * d.h; i++) {
+		const uint8_t* px = d.texels + i * 4;
+		if (px[0] != px[3] || px[1] != px[3] || px[2] != px[3]) {
+			c.grey = false;
+			break;
+		}
+		c.lo = std::min(c.lo, int(px[3])), c.hi = std::max(c.hi, int(px[3]));
+	}
+	lo = c.lo, hi = c.hi;
+	return c.grey;
+}
+
+// The noise as an I8 texture (stored as L8, its alpha read from its grey), with its levels down to
+// 8x8, made from the decoded indirect texels and cached by their hash. GX's I4 noise is drawn from
+// FCRAM (L4 has no VRAM copy: vram_try); read from there by the step passes across most of the
+// screen, it cost the GPU about 3.9 ms a frame at Sirena Beach on a New 3DS. L8 gets a VRAM copy.
+static PicaTex* hazeNoiseTex(const IndUnit& d) {
+	struct Entry {
+		uint64_t hash;
+		uint32_t w, h, used;
+		PicaTex* tex;
+	};
+	static Entry cache[4];
+	static uint32_t clock;
+	for (Entry& e : cache)
+		if (e.tex && e.hash == d.hash && e.w == d.w && e.h == d.h) {
+			e.used = ++clock;
+			return e.tex;
+		}
+	if ((d.w & (d.w - 1)) || (d.h & (d.h - 1)) || d.w < 8 || d.h < 8 || d.w > 1024 || d.h > 1024) return nullptr;
+	int levels = 1;
+	while (levels < d.levels && (d.w >> levels) >= 8 && (d.h >> levels) >= 8) levels++;
+	PicaTex* t = pica_tex_create_mip(d.w, d.h, levels, 0.f, PICA_TF_I8);
+	if (!t) return nullptr;
+	for (int k = 0; k < levels; k++) pica_tex_upload_level(t, k, d.lv[k].at);
+	Entry* e = &cache[0];
+	for (Entry& c : cache)
+		if (c.used < e->used) e = &c;
+	pica_tex_free(e->tex);  // (deferred: the GPU may still read it)
+	e->hash = d.hash, e->w = d.w, e->h = d.h, e->used = ++clock, e->tex = t;
+	return t;
+}
+
+// False when the draw is not one this does (it then takes the split); st is the draw's state.
+static bool drawHazeGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
+                        const EfbCopy* const ucopy[PICA_MAX_TEX], const int ucoord[PICA_MAX_TEX], PicaState& st,
+                        const IndUnit ind[PICA_MAX_TEX]) {
+	const IndUnit& d = ind[0];
+	if (!d.on || ind[1].on || ind[2].on || !ucopy[0] || utex[1] || utex[2]) return false;
+	// The later passes are blended over the first at source alpha: the draw's own blend must be that
+	// (its alpha then times w) or none, and its alpha not tested.
+	const bool blend = st.blend;
+	if (blend && (st.blend_eq != 0 || st.blend_src != 6 || st.blend_dst != 7)) return false;  // add, srcalpha, 1 - srcalpha
+	const int k = st.nstages;
+	const int room = PICA_MAX_STAGES - k - (blend ? 1 : 0);  // stages left for w
+	if (k < 1 || room < 2 || (blend && k - 1 > 3) || st.buf_rgb || st.buf_alpha) return false;
+	if (st.alpha_test || st.alpha_test2) return false;
+	if (st.depth_test && st.depth_func == 3) return false;  // (not equal: the later passes would fail it)
+	// The noise's coordinate, divided per vertex on unit 1: not a projective one.
+	const uint32_t tg = rs.xfReg[XFR_TEXGEN + d.coord];
+	if (((tg >> 1) & 1) || ((tg >> 4) & 7) != 0) return false;
+	int lo, hi;
+	if (!hazeNoise(d, lo, hi)) return false;
+	PicaTex* noise = hazeNoiseTex(d);
+	if (!noise) return false;
+	auto offAt = [&](float v, float o[2]) {  // as indOffsets
+		for (int r = 0; r < 2; r++)
+			o[r] = (d.m[r][0] * (v + float(d.bias[0])) + d.m[r][1] * (v + float(d.bias[1])) + d.m[r][2] * (v + float(d.bias[2]))) /
+			       d.size[r] * s_hazeWarp;
+	};
+	// Steps: the noise's range cut in indirect_heat_haze_steps equal parts, fewer when a part would
+	// be under 8 values of noise (w's gain, 255 / that, within the stages' scales). Each step pass
+	// costs the GPU about 0.8 ms a frame at Sirena Beach on a New 3DS. Two lookups far apart blended
+	// at w near 1/2 show a double image: the default 2 steps across Delfino Plaza's and Ricco Harbor's
+	// 6.4 texels double sharp things a little (the Piantas, in still shots), which blends in well in
+	// play. indirect_heat_haze_sharp blends each step over its middle quarter only, so edges stay
+	// whole, as the GameCube's (which moves pixels, never blends); indirect_heat_haze_warp scales the
+	// offsets (100: the GameCube's). Tried by eye in Azahar and on a New 3DS beside Dolphin
+	// (2026-12-09): 4 sharp steps at 50 percent split the difference most cleanly between accuracy
+	// and what felt right (the closest to the GameCube's crisp warp, the second best by eye; the
+	// GameCube's full warp looked busy at this size), for about 1.6 ms of GPU time more than the
+	// default 2: the setting to take when there is headroom.
+	float o0[2], o1[2];
+	offAt(float(lo), o0), offAt(float(hi), o1);
+	const int maxSteps = std::min(4, (hi - lo) / (room >= 3 ? 8 : 16));
+	const int steps = std::min(maxSteps, s_hazeSteps);
+	GpuUnitAdjust adj{};
+	adj.scale1[0] = d.scale[0], adj.scale1[1] = d.scale[1];
+	if (steps < 1) {  // too little noise to step through: one pass, at the middle (under a texel from the rest)
+		offAt(0.5f * float(lo + hi), adj.off0);
+		return drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj);
+	}
+	adj.off0[0] = o0[0], adj.off0[1] = o0[1];
+	if (!drawGpu(L, n, nidx, tev, false, utex, ucopy, ucoord, st, &adj)) return false;
+
+	// Pass j: the lookup at the step's end v1, blended over the passes before at w = (v - v0) / (v1 - v0)
+	// (0 under v0, 1 over v1: S(p + O(v)) piecewise linear in v), times the draw's alpha when it blends.
+	// w from stages after the draw's own: (v - v0) s0, then times c s1 (and doubled, under 16 values).
+	PicaState st2 = st;
+	static const uint8_t kWrap[4] = {0, 2, 3, 2};
+	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, d.map)];
+	const uint32_t minf = (mode0 >> 5) & 7;
+	st2.tex[1] = noise;
+	st2.wrap_s[1] = kWrap[mode0 & 3];
+	st2.wrap_t[1] = kWrap[(mode0 >> 2) & 3];
+	st2.linear[1] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+	st2.lod_bias[1] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);
+	st2.blend = 1;
+	st2.blend_eq = st2.blend_aeq = 0;
+	st2.blend_src = 6, st2.blend_dst = 7;
+	st2.blend_asrc = 0, st2.blend_adst = 1;  // the first pass's alpha kept
+	st2.depth_write = 0;
+	if (st2.depth_func == 4) st2.depth_func = 5;       // less: less or equal (the first pass's own depth)
+	else if (st2.depth_func == 6) st2.depth_func = 7;  // greater: greater or equal
+	if (blend) st2.buf_alpha = uint8_t(1u << (k - 1));  // the draw's alpha, kept from its last stage (read two on)
+	PicaTex* utex2[PICA_MAX_TEX] = {utex[0], noise, nullptr};
+	const EfbCopy* ucopy2[PICA_MAX_TEX] = {ucopy[0], nullptr, nullptr};
+	const int ucoord2[PICA_MAX_TEX] = {ucoord[0], d.coord, 0};
+	auto stage = [&](int i) -> PicaTevStage& {
+		PicaTevStage& ps = st2.stage[i];
+		memset(&ps, 0, sizeof ps);
+		ps.src_rgb = SRC_PREVIOUS;
+		ps.func_rgb = FN_REPLACE;
+		return ps;
+	};
+	auto scaleCode = [](int f) { return uint8_t(f == 4 ? 2 : f == 2 ? 1 : 0); };
+	for (int j = 1; j <= steps; j++) {
+		int v0 = lo + (hi - lo) * (j - 1) / steps, v1 = lo + (hi - lo) * j / steps;
+		offAt(float(v1), adj.off0);
+		// Sharp: the blend over the step's middle quarter (as v moves through it, the two lookups mix
+		// there only), no narrower than the gain allows.
+		const int minRange = room >= 3 ? 8 : 16;
+		int part = s_hazeSharp ? std::max(minRange, (v1 - v0) / 4) : v1 - v0;
+		if (part < v1 - v0) {
+			v0 += (v1 - v0 - part) / 2;
+			v1 = v0 + part;
+		}
+		const int range = v1 - v0;
+		const int s0 = range * 4 <= 255 ? 4 : range * 2 <= 255 ? 2 : 1;
+		float g = 255.f / float(range * s0);  // the rest: c s1 (x 2)
+		const bool dbl = g > 4.f;
+		if (dbl) g *= 0.5f;
+		const int s1 = g > 2.f ? 4 : g > 1.f ? 2 : 1;
+		const uint32_t c = uint32_t(std::min(255.f, ceilf(g / float(s1) * 255.f)));
+		int i = k;
+		PicaTevStage& a = stage(i++);
+		a.src_alpha = uint16_t((SRC_TEX0 + 1) | SRC_CONSTANT << 4);
+		a.func_alpha = FN_SUBTRACT;
+		a.scale_alpha = scaleCode(s0);
+		a.color = uint32_t(v0) << 24;
+		PicaTevStage& b = stage(i++);
+		b.src_alpha = uint16_t(SRC_PREVIOUS | SRC_CONSTANT << 4);
+		b.func_alpha = FN_MODULATE;
+		b.scale_alpha = scaleCode(s1);
+		b.color = c << 24;
+		if (dbl) {
+			PicaTevStage& e = stage(i++);
+			e.src_alpha = uint16_t(SRC_PREVIOUS | SRC_PREVIOUS << 4);
+			e.func_alpha = FN_ADD;
+		}
+		if (blend) {
+			PicaTevStage& m = stage(i++);
+			m.src_alpha = uint16_t(SRC_PREVIOUS | SRC_BUFFER << 4);
+			m.func_alpha = FN_MODULATE;
+		}
+		st2.nstages = uint8_t(i);
+		if (++s_stGen == 0) s_stGen = 1;
+		drawGpu(L, n, nidx, tev, false, utex2, ucopy2, ucoord2, st2, &adj);
+	}
+	if (++s_stGen == 0) s_stGen = 1;
+	if (s_verbose) {  // once per noise, matrix and texture size
+		static uint64_t said[16];
+		static int nSaid;
+		uint64_t key = d.hash ^ (uint64_t(d.size[0]) << 20 ^ uint64_t(d.size[1]) << 40);
+		for (int r = 0; r < 2; r++)
+			for (int c = 0; c < 3; c++) key = key * 31 + uint64_t(int64_t(d.m[r][c] * 65536.f));
+		bool seen = false;
+		for (int i = 0; i < nSaid; i++) seen |= said[i] == key;
+		if (!seen && nSaid < 16) {
+			said[nSaid++] = key;
+			fprintf(stderr, "[haze] GPU: noise %d..%d, offsets (%.3f %.3f)..(%.3f %.3f) texels of %gx%g, %d steps, draw %u verts\n", lo, hi,
+			        o0[0] * d.size[0], o0[1] * d.size[1], o1[0] * d.size[0], o1[1] * d.size[1], d.size[0], d.size[1], steps, n);
+		}
+	}
+	return true;
+}
+
+// Indirect draws subdivided: GX takes the offset per pixel, this per vertex, so each triangle is
+// split L x L (L from its edges' length in indirect texels, one texel a piece, but no piece under
+// the kind's piece size in EFB pixels of the part on screen (water: by screen size alone); at most
+// 16, and fewer when the draw would pass its budget, the kind's vertices left for the frame), every
+// attribute of
+// the new vertices interpolated with the same weights before the divide (exact on the triangle's
+// plane), and the offset added at every vertex. Writes the draw into the ring (or the trace's
+// buffers when it is full) and points out and oidx there; false when it is not drawn.
+static uint32_t s_indOutVtx, s_indOutIdx;
+static const uint32_t kIndMaxVerts = 24000;
+static bool indSubdivide(const IndUnit ind[PICA_MAX_TEX], IndKind kind, bool proj0, uint32_t n, uint32_t nidx, const float* crd,
+                         PicaVtx*& out, uint16_t*& oidx, bool& submit) {
+	const PicaVtx* in = out;
+	const uint16_t* iidx = oidx;
+	// Triangles reaching behind the camera or far off the screen clipped first (to a plane just in
+	// front of the camera and to the screen, with a margin), in clip space, where every attribute
+	// is linear, so what shows is unchanged. Left whole, one such triangle took its offsets from its
+	// corners alone, behind the camera, and was never split: Noki Bay's water surface (a fan from
+	// one vertex in front to others far behind) moved as one piece with its vertices and jumped.
+	struct ClipV {
+		PicaVtx v;
+		float c[PICA_MAX_TEX * 2];
+	};
+	static std::vector<PicaVtx> s_clipVtx;
+	static std::vector<float> s_clipCrd;
+	static std::vector<uint16_t> s_clipIdx;
+	{
+		const float G = 64.f, W = float(PICA_EFB_WIDTH), H = float(PICA_EFB_HEIGHT), kNear = 1.f;
+		auto dist = [&](const PicaVtx& v, int pl) {  // >= 0: inside plane pl
+			switch (pl) {
+				case 0: return v.w - kNear;
+				case 1: return v.x + G * v.w;
+				case 2: return (W + G) * v.w - v.x;
+				case 3: return v.y + G * v.w;
+				default: return (H + G) * v.w - v.y;
+			}
+		};
+		// Tested per vertex where there are fewer vertices than indices (a vertex outside that no
+		// index reaches only sends the draw through the clipping below, which then keeps every triangle
+		// as it is): the same answer for the draws that matter, a third of the work or less.
+		bool clip = false;
+		if (n < nidx)
+			for (uint32_t i = 0; i < n && !clip; i++)
+				for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[i], pl) < 0.f;
+		else
+			for (uint32_t i = 0; i < nidx && !clip; i++)
+				if (iidx[i] < n)
+					for (int pl = 0; pl < 5 && !clip; pl++) clip = dist(in[iidx[i]], pl) < 0.f;
+		if (clip) {
+			s_clipVtx.assign(in, in + n);
+			s_clipCrd.assign(crd, crd + size_t(n) * PICA_MAX_TEX * 2);
+			s_clipIdx.clear();
+			auto lerpV = [&](const ClipV& a, const ClipV& b, float f) {
+				ClipV o = a;
+				o.v.x = a.v.x + f * (b.v.x - a.v.x), o.v.y = a.v.y + f * (b.v.y - a.v.y);
+				o.v.z = a.v.z + f * (b.v.z - a.v.z), o.v.w = a.v.w + f * (b.v.w - a.v.w);
+				for (int u = 0; u < PICA_MAX_TEX; u++)
+					for (int k = 0; k < 2; k++) o.v.tc[u][k] = a.v.tc[u][k] + f * (b.v.tc[u][k] - a.v.tc[u][k]);
+				for (int k = 0; k < 4; k++) o.v.rgba[k] = uint8_t(float(a.v.rgba[k]) + f * (float(b.v.rgba[k]) - float(a.v.rgba[k])) + 0.5f);
+				for (int k = 0; k < PICA_MAX_TEX * 2; k++) o.c[k] = a.c[k] + f * (b.c[k] - a.c[k]);
+				return o;
+			};
+			for (uint32_t t = 0; t + 2 < nidx; t += 3) {
+				const uint16_t* tri = iidx + t;
+				if (tri[0] >= n || tri[1] >= n || tri[2] >= n) continue;
+				bool inside = true;
+				for (int k = 0; k < 3 && inside; k++)
+					for (int pl = 0; pl < 5 && inside; pl++) inside = dist(in[tri[k]], pl) >= 0.f;
+				if (inside) {
+					s_clipIdx.insert(s_clipIdx.end(), tri, tri + 3);
+					continue;
+				}
+				ClipV poly[9], next[9];
+				int np = 3;
+				for (int k = 0; k < 3; k++) {
+					poly[k].v = in[tri[k]];
+					memcpy(poly[k].c, crd + size_t(tri[k]) * PICA_MAX_TEX * 2, sizeof poly[k].c);
+				}
+				for (int pl = 0; pl < 5 && np > 0; pl++) {  // Sutherland-Hodgman, one plane at a time
+					int nn = 0;
+					for (int k = 0; k < np; k++) {
+						const ClipV& a = poly[k];
+						const ClipV& b = poly[(k + 1) % np];
+						const float da = dist(a.v, pl), db = dist(b.v, pl);
+						if (da >= 0.f) next[nn++] = a;
+						if ((da >= 0.f) != (db >= 0.f) && nn < 9) next[nn++] = lerpV(a, b, da / (da - db));
+					}
+					np = nn;
+					for (int k = 0; k < np; k++) poly[k] = next[k];
+				}
+				if (np < 3) continue;
+				const size_t base = s_clipVtx.size();
+				if (base + size_t(np) > 0xFFFF) return false;
+				for (int k = 0; k < np; k++) {
+					s_clipVtx.push_back(poly[k].v);
+					s_clipCrd.insert(s_clipCrd.end(), poly[k].c, poly[k].c + PICA_MAX_TEX * 2);
+				}
+				for (int k = 1; k + 1 < np; k++)  // a fan: the polygon is convex
+					s_clipIdx.push_back(uint16_t(base)), s_clipIdx.push_back(uint16_t(base + k)), s_clipIdx.push_back(uint16_t(base + k + 1));
+			}
+			in = s_clipVtx.data();
+			crd = s_clipCrd.data();
+			iidx = s_clipIdx.data();
+			n = uint32_t(s_clipVtx.size());
+			nidx = uint32_t(s_clipIdx.size());
+		}
+	}
+	const uint32_t ntri = nidx / 3;
+	static std::vector<uint8_t> level;
+	static std::vector<float> lods;  // each triangle's level of detail: indirect texels a pixel, as a power of 2
+	level.resize(ntri);
+	lods.resize(ntri);
+	auto texPos = [&](uint32_t v, float& x, float& y) {  // the first offset unit's indirect texel position
+		x = y = 0.f;
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ind[u].on) {
+				x = crd[(size_t(v) * PICA_MAX_TEX + u) * 2] * ind[u].scale[0] * float(ind[u].w);
+				y = crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1] * ind[u].scale[1] * float(ind[u].h);
+				return;
+			}
+	};
+	// Each vertex's place on screen (EFB pixels, clamped to it; which sides it is off) and in the
+	// indirect texture, once a vertex rather than at each of the triangles that share it.
+	struct VtxPlace {
+		float sx, sy, tx, ty;
+		uint8_t front, outL, outR, outT, outB;
+	};
+	static std::vector<VtxPlace> s_place;
+	s_place.resize(n);
+	for (uint32_t v = 0; v < n; v++) {
+		VtxPlace& p = s_place[v];
+		p.front = !(in[v].w <= 0.f);
+		if (!p.front) continue;
+		const float x = in[v].x / in[v].w, y = in[v].y / in[v].w;
+		p.outL = x < 0.f, p.outR = x > float(PICA_EFB_WIDTH), p.outT = y < 0.f, p.outB = y > float(PICA_EFB_HEIGHT);
+		p.sx = x < 0.f ? 0.f : x > float(PICA_EFB_WIDTH) ? float(PICA_EFB_WIDTH) : x;
+		p.sy = y < 0.f ? 0.f : y > float(PICA_EFB_HEIGHT) ? float(PICA_EFB_HEIGHT) : y;
+		texPos(v, p.tx, p.ty);
+	}
+	uint64_t total = 0;
+	for (uint32_t t = 0; t < ntri; t++) {
+		const uint16_t* tri = iidx + 3 * t;
+		float tl = 0.f, pl = 0.f;
+		// Its corners on screen, clamped to it: only the part that shows is split, and none of one wholly
+		// off one side.
+		bool front = tri[0] < n && tri[1] < n && tri[2] < n;
+		const VtxPlace* c[3];
+		if (front) {
+			c[0] = &s_place[tri[0]], c[1] = &s_place[tri[1]], c[2] = &s_place[tri[2]];
+			front = c[0]->front && c[1]->front && c[2]->front &&
+			        c[0]->outL + c[1]->outL + c[2]->outL < 3 && c[0]->outR + c[1]->outR + c[2]->outR < 3 &&
+			        c[0]->outT + c[1]->outT + c[2]->outT < 3 && c[0]->outB + c[1]->outB + c[2]->outB < 3;
+		}
+		if (front) {  // the longest edge in each: sqrtf keeps order, so one root of the largest square
+			float t2 = 0.f, p2 = 0.f;
+			for (int e = 0; e < 3; e++) {
+				const VtxPlace &a = *c[e], &b = *c[(e + 1) % 3];
+				t2 = std::max(t2, (a.tx - b.tx) * (a.tx - b.tx) + (a.ty - b.ty) * (a.ty - b.ty));
+				p2 = std::max(p2, (a.sx - b.sx) * (a.sx - b.sx) + (a.sy - b.sy) * (a.sy - b.sy));
+			}
+			tl = sqrtf(t2), pl = sqrtf(p2);
+		}
+		lods[t] = front && pl > 0.f ? log2f(std::max(1.f, tl / pl)) : 0.f;
+		const float byScreen = pl / s_indPiece[kind];
+		int L = !front ? 1 : int(ceilf(kind == IND_WATER ? byScreen : std::min(tl, byScreen)));
+		L = L < 1 ? 1 : L > 16 ? 16 : L;
+		level[t] = uint8_t(L);
+		total += uint64_t(L + 1) * (L + 2) / 2;
+	}
+	// Over budget (the draw's, and the water's for the frame): every level scaled down alike.
+	if (s_indFrame != s_rFrames) {
+		s_indFrame = s_rFrames;
+		for (uint32_t& u : s_indUsed) u = 0;
+	}
+	const uint32_t left = s_indCap[kind] > s_indUsed[kind] ? s_indCap[kind] - s_indUsed[kind] : 0;
+	const uint32_t budget = std::min(kIndMaxVerts, n + left);  // its own vertices always, and what the frame has left
+	if (total > budget) {
+		const float k = sqrtf(float(budget) / float(total));
+		total = 0;
+		for (uint32_t t = 0; t < ntri; t++) {
+			int L = int(float(level[t]) * k);
+			level[t] = uint8_t(L < 1 ? 1 : L);
+			total += uint64_t(level[t] + 1) * (level[t] + 2) / 2;
+		}
+	}
+	s_indUsed[kind] += total > n ? uint32_t(total) - n : 0;
+	uint64_t totalIdx = 0;
+	for (uint32_t t = 0; t < ntri; t++) totalIdx += 3ull * level[t] * level[t];
+	if (total > 0xFFFF) return false;
+	// Each triangle's lattice point (i, j) gets an output vertex: a new one, or the one a triangle before it
+	// made at the same place, an original corner or a point of an edge both split alike (the same L). A
+	// vertex is made, and its offset taken, once, by the first triangle to reach it, and neighbours take
+	// the same offset where they meet. Made in one pass, straight into the ring's free tail (room taken for
+	// every lattice point, then only what was made claimed): kept aside for a second pass to build, the
+	// offsets and the lattice cost a New 3DS (memory, not arithmetic) about as much again as the work.
+	static std::vector<int32_t> s_cornerAt;  // per input vertex: its output vertex, or -1
+	struct EdgeSlot {
+		uint32_t key, base;  // key: its ends' input vertices, lower first; base: its first inner point's vertex
+		int L;
+	};
+	static std::vector<EdgeSlot> s_edges;
+	static const int kEnds[3][2] = {{0, 1}, {0, 2}, {1, 2}};  // edges (i, 0), (0, j) and i + j = L, by corners
+	s_cornerAt.assign(n, -1);
+	size_t hsize = 64;
+	while (hsize < size_t(ntri) * 4) hsize <<= 1;
+	s_edges.assign(hsize, EdgeSlot{0xFFFFFFFFu, 0, 0});
+	static std::vector<PicaVtx> s_traceSubVtx;
+	static std::vector<uint16_t> s_traceSubIdx;
+	PicaVtx* ov = nullptr;
+	uint16_t* oi = nullptr;
+	submit = pica_alloc(0, uint32_t(totalIdx), &ov, &oi);
+	if (submit) {
+		uint32_t avail = 0;
+		ov = static_cast<PicaVtx*>(pica_ring_tail(&avail));
+		submit = ov && avail >= total * sizeof(PicaVtx);
+	}
+	if (!submit) {
+		if (!s_tracing) return false;
+		s_traceSubVtx.resize(total);
+		s_traceSubIdx.resize(totalIdx);
+		ov = s_traceSubVtx.data();
+		oi = s_traceSubIdx.data();
+	}
+	// The offset table's 1/4096 texels to the unit's normalised coordinates, once a draw.
+	float kq[PICA_MAX_TEX][2];
+	for (int u = 0; u < PICA_MAX_TEX; u++)
+		for (int c = 0; c < 2; c++) kq[u][c] = ind[u].on ? 1.f / (4096.f * ind[u].size[c]) : 0.f;
+	uint32_t nv = 0, ni = 0;
+	for (uint32_t t = 0; t < ntri; t++) {
+		const uint16_t* tri = iidx + 3 * t;
+		const int L = level[t];
+		uint32_t vi[3];
+		for (int k = 0; k < 3; k++) vi[k] = tri[k] < n ? tri[k] : 0;
+		// Each edge's inner points (L - 1), numbered from its lower-numbered end: an earlier triangle's when
+		// it split the edge alike, else new.
+		uint32_t eb[3] = {0, 0, 0};
+		bool eNew[3] = {true, true, true}, eFwd[3];
+		for (int e = 0; e < 3 && L > 1; e++) {
+			const uint32_t va = vi[kEnds[e][0]], vb = vi[kEnds[e][1]];
+			eFwd[e] = va < vb;
+			eb[e] = nv;
+			if (va != vb) {
+				const uint32_t key = std::min(va, vb) << 16 | std::max(va, vb);
+				size_t h = (key * 2654435761u) & (hsize - 1);
+				while (s_edges[h].key != 0xFFFFFFFFu && s_edges[h].key != key) h = (h + 1) & (hsize - 1);
+				if (s_edges[h].key == key && s_edges[h].L == L) {
+					eb[e] = s_edges[h].base, eNew[e] = false;
+					continue;
+				}
+				if (s_edges[h].key != key) s_edges[h] = EdgeSlot{key, nv, L};
+			}
+			nv += uint32_t(L - 1);
+		}
+		const IndUnit::Level* fl[PICA_MAX_TEX];
+		int32_t fx0[PICA_MAX_TEX][2], fdi[PICA_MAX_TEX][2], fdj[PICA_MAX_TEX][2];
+		bool fixed = true;
+		for (int u = 0; u < PICA_MAX_TEX && fixed; u++) {
+			if (!ind[u].on) continue;
+			const IndUnit& d = ind[u];
+			const IndUnit::Level& l = d.lv[std::min(d.levels - 1, int(lods[t] + 0.5f))];
+			fl[u] = &l;
+			for (int c = 0; c < 2; c++) {
+				const float k = d.scale[c] * float(c ? l.h : l.w);
+				float p[3];
+				for (int q = 0; q < 3; q++) p[q] = crd[size_t(vi[q]) * PICA_MAX_TEX * 2 + u * 2 + c] * k - 0.5f;
+				if (d.repeat[c]) {  // moved by whole repeats near 0, so that it fits 16.16
+					const float sz = float(c ? l.h : l.w), sh = floorf(p[0] / sz) * sz;
+					for (float& x : p) x -= sh;
+				}
+				bool ok = true;
+				for (float x : p) ok = ok && fabsf(x) < 16384.f;
+				if (!ok) {
+					fixed = false;
+					break;
+				}
+				const int32_t a = int32_t(p[0] * 65536.f), b = int32_t(p[1] * 65536.f), e = int32_t(p[2] * 65536.f);
+				fx0[u][c] = a, fdi[u][c] = (b - a) / L, fdj[u][c] = (e - a) / L;
+			}
+		}
+		// A triangle not split (L = 1: Shadow Mario far off, the far parts of water and haze): its corners
+		// as they came, each with its offset taken once, by the same sums as the lattice below takes at
+		// (0, 0), (1, 0) and (0, 1), without the lattice's interpolation set-up. Shadow Mario a few pixels
+		// across at Pinna Park (~8 such draws a frame) cost 12.7 ms of the render thread on a New 3DS,
+		// most of it, by Azahar's count, in this function rather than in their ~80 vertices each.
+		if (L == 1) {
+			uint16_t c3[3];
+			for (int k = 0; k < 3; k++) {
+				int32_t& at = s_cornerAt[vi[k]];
+				if (at >= 0) {
+					c3[k] = uint16_t(at);
+					continue;
+				}
+				at = int32_t(nv);
+				c3[k] = uint16_t(nv);
+				PicaVtx& o = ov[nv++];
+				o = in[vi[k]];
+				const int i = k == 1, j = k == 2;
+				for (int u = 0; u < PICA_MAX_TEX; u++) {
+					if (!ind[u].on) continue;
+					float os, ot;
+					if (fixed) {
+						int32_t qs, qt;
+						indOffsetFx(ind[u], *fl[u], fx0[u][0] + i * fdi[u][0] + j * fdj[u][0], fx0[u][1] + i * fdi[u][1] + j * fdj[u][1], qs, qt);
+						os = float(qs) * kq[u][0], ot = float(qt) * kq[u][1];
+					} else {
+						const float* C0 = crd + size_t(vi[0]) * PICA_MAX_TEX * 2;
+						const float* C1 = crd + size_t(vi[1]) * PICA_MAX_TEX * 2;
+						const float* C2 = crd + size_t(vi[2]) * PICA_MAX_TEX * 2;
+						const float fi = float(i), fj = float(j);
+						float c[2];
+						for (int e = 0; e < 2; e++)
+							c[e] = C0[u * 2 + e] + fi * ((C1[u * 2 + e] - C0[u * 2 + e]) / 1.f) + fj * ((C2[u * 2 + e] - C0[u * 2 + e]) / 1.f);
+						indOffset(ind[u], c[0], c[1], os, ot, lods[t]);
+					}
+					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
+					o.tc[u][0] += os * q;
+					o.tc[u][1] += ot * q;
+				}
+			}
+			oi[ni++] = c3[0], oi[ni++] = c3[1], oi[ni++] = c3[2];
+			continue;
+		}
+		// The corners' attributes, and their steps for i and j (a lattice point: the first corner, plus i
+		// and j steps), copied out first: read through pointers, each store to a new vertex (which might
+		// alias them, as far as the compiler knows) had them read again.
+		enum { kPos = 0, kTc = 4, kCol = kTc + PICA_MAX_TEX * 2, kAttr = kCol + 4 };
+		float A[kAttr], Di[kAttr], Dj[kAttr];
+		{
+			float P[3][kAttr];
+			for (int k = 0; k < 3; k++) {
+				const PicaVtx& v = in[vi[k]];
+				P[k][0] = v.x, P[k][1] = v.y, P[k][2] = v.z, P[k][3] = v.w;
+				memcpy(&P[k][kTc], v.tc, sizeof v.tc);
+				for (int c = 0; c < 4; c++) P[k][kCol + c] = float(v.rgba[c]);
+			}
+			const float invL = 1.f / float(L);
+			for (int a = 0; a < kAttr; a++)
+				A[a] = P[0][a], Di[a] = (P[1][a] - P[0][a]) * invL, Dj[a] = (P[2][a] - P[0][a]) * invL;
+		}
+		// Units whose coordinates are 0 at every corner (no texture: the transform's zeros) stay 0, and a
+		// colour the corners share stays that colour: what interpolating them gave, without the work.
+		bool live[PICA_MAX_TEX];
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			live[u] = false;
+			for (int k = 0; k < 3; k++) live[u] = live[u] || in[vi[k]].tc[u][0] != 0.f || in[vi[k]].tc[u][1] != 0.f;
+		}
+		const bool oneColour = !memcmp(in[vi[0]].rgba, in[vi[1]].rgba, 4) && !memcmp(in[vi[0]].rgba, in[vi[2]].rgba, 4);
+		// The indirect coordinates likewise (the offsets' fallback, indOffset); and the offset units'
+		// corners in their level's texels, 16.16, with their steps for i and j (indOffsetFx).
+		float Ci[PICA_MAX_TEX * 2], Cj[PICA_MAX_TEX * 2];
+		const float* C0 = crd + size_t(vi[0]) * PICA_MAX_TEX * 2;
+		for (int a = 0; a < PICA_MAX_TEX * 2; a++) {
+			Ci[a] = (crd[size_t(vi[1]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
+			Cj[a] = (crd[size_t(vi[2]) * PICA_MAX_TEX * 2 + a] - C0[a]) / float(L);
+		}
+		uint16_t lt[17 * 18 / 2];  // the triangle's lattice points' vertices, row by row
+		for (int j = 0, k = 0; j <= L; j++) {
+			float R[kAttr];  // row j's start
+			for (int a = 0; a < kAttr; a++) R[a] = A[a] + float(j) * Dj[a];
+			for (int i = 0; i + j <= L; i++, k++) {
+				uint32_t v;
+				bool mine = true;
+				const int corner = j == 0 ? (i == 0 ? 0 : i == L ? 1 : -1) : (i == 0 && j == L ? 2 : -1);
+				if (corner >= 0) {
+					int32_t& c = s_cornerAt[vi[corner]];
+					if (c >= 0) v = uint32_t(c), mine = false;
+					else c = int32_t(v = nv++);
+				} else if (j == 0 || i == 0 || i + j == L) {
+					const int e = j == 0 ? 0 : i == 0 ? 1 : 2, m = e == 0 ? i : j;  // m: from the edge's first corner
+					v = eb[e] + uint32_t((eFwd[e] ? m : L - m) - 1);
+					mine = eNew[e];
+				} else {
+					v = nv++;
+				}
+				lt[k] = uint16_t(v);
+				if (!mine) continue;
+				PicaVtx& o = ov[v];
+				const float fi = float(i);
+				if (corner >= 0) {  // as it came, exactly
+					o = in[vi[corner]];
+				} else {
+					o.x = R[0] + fi * Di[0], o.y = R[1] + fi * Di[1], o.z = R[2] + fi * Di[2], o.w = R[3] + fi * Di[3];
+					for (int u = 0; u < PICA_MAX_TEX; u++) {
+						if (!live[u]) {
+							o.tc[u][0] = o.tc[u][1] = 0.f;
+							continue;
+						}
+						for (int c = 0; c < 2; c++) o.tc[u][c] = R[kTc + u * 2 + c] + fi * Di[kTc + u * 2 + c];
+					}
+					if (oneColour) memcpy(o.rgba, in[vi[0]].rgba, 4);
+					else
+						for (int c = 0; c < 4; c++) o.rgba[c] = uint8_t(R[kCol + c] + fi * Di[kCol + c] + 0.5f);
+				}
+				for (int u = 0; u < PICA_MAX_TEX; u++) {
+					if (!ind[u].on) continue;
+					float os, ot;
+					if (fixed) {
+						int32_t qs, qt;
+						indOffsetFx(ind[u], *fl[u], fx0[u][0] + i * fdi[u][0] + j * fdj[u][0], fx0[u][1] + i * fdi[u][1] + j * fdj[u][1], qs, qt);
+						os = float(qs) * kq[u][0], ot = float(qt) * kq[u][1];
+					} else {
+						const float fj = float(j);
+						indOffset(ind[u], C0[u * 2] + fi * Ci[u * 2] + fj * Cj[u * 2], C0[u * 2 + 1] + fi * Ci[u * 2 + 1] + fj * Cj[u * 2 + 1],
+						          os, ot, lods[t]);
+					}
+					const float q = u == 0 && proj0 ? o.tc[2][0] : 1.f;  // unit 0 projective: before the divide
+					o.tc[u][0] += os * q;
+					o.tc[u][1] += ot * q;
+				}
+			}
+		}
+		auto at = [&](int i, int j) {  // row j holds L + 1 - j points: it starts after j (L + 1) - j (j - 1) / 2
+			return lt[j * (L + 1) - j * (j - 1) / 2 + i];
+		};
+		for (int j = 0; j < L; j++)
+			for (int i = 0; i + j < L; i++) {
+				oi[ni++] = at(i, j), oi[ni++] = at(i + 1, j), oi[ni++] = at(i, j + 1);
+				if (i + j < L - 1) oi[ni++] = at(i + 1, j), oi[ni++] = at(i + 1, j + 1), oi[ni++] = at(i, j + 1);
+			}
+	}
+	if (submit) pica_ring_claim(ov, nv * uint32_t(sizeof(PicaVtx)));
+	if (s_tracing) {  // the original vertices' indirect coordinates and offsets (texels of the unit's texture)
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			if (!ind[u].on) continue;
+			float s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f, sumAbs[2] = {0, 0};
+			int small = 0;
+			for (uint32_t v = 0; v < n; v++) {
+				const float s = crd[(size_t(v) * PICA_MAX_TEX + u) * 2], t = crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1];
+				s0 = std::min(s0, s), s1 = std::max(s1, s), t0 = std::min(t0, t), t1 = std::max(t1, t);
+				float os, ot;
+				indOffset(ind[u], s, t, os, ot);
+				os *= ind[u].size[0], ot *= ind[u].size[1];
+				sumAbs[0] += fabsf(os), sumAbs[1] += fabsf(ot);
+				small += fabsf(os) < 2.f && fabsf(ot) < 2.f;
+			}
+			{  // where the unit's own lookups land, in its texels: before and after the offset
+				float b0[2] = {1e9f, 1e9f}, b1[2] = {-1e9f, -1e9f};
+				int inBase = 0, inOff = 0;
+				for (uint32_t v = 0; v < n; v++) {
+					const float q = u == 0 && proj0 ? in[v].tc[2][0] : 1.f;
+					const float bs = in[v].tc[u][0] / q * ind[u].size[0], bt = in[v].tc[u][1] / q * ind[u].size[1];
+					float os, ot;
+					indOffset(ind[u], crd[(size_t(v) * PICA_MAX_TEX + u) * 2], crd[(size_t(v) * PICA_MAX_TEX + u) * 2 + 1], os, ot);
+					const float fs = bs + os * ind[u].size[0], ft = bt + ot * ind[u].size[1];
+					b0[0] = std::min(b0[0], bs), b1[0] = std::max(b1[0], bs), b0[1] = std::min(b0[1], bt), b1[1] = std::max(b1[1], bt);
+					inBase += bs >= 0 && bs < ind[u].size[0] && bt >= 0 && bt < ind[u].size[1];
+					inOff += fs >= 0 && fs < ind[u].size[0] && ft >= 0 && ft < ind[u].size[1];
+				}
+				fprintf(tf(), "[trace]   unit %d lookups: base s %.1f..%.1f t %.1f..%.1f texels, inside %d of %u, with offset inside %d\n", u,
+				        double(b0[0]), double(b1[0]), double(b0[1]), double(b1[1]), inBase, unsigned(n), inOff);
+			}
+			fprintf(tf(), "[trace]   indirect unit %d: coords s %.3f..%.3f t %.3f..%.3f, offsets mean |%.1f| |%.1f| texels, %d of %u under 2\n",
+			        u, double(s0), double(s1), double(t0), double(t1), double(sumAbs[0] / float(n)),
+			        double(sumAbs[1] / float(n)), small, unsigned(n));
+		}
+		int lo = 99, hi = 0;
+		float tmax = 0.f;
+		for (uint32_t t = 0; t < ntri; t++) lo = std::min(lo, int(level[t])), hi = std::max(hi, int(level[t]));
+		for (uint32_t v = 0; v < n; v++) {
+			float x, y;
+			texPos(v, x, y);
+			tmax = std::max(tmax, std::max(fabsf(x), fabsf(y)));
+		}
+		fprintf(tf(), "[trace]   indirect: %u triangles split %d..%d, %u vertices (from %u); indirect texels up to %.0f\n",
+		        unsigned(ntri), lo, hi, unsigned(nv), unsigned(n), double(tmax));
+	}
+	out = ov;
+	oidx = oi;
+	s_indOutVtx = nv;
+	s_indOutIdx = ni;
+	return true;
+}
+
+
+// texture_reduce = auto: how close each draw shows its reducible textures, in texels of the full
+// texture a drawn pixel. A resident mesh is cut once into up to 64 cells (a grid over its triangles,
+// each matrix's apart), each with a bounding sphere and its texture coordinates per unit of its own
+// space (area-weighted over its triangles, through the texture matrices of its first draw); each draw
+// then takes, over the cells in view, the fewest texels a pixel at a cell's nearest point facing the
+// camera (the most it can be magnified there). A single sphere for a whole stage held the camera
+// and kept its ground at full size from afar. Draws it cannot judge (geometry decoded anew each
+// frame, map passes) count as close: full size.
+struct DensCell {
+	uint8_t pm;
+	float c[3], r;
+	float dens[8];  // per texture coordinate: texture coordinate units per unit of the cell's space; -1 not yet
+};
+struct DensGeo {
+	std::vector<DensCell> cells;
+	std::vector<uint8_t> triCell;  // each triangle's cell
+	uint32_t frame;
+};
+static SlabMap<uint64_t, DensGeo> s_densGeo;
+// Its memory. Keyed by the arena's generation too (the resident vertices'), the meshes of a stage left
+// behind were never found again, yet kept until 4096 of them: after four stages on a New 3DS (2013
+// meshes) the heap ran out back in Delfino Plaza, and its caches were emptied over and over (lag).
+// Emptied when the generation changes, and kept under kDensMaxBytes.
+static size_t s_densBytes;
+static uint64_t s_densGen;
+static const size_t kDensMaxBytes = 1u << 20;
+static size_t densGeoBytes(const DensGeo& g) { return g.cells.capacity() * sizeof(DensCell) + g.triCell.capacity() + 48; }
+static uint32_t s_densDraws, s_densUnknown, s_densClose;  // draws of reducible textures (perf window)
+static uint64_t s_densTicks;                               // densityNote's time (perf_timers)
+
+template <typename F> static void forEachIndex(F f) {
+	if (r_spans) {
+		for (uint32_t s = 0; s < r_nspans; s++)
+			for (uint32_t i = 0; i < r_spans[s].n; i++) f(r_spans[s].idx[i]);
+	} else {
+		for (uint32_t i = 0; i < r_nidx; i++) f(r_idx[i]);
+	}
+}
+
+static void densCells(DensGeo& g, uint32_t defPm) {
+	const bool hasMtx = (r_fmt & VF_MTX) != 0;
+	const VtxFmtLayout& L = r_layout;
+	auto pos = [&](uint16_t i, float p[3]) { memcpy(p, r_verts + size_t(i) * r_stride, 12); };
+	auto pmOf = [&](uint16_t i) { return uint8_t(hasMtx ? r_verts[size_t(i) * r_stride + L.mtx] : defPm); };
+	float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+	forEachIndex([&](uint16_t i) {
+		float p[3];
+		pos(i, p);
+		for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], p[k]), hi[k] = std::max(hi[k], p[k]);
+	});
+	// The grid: up to 64 cells, each side cut in proportion to the mesh's extent along it.
+	const float ext[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+	const float big = std::max(ext[0], std::max(ext[1], ext[2]));
+	int dim[3];
+	for (int k = 0; k < 3; k++) dim[k] = big > 0.f ? std::max(1, int(4.f * ext[k] / big + 0.5f)) : 1;
+	if (dim[0] * dim[1] * dim[2] < 16)  // a flat mesh: 8 along its two long sides
+		for (int k = 0; k < 3; k++) dim[k] = big > 0.f ? std::max(1, int(8.f * ext[k] / big + 0.5f)) : 1;
+	while (dim[0] * dim[1] * dim[2] > 64)
+		for (int k = 0; k < 3; k++) dim[k] = std::max(1, dim[k] - 1);
+	std::unordered_map<uint32_t, uint8_t> cellOf;  // (matrix, grid cell) -> cell
+	struct Acc { float lo[3], hi[3]; };
+	std::vector<Acc> acc;
+	uint16_t tri[3];
+	int k = 0;
+	forEachIndex([&](uint16_t i) {
+		tri[k++] = i;
+		if (k < 3) return;
+		k = 0;
+		float p[3][3], cen[3] = {0, 0, 0};
+		for (int j = 0; j < 3; j++) {
+			pos(tri[j], p[j]);
+			for (int a = 0; a < 3; a++) cen[a] += p[j][a] / 3.f;
+		}
+		uint32_t gidx = 0;
+		for (int a = 0; a < 3; a++) {
+			int c = ext[a] > 0.f ? int((cen[a] - lo[a]) / ext[a] * float(dim[a])) : 0;
+			c = c < 0 ? 0 : c >= dim[a] ? dim[a] - 1 : c;
+			gidx = gidx * 8 + uint32_t(c);
+		}
+		const uint8_t pm = pmOf(tri[0]);
+		const uint32_t ck = uint32_t(pm) << 16 | gidx;
+		auto f = cellOf.find(ck);
+		uint8_t ci;
+		if (f == cellOf.end()) {
+			if (g.cells.size() >= 255) {  // (many matrices: the rest share the last cell)
+				ci = 254;
+			} else {
+				ci = uint8_t(g.cells.size());
+				cellOf.emplace(ck, ci);
+				DensCell c;
+				c.pm = pm;
+				for (float& d : c.dens) d = -1.f;
+				g.cells.push_back(c);
+				acc.push_back(Acc{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}});
+			}
+		} else {
+			ci = f->second;
+		}
+		g.triCell.push_back(ci);
+		for (int j = 0; j < 3; j++)
+			for (int a = 0; a < 3; a++) acc[ci].lo[a] = std::min(acc[ci].lo[a], p[j][a]), acc[ci].hi[a] = std::max(acc[ci].hi[a], p[j][a]);
+	});
+	for (size_t c = 0; c < g.cells.size(); c++) {
+		float r2 = 0.f;
+		for (int a = 0; a < 3; a++) {
+			g.cells[c].c[a] = 0.5f * (acc[c].lo[a] + acc[c].hi[a]);
+			r2 += 0.25f * (acc[c].hi[a] - acc[c].lo[a]) * (acc[c].hi[a] - acc[c].lo[a]);
+		}
+		g.cells[c].r = sqrtf(r2);
+	}
+}
+
+// Texture coordinate units per unit of space, per cell, for one texture coordinate.
+static void densCoord(DensGeo& g, int coord, const uint8_t defTex[8]) {
+	std::vector<double> uvA(g.cells.size(), 0.0), posA(g.cells.size(), 0.0);
+	const VtxFmtLayout& L = r_layout;
+	uint16_t tri[3];
+	int k = 0;
+	size_t t = 0;
+	forEachIndex([&](uint16_t i) {
+		tri[k++] = i;
+		if (k < 3) return;
+		k = 0;
+		const uint8_t ci = g.triCell[t++];
+		float p[3][3], tc[3][2];
+		for (int j = 0; j < 3; j++) {
+			const uint8_t* v = r_verts + size_t(tri[j]) * r_stride;
+			memcpy(p[j], v, 12);
+			texCoord(coord, v, L, r_fmt, defTex, tc[j][0], tc[j][1]);
+		}
+		const float ax = p[1][0] - p[0][0], ay = p[1][1] - p[0][1], az = p[1][2] - p[0][2];
+		const float bx = p[2][0] - p[0][0], by = p[2][1] - p[0][1], bz = p[2][2] - p[0][2];
+		const float cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+		posA[ci] += sqrt(double(cx) * cx + double(cy) * cy + double(cz) * cz);
+		uvA[ci] += fabs(double(tc[1][0] - tc[0][0]) * (tc[2][1] - tc[0][1]) - double(tc[2][0] - tc[0][0]) * (tc[1][1] - tc[0][1]));
+	});
+	for (size_t c = 0; c < g.cells.size(); c++)
+		g.cells[c].dens[coord] = posA[c] > 0.0 && uvA[c] > 0.0 ? float(sqrt(uvA[c] / posA[c])) : 0.f;
+}
+
+static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
+                        const int ucoord[PICA_MAX_TEX]) {
+	TexEntry* ents[PICA_MAX_TEX] = {};
+	bool any = false;
+	for (int u = 0; u < tev.nUnits && u < PICA_MAX_TEX; u++) {
+		if (!utex[u] || ucopy[u]) continue;
+		TexEntry* e = s_mapEntry[tev.pairMap[tev.unitPair[u]] & 7];
+		if (!e || !e->reducible || e->tex != utex[u] || e->closeFrame[0] == s_rFrames) continue;
+		ents[u] = e;
+		any = true;
+	}
+	if (!any) return;
+	// What a draw showing the texture at `ratio` texels a pixel rules out (0: the camera reaches it).
+	auto note = [&](int u, float ratio) {
+		for (int k = 0; k < 2; k++) {
+			const float step = float(1 << k);
+			if (ratio < kReduceClose * step) ents[u]->closeFrame[k] = s_rFrames;
+			if (ratio < kReduceNear * step) ents[u]->nearFrame[k] = s_rFrames;
+		}
+		s_densClose += ratio < kReduceClose;
+	};
+	s_densDraws++;
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	if (!r_arena || s_mapOn || ortho || !r_nidx) {
+		s_densUnknown++;
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ents[u]) note(u, 0.f);
+		return;
+	}
+	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
+	const uint32_t defPm = matA & 63;
+	uint64_t key[6] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
+	                   uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans,
+	                   (r_fmt & VF_MTX) ? 0 : defPm};
+	if (s_densGen != arenaGeneration()) {  // none of them can be found again
+		SlabMap<uint64_t, DensGeo>().swap(s_densGeo);
+		s_densBytes = 0;
+		s_densGen = arenaGeneration();
+	}
+	const uint64_t h = hashBytes(key, sizeof key);
+	auto it = s_densGeo.find(h);
+	static uint32_t s_newFrame, s_newCount;
+	if (s_newFrame != s_rFrames) s_newFrame = s_rFrames, s_newCount = 0;
+	if (it == s_densGeo.end() && s_newCount >= kDensNewPerFrame) {  // measured at a later turn
+		for (int u = 0; u < PICA_MAX_TEX; u++)
+			if (ents[u]) note(u, 0.f);
+		return;
+	}
+	if (it == s_densGeo.end()) {
+		s_newCount++;
+		// Over its memory: the meshes not drawn for 10 s go, else those not drawn for 1 s.
+		for (uint32_t idle = 600; s_densBytes > kDensMaxBytes && idle >= 60; idle /= 10)
+			for (auto j = s_densGeo.begin(); j != s_densGeo.end();)
+				if (s_rFrames - j->second.frame > idle) {
+					s_densBytes -= densGeoBytes(j->second);
+					j = s_densGeo.erase(j);
+				} else {
+					++j;
+				}
+		it = s_densGeo.emplace(h, DensGeo()).first;
+		densCells(it->second, defPm);
+		it->second.triCell.shrink_to_fit();
+		s_densBytes += densGeoBytes(it->second);
+	}
+	DensGeo& g = it->second;
+	g.frame = s_rFrames;
+	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
+	                           uint8_t((matA >> 24) & 63), uint8_t(matB & 63),         uint8_t((matB >> 6) & 63),
+	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
+	float kx, ky;
+	pica_render_scale(&kx, &ky);
+	// Drawn pixels per unit of the camera's space at depth 1, across and down: the larger. The view's
+	// side planes (clip x = +-w, y = +-w), for leaving out the cells outside it.
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	const float px1 = std::max(fabsf(p0 * xff(XFR_VIEWPORT)) * kx, fabsf(p2 * xff(XFR_VIEWPORT + 1)) * ky);
+	const float nxa = 1.f / sqrtf(p0 * p0 + (p1 + 1.f) * (p1 + 1.f)), nxb = 1.f / sqrtf(p0 * p0 + (1.f - p1) * (1.f - p1));
+	const float nya = 1.f / sqrtf(p2 * p2 + (p3 + 1.f) * (p3 + 1.f)), nyb = 1.f / sqrtf(p2 * p2 + (1.f - p3) * (1.f - p3));
+	for (int u = 0; u < PICA_MAX_TEX; u++) {
+		if (!ents[u]) continue;
+		const int coord = ucoord[u] & 7;
+		const float texSide = sqrtf(float(ents[u]->gw) * float(ents[u]->gh));
+		if (g.cells.empty() || g.cells[0].dens[coord] < 0.f) densCoord(g, coord, defTex);
+		float best = 1e30f;  // the fewest texels a pixel per texel of the side, over the cells in view
+		bool reach = false;
+		uint32_t scPm = 0xFFFFFFFFu;
+		float scLast = 0.f;
+		for (const DensCell& c : g.cells) {
+			const float* m = xfMtx(uint32_t(c.pm) * 4);
+			const float vx = m[0] * c.c[0] + m[1] * c.c[1] + m[2] * c.c[2] + m[3];
+			const float vy = m[4] * c.c[0] + m[5] * c.c[1] + m[6] * c.c[2] + m[7];
+			const float vz = m[8] * c.c[0] + m[9] * c.c[1] + m[10] * c.c[2] + m[11];
+			if (c.pm != scPm) {  // the matrix's largest stretch (cells of one matrix come together)
+				scPm = c.pm;
+				scLast = 0.f;
+				for (int a = 0; a < 3; a++) scLast = std::max(scLast, m[a] * m[a] + m[4 + a] * m[4 + a] + m[8 + a] * m[8 + a]);
+				scLast = sqrtf(scLast);
+			}
+			const float sc = scLast;
+			const float r = c.r * sc;
+			if (vz - r > 0.f) continue;  // behind the camera
+			// Outside a side plane (clip x - w = p0 x + (p1 + 1) z, and so on; z is negative in front).
+			if ((p0 * vx + (p1 + 1.f) * vz) * nxa > r || (-p0 * vx + (1.f - p1) * vz) * nxb > r) continue;
+			if ((p2 * vy + (p3 + 1.f) * vz) * nya > r || (-p2 * vy + (1.f - p3) * vz) * nyb > r) continue;
+			const float zNear = -vz - r;
+			if (c.dens[coord] <= 0.f) continue;  // flat in the texture: any size shows the same
+			if (zNear <= 1e-3f || sc <= 0.f) {
+				reach = true;
+				break;
+			}
+			best = std::min(best, c.dens[coord] / (px1 * sc / zNear));
+		}
+		best *= texSide;
+		if (reach) {
+			note(u, 0.f);
+			continue;
+		}
+		note(u, best);
+	}
+}
+
+static void texReduceLog(double frames) {
+	if (s_texReduce != 3) return;
+	uint32_t n = 0, nRed = 0, nQuarter = 0;
+	for (const auto& kv : s_texCache) {
+		const TexEntry& e = kv.second;
+		if (!e.tex || !e.reducible || s_rFrames - e.usedFrame > 2) continue;
+		n++;
+		nRed += e.reduce > 0;
+		nQuarter += e.reduce > 1;
+	}
+	fprintf(stderr, "[perf]   texture_reduce auto: %u of %u textures in use that may be smaller kept smaller (%u at a quarter) | "
+	        "their draws %.1f a frame, %.1f shown close, %.1f not judged (decoded each frame, map passes), %u meshes measured "
+	        "(%u KB), %.2f ms a frame\n",
+	        unsigned(nRed), unsigned(n), unsigned(nQuarter), s_densDraws / frames, s_densClose / frames, s_densUnknown / frames, unsigned(s_densGeo.size()),
+	        unsigned(s_densBytes >> 10),
+	        double(s_densTicks) / frames / kTicksPerMs);
+	s_densDraws = s_densClose = s_densUnknown = 0;
+	s_densTicks = 0;
+}
+
+// A resident mesh whose vertices carry matrix indices (skinned: an animated character's), as boxes:
+// one per matrix index its vertices use, around those vertices as stored. Moved by that matrix as it
+// is when drawn, each box holds its vertices wherever the bones put them, so the mesh's place on
+// screen is known without its boxes per chunk (chunkCull's, of the stored positions, which only one
+// matrix moves as a whole). Measured once per mesh, kSkinNewPerFrame a frame.
+struct SkinBox {
+	uint8_t pm;
+	float lo[3], hi[3];
+};
+struct SkinGeo {
+	std::vector<SkinBox> boxes;  // empty: a position not finite, never left out
+	uint32_t frame;
+};
+static SlabMap<uint64_t, SkinGeo> s_skinGeo;
+static uint64_t s_skinGen;
+static const uint32_t kSkinNewPerFrame = 8, kSkinMaxMeshes = 2048;
+static size_t skinGeoCount() { return s_skinGeo.size(); }
+static SkinGeo* skinGeoFor() {
+	if (s_skinGen != arenaGeneration()) {  // none of them can be found again
+		SlabMap<uint64_t, SkinGeo>().swap(s_skinGeo);
+		s_skinGen = arenaGeneration();
+	}
+	const uint64_t key[5] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
+	                         uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans};
+	const uint64_t h = hashBytes(key, sizeof key);
+	auto it = s_skinGeo.find(h);
+	if (it == s_skinGeo.end()) {
+		static uint32_t s_newFrame, s_newCount;
+		if (s_newFrame != s_rFrames) s_newFrame = s_rFrames, s_newCount = 0;
+		if (s_newCount >= kSkinNewPerFrame) return nullptr;  // measured at a later turn
+		s_newCount++;
+		if (s_skinGeo.size() >= kSkinMaxMeshes)  // the meshes not drawn for 10 s go, else those for 1 s
+			for (uint32_t idle = 600; s_skinGeo.size() >= kSkinMaxMeshes && idle >= 60; idle /= 10)
+				for (auto j = s_skinGeo.begin(); j != s_skinGeo.end();)
+					j = s_rFrames - j->second.frame > idle ? s_skinGeo.erase(j) : std::next(j);
+		SkinGeo g;
+		bool finite = true;
+		const uint32_t mo = r_layout.mtx;
+		forEachIndex([&](uint16_t i) {
+			const uint8_t* v = r_verts + size_t(i) * r_stride;
+			float q[3];
+			memcpy(q, v, 12);
+			SkinBox* b = nullptr;
+			for (SkinBox& s : g.boxes)
+				if (s.pm == v[mo]) {
+					b = &s;
+					break;
+				}
+			if (!b) {
+				g.boxes.push_back(SkinBox{v[mo], {q[0], q[1], q[2]}, {q[0], q[1], q[2]}});
+				b = &g.boxes.back();
+			}
+			for (int k = 0; k < 3; k++) {
+				finite = finite && q[k] >= -FLT_MAX && q[k] <= FLT_MAX;
+				b->lo[k] = std::min(b->lo[k], q[k]), b->hi[k] = std::max(b->hi[k], q[k]);
+			}
+		});
+		if (!finite) g.boxes.clear();
+		it = s_skinGeo.emplace(h, std::move(g)).first;
+	}
+	it->second.frame = s_rFrames;
+	return &it->second;
+}
+
+// 0: drawn; 1: wholly off screen (every box past one edge or behind the camera); 2: smaller on screen
+// than tiny_skinned.
+static int skinnedHidden() {
+	const SkinGeo* g = skinGeoFor();
+	if (!g || g->boxes.empty()) return 0;
+	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3);
+	bool past[5] = {true, true, true, true, true};
+	bool small = s_tinySkinPx > 0.f;
+	float lo[2] = {INFINITY, INFINITY}, hi[2] = {-INFINITY, -INFINITY};
+	float kx, ky;  // drawn pixels per unit of x / w and y / w, halved below
+	pica_render_scale(&kx, &ky);
+	const float pxX = fabsf(xff(XFR_VIEWPORT)) * kx, pxY = fabsf(xff(XFR_VIEWPORT + 1)) / efbRowScale() * ky;
+	for (const SkinBox& b : g->boxes) {
+		const float* m = xfMtx(uint32_t(b.pm) * 4);
+		// Clip x, y, w as rows over the box's model space (GX's perspective: x = p0 vx + p1 vz,
+		// y = p2 vy + p3 vz, w = -vz), then each one's centre and reach over the box.
+		float X[4], Y[4], W[4];
+		for (int k = 0; k < 4; k++) {
+			X[k] = p0 * m[k] + p1 * m[8 + k];
+			Y[k] = p2 * m[4 + k] + p3 * m[8 + k];
+			W[k] = -m[8 + k];
+		}
+		const float c[3] = {0.5f * (b.lo[0] + b.hi[0]), 0.5f * (b.lo[1] + b.hi[1]), 0.5f * (b.lo[2] + b.hi[2])};
+		const float e[3] = {0.5f * (b.hi[0] - b.lo[0]), 0.5f * (b.hi[1] - b.lo[1]), 0.5f * (b.hi[2] - b.lo[2])};
+		auto at = [&](const float* R) { return R[0] * c[0] + R[1] * c[1] + R[2] * c[2] + R[3]; };
+		auto reach = [&](const float* R) { return fabsf(R[0]) * e[0] + fabsf(R[1]) * e[1] + fabsf(R[2]) * e[2]; };
+		const float x = at(X), y = at(Y), w = at(W), rx = reach(X), ry = reach(Y), rw = reach(W);
+		// The box's largest w + x, w - x, w + y, w - y, w: below 0, all of it is past that plane.
+		const float most[5] = {w + x + rw + rx, w - x + rw + rx, w + y + rw + ry, w - y + rw + ry, w + rw};
+		bool anyPast = false;
+		for (int k = 0; k < 5; k++) anyPast |= (past[k] = past[k] && most[k] < 0.f);
+		if (small) {
+			const float wn = w - rw, wf = w + rw;
+			if (!(wn > 1e-3f)) {
+				small = false;  // reaching the camera
+			} else {
+				// x / w over the box lies between these (x and w taken apart: wider, never narrower).
+				const float xl = x - rx, xh = x + rx, yl = y - ry, yh = y + ry;
+				lo[0] = std::min(lo[0], xl < 0.f ? xl / wn : xl / wf), hi[0] = std::max(hi[0], xh > 0.f ? xh / wn : xh / wf);
+				lo[1] = std::min(lo[1], yl < 0.f ? yl / wn : yl / wf), hi[1] = std::max(hi[1], yh > 0.f ? yh / wn : yh / wf);
+				small = std::max(0.5f * (hi[0] - lo[0]) * pxX, 0.5f * (hi[1] - lo[1]) * pxY) < s_tinySkinPx;
+			}
+		}
+		// Drawn whatever the boxes left: too large to leave out, and no plane all of them are past.
+		if (!small && !anyPast) return 0;
+	}
+	if (s_chunkCull && (past[0] || past[1] || past[2] || past[3] || past[4])) return 1;
+	return small ? 2 : 0;  // (not finite: drawn)
+}
+
 static void drawTriangles() {
-	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
 	if (((rs.bp[BP_GENMODE] >> 14) & 3) == 3) return;  // every face culled
+	// A skinned resident mesh off screen or too small to see (skinnedHidden), before any of its work;
+	// under chunkCull's own conditions (clipping on, not the CPU path's tracing or debug colours, not
+	// orthographic, not a map pass, culling not turned off).
+	if (r_arena && (r_fmt & VF_MTX) && r_class == PRIM_TRIS && r_nidx && !s_debugColors && !s_tracing && !s_mapOn &&
+	    !GXPC_CullOff && rs.xfReg[0x05] == 0 && !(rs.xfReg[XFR_PROJ + 6] & 1) && (s_chunkCull || s_tinySkinPx > 0.f)) {
+		const uint64_t t0 = perfTick();
+		const int h = skinnedHidden();
+		s_skinTicks += perfTick() - t0;
+		if (h) {
+			s_skinOut[h - 1] += 1;
+			s_skinOutIdx[h - 1] += r_nidx;
+			return;
+		}
+	}
 	if (s_afterTexCopy) s_drawsAfterCopy++;
 	else s_drawsBeforeCopy++;
 	s_drawsCounted++;
+
 	if (s_rsGen == s_rsGenLastDraw) s_drawsSameState++;
 	s_rsGenLastDraw = s_rsGen;
 	const VtxFmtLayout& L = r_layout;
@@ -4248,6 +7196,30 @@ static void drawTriangles() {
 					auto a = s_texAvg.find(ptex[p]);
 					if (a != s_texAvg.end())
 						for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((a->second >> (24 - 8 * i)) & 0xFF);
+					auto m = s_texMinA.find(ptex[p]);
+					if (m != s_texMinA.end()) tev.pairMinA[p] = m->second;
+				}
+			}
+			// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
+			// textures it leaves unread left out, when what remains translates exactly; before any
+			// special case or fallback counts textures.
+			bool unread[kMaxPairs] = {};
+			TevSetup folded = tev;
+			if (foldConstantStep(folded, unread)) {
+				bool w[kMaxPairs];
+				for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || unread[p];
+				PicaState trial = st;
+				resetTev(trial, folded);
+				TevSetup t2 = folded;
+				if (translateTev(t2, w, trial)) {
+					tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
+					           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
+					tev = folded;
+					for (int p = 0; p < tev.nPairs; p++)
+						if (unread[p]) {
+							ptex[p] = nullptr;
+							pwhite[p] = true;
+						}
 				}
 			}
 		}
@@ -4301,6 +7273,17 @@ static void drawTriangles() {
 			translateThp(tev, st);
 		} else if (isStampSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[2]]) {
 			translateStamp(tev, st);
+		} else if (isSeaWrapSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateSeaWrap(tev, st);
+		} else if (isGoopRimSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateGoopRim(tev, st);
+		} else if (isFourTexSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]] &&
+		           ptex[tev.stagePair[3]]) {
+			translateFourTex(tev, st);
+		} else if (isCoinSpecSetup(tev)) {
+			translateCoinSpec(tev, st);
+		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
+			translateGroundGlint(tev, st);
 		} else {
 			translated = translateTevFallback(tev, pwhite, st);
 			if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
@@ -4354,11 +7337,16 @@ static void drawTriangles() {
 			st.tex[u] = utex[u];
 			st.wrap_s[u] = kWrap[mode0 & 3];
 			st.wrap_t[u] = kWrap[(mode0 >> 2) & 3];
-			// GX's two filters: bit 4 when magnified, bits 5-7 when minified (near, linear, near or linear
-			// within a mip level). The magnified one stood for both, so textures the game samples nearest when
-			// minified (Delfino Plaza's roof atlas: near within a level) were blended there.
+			// GX's filters: bit 4 when magnified; bits 5-7 when minified, the mip mode (0 none, 1 nearest
+			// level, 2 between levels) and bit 7 linear within a level (sms-pc-port's kFiltGx). The magnified
+			// one once stood for both, so textures the game samples nearest when minified (Delfino Plaza's
+			// roof atlas) were blended there. Bits 5-7 were then read as the GX API's enum, which put the
+			// game's usual filters (4 linear, 6 trilinear) at nearest within a level.
 			const uint32_t minf = (mode0 >> 5) & 7;
-			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf == 1 || minf == 3 || minf == 5 ? 2 : 0));
+			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+			// movie_decode = half: the player samples its planes nearest (THPDraw.c, GX_NEAR), which at
+			// half the size, drawn at about its own size, doubled or dropped a row every few: linear.
+			if (s_movieHalf && moviePlane(rs.texImage[tev.pairMap[pr]])) st.linear[u] = 1 | 2;
 			st.lod_bias[u] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);  // s2.5 -> 1/256
 			// A perspective draw reading a one-byte map copy is the goop layer on the ground.
 			if (ucopy[u] && (ucopy[u]->fmt == 1 || (ucopy[u]->fmt >= 7 && ucopy[u]->fmt <= 10)) &&
@@ -4454,7 +7442,24 @@ static void drawTriangles() {
 			if (++s_stGen == 0) s_stGen = 1;
 		}
 	}
-	if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
+	IndUnit ind[PICA_MAX_TEX];
+	IndKind indKind = IND_WATER;
+	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
+	if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densNth = 0;
+	if (s_texReduce == 3 && !debug && (s_densNth++ + s_rFrames) % kDensEvery == 0) {
+		const uint64_t t0 = perfTick();
+		densityNote(tev, utex, ucopy, ucoord);
+		if (s_perfTimers) s_densTicks += perfTick() - t0;
+	}
+	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
+	s_lastFb = -1;
+	if (indirect && indKind == IND_HEAT_HAZE && s_hazeMode == 2 && s_gpuTransform &&
+	    drawHazeGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+		return;
+	if (indirect && indKind == IND_SHADOW_MARIO && s_smGpu && s_gpuTransform && drawIndGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+		return;
+	if (indirect) gpuFail(FB_INDIRECT, n);
+	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
 	s_cpuBatches++;
 	s_fp.valid = false;  // (the CPU path changes the state for its own draw)
 	if (r_spans) {
@@ -4477,7 +7482,20 @@ static void drawTriangles() {
 	uint16_t* oidx;
 	// A traced frame draws everything on this path; when the ring is full, its draws still go to
 	// the trace (transformed into a heap buffer), they are just not drawn.
-	const bool submit = pica_alloc(n, nidx, &out, &oidx);
+	// Indirect draws: transformed into scratch, then subdivided into the ring (indSubdivide).
+	static std::vector<PicaVtx> s_indVtx;
+	static std::vector<uint16_t> s_indIdx;
+	static std::vector<float> s_indCrd;  // per vertex and unit: the indirect stage's (s, t)
+	bool submit = true;
+	if (indirect) {
+		s_indVtx.resize(n);
+		s_indIdx.resize(nidx);
+		s_indCrd.resize(size_t(n) * PICA_MAX_TEX * 2);
+		out = s_indVtx.data();
+		oidx = s_indIdx.data();
+	} else {
+		submit = pica_alloc(n, nidx, &out, &oidx);
+	}
 	static std::vector<PicaVtx> s_traceVtx;
 	static std::vector<uint16_t> s_traceIdx;
 	if (!submit) {
@@ -4488,6 +7506,7 @@ static void drawTriangles() {
 		oidx = s_traceIdx.data();
 	}
 	const uint64_t perfXform0 = perfTick();
+	gxLightsChanged();
 
 	// Projection (GXSetProjection) and viewport (GXSetViewport), as the GX shader reads them.
 	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3),
@@ -4497,7 +7516,6 @@ static void drawTriangles() {
 	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
-	const float kInvZ = 1.0f / 16777215.0f;
 	const bool noClip = rs.xfReg[0x05] != 0;
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
@@ -4518,7 +7536,15 @@ static void drawTriangles() {
 	                           uint8_t((matB >> 12) & 63), uint8_t((matB >> 18) & 63)};
 	uint8_t dbg[3] = {0, 0, 0};
 	if (debug) debugColor(hasMtx ? r_verts[L.mtx] : defPm, r_verts, r_stride, nidx, dbg);
+	uint32_t srtgChan = 0;  // colour channels the units' colour texgens read
+	for (int u = 0; u < PICA_MAX_TEX; u++) {
+		const uint32_t type = utex[u] ? (rs.xfReg[XFR_TEXGEN + ucoord[u]] >> 4) & 7 : 0;
+		if (type == 2 || type == 3) srtgChan |= 1u << (type - 2);
+	}
 
+	float copyM[PICA_MAX_TEX][4];  // each copy unit's copyMap, the same for every vertex
+	for (int u = 0; u < PICA_MAX_TEX; u++)
+		if (ucopy[u]) copyMap(ucopy[u], copyM[u][0], copyM[u][1], copyM[u][2], copyM[u][3]);
 	for (uint32_t i = 0; i < n; i++) {
 		const uint8_t* v = r_verts + size_t(i) * r_stride;
 		float pos[3];
@@ -4543,13 +7569,20 @@ static void drawTriangles() {
 		PicaVtx& o = out[i];
 		o.x = vcx * cw + vsx * cx;
 		o.y = vcy * cw + vsy * cy;
-		o.z = (vcz * cw + vsz * cz) * kInvZ;
+		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
+		o.z = float((double(vcz) * cw + double(vsz) * cz) / 16777215.0 - cw);
 		// GX clipping off (XF 0x1005): nothing is clipped by depth, it is clamped. The PICA always
 		// clips, so keep the depth inside its range (skies sit on or past the far plane).
-		if (noClip && cw > 0.f) o.z = o.z < 0.f ? 0.f : o.z > cw ? cw : o.z;
+		if (noClip && cw > 0.f) o.z = o.z < -cw ? -cw : o.z > 0.f ? 0.f : o.z;
 		o.w = cw;
 
 		float q0 = 1.f;
+		float chanRG[2][2] = {{0, 0}, {0, 0}};  // for colour texgens
+		for (int c = 0; c < 2; c++)
+			if (srtgChan & (1u << c)) {
+				const float vp[3] = {vx, vy, vz};
+				chanLitRG(c, v, L, r_fmt, vp, pm, chanRG[c]);
+			}
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			float* tc = o.tc[u];
 			if (!utex[u]) {
@@ -4557,12 +7590,17 @@ static void drawTriangles() {
 				continue;
 			}
 			float q = 1.f;
-			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr);
-			if (const EfbCopy* c = ucopy[u]) {  // through the copy's source rectangle into its texture's window
-				float as, bs, at, bt;
-				copyMap(c, as, bs, at, bt);
-				tc[0] = tc[0] * as + bs * q;
-				tc[1] = tc[1] * at + bt * q;
+			texCoord(ucoord[u], v, L, r_fmt, defTex, tc[0], tc[1], u == 0 && st.proj0 ? &q : nullptr, chanRG);
+			if (ucopy[u]) {  // through the copy's source rectangle into its texture's window
+				const float* cm = copyM[u];
+				tc[0] = tc[0] * cm[0] + cm[1] * q;
+				tc[1] = tc[1] * cm[2] + cm[3] * q;
+			}
+			float us, ut;
+			if (pica_tex_uv_scale(utex[u], &us, &ut)) tc[0] *= us, tc[1] *= ut;  // (movie_upload pad)
+			if (indirect && ind[u].on) {  // the indirect stage's coordinates here (offsets: indSubdivide)
+				float* ic = &s_indCrd[(size_t(i) * PICA_MAX_TEX + u) * 2];
+				texCoord(ind[u].coord, v, L, r_fmt, defTex, ic[0], ic[1], nullptr, chanRG);
 			}
 			if (u == 0) q0 = q;
 		}
@@ -4599,6 +7637,12 @@ static void drawTriangles() {
 		o.rgba[3] = clamp255((alphaFromVtx ? v[L.clr[cha] + 3] : matRGBA[3]) * f[3]);
 	}
 	memcpy(oidx, r_idx, size_t(nidx) * 2);
+	if (indirect) {
+		if (!indSubdivide(ind, indKind, st.proj0, n, nidx, s_indCrd.data(), out, oidx, submit)) return;
+		s_fbSplitVerts += s_indOutVtx > n ? s_indOutVtx - n : 0;
+		n = s_indOutVtx;  // the subdivided draw's
+		nidx = s_indOutIdx;
+	}
 
 	if (s_tracing) {
 		float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f, w0 = 1e9f, w1 = -1e9f;
@@ -4608,7 +7652,7 @@ static void drawTriangles() {
 			if (o.w != o.w || o.x != o.x || o.y != o.y) nan++;
 			w0 = o.w < w0 ? o.w : w0, w1 = o.w > w1 ? o.w : w1;
 			if (o.w <= 0.f) continue;
-			const float x = o.x / o.w, y = o.y / o.w, z = o.z / o.w;
+			const float x = o.x / o.w, y = o.y / o.w, z = o.z / o.w + 1.f;  // GameCube depth
 			x0 = x < x0 ? x : x0, x1 = x > x1 ? x : x1, y0 = y < y0 ? y : y0, y1 = y > y1 ? y : y1;
 			z0 = z < z0 ? z : z0, z1 = z > z1 ? z : z1;
 		}
@@ -4631,9 +7675,9 @@ static void drawTriangles() {
 				for (int b = 0; b < 16; b++) snprintf(bytes + 2 * b, 3, "%02x", tp[b]);
 			fprintf(tf(), "[trace]   unit %d: map %d mode %06lx/%06lx\n", u, map,
 			        (unsigned long)(rs.bp[bpTexReg(BP_TX_MODE0, map)] & 0xFFFFFF), (unsigned long)(rs.bp[bpTexReg(BP_TX_MODE1, map)] & 0xFFFFFF));
-			fprintf(tf(), "[trace]   unit %d: map %d fmt %u %ux%u at %p [%s] tlut %03x/%u avg rgba %08lx (min a %u) tc0 %g %g%s\n", u,
+			fprintf(tf(), "[trace]   unit %d: map %d fmt %u %ux%u at %p [%s] tlut %03x/%u avg rgba %08lx (min a %u, max %08lx) tc0 %g %g%s\n", u,
 			        map, (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1, (const void*)rs.texImage[map], bytes,
-			        tl & 0x3FF, (tl >> 10) & 3, (unsigned long)traceTexAvg(map), unsigned(s_traceMinA),
+			        tl & 0x3FF, (tl >> 10) & 3, (unsigned long)traceTexAvg(map), unsigned(s_traceMinA), (unsigned long)s_traceMax,
 			        n ? out[0].tc[u][0] : 0.f, n ? out[0].tc[u][1] : 0.f,
 			        ucopy[u] ? " (EFB copy)" : utex[u] ? "" : " (none)");
 			if (!ucopy[u] && utex[u]) traceTexCheck(tf(), u, map, utex[u]);
@@ -4668,10 +7712,27 @@ static void drawTriangles() {
 				        (unsigned long)nz, (unsigned long)sz);
 			}
 		}
+		for (int p = 0; p < tev.nPairs; p++) {  // textures the draw leaves without a unit (read as a constant)
+			bool has = false;
+			for (int u = 0; u < tev.nUnits; u++) has |= tev.unitPair[u] == p;
+			if (has || tev.pairMap[p] < 0) continue;
+			const int map = tev.pairMap[p];
+			const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)];
+			const uint32_t avg = traceTexAvg(map);
+			fprintf(tf(), "[trace]   pair %d (no unit): map %d fmt %u %ux%u avg rgba %08lx (min a %u, max %08lx)\n", p, map,
+			        (img0 >> 20) & 15, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1, (unsigned long)avg, unsigned(s_traceMinA),
+			        (unsigned long)s_traceMax);
+		}
 		fprintf(tf(), "[trace]   w %g..%g nan %u v0 %g %g %g %g pos %g %g %g pm %u m %g %g %g %g / %g %g %g %g / %g %g %g %g proj %g %g %g %g %g %g %s vp %g %g %g %g %g %g fmt %x\n",
 		        w0, w1, nan, n ? out[0].x : 0.f, n ? out[0].y : 0.f, n ? out[0].z : 0.f, n ? out[0].w : 0.f, p0f[0], p0f[1], p0f[2],
 		        hasMtx ? r_verts[L.mtx] : defPm, m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6], m0[7], m0[8], m0[9], m0[10],
 		        m0[11], p0, p1, p2, p3, p4, p5, ortho ? "ortho" : "persp", vsx, vsy, vsz, vcx, vcy, vcz, r_fmt);
+		// GX fog is not drawn (docs/PORTING.md): its registers, for a draw that has it on (the PC port's
+		// gx_render.cpp decodes them).
+		if ((rs.bp[0xF1] >> 21) & 7)
+			fprintf(tf(), "[trace]   fog type %u: %06x %06x %06x %06x colour %06x\n", unsigned((rs.bp[0xF1] >> 21) & 7),
+			        unsigned(rs.bp[0xEE] & 0xFFFFFF), unsigned(rs.bp[0xEF] & 0xFFFFFF), unsigned(rs.bp[0xF0] & 0xFFFFFF),
+			        unsigned(rs.bp[0xF1] & 0xFFFFFF), unsigned(rs.bp[0xF2] & 0xFFFFFF));
 		uint32_t said = 0;
 		for (uint32_t t = 0; s_traceRectOn && t + 2 < nidx && said < 200; t += 3) {
 			// Its extent on screen, clipped against w > 0 as the GPU clips it (its points in front, and
@@ -4697,10 +7758,11 @@ static void drawTriangles() {
 				const uint32_t i = oidx[t + k];
 				const PicaVtx& o = out[i];
 				const uint8_t* v = r_verts + size_t(i) * r_stride;
-				float pos[3];
-				memcpy(pos, v, 12);
-				fprintf(tf(), " [%u screen %.3f %.3f %.6f w %.3f | pos %.4f %.4f %.4f pm %u | tc0 %.6f %.6f]", unsigned(i), o.x / o.w,
-				        o.y / o.w, o.z / o.w, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1]);
+				float pos[3] = {0.f, 0.f, 0.f};  // (a vertex an indirect draw added, past the game's: none)
+				if (i < r_count) memcpy(pos, v, 12);
+				fprintf(tf(), " [%u screen %.3f %.3f %.6f w %.3f | pos %.4f %.4f %.4f pm %u | tc0 %.6f %.6f q %.6f]", unsigned(i), o.x / o.w,
+				        o.y / o.w, o.z / o.w + 1.f, o.w, pos[0], pos[1], pos[2], unsigned(hasMtx && i < r_count ? v[L.mtx] : defPm), o.tc[0][0], o.tc[0][1],
+				        o.tc[2][0]);
 			}
 			fprintf(tf(), "\n");
 		}
@@ -4732,6 +7794,7 @@ static void drawTriangles() {
 			pica_draw_triangles(out, oidx, nidx, &st);
 		}
 	}
+	if (s_perfTimers && s_lastFb >= 0) s_fbTicks[s_lastFb] += perfTick() - perfXform0;
 }
 
 // The PICA200 draw: r_verts/r_idx hold the batch, rs the register state.
@@ -4754,7 +7817,7 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -4789,11 +7852,15 @@ static uint8_t* s_ring;
 static uint32_t s_ringCap, s_ringMask;
 static std::atomic<uint32_t> s_head{0}, s_tail{0};  // bytes queued (game), bytes done (render)
 static uint32_t s_wpos;                               // game: where the next record goes
-static std::atomic<uint32_t> s_rDone{0};              // display copies the render side finished
 static std::atomic<int> s_rSleeping{0}, s_gSleeping{0};
 static bool s_rtWanted = true;
 static int s_rtCore = -1;                             // the render thread's core; -1: none
 static uint32_t s_gFrames;                            // display copies queued
+// For the movie decoder (thp_3ds.cpp): the frame being recorded, and the frames the render side
+// has finished. GXDrawDone does not wait for the render side, so a THP texture set the player
+// frees after it (THPPlayerDrawDone) may still be read by this frame's draws.
+extern "C" uint32_t GX3DS_FrameRecording(void) { return s_gFrames + 1; }
+extern "C" uint32_t GX3DS_FramesRendered(void) { return s_rDone.load(); }
 static bool s_bNative;                                // the open batch's draws are native J3D ones (j3dBatchNative)
 // Registers written since the last state record (game side).
 static uint32_t s_dBp[8], s_dXm[4], s_dTlut[32];  // BP registers, 16-word XF memory blocks, 512-byte TLUT blocks
@@ -4916,11 +7983,15 @@ static void gameWaitFor(uint64_t& acc, F ready) {
 static void renderDrain();
 static void renderMain(void*);
 
+// settings.txt render_queue_kb (1024 by default; 2048 measured no different on a New 3DS, where no stage
+// filled 1 MB once Bowser's lit draws moved to the GPU). A "queue full" wait in the [perf] line says when
+// a bigger one would help.
+static uint32_t s_ringWant = 1u << 20;
 static void rcInit() {
 	if (s_ring) return;
 	// Small enough to stay in the New 3DS's 2 MB L2 cache: the game thread writes each byte and the
 	// render thread reads it moments later (an 8 MB ring went to memory and back every frame).
-	for (uint32_t cap = 1u << 20; cap >= (1u << 20) && !s_ring; cap >>= 1) {  // (the first state record is ~0.5 MB)
+	for (uint32_t cap = s_ringWant; cap >= (1u << 20) && !s_ring; cap >>= 1) {  // (the first state record is ~0.5 MB)
 		s_ring = static_cast<uint8_t*>(memalign(64, cap));
 		s_ringCap = cap;
 	}
@@ -5245,12 +8316,183 @@ static void enqueueDraw() {
 	rcCommit(uint32_t(size));
 }
 
+// Map copies left out as the same as the last (mapSame, at the copy). Each frame a goop map is drawn
+// from its own last copy plus the frame's stamps, copied out and read back: the GPU's copy and
+// fetch and the render thread's convert cost about 8 ms a frame in Bianco Hills, for a map that
+// changes only while something is sprayed or spreads. Exact: a pass is a function of its draws'
+// inputs (registers, matrices, vertices, the textures it samples) and of the map's last copy; when
+// two copies in a row came out the same (pica_efb_readback_same) under draws whose inputs were the
+// same, the copy is a fixed point of those draws, and every later frame with the same inputs would
+// copy it again. Its copy texture and memory already hold it: the copy and the readback are left out
+// until an input changes. Anything that may change on its own (another map's copy, resident
+// vertices, texture memory the CPU wrote) is hashed with what tells its version, or stops the skip.
+static bool s_mapSameOn = true;  // autorun.txt map_same = off (testing)
+extern "C" void GX3DS_SetMapSame(int on) { s_mapSameOn = on != 0; }
+static uint64_t s_mpHash;  // this pass's draws' inputs so far
+static bool s_mpBad;       // it sampled or drew something whose version is not known
+struct MpTex {
+	const uint8_t* ptr;
+	uint32_t bytes;  // a texture read from memory: checked against the write stamps at the copy
+	uint32_t clock;  // an EFB copy (bytes 0): its copy's writeClock()
+};
+static MpTex s_mpTex[8];
+static uint32_t s_mpNTex;
+struct MapSame {
+	const void* dest;
+	uint64_t hash;      // the inputs of its last copy
+	uint32_t frame;     // that copy's frame (s_rFrames)
+	uint32_t runFrom;   // the first frame of the run of copies with those inputs
+	uint32_t clock;     // writeClock() at that copy
+	const PicaTex* tex;
+	bool fixed;         // two copies in a row in this run came out the same: left out
+};
+static MapSame s_mapSameAt[kMapCopies];
+static void mpBegin() {
+	s_mpHash = 0x6D61705061737331ull;
+	s_mpBad = false;
+	s_mpNTex = 0;
+}
+static void mpNoteTex(const uint8_t* ptr, uint32_t bytes, uint32_t clock) {
+	for (uint32_t i = 0; i < s_mpNTex; i++)
+		if (s_mpTex[i].ptr == ptr && s_mpTex[i].bytes == bytes && s_mpTex[i].clock == clock) return;
+	if (s_mpNTex == 8) {
+		s_mpBad = true;
+		return;
+	}
+	s_mpTex[s_mpNTex++] = MpTex{ptr, bytes, clock};
+}
+// After a map pass's draw: what it drew with, into the pass's hash.
+static void mpNoteDraw(const DrawRec* d, const uint8_t* data, size_t vbytes) {
+	if (s_mpBad) return;
+	if (d->cut) {  // (profile runs)
+		s_mpBad = true;
+		return;
+	}
+	uint32_t bp[256];
+	memcpy(bp, rs.bp, sizeof bp);
+	bp[BP_DRAWDONE] = bp[BP_PE_TOKEN] = bp[BP_PE_TOKEN_INT] = 0;  // frame markers, not drawing state
+	uint64_t h = hashBytes(bp, sizeof bp, s_mpHash);
+	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
+	h = hashBytes(rs.xfReg, sizeof rs.xfReg, h);
+	// The matrices it reads only: the scene's draws rewrite the other slots every frame.
+	const uint32_t ia = rs.xfReg[XFR_MATIDX_A], ib = rs.xfReg[XFR_MATIDX_B];
+	if (d->fmt & VF_MTX) {  // per-vertex indices: any of them
+		h = hashBytes(&rs.xfMem[0], 0x100 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm], 0x60 * 4, h);
+	} else {
+		const uint32_t pos = ia & 63;
+		h = hashBytes(&rs.xfMem[pos * 4], 12 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm + pos * 3], 9 * 4, h);
+		for (uint32_t t = 0; t < 8; t++) {
+			const uint32_t tm = t < 4 ? (ia >> (6 + 6 * t)) & 63 : (ib >> (6 * (t - 4))) & 63;
+			h = hashBytes(&rs.xfMem[tm * 4], 12 * 4, h);
+		}
+	}
+	if (rs.xfReg[XFR_DUALTEX] & 1)
+		for (uint32_t t = 0; t < 8; t++) h = hashBytes(&rs.xfMem[0x500 + (rs.xfReg[XFR_POSTTEX + t] & 63) * 4], 12 * 4, h);
+	bool lit = false;  // lights: when a channel is lit
+	for (uint32_t ch = 0; ch < 4; ch++) lit |= (rs.xfReg[XFR_COLOR0CTRL + ch] >> 1) & 1;
+	if (lit) h = hashBytes(&rs.xfMem[0x600], 0x80 * 4, h);
+	const uint32_t head[6] = {d->cls, d->fmt, d->stride, d->count, d->nidx, uint32_t(d->native) | uint32_t(d->pnMax) << 8};
+	h = hashBytes(head, sizeof head, h);
+	h = hashBytes(&d->L, sizeof d->L, h);
+	h = hashBytes(d->texMtx, sizeof d->texMtx, h);
+	if (d->nspans) {
+		// Resident vertices: a stored run's page and indices are written once and kept until the pages
+		// are emptied (arenaFrameEnd, with the render thread idle), which counts a generation.
+		const uintptr_t at[3] = {uintptr_t(d->arena), uintptr_t(d->bmin), uintptr_t(arenaGeneration())};
+		h = hashBytes(at, sizeof at, h);
+		h = hashBytes(data, size_t(d->nspans) * sizeof(IdxSpan), h);
+	} else {
+		h = hashBytes(data, vbytes + size_t(d->nidx) * 2, h);
+	}
+	// The maps its TEV stages and indirect stages read.
+	uint32_t used = 0;
+	const uint32_t gen = rs.bp[BP_GENMODE], n = ((gen >> 10) & 15) + 1, nInd = (gen >> 16) & 7;
+	for (uint32_t s = 0; s < n; s++) {
+		const uint32_t o = (rs.bp[BP_TREF + (s >> 1)] >> ((s & 1) * 12)) & 0x3FF;
+		if ((o >> 6) & 1) used |= 1u << (o & 7);
+	}
+	for (uint32_t s = 0; s < nInd && s < 4; s++) used |= 1u << ((rs.bp[BP_RAS1_IREF] >> (6 * s)) & 7);
+	for (int m = 0; m < 8; m++) {
+		if (!(used & (1u << m))) continue;
+		const uint8_t* ptr = rs.texImage[m];
+		if (!ptr) continue;
+		if (const EfbCopy* c = findEfbCopy(ptr)) {
+			mpNoteTex(ptr, 0, c->clock);
+			continue;
+		}
+		const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, m)];
+		const uint32_t fmt = (img0 >> 20) & 15;
+		mpNoteTex(ptr, texLevelBytes(fmt, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1), 0);
+		if (fmt >= 8 && fmt <= 10) {  // its palette, in TMEM
+			const uint32_t tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, m)], at = (tlutReg & 0x3FF) << 9;
+			uint32_t bytes = fmt == 8 ? 32 : fmt == 9 ? 512 : 0x8000;
+			if (at + bytes > TMEM_TLUT_SIZE) bytes = at < TMEM_TLUT_SIZE ? TMEM_TLUT_SIZE - at : 0;  // (as textureForMap)
+			h = hashBytes(rs.tlutMem + at, bytes, h);
+		}
+	}
+	s_mpHash = h;
+}
+// At a map's copy (exact, its copy texture c kept): true when it may be left out (see above).
+static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float rowScale) {
+	const bool can = s_mapSameOn && s_mapOn && !s_mpBad && c && trustWriteStamps();
+	MapSame* m = nullptr;
+	for (uint32_t i = 0; i < s_mapSameN && !m; i++)
+		if (s_mapSameAt[i].dest == dest) m = &s_mapSameAt[i];
+	if (!m) {
+		if (!can) return false;
+		if (s_mapSameN < kMapCopies) {
+			m = &s_mapSameAt[s_mapSameN++];
+		} else {  // the one copied longest ago gives way
+			m = &s_mapSameAt[0];
+			for (uint32_t i = 1; i < s_mapSameN; i++)
+				if (s_mapSameAt[i].frame < m->frame) m = &s_mapSameAt[i];
+		}
+		*m = MapSame{dest, 0, 0, 0, 0, nullptr, false};
+	}
+	uint64_t h = s_mpHash;
+	bool ok = can;
+	for (uint32_t i = 0; i < s_mpNTex && ok; i++) {
+		const MpTex& t = s_mpTex[i];
+		if (t.bytes) {
+			// Texture memory: unchanged since this map's last copy, and not the map itself read from
+			// memory (its readbacks write it unstamped).
+			ok = t.ptr != dest && m->frame && unwrittenSince(t.ptr, t.bytes, m->clock);
+			h = hashBytes(&t.ptr, sizeof t.ptr, h);
+		} else if (t.ptr != dest) {  // another copy: which one of it
+			h = hashBytes(&t, sizeof t, h);
+		}
+	}
+	const uint32_t regs[6] = {ctrl, rs.bp[BP_COPY_SRC_TL], rs.bp[BP_COPY_SRC_WH], rs.bp[BP_CLEAR_AR], rs.bp[BP_CLEAR_GB],
+	                          rs.bp[BP_CLEAR_Z]};
+	h = hashBytes(regs, sizeof regs, h);
+	h = hashBytes(&rowScale, sizeof rowScale, h);
+	const bool cont = ok && m->tex == c->tex && m->hash == h && m->frame + 1 == s_rFrames;
+	if (!cont) {
+		m->runFrom = s_rFrames;
+		m->fixed = false;
+	} else if (!m->fixed) {
+		// The readback of a copy after the run's first (the one before it had these inputs and read
+		// this copy texture) wrote what the copy before it did.
+		uint32_t tag;
+		m->fixed = pica_efb_readback_same(dest, &tag) && tag > m->runFrom;
+	}
+	m->hash = h;
+	m->frame = s_rFrames;
+	m->tex = c ? c->tex : nullptr;
+	if (!m->fixed) m->clock = writeClock();
+	if (m->fixed) s_mapSameSkips++;
+	return m->fixed;
+}
+
 // Profile runs (prof_3ds.cpp, part 4; GX3DS_SetDropDraws): the render thread applies every record
 // but draws nothing, so its draw work and the GPU's are gone while the GX thread works as ever.
 static std::atomic<bool> s_dropDraws{false};
 static void renderDraw(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
+	mapPassDraw();
 	if (memcmp(rs.kreg, d->kreg, sizeof rs.kreg) != 0 || memcmp(rs.texImage, d->texImage, sizeof rs.texImage) != 0 ||
 	    rs.copyDest != d->copyDest) {
 		memcpy(rs.kreg, d->kreg, sizeof rs.kreg);
@@ -5276,10 +8518,31 @@ static void renderDraw(const RecHdr* h) {
 	r_bmin = d->bmin;
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
+	if (s_mapOn) mpNoteDraw(d, data, vbytes);
 	free(d->ext);
 }
 
 static void renderCopy(const CopyRec* c);
+static void renderPeek(const uint8_t* body);
+// A draw starts a map pass, or ends one it is not part of (see s_mapOn).
+static void mapPassDraw() {
+	if (!s_mapPassesOn) return;
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	const int y0 = int(tl & 0x7FF) - 342, x0 = int((tl >> 12) & 0x7FF) - 342;
+	const int y1 = int(br & 0x7FF) - 342 + 1, x1 = int((br >> 12) & 0x7FF) - 342 + 1;
+	if (s_mapOn) {
+		if (x0 != s_mapX0 || y0 != s_mapY0 || x1 != s_mapX1 || y1 != s_mapY1) mapPassEnd(true);
+		return;
+	}
+	if (s_mapCurN >= s_mapPrevN) return;
+	const MapCopySeen& p = s_mapPrev[s_mapCurN];
+	if (!p.exact || p.x != x0 || p.y != y0 || p.x + p.w != x1 || p.y + p.h != y1) return;
+	s_mapOn = true;
+	mpBegin();
+	s_mapX0 = x0, s_mapY0 = y0, s_mapX1 = x1, s_mapY1 = y1;
+	s_mapPasses++;
+	pica_efb_map_pass(float(x1), float(y1));
+}
 
 // Native J3D (sms-pc-port patch 0035, gx_fifo.cpp; docs/native-j3d.md stage 1). GX thread: a
 // material's image, the XF words a shape loads, and the native flag of the batches that follow,
@@ -5408,6 +8671,8 @@ static void renderDrain() {
 		case RC_STATE: renderState(body); break;
 		case RC_DRAW: renderDraw(h); break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;
+		case RC_PEEK: renderPeek(body); break;
+		case RC_SCREEN: pica_bottom_pass(body[0]); break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
@@ -5457,6 +8722,123 @@ static void renderMain(void*) {
 	}
 }
 
+// The pixels a counter draw other than one quad passes (TPollutionCounterObj: an object's model
+// textured into its goop map by its own coordinates, drawn from above at a pixel a map texel; the
+// count tells whether the object is clean, which raises Bianco Hills' ramp to the bridge): its
+// triangles rasterised at pixel centres (GX's top-left rule) with the GX thread's matrices, and
+// the map texel under each (nearest) tested. Texgens other than a plain matrix one count 0, as
+// every such draw did before.
+template <class Pass>
+static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, Pass&& passes) {
+	const uint32_t tg = g.xfReg[XFR_TEXGEN + coord];
+	const uint32_t tproj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
+	if (type != 0 || (g.xfReg[XFR_DUALTEX] & 1) || !(row == 0 || (row >= 5 && row <= 12))) return 0;
+	if (row >= 5 && !(s_bfmt & (VF_TEX0 << (row - 5)))) return 0;
+	const VtxFmtLayout& L = vtxFmtLayout(s_bfmt);
+	const uint8_t* base = s_bArena ? s_bArena : s_vdata.data();
+	auto f = [](uint32_t x) {
+		float v;
+		memcpy(&v, &x, 4);
+		return v;
+	};
+	const float p0 = f(g.xfReg[XFR_PROJ]), p1 = f(g.xfReg[XFR_PROJ + 1]), p2 = f(g.xfReg[XFR_PROJ + 2]),
+	            p3 = f(g.xfReg[XFR_PROJ + 3]);
+	const bool ortho = g.xfReg[XFR_PROJ + 6] & 1;
+	const float vsx = f(g.xfReg[XFR_VIEWPORT]), vsy = f(g.xfReg[XFR_VIEWPORT + 1]);
+	const float vcx = f(g.xfReg[XFR_VIEWPORT + 3]) - 342.0f, vcy = f(g.xfReg[XFR_VIEWPORT + 4]) - 342.0f;
+	const uint32_t matA = g.xfReg[XFR_MATIDX_A], matB = g.xfReg[XFR_MATIDX_B];
+	const uint32_t defTm = coord < 4 ? (matA >> (6 + 6 * coord)) & 63 : (matB >> (6 * (coord - 4))) & 63;
+	const uint32_t mode0 = g.bp[bpTexReg(BP_TX_MODE0, map)];
+	const uint32_t wrapS = mode0 & 3, wrapT = (mode0 >> 2) & 3;
+	struct SV {
+		float x, y, iw, u, v;  // screen position, 1/w, texel coordinates over w
+	};
+	auto vert = [&](uint32_t i) {
+		const uint8_t* v = base + size_t(i) * L.stride;
+		float p[3];
+		memcpy(p, v, 12);
+		const uint32_t pm = (s_bfmt & VF_MTX) ? v[L.mtx] : (matA & 63);
+		const float* m = reinterpret_cast<const float*>(&g.xfMem[pm * 4]);
+		const float vx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+		const float vy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+		const float vz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
+		float cx, cy, cw;
+		if (ortho) cx = p0 * vx + p1, cy = p2 * vy + p3, cw = 1.0f;
+		else cx = p0 * vx + p1 * vz, cy = p2 * vy + p3 * vz, cw = -vz;
+		SV o;
+		o.iw = cw != 0.0f ? 1.0f / cw : 0.0f;
+		o.x = vsx * cx * o.iw + vcx;
+		o.y = vsy * cy * o.iw + vcy;
+		float sv[4] = {0, 0, 1, 1};
+		if (row == 0) memcpy(sv, p, 12);
+		else memcpy(sv, v + L.tex[row - 5], 8);
+		if (form == 0 && row < 5) sv[2] = 1.0f;
+		const uint32_t tm = (s_bfmt & VF_MTX) ? v[L.mtx + 1 + coord] : defTm;
+		const float* t = reinterpret_cast<const float*>(&g.xfMem[tm * 4]);
+		float s0 = t[0] * sv[0] + t[1] * sv[1] + t[2] * sv[2] + t[3] * sv[3];
+		float t0 = t[4] * sv[0] + t[5] * sv[1] + t[6] * sv[2] + t[7] * sv[3];
+		if (tproj) {
+			const float q = t[8] * sv[0] + t[9] * sv[1] + t[10] * sv[2] + t[11] * sv[3];
+			if (q != 0.0f) s0 /= q, t0 /= q;
+		}
+		o.u = s0 * float(w) * o.iw;
+		o.v = t0 * float(h) * o.iw;
+		return o;
+	};
+	auto texel = [&](int x, int y) -> int {
+		auto wrap = [](int c, int n, uint32_t mode) {
+			if (mode == 1) return ((c % n) + n) % n;
+			if (mode == 2) {
+				const int p = ((c % (2 * n)) + 2 * n) % (2 * n);
+				return p < n ? p : 2 * n - 1 - p;
+			}
+			return c < 0 ? 0 : c >= n ? n - 1 : c;
+		};
+		x = wrap(x, int(w), wrapS), y = wrap(y, int(h), wrapT);
+		if (fmt == 1) {  // I8: 8x4 tiles of 32 bytes
+			return mem[(uint32_t(y) / 4 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 4) * 8 + x % 8];
+		}
+		const uint8_t b = mem[(uint32_t(y) / 8 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 8) * 4 + (x % 8) / 2];
+		return (x & 1) ? b & 15 : b >> 4;  // I4: 8x8 tiles
+	};
+	uint32_t count = 0;
+	auto tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+		SV a = vert(i0), b = vert(i1), c = vert(i2);
+		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+		if (area == 0.0f || !(a.iw > 0.0f && b.iw > 0.0f && c.iw > 0.0f)) return;
+		if (area < 0.0f) std::swap(b, c), area = -area;
+		const float ia = 1.0f / area;
+		int x0 = int(floorf(std::min({a.x, b.x, c.x}))), x1 = int(ceilf(std::max({a.x, b.x, c.x})));
+		int y0 = int(floorf(std::min({a.y, b.y, c.y}))), y1 = int(ceilf(std::max({a.y, b.y, c.y})));
+		x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, 1023), y1 = std::min(y1, 1023);
+		// Edge (p, q) of a triangle wound this way: a pixel centre on it counts on a top or left edge.
+		auto topLeft = [](const SV& p, const SV& q) { return (p.y == q.y && q.x < p.x) || q.y > p.y; };
+		const bool tl0 = topLeft(b, c), tl1 = topLeft(c, a), tl2 = topLeft(a, b);
+		for (int y = y0; y < y1; y++) {
+			const float py = float(y) + 0.5f;
+			for (int x = x0; x < x1; x++) {
+				const float px = float(x) + 0.5f;
+				const float e0 = (c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x);
+				const float e1 = (a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x);
+				const float e2 = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+				if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) continue;
+				if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2)) continue;
+				const float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
+				const float iw = l0 * a.iw + l1 * b.iw + l2 * c.iw;
+				const float u = (l0 * a.u + l1 * b.u + l2 * c.u) / iw, v = (l0 * a.v + l1 * b.v + l2 * c.v) / iw;
+				if (passes(texel(int(floorf(u)), int(floorf(v))))) count++;
+			}
+		}
+	};
+	if (s_bArena) {
+		for (const IdxSpan& sp : s_bSpans)
+			for (uint32_t k = 0; k + 2 < sp.n; k += 3) tri(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
+	} else {
+		for (size_t k = 0; k + 2 < s_idx.size(); k += 3) tri(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
+	}
+	return count;
+}
+
 // Pixel metrics. The goop counters (TPollutionCounterLayer::drawPollutionLayer) draw each goop map
 // over its own size with an alpha test and read how many pixels passed; the game takes 4 off per
 // polygon it drew, so a read is the pixels passed plus 4 a triangle (as on the GameCube, and in
@@ -5468,15 +8850,18 @@ static void renderMain(void*) {
 // (Sirena Beach's scrubbing episode ended as its timer started) and the unsigned checks as never
 // clean (Noki Bay's goop-sealed rock).
 static void pixMetricCount() {
-	const uint32_t tris = uint32_t(s_idx.size() / 3);
+	// (a resident batch's indices are in its spans: counted as 0 triangles, a counter the game then
+	// took 4 a polygon off went below 0, read as never clean)
+	const uint32_t tris = uint32_t((s_idx.size() + s_bSpanIdx) / 3);
 	s_pmTris += tris;
-	if (s_bArena || s_bclass != PRIM_TRIS || s_bcount != 4 || tris != 2) return;
+	if (s_bclass != PRIM_TRIS || !tris) return;
+	const bool quad = !s_bArena && s_bcount == 4 && tris == 2;
 	const uint32_t n = ((g.bp[BP_GENMODE] >> 10) & 15) + 1;
 	if (n > 4 || ((g.bp[BP_GENMODE] >> 16) & 7) != 0) return;
 	TevSymIn in;
 	memset(&in, 0, sizeof in);
 	in.numStages = int(n);
-	int map = -1;
+	int map = -1, mapCoord = 0;
 	for (uint32_t s = 0; s < n; s++) {
 		in.ce[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
 		in.ae[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
@@ -5488,6 +8873,7 @@ static void pixMetricCount() {
 			const int m = int(in.order[s] & 7);
 			if (map >= 0 && m != map) return;  // one map only
 			map = m;
+			mapCoord = int((in.order[s] >> 3) & 7);
 			in.stagePair[s] = 0;
 		}
 	}
@@ -5523,28 +8909,30 @@ static void pixMetricCount() {
 	// (a word at a time: goop maps are mostly clean, and a zero word is four clean texels)
 	static uint32_t hist[256];
 	memset(hist, 0, sizeof hist);
-	const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
-	uint32_t zeroWords = 0, i = 0;
-	if ((uintptr_t(mem) & 3) == 0) {
-		const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
-		for (; i + 4 <= bytes; i += 4) {
-			const uint32_t x = wp[i >> 2];
-			if (!x) {
-				zeroWords++;
-				continue;
-			}
-			for (int k = 0; k < 4; k++) {
-				const uint8_t b = uint8_t(x >> (8 * k));
-				if (fmt == 1) hist[b]++;
-				else hist[b >> 4]++, hist[b & 15]++;
+	if (quad) {
+		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
+		uint32_t zeroWords = 0, i = 0;
+		if ((uintptr_t(mem) & 3) == 0) {
+			const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
+			for (; i + 4 <= bytes; i += 4) {
+				const uint32_t x = wp[i >> 2];
+				if (!x) {
+					zeroWords++;
+					continue;
+				}
+				for (int k = 0; k < 4; k++) {
+					const uint8_t b = uint8_t(x >> (8 * k));
+					if (fmt == 1) hist[b]++;
+					else hist[b >> 4]++, hist[b & 15]++;
+				}
 			}
 		}
+		for (; i < bytes; i++) {
+			if (fmt == 1) hist[mem[i]]++;
+			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
+		}
+		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	}
-	for (; i < bytes; i++) {
-		if (fmt == 1) hist[mem[i]]++;
-		else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
-	}
-	hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
 	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
 	uint64_t key = 1469598103934665603ull;
 	auto mix = [&](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
@@ -5579,9 +8967,7 @@ static void pixMetricCount() {
 	t->used = ++s_tableClock;
 	const uint32_t ref0 = ac & 0xFF, ref1 = (ac >> 8) & 0xFF, c0 = (ac >> 16) & 7, c1 = (ac >> 19) & 7, op = (ac >> 22) & 3;
 	const int prim[4] = {in.rasConst[0][0], in.rasConst[0][1], in.rasConst[0][2], in.rasConst[0][3]};
-	uint32_t count = 0;
-	for (int v = 0; v < (fmt == 0 ? 16 : 256); v++) {
-		if (!hist[v]) continue;
+	auto passes = [&](int v) {
 		if (!t->pass[v]) {
 			const int tv = fmt == 0 ? v * 17 : v;
 			const int tex[1][4] = {{tv, tv, tv, tv}};
@@ -5590,7 +8976,14 @@ static void pixMetricCount() {
 			const bool p = op == 0 ? (p0 && p1) : op == 1 ? (p0 || p1) : op == 2 ? (p0 != p1) : (p0 == p1);
 			t->pass[v] = p ? 2 : 1;
 		}
-		if (t->pass[v] == 2) count += hist[v];
+		return t->pass[v] == 2;
+	};
+	uint32_t count = 0;
+	if (quad) {
+		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
+			if (hist[v] && passes(v)) count += hist[v];
+	} else {
+		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, passes);
 	}
 	s_pmCount += count;
 	if (s_verbose) {  // each map's count about every 5 s
@@ -5781,7 +9174,8 @@ uint32_t arenaGeneration() { return s_agen; }
 // [3]: where its 16-bit indices are stored (arenaIdxAlloc), [4]: how many (with padding).
 // [5]: the vertices stored (fewer than the run's when duplicates were merged), [6]: bit 0 when its
 // triangles were reordered, [7...]: its vertex reuse (runReuse, kRunStat words).
-static const uint32_t kRunInfo = 7 + kRunStat;
+// [7 + kRunStat]: its block's chunk boxes, [8 + kRunStat]: where in the block its indices start.
+static const uint32_t kRunInfo = 9 + kRunStat;
 
 // Duplicate vertices (the same bytes) are stored once and their indices pointed at that one
 // (s_mergeDup; circle pad right at launch: off).
@@ -5790,6 +9184,10 @@ extern "C" void GX3DS_SetMergeDuplicates(int on) { s_mergeDup = on != 0; }
 // shaded in Delfino Plaza), when merged and the GX state draws them the same in any order
 // (s_reorder; A held at launch: off).
 extern "C" void GX3DS_SetReorder(int on) { s_reorder = on != 0; }
+// Their vertices numbered in spatial order first (spatialTipsify); off: tipsify alone (autorun.txt
+// triangle_order = tipsify, to compare).
+static bool s_spatialOrder = true;
+extern "C" void GX3DS_SetSpatialOrder(int on) { s_spatialOrder = on != 0; }
 // The current GX state draws a run's triangles the same in any order: depth test and update on with
 // an ordering compare (less or greater, with or without equal), and no blending, logic op or
 // subtraction. (Exactly equal depths still go to the later triangle: coplanar overlaps in one run.)
@@ -5835,6 +9233,79 @@ static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stri
 // Tipsify (Sander, Nehab and Barczak 2007): the triangles reordered for a FIFO vertex cache of k
 // entries, each keeping its winding. For the [perf] estimate only (runReuse): reordering changes
 // the drawing order, which blended triangles show.
+static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out);
+// Tipsify over a run whose vertices are first numbered in its triangles' spatial order (Morton order of
+// their centres in the run's box). Tipsify goes from a triangle to its neighbours; where it runs out of
+// them it starts again from the lowest-numbered vertex still in use, anywhere in the run as stored,
+// so the chunks off-screen culling tests (chunkCull) spread over the run: renumbered, that vertex is
+// the next one in space. Azahar, per frame, against tipsify alone: Delfino Plaza 94.8K indices left out
+// (70.4K) and 62.7K vertices shaded by a 16-entry cache after culling (74.1K); Bianco Hills 27.0K
+// (25.0K) and 86.7K (87.6K). Cutting the spatial order into groups tipsified apiece culled as well but
+// shaded up to 26% more in Bianco Hills (the cache starting over at each group).
+static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
+                         std::vector<uint32_t>& out) {
+	static std::vector<std::pair<uint32_t, uint32_t>> key;
+	static std::vector<uint32_t> gidx, back, sub;
+	const uint32_t nt = nidx / 3;
+	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+	auto P = [&](uint32_t v, int k) {
+		float q;
+		memcpy(&q, pos + size_t(v) * stride + 4 * k, 4);
+		return q;
+	};
+	for (uint32_t i = 0; i < nt * 3; i++)
+		for (int k = 0; k < 3; k++) {
+			const float q = P(idx[i], k);
+			if (q < lo[k]) lo[k] = q;
+			if (q > hi[k]) hi[k] = q;
+		}
+	for (int k = 0; k < 3; k++)
+		if (!(lo[k] >= -FLT_MAX && hi[k] <= FLT_MAX)) {  // not finite: the order as it is
+			out.assign(idx, idx + nt * 3);
+			return;
+		}
+	auto spread = [](uint32_t x) {  // 10 bits to every third of 30
+		x &= 1023;
+		x = (x | (x << 16)) & 0x030000FF;
+		x = (x | (x << 8)) & 0x0300F00F;
+		x = (x | (x << 4)) & 0x030C30C3;
+		x = (x | (x << 2)) & 0x09249249;
+		return x;
+	};
+	key.resize(nt);
+	for (uint32_t t = 0; t < nt; t++) {
+		uint32_t m = 0;
+		for (int k = 0; k < 3; k++) {
+			const float c = (P(idx[3 * t], k) + P(idx[3 * t + 1], k) + P(idx[3 * t + 2], k)) / 3.f;
+			const float span = hi[k] - lo[k];
+			const uint32_t q = span > 0 ? uint32_t(std::min(1023.f, (c - lo[k]) / span * 1023.f)) : 0;
+			m |= spread(q) << k;
+		}
+		key[t] = {m, t};
+	}
+	std::stable_sort(key.begin(), key.end());
+	out.clear();
+	{
+		gidx.clear();
+		back.clear();
+		static std::vector<uint32_t> num;
+		uint32_t nv = 0;
+		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
+		num.assign(nv, ~0u);
+		for (uint32_t i = 0; i < nt; i++)
+			for (int j = 0; j < 3; j++) {
+				const uint32_t v = idx[3 * key[i].second + j];
+				if (num[v] == ~0u) {
+					num[v] = uint32_t(back.size());
+					back.push_back(v);
+				}
+				gidx.push_back(num[v]);
+			}
+		tipsify(gidx.data(), uint32_t(gidx.size()), uint32_t(back.size()), 16, sub);
+		if (sub.size() != gidx.size()) sub = gidx;
+		for (uint32_t l : sub) out.push_back(back[l]);
+	}
+}
 static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
 	static std::vector<uint32_t> start, adj, live, ctime, dead;
 	static std::vector<uint8_t> done;
@@ -5955,7 +9426,9 @@ static void runReuse(const uint8_t* verts, uint32_t n, uint32_t stride, const ui
 struct IdxBlock {
 	uint16_t* base;
 	uint32_t cap, used;  // indices
+	float* box;          // per kChunk indices of the block: the box of their vertices (chunkCull)
 };
+
 static std::vector<IdxBlock> s_ablocks;
 static const uint32_t kIdxBlock = 128u << 10;  // indices (256 KB)
 static uint16_t* arenaIdxAlloc(ArenaPage& pg, uint32_t n) {
@@ -5973,8 +9446,19 @@ static uint16_t* arenaIdxAlloc(ArenaPage& pg, uint32_t n) {
 	if (s_abytes + bytes > kArenaMax || pica_linear_free() <= kArenaReserve + bytes) return nullptr;
 	uint16_t* p = static_cast<uint16_t*>(pica_linear_alloc(bytes));
 	if (!p) return nullptr;
+	const uint32_t chunks = bytes / 2 / kChunk + 1;
+	float* box = static_cast<float*>(malloc(size_t(chunks) * 6 * sizeof(float)));
+	if (!box) {
+		pica_linear_free_block(p);
+		return nullptr;
+	}
+	for (uint32_t c = 0; c < chunks; c++) {
+		float* b = box + 6 * c;
+		b[0] = b[1] = b[2] = FLT_MAX;
+		b[3] = b[4] = b[5] = -FLT_MAX;
+	}
 	s_abytes += bytes;
-	s_ablocks.push_back(IdxBlock{p, bytes / 2, n});
+	s_ablocks.push_back(IdxBlock{p, bytes / 2, n, box});
 	pg.iblock = int(s_ablocks.size() - 1);
 	return p;
 }
@@ -6028,7 +9512,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 		s_abytes += bytes;
 	}
 	ArenaPage& pg = s_apages[size_t(pi)];
-	const uint32_t nstore = (nidx & 1) ? nidx + 3 : nidx;
+	const uint32_t nstore = (nidx + 5) / 6 * 6;  // even (4-byte aligned starts), and whole triangles (chunkCull)
 	// (n and the page were chosen for the run's own vertex count: merging only stores fewer)
 	uint16_t* ix = arenaIdxAlloc(pg, nstore);
 	if (!ix) {
@@ -6056,7 +9540,8 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 		const int why = orderWhy();
 		s_reordWhy[why] += nidx;
 		if (s_reorder && ntri >= 6 && why == 0) {
-			tipsify(merged.data(), ntri, nstored, 16, order);
+			if (s_spatialOrder) spatialTipsify(merged.data(), ntri, dst, stride, order);
+			else tipsify(merged.data(), ntri, nstored, 16, order);
 			if (order.size() == ntri) {
 				memcpy(merged.data(), order.data(), size_t(ntri) * 4);
 				flags |= 1;
@@ -6069,6 +9554,22 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	}
 	for (uint32_t i = nidx; i < nstore; i++) ix[i] = ix[nidx - 1];
 	pica_flush(ix, nstore * 2);
+	const IdxBlock& blk = s_ablocks[size_t(pg.iblock)];
+	const uint32_t at = uint32_t(ix - blk.base);
+	for (uint32_t i = 0; i < nstore; i++) {
+		float* b = blk.box + 6 * ((at + i) / kChunk);
+		float q[3];
+		memcpy(q, pg.base + size_t(ix[i]) * stride, 12);  // the position, three floats at the start
+		for (int k = 0; k < 3; k++) {
+			if (!(q[k] >= -FLT_MAX && q[k] <= FLT_MAX)) {  // not finite: the chunk is never left out
+				b[k] = -INFINITY;
+				b[3 + k] = INFINITY;
+				continue;
+			}
+			if (q[k] < b[k]) b[k] = q[k];
+			if (q[k] > b[3 + k]) b[3 + k] = q[k];
+		}
+	}
 	pica_flush(dst, nstored * stride);
 	pg.used += nstored;
 	const size_t io = s_aidx.size() + kRunInfo;
@@ -6078,6 +9579,8 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	s_aidx[io - kRunInfo + 4] = nstore;
 	s_aidx[io - kRunInfo + 5] = nstored;
 	s_aidx[io - kRunInfo + 6] = flags;
+	s_aidx[io - kRunInfo + 7 + kRunStat] = uint32_t(uintptr_t(blk.box));
+	s_aidx[io - kRunInfo + 8 + kRunStat] = at;
 	runReuse(verts, n, stride, idx, nidx, &s_aidx[io - kRunInfo + 7]);
 	{
 		// the vertices a 16-entry FIFO cache shades for the indices as stored (merged, reordered)
@@ -6143,8 +9646,11 @@ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& r
 		s_reordDraws++;
 		if (!orderFree()) s_reordUnsafe++;
 	}
-	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix) s_bSpans.back().n += ns;
-	else s_bSpans.push_back(IdxSpan{ix, ns});
+	const float* box = reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat]));
+	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix && s_bSpans.back().box == box)
+		s_bSpans.back().n += ns;
+	else
+		s_bSpans.push_back(IdxSpan{ix, ns, box, info[8 + kRunStat]});
 	s_bSpanIdx += ns;
 }
 
@@ -6167,7 +9673,10 @@ static void arenaFrameEnd(bool force) {
 	pica_gpu_idle();  // every queued frame done with the pages
 	for (const ArenaPage& p : s_apages) pica_linear_free_block(p.base);
 	s_apages.clear();
-	for (const IdxBlock& b : s_ablocks) pica_linear_free_block(b.base);
+	for (const IdxBlock& b : s_ablocks) {
+		pica_linear_free_block(b.base);
+		free(b.box);
+	}
 	s_ablocks.clear();
 	for (int& p : s_apageFor) p = -1;
 	s_aidx.clear();
@@ -6191,6 +9700,11 @@ static void arenaFrameEnd(bool force) {
 // commands as soon as the first chunk fills, and 64 KB ones left it idle longer at each frame's
 // start, on the frame's critical path in Azahar (41.5 -> 38.6 ms a frame with 16 KB ones).
 static const uint32_t kStreamChunk = 8u << 10, kStreamChunks = 32;
+// Each chunk's size (settings.txt gx_queue_kb, the whole queue: 32 chunks of it), fixed at GXInit.
+// 1 MB by default: the game writes a frame's draws in bursts faster than the GX thread parses them, and
+// with 256 KB it waited for a free chunk (9 ms a frame in Gelato on a New 3DS) while the GX thread then
+// sat idle through the game's logic. With room for the burst the two overlap: Gelato 53.7 -> 47.5 ms.
+static uint32_t s_sChunkBytes = 4 * kStreamChunk;
 static uint8_t* s_sChunk[kStreamChunks];
 static uint32_t s_sLen[kStreamChunks];
 // Which buffer each chunk fills (by chunk number), and the buffers free. Taken in turn, or with
@@ -6261,7 +9775,7 @@ uint32_t GXPC_StreamPuts;
 extern "C" uint64_t GX3DS_StreamWritten(void) { return s_sBytesSent + GXPC_PipeLen; }
 
 static uint8_t* streamSwap(uint8_t* buf, uint32_t len, uint32_t* cap) {
-	*cap = kStreamChunk;
+	*cap = s_sChunkBytes;
 	if (buf) {
 		s_sBytesSent += len;
 		s_sLen[s_sHead.load(std::memory_order_relaxed) % kStreamChunks] = len;
@@ -6407,6 +9921,101 @@ static bool streamCopyList(const void* list, uint32_t n) {
 	return hit;
 }
 
+static void peekQueue(uint16_t token);  // the EFB peeks' snapshots (below)
+// EFB peeks (GXPeekZ, GXPeekARGB). The game peeks from draw-sync callbacks, at points of the frame
+// its tokens mark: the sun's glare reads the depth at 17 points over the sun after the opaque scene
+// (TSunModel::getZBufValue, token 0x7D: 0xFFFFFF where nothing was drawn, so the sun shows there),
+// and Mario's occlusion probe reads the alpha at his screen position after a cube drawn there with
+// destination alpha 0x10 (TMario::drawSyncCallback: 0x10 in view, else hidden, which draws his
+// silhouette through what hides him). Here the GX thread passes a token long before the GPU draws
+// that point, so the EFB cannot be read in the callback. Instead, a callback's peeks are noted (the
+// token and the points' box), and from then on when the GX thread passes that token, a window of
+// the EFB around those points (depth, or colour's alpha) is copied at that place in the frame and
+// read back (pica_efb_readback_flag, two frames later); a peek answers from the newest window that
+// has arrived and holds its point: a value two to three frames old, as from a GPU that far behind.
+// Until one has (the first frames, or a point outside it), the old answers: depth 0 (the sun
+// hidden) and alpha 0x10 (Mario in view). Colour peeks give the alpha only (red, green, blue 0):
+// the one caller reads nothing else.
+static const int kPeekKinds = 2, kPeekSlots = 4, kPeekMax = 128, kPeekMargin = 16;  // kinds: 0 alpha, 1 depth
+struct PeekSlot {
+	volatile uint32_t done;  // the seq it holds once written (render thread)
+	volatile uint32_t seq;
+	volatile int16_t x, y, w, h;  // EFB pixels
+	uint8_t* buf;                 // GX tiles: A8 (8x4), Z24X8 (4x4, 64 bytes)
+};
+alignas(32) static uint8_t s_peekBufA[kPeekSlots][kPeekMax * kPeekMax], s_peekBufZ[kPeekSlots][kPeekMax * kPeekMax * 4];
+static PeekSlot s_peekSlot[kPeekKinds][kPeekSlots] = {
+    {{0, 0, 0, 0, 0, 0, s_peekBufA[0]}, {0, 0, 0, 0, 0, 0, s_peekBufA[1]}, {0, 0, 0, 0, 0, 0, s_peekBufA[2]}, {0, 0, 0, 0, 0, 0, s_peekBufA[3]}},
+    {{0, 0, 0, 0, 0, 0, s_peekBufZ[0]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[1]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[2]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[3]}}};
+static std::atomic<uint32_t> s_peekWantToken[kPeekKinds] = {{0x10000u}, {0x10000u}};  // none: 0x10000
+static std::atomic<uint64_t> s_peekWantBox[kPeekKinds];  // x0, y0, x1, y1 (16 bits each)
+static uint32_t s_peekSeq[kPeekKinds];   // GX thread: snapshots queued
+static uint16_t s_peekToken;             // game thread: the token whose callback runs
+static uint32_t s_peekCall, s_peekBoxCall[kPeekKinds];  // game thread: callbacks so far; the box's callback
+static int s_peekBox[kPeekKinds][4];
+static uint32_t s_peekAsked[kPeekKinds], s_peekHit[kPeekKinds];
+struct PeekRec {
+	uint8_t kind, slot;
+	uint16_t token;
+	uint32_t seq;
+	int16_t x, y, w, h;
+};
+
+// Game thread: the point noted for the next frames' snapshots, and the value from the newest one.
+static bool peekRead(int kind, int x, int y, uint32_t* out) {
+	if (!s_pmInToken) return false;  // (not from a callback: no token to snapshot at)
+	s_peekAsked[kind]++;
+	int* b = s_peekBox[kind];
+	if (s_peekBoxCall[kind] != s_peekCall || s_peekWantToken[kind].load(std::memory_order_relaxed) != s_peekToken) {
+		s_peekBoxCall[kind] = s_peekCall;
+		b[0] = b[2] = x, b[1] = b[3] = y;
+		s_peekWantToken[kind].store(s_peekToken, std::memory_order_relaxed);
+	} else {
+		b[0] = std::min(b[0], x), b[1] = std::min(b[1], y), b[2] = std::max(b[2], x), b[3] = std::max(b[3], y);
+	}
+	s_peekWantBox[kind].store(uint64_t(uint16_t(b[0])) | uint64_t(uint16_t(b[1])) << 16 | uint64_t(uint16_t(b[2])) << 32 |
+	                              uint64_t(uint16_t(b[3])) << 48,
+	                          std::memory_order_release);
+	const PeekSlot* best = nullptr;
+	uint32_t bestSeq = 0;
+	for (const PeekSlot& sl : s_peekSlot[kind]) {
+		const uint32_t d = sl.done;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (!d || d != sl.seq || d <= bestSeq) continue;
+		if (x < sl.x || y < sl.y || x >= sl.x + sl.w || y >= sl.y + sl.h) continue;
+		best = &sl;
+		bestSeq = d;
+	}
+	if (!best) return false;
+	const int u = x - best->x, v = y - best->y;
+	uint32_t val;
+	if (kind == 1) {
+		const uint8_t* t = best->buf + (uint32_t(v >> 2) * uint32_t((best->w + 3) / 4) + uint32_t(u >> 2)) * 64 +
+		                   uint32_t(v & 3) * 8 + uint32_t(u & 3) * 2;
+		val = uint32_t(t[1]) << 16 | uint32_t(t[32]) << 8 | t[33];
+	} else {
+		val = uint32_t(best->buf[(uint32_t(v >> 2) * uint32_t((best->w + 7) / 8) + uint32_t(u >> 3)) * 32 +
+		                         uint32_t(v & 3) * 8 + uint32_t(u & 7)]) << 24;
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (best->done != bestSeq) return false;  // reused meanwhile
+	if (++s_peekHit[kind] % 1000 == 1)
+		fprintf(stderr, "[gx3ds] EFB peeks (%s): %lu of %lu answered from a snapshot\n", kind ? "depth" : "alpha",
+		        (unsigned long)s_peekHit[kind], (unsigned long)s_peekAsked[kind]);
+	*out = val;
+	return true;
+}
+
+uint32_t peekColor(int x, int y) {
+	uint32_t v;
+	return peekRead(0, x, y, &v) ? v : 0x10000000u;
+}
+uint32_t peekZ(int x, int y) {
+	uint32_t v;
+	return peekRead(1, x, y, &v) ? v : 0;
+}
+
+
 // Draw-sync tokens, GX thread -> game thread.
 static const uint32_t kTokens = 256;
 static uint16_t s_tok[kTokens];
@@ -6419,6 +10028,7 @@ static void streamToken(uint16_t t) {
 		if (!s_tokDropped++) fprintf(stderr, "[gx3ds] draw-sync tokens not taken by the game: dropped\n");
 		return;
 	}
+	peekQueue(t);
 	s_tok[h % kTokens] = t;
 	s_tokMetric[h % kTokens] = s_pmCount + 4 * s_pmTris;
 	s_pmActive = false;  // a count runs from its clear to the token its read waits for
@@ -6433,6 +10043,8 @@ static void streamTokenPoll() {
 		const uint16_t token = s_tok[t % kTokens];
 		s_pmTokenValue = s_tokMetric[t % kTokens];
 		s_tokTail.store(t + 1, std::memory_order_release);
+		s_peekToken = token;
+		s_peekCall++;
 		if (!drawSyncCallback) continue;
 		GXPC_DrawSyncCalls++;
 		const uint64_t t0 = svcGetSystemTick();
@@ -6502,7 +10114,7 @@ static void gxMain(void*) {
 static void streamStart() {
 	if (!s_gxWanted || !s_rtWanted) return;
 	for (uint32_t i = 0; i < kStreamChunks; i++) {
-		s_sChunk[i] = static_cast<uint8_t*>(memalign(64, kStreamChunk));
+		s_sChunk[i] = static_cast<uint8_t*>(memalign(64, s_sChunkBytes));
 		if (!s_sChunk[i]) {
 			fprintf(stderr, "[gx3ds] no memory for the GX thread's buffers: GX on the game thread\n");
 			return;
@@ -6528,10 +10140,14 @@ static void streamStart() {
 	s_streamOn = true;
 	GXPC_SetStream(streamSwap, streamToken);
 	fprintf(stderr, "[gx3ds] GX thread on core 1: the game thread only writes commands (%u KB of buffers)\n",
-	        unsigned(kStreamChunk * kStreamChunks >> 10));
+	        unsigned(s_sChunkBytes * kStreamChunks >> 10));
 }
 
 static bool streamOn() { return s_streamOn; }
+// Game thread (or the threads taking turns with it): the frame it records, counted there (the GX
+// thread's s_gFrames lags while it parses the queue).
+uint32_t gameFrameRecording() { return (s_streamOn ? s_sFramesSent : s_gFrames) + 1; }
+extern "C" uint32_t GX3DS_GameFramesSent(void) { return gameFrameRecording() - 1; }  // (THPPlayer's PlayControl)
 extern "C" uint64_t GXPC_OpTicks[10];
 extern uint32_t GXPC_WrAll[2][3], GXPC_WrSame[2][3], GXPC_BpSame[256], GXPC_CpSame[256];  // patch 0022
 extern uint32_t GXPC_WrFilter[2][3];
@@ -6715,10 +10331,12 @@ void executeCopy(uint32_t ctrl) {
 		// Out of heap (main.cpp's out-of-memory handler gave its reserve back): the same, and the reserve
 		// taken again.
 		const bool relief = SMS3DS_MemReserveSpent && SMS3DS_MemReserveSpent();
-		if (s_newStage.load(std::memory_order_relaxed) || relief) {
+		const bool newStage = s_newStage.load(std::memory_order_relaxed);
+		if (newStage || relief) {
 			const uint32_t n = GXPC_DlEntryCount(), kb = uint32_t(GXPC_DlCacheBytes() >> 10);
 			if (GXPC_DlCacheClearNow()) {
 				s_newStage.store(false);
+				if (newStage) s_stageFrame.store(s_gFrames, std::memory_order_release);
 				s_aresetDue = fresh = true;
 				fprintf(stderr, "[gx] %s: the display-list cache (%lu lists, %lu KB) and the resident vertex pages (%lu KB) emptied\n",
 				        relief ? "out of heap" : "new stage", (unsigned long)n, (unsigned long)kb, (unsigned long)(s_abytes >> 10));
@@ -6727,6 +10345,128 @@ void executeCopy(uint32_t ctrl) {
 		}
 		arenaFrameEnd(fresh);
 		if (s_rtCore >= 0) gameWaitFor(s_gWait[1], [] { return s_gFrames - s_rDone.load() <= 1; });
+	}
+}
+
+// GX thread, at a token: the EFB windows the peeks of its callback want (peekRead), queued here
+// in the frame, after the draws before the token.
+static void peekQueue(uint16_t token) {
+	if (!s_ready) return;
+	for (int k = 0; k < kPeekKinds; k++) {
+		if (s_peekWantToken[k].load(std::memory_order_relaxed) != token) continue;
+		const uint64_t b = s_peekWantBox[k].load(std::memory_order_acquire);
+		const int x0 = int(b & 0xFFFF), y0 = int((b >> 16) & 0xFFFF), x1 = int((b >> 32) & 0xFFFF), y1 = int(b >> 48);
+		if (x1 < x0 || y1 < y0) continue;
+		// The box and a margin (the points move between frames), in 8-pixel steps, at most kPeekMax
+		// across (centred on the box when it is wider).
+		auto span = [](int lo, int hi, int* o, int* n) {
+			int w = std::min(kPeekMax, (hi - lo + 1 + 2 * kPeekMargin + 7) & ~7);
+			int a = (lo + hi + 1) / 2 - w / 2;
+			a = std::max(0, std::min(a, 1023 - w + 1));
+			*o = a;
+			*n = w;
+		};
+		int x, y, w, h;
+		span(x0, x1, &x, &w);
+		span(y0, y1, &y, &h);
+		const uint32_t seq = ++s_peekSeq[k];
+		PeekSlot& sl = s_peekSlot[k][seq % kPeekSlots];
+		sl.done = 0;
+		std::atomic_thread_fence(std::memory_order_release);
+		sl.seq = seq;
+		sl.x = int16_t(x), sl.y = int16_t(y), sl.w = int16_t(w), sl.h = int16_t(h);
+		flushBatch();
+		rcInit();
+		emitState();
+		const uint32_t size = uint32_t(sizeof(RecHdr) + sizeof(PeekRec) + 7) & ~7u;
+		uint8_t* p = rcReserve(size);
+		RecHdr* hd = reinterpret_cast<RecHdr*>(p);
+		hd->type = RC_PEEK;
+		hd->size = size;
+		PeekRec* r = reinterpret_cast<PeekRec*>(p + sizeof(RecHdr));
+		r->kind = uint8_t(k);
+		r->slot = uint8_t(seq % kPeekSlots);
+		r->token = token;
+		r->seq = seq;
+		r->x = int16_t(x), r->y = int16_t(y), r->w = int16_t(w), r->h = int16_t(h);
+		rcCommit(size);
+	}
+}
+
+// The HUD on the bottom screen (settings.txt hud_screen = bottom). The game thread marks where the HUD's
+// draws start and end (decomp patch 3ds-0038, TGCConsole2::perform; SMS3DS_HudScreen), as a command in
+// the stream (kStreamOpScreen, GXPC_StreamScreen); the GX thread ends its batch there and queues the
+// switch (screenSwitch), and the render side draws what follows on the bottom screen's picture
+// (pica_bottom_pass), the 640x448 GX pixels over its 320x240.
+static bool s_hudBottom;
+extern "C" void GXPC_StreamScreen(uint8_t bottom);  // gx_fifo.cpp (patch 0057)
+extern "C" void GX3DS_SetHudScreen(int bottom) {
+	s_hudBottom = bottom != 0;
+	pica_set_hud_bottom(s_hudBottom);
+}
+extern "C" int SMS3DS_HudAlways(void) { return s_hudBottom; }  // decomp patch 3ds-0038: the HUD always shown
+// The mode byte goes through the stream as is: pica_bottom_pass lists them (the HUD redrawn only
+// where it changed: TGCConsole2's SMS3DS_DrawHud, decomp patch 3ds-0038).
+extern "C" void SMS3DS_HudScreen(int mode) {
+	if (s_hudBottom) GXPC_StreamScreen(uint8_t(mode));
+}
+// The rectangles those modes use (read by the render side when it gets to them: a ring of 16), and
+// whether the picture was cleared since (a frame without the HUD).
+extern "C" int SMS3DS_HudRect(int slot, int x0, int y0, int x1, int y1) { return pica_bottom_rect(slot, x0, y0, x1, y1); }
+extern "C" int SMS3DS_HudLost(void) { return pica_bottom_lost(); }
+extern "C" int SMS3DS_HudRectsApart(int slotA, int slotB) { return pica_bottom_apart(slotA, slotB); }
+// settings.txt hud_redraw: changes (default: the bottom screen's HUD redrawn only where it changed)
+// or always (all of it every frame, as the top screen's).
+static bool s_hudRedrawAlways;
+extern "C" void GX3DS_SetHudRedraw(int always) {
+	s_hudRedrawAlways = always != 0;
+	pica_set_hud_cache(s_hudBottom && !s_hudRedrawAlways);
+}
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
+void screenSwitch(uint8_t bottom) {
+	if (batchHasVertices()) flushBatch();
+	rcInit();
+	emitState();
+	const uint32_t size = uint32_t(sizeof(RecHdr) + 8 + 7) & ~7u;
+	uint8_t* p = rcReserve(size);
+	RecHdr* hd = reinterpret_cast<RecHdr*>(p);
+	hd->type = RC_SCREEN;
+	hd->size = size;
+	p[sizeof(RecHdr)] = bottom;
+	rcCommit(size);
+}
+
+// Render side: the window copied (depth as is, colour with its alpha in all four channels) and
+// read back into the slot.
+static void renderPeek(const uint8_t* body) {
+	const PeekRec* r = reinterpret_cast<const PeekRec*>(body);
+	mapPassEnd(true);
+	static PicaTex* tex[kPeekKinds];
+	static bool said[kPeekKinds];
+	const float rx = r->x, ry = r->y, rw = r->w, rh = r->h, rowScale = efbRowScale();
+	uint16_t tw, th;
+	float win[4];
+	pica_copy_tex_layout(rx, ry, rw, rh, 0, 1, rowScale, &tw, &th, win);
+	PicaTex*& t = tex[r->kind];
+	if (t && !pica_copy_tex_fits(t, tw, th, 0)) {
+		pica_tex_free(t);
+		t = nullptr;
+	}
+	if (!t) t = pica_copy_tex_create(tw, th, 0);
+	if (!t) return;
+	PeekSlot& sl = s_peekSlot[r->kind][r->slot];
+	if (r->kind == 1) {
+		pica_efb_depth_copy_to(t, win, rowScale);
+		pica_efb_readback_flag(t, sl.buf, r->w, r->h, (r->w + 3) / 4, 6, rx, ry, rw, rh, &sl.done, r->seq);
+	} else {
+		const bool noAlpha = (rs.bp[BP_PE_CONTROL] & 7) != 1;  // EFB alpha reads as 1 without it
+		pica_efb_copy_to_ch(t, noAlpha, 3, win, rowScale);
+		pica_efb_readback_flag(t, sl.buf, r->w, r->h, (r->w + 7) / 8, 3, rx, ry, rw, rh, &sl.done, r->seq);
+	}
+	if (!said[r->kind]) {
+		said[r->kind] = true;
+		fprintf(stderr, "[gx3ds] EFB peeks: token %u reads the %s, from a %dx%d window at %d,%d copied there\n",
+		        unsigned(r->token), r->kind ? "depth" : "alpha", r->w, r->h, r->x, r->y);
 	}
 }
 
@@ -6773,9 +10513,35 @@ static void renderCopy(const CopyRec* cr) {
 	bool disp = (ctrl >> 14) & 1;  // copy to the external frame buffer: the frame is done
 	bool clear = (ctrl >> 11) & 1;
 	bool leftOut = false;  // a colour copy, and its clear, left out (GX3DS_SetSkipColourCopies)
+	bool skipMap = false;  // a map's copy left out, its clear kept (see s_mapSkipped)
+	if (disp) mapPassEnd(true);  // a map pass the frame ended without its copy
 	if (!disp) {
 		s_texCopies++;
 		s_afterTexCopy = true;
+		{  // this copy, for the next frame's map passes; a map pass not ended by it ends here
+			const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
+			const uint32_t f = ((ctrl >> 3) & 1) << 3 | ((ctrl >> 4) & 7);
+			// Not A8 (7): the game's A8 copies are not maps but screens the GPU alone reads (Sirena's
+			// Phantamanta shadow, 640x448; the bath water). As one, Sirena's started a pass at the
+			// first full-screen draw after the copy before it, and everything until its own, the heat haze among it,
+			// was drawn at 512x256's scale on a smaller render_size: the haze's picture came back
+			// enlarged over the scene, doubled.
+			const MapCopySeen m{int(tl & 0x3FF), int((tl >> 10) & 0x3FF), int(wh & 0x3FF) + 1, int((wh >> 10) & 0x3FF) + 1,
+			                    f == 1 || (f >= 8 && f <= 10)};
+			if (s_mapOn && (!m.exact || m.x != s_mapX0 || m.y != s_mapY0 || m.x + m.w != s_mapX1 || m.y + m.h != s_mapY1))
+				mapPassEnd(true);
+			const MapCopySeen* p = s_mapCurN < s_mapPrevN ? &s_mapPrev[s_mapCurN] : nullptr;
+			const bool predicted = p && p->exact && p->x == m.x && p->y == m.y && p->w == m.w && p->h == m.h;
+			// A map's copy that came where none was the frame before (a stage's first frame): its pass
+			// was drawn at render_size's scale, and read back it would leave the map that coarse for
+			// good (each frame draws the last copy back). Left out: the map stays as it was in memory,
+			// which this frame's draws then read, and only this frame's stamps are lost. (Predicted but
+			// not drawn as one, its scissor not the copy's rectangle: copied as before.)
+			skipMap = s_mapPassesOn && m.exact && !s_mapOn && !predicted;
+			if (skipMap) s_mapSkipped++;
+			if (s_mapCurN < kMapCopies) s_mapCur[s_mapCurN] = m;
+			s_mapCurN++;
+		}
 		const void* d = rs.copyDest;
 		// BP 0x49: top-left (x, y), 0x4A: size - 1 (w, h), in EFB pixels.
 		const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
@@ -6792,6 +10558,11 @@ static void renderCopy(const CopyRec* cr) {
 		pica_copy_tex_layout(rx, ry, rw, rh, half, exact, rowScale, &tw, &th, win);
 		const int rgb565 = cfmt == 4;  // RGB565: no alpha to keep
 		EfbCopy* c = d ? findEfbCopy(d) : nullptr;
+		if (skipMap && c) {  // draws read the map's memory instead
+			pica_tex_free(c->tex);
+			s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+			c = nullptr;
+		}
 		// Another size or format than its last copy: a new texture. Not for a copy that is not a map
 		// while its texture has the format and at least half the size: that holds the copy's window
 		// as well (finer or coarser), and making the texture again each time the size changed, with
@@ -6811,7 +10582,7 @@ static void renderCopy(const CopyRec* cr) {
 				}
 			}
 		}
-		if (d && !c) {
+		if (d && !c && !skipMap) {
 			// The least recently sampled copy other than a map (exact) first, else any (-1: none).
 			auto victim = [&](bool mapsToo) {
 				int v = -1;
@@ -6828,7 +10599,9 @@ static void renderCopy(const CopyRec* cr) {
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
 				s_efbCopies.erase(s_efbCopies.begin() + v);
 			}
-			PicaTex* t = pica_copy_tex_create(tw, th, rgb565);
+			// (a map: a channel of a texture shared with maps of its size, goop_pack)
+			auto create = [&] { return exact ? pica_copy_tex_create_map(tw, th) : pica_copy_tex_create(tw, th, rgb565); };
+			PicaTex* t = create();
 			// No VRAM for a map's copy (a goop map, drawn back and copied every frame): the other
 			// copies give way, least recently sampled first (they are made again when copied next).
 			while (!t && exact) {
@@ -6836,7 +10609,7 @@ static void renderCopy(const CopyRec* cr) {
 				if (v < 0) break;
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
 				s_efbCopies.erase(s_efbCopies.begin() + v);
-				t = pica_copy_tex_create(tw, th, rgb565);
+				t = create();
 				if (t) logCopyOnce(d, "no VRAM for a map's copy: other copies gave way", tw, th);
 			}
 			// No VRAM for it at its size (the copy arena full, the scene's textures in VRAM): at half the
@@ -6860,12 +10633,16 @@ static void renderCopy(const CopyRec* cr) {
 			}
 		}
 		if (c) {
+			c->copiedFrame = s_rFrames;
 			c->x = rx;
 			c->y = ry;
 			c->w = rw;
 			c->h = rh;
 			memcpy(c->win, win, sizeof win);
-			c->clock = writeClock();
+			// A goop map's copy the same as its last (mapSame): its texture and memory hold it already.
+			const bool readsBack = cfmt == 1 || (cfmt >= 8 && cfmt <= 10);
+			const bool same = readsBack && !leftOut && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
+			if (!same) c->clock = writeClock();
 			// Alpha reads as 1 when the EFB format has none (anything but RGBA6_Z24, as sms-pc-port's
 			// copy) or the copy's texture format has none (RGB565: a GX texture of it decodes alpha 1).
 			const uint32_t pix = rs.bp[BP_PE_CONTROL] & 7;
@@ -6881,7 +10658,7 @@ static void renderCopy(const CopyRec* cr) {
 				pica_efb_depth_copy_to(c->tex, c->win, rowScale);
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 3) / 4, 6, c->x, c->y, c->w, c->h);
-			} else if (!keep && !leftOut) {
+			} else if (!keep && !leftOut && !same) {
 				PerfScope ps(PERF_COPY);
 				// One-channel formats read back with that channel in all four (R8 and I8 as I8),
 				// RA4 / RA8 with red as the intensity.
@@ -6893,13 +10670,14 @@ static void renderCopy(const CopyRec* cr) {
 			// map, TPollutionLayer::isPolluted). Not A8: the game's two A8 copies (Sirena Beach's
 			// Phantamanta shadow, 640x448 every frame, and the bath water) only feed the GPU, and
 			// converting the manta's took the render thread ~5 ms a frame on a console.
-			if (!keep && !zcopy && (cfmt == 1 || (cfmt >= 8 && cfmt <= 10))) {
+			if (!keep && !zcopy && !same && readsBack) {
 				const bool intensity = ((ctrl >> 15) & 3) == 3;
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				const int chan = cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2 : cfmt == 1 && intensity ? 4 : 0;
 				// Tiles a row from the copy's width (BP_COPY_STRIDE holds bytes a texel row in sms-pc-port's
 				// front half, not the hardware's 32-byte tile units).
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
+				pica_efb_readback_tag(d, s_rFrames);
 			}
 			logCopyKind(c, ctrl, pix);
 		}
@@ -6929,9 +10707,27 @@ static void renderCopy(const CopyRec* cr) {
 			                float(((wh >> 10) & 0x3FF) + 1) / rows, rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
 		}
 	}
+	mapPassEnd(false);  // its copy (and clear) done
+	if (disp) {  // this frame's copies, for the next frame's map passes
+		const uint32_t n = std::min(s_mapCurN, kMapCopies);
+		memcpy(s_mapPrev, s_mapCur, n * sizeof s_mapCur[0]);
+		s_mapPrevN = n;
+		s_mapCurN = 0;
+	}
 	if (disp) {
 		s_rFrames++;
 		s_rDone.store(s_rFrames);
+		const uint32_t sf = s_stageFrame.load(std::memory_order_acquire);
+		if (sf && s_rFrames >= sf) {  // the frame the new stage was found at (its index sf - 1) drawn
+			s_stageFrame.store(0, std::memory_order_relaxed);
+			stageSweep(sf - 1, "the new stage's first frame");
+			s_stageLate = s_rFrames + kStageLateFrames;
+			s_stageLateFrom = sf;
+		} else if (s_stageLate && s_rFrames >= s_stageLate) {
+			s_stageLate = 0;
+			stageSweep(s_stageLateFrom, "2 s on");
+		}
+		movieFreeRetired();
 		s_stats.frames++;
 		s_stats.batches += s_frame.batches;
 		s_stats.vertices += s_frame.vertices;
@@ -6953,13 +10749,6 @@ void textureInvalidateAll() {}
 void textureInvalidateRange(const void*, uint32_t) {}
 void textureCpuWrote(const void*, uint32_t) {}
 unsigned efbCopyLookup(const void*, int*, int*) { return 0; }
-// GXPeekARGB: the EFB is not read back here. Its one caller is Mario's occlusion probe
-// (TMario::drawSyncCallback), which takes alpha 0x10 at his screen position for "in view" and
-// anything else for "hidden": with 0 he was hidden every frame, so the silhouette mode stayed on and
-// drew every nearby actor's and item's "?" marker through the ground (TQuestionManager, depth
-// GREATER). Reported in view until the EFB can be peeked (no silhouette behind walls meanwhile).
-uint32_t peekColor(int, int) { return 0x10000000u; }
-uint32_t peekZ(int, int) { return 0; }
 // Pixel metrics (GXClearPixMetric, GXReadPixMetric): pixMetricCount below; the read is what that
 // counted (with each draw-sync token: pixMetricToken).
 void pixMetricClear() {
@@ -7026,10 +10815,22 @@ void GXPC_StreamDrain(void) {
 void GX3DS_SetGxThread(int on) { gx::s_gxWanted = on != 0; }
 void GX3DS_SetPerfTimers(int on) { gx::s_perfTimers = on != 0; }  // settings.txt perf_timers
 void GX3DS_SetGxPoll(int on) { gx::s_gxPoll = on != 0; }  // settings.txt gx_poll
+void GX3DS_SetRenderQueueKB(int kb) {  // settings.txt render_queue_kb, before the first frame
+	uint32_t cap = 1u << 20;
+	while (cap < uint32_t(kb) << 10 && cap < (8u << 20)) cap <<= 1;
+	gx::s_ringWant = cap;
+}
+void GX3DS_SetQueueKB(int kb) {  // settings.txt gx_queue_kb, before GXInit
+	const int chunk = std::min(std::max(kb / int(gx::kStreamChunks), 8), 64);
+	gx::s_sChunkBytes = uint32_t(chunk) << 10;
+}
 void GX3DS_SetGamePoll(int on) { gx::s_gamePoll = on != 0; }
 void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
-void GX3DS_NewStage(void) { gx::s_newStage.store(true); }
+void GX3DS_NewStage(void) {
+	gx::s_newStage.store(true);
+	pica_vram_new_stage();
+}
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {
 	gx::s_skipTev = id;
 	gx::s_skipTevTo = to > id ? to : id;
@@ -7144,3 +10945,51 @@ void GX3DS_GetStats(uint32_t out[7]) {
 }
 
 }  // extern "C"
+
+// slab_alloc.h: the hash tables' nodes, in 64 KB slabs of their own.
+extern "C" {  // libctru (as declared in namespace gx above)
+void LightLock_Lock(int32_t* lock);
+void LightLock_Unlock(int32_t* lock);
+}
+namespace slab {
+namespace {
+int32_t s_lock = 1;  // LightLock (libctru), unlocked
+void* s_free[kClasses];
+uint8_t* s_cur;   // the slab being carved
+size_t s_left;    // bytes left in it
+size_t s_slabs;
+struct Guard {
+	Guard() { ::LightLock_Lock(&s_lock); }
+	~Guard() { ::LightLock_Unlock(&s_lock); }
+};
+}  // namespace
+void* alloc(size_t bytes) {
+	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
+	const size_t sz = (c + 1) * kStep;
+	Guard g;
+	if (void* p = s_free[c]) {
+		s_free[c] = *static_cast<void**>(p);
+		return p;
+	}
+	if (s_left < sz) {
+		s_cur = static_cast<uint8_t*>(malloc(kSlabBytes));
+		if (!s_cur) {
+			s_left = 0;
+			return nullptr;
+		}
+		s_left = kSlabBytes;
+		s_slabs++;
+	}
+	void* p = s_cur;
+	s_cur += sz;
+	s_left -= sz;
+	return p;
+}
+void release(void* p, size_t bytes) {
+	if (!p) return;
+	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
+	Guard g;
+	*static_cast<void**>(p) = s_free[c];
+	s_free[c] = p;
+}
+}  // namespace slab

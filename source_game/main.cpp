@@ -39,7 +39,9 @@ void pica_vertex_bench(void);
 void pica_set_gpu_check(int on);
 void pica_set_split(int on);
 void pica_set_vram_textures(int on);
+void pica_set_vram_placement(int byUse);
 void pica_set_vram_check(int on);
+void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
 void pica_set_readback_dumps(int on);
 void pica_set_overlap(int on);
@@ -70,6 +72,15 @@ extern int GXPC_CullOff;  // patch 0014: skip off-screen display-list draws
 #endif
 extern "C" int SMS3DS_DemoStage, SMS3DS_DemoScenario;
 int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
+// autorun.txt test_movie = N (0-19, the movie director's table): played in place of the first movie.
+extern "C" int SMS3DS_TestMovie;
+int SMS3DS_TestMovie = -1;
+// settings.txt movie_aspect (0 original, 1 wide, 2 4:3, 3 stretch; decomp patch 3ds-0040), and the
+// shape the game's frame is shown at on the top screen.
+extern "C" int SMS3DS_MovieAspect;
+int SMS3DS_MovieAspect = 3;
+static bool s_frame43;
+extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 400.0 / 240.0; }
 // Unattended runs, driven from a computer (as in Azahar): sdmc:/sms/autorun.txt may give
 // boot_stage (<stage>-<scenario>: booted into and returned to, as a demo build's; past the title and
 // the file select, so no save is loaded: a new game's flags, Delfino Plaza's gates closed), skip_movies
@@ -81,14 +92,11 @@ int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
 // gx_zones (on: the GX thread's zones sampled, in a GX_ZONES=1 build), status_screen (off: the
 // bottom screen not redrawn) and profile_steps (gpu: the profile run's windows are the GPU's
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
-// cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings;
-// lite: the lite setting off and on in turn; liteplus: more trims on top of it). It may also give
-// lite (on), as settings.txt does.
+// cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings).
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
-// lite = plus: Bianco Hills' draw distance (lite_stage_draw_distance). In Azahar at its spawn view, of
-// ~90K vertices a frame 20000 leaves out ~31K (mostly behind the hills nearby), 15000 ~43K, 25000 ~21K;
-// 10000 and less showed in wide views.
-static const int kPlusBiancoFar = 20000;
+// autorun.txt profile_auto_full = on: profile_auto starts the whole profile run (its CPU part samples
+// the game thread by function in a SAMPLE=1 build) rather than the low touch's run.
+static int s_profAutoFull;
 // autorun.txt buttons = <seconds>:<keys>[:<hold seconds>],... (keys A B X Y L R ZL ZR START SELECT
 // UP DOWN LEFT RIGHT, the Circle Pad pushed all the way SUP SDOWN SLEFT SRIGHT, the C-stick CUP CDOWN
 // CLEFT CRIGHT, joined by '+'): those held for 0.25 s (or the hold given) from that many seconds
@@ -164,8 +172,8 @@ extern "C" unsigned SMS3DS_ProfRunsDone;  // prof_3ds.cpp: profile runs finished
 void pica_request_stop(void);
 void GX3DS_SetVerboseLog(int on);
 void GX3DS_SetSkipTev(unsigned id, unsigned to);  // gx3ds_backend.cpp: autorun.txt skip_tev (debugging)
+void GX3DS_SetFourTexDrop(int which);  // gx3ds_backend.cpp: autorun.txt tev4_drop (testing)
 void GX3DS_NewStage(void);  // gx3ds_backend.cpp: a new stage loads (the renderer's caches of the last go)
-void SMS3DS_LiteStage(int stage);  // prof_3ds.cpp: the stage that loads (its draw distance with lite on)
 extern volatile uint64_t GX3DS_MainBusyTicks;  // gx3ds_backend.cpp: the [perf] "status screen" share
 int GX3DS_GetGpuTransform(void);
 void GX3DS_GetPathStats(uint32_t out[2]);
@@ -336,6 +344,17 @@ public:
 };
 static u32 s_flagsOn[16];
 static int s_nFlagsOn;
+// autorun.txt boot_once = on: boot_stage only for the boot, so a test can leave the stage (an exit
+// or a death goes where the game sends it, as in a hand-played session) rather than back to it.
+static bool s_bootOnce;
+// autorun.txt stage_tour = <stage>-<episode>:<frames>,...: a tour that runs by itself. The first
+// is boot_stage's; once each has had that many game frames of free play, the next is warped to
+// directly (decomp patch 3ds-0045, as the game's own stage changes), and after the last the game
+// quits. Frames, not seconds: the same amount of play whatever the speed.
+static int s_tour[16][3], s_nTour;
+static bool s_recording, s_replay;  // input_record / input_replay (pad_3ds.c)
+extern "C" volatile int SMS3DS_WarpStage, SMS3DS_WarpEpisode;
+volatile int SMS3DS_WarpStage = -1, SMS3DS_WarpEpisode;
 
 static void log_scene(uint32_t frames, uint32_t batches)
 {
@@ -351,7 +370,11 @@ static void log_scene(uint32_t frames, uint32_t batches)
 	// Another stage or scenario: a new stage loads, and the display lists cached for the last one
 	// go (the stages left behind filled the heap: crash dump 41).
 	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) GX3DS_NewStage();
-	if (!have_last || s.curr_stage != last.curr_stage) SMS3DS_LiteStage(s.curr_stage);  // (its draw distance)
+	if (s_bootOnce && s.state == 5 && s.curr_stage == (unsigned)SMS3DS_DemoStage) {
+		SMS3DS_DemoStage = -1;
+		s_bootOnce = false;
+		fprintf(stderr, "[3ds] boot_once: the boot stage reached; scene changes go where the game sends them\n");
+	}
 	if (!changed && now - last_ms < 1000)
 		return;
 	fprintf(stderr,
@@ -576,9 +599,9 @@ static const char kDefaultSettings[] =
     "# often, which the 3DS cannot keep up with.\n"
     "frame_rate = 30\n"
     "\n"
-    "# The heat-wave shimmer in sunny places (a screen copy and a full-screen pass each frame):\n"
-    "# on or off. Off on the 3DS for speed.\n"
-    "heat_haze = off\n"
+    "# The heat-wave shimmer in sunny places, as the game draws it (on), or left out (off: faster,\n"
+    "# saving a screen copy and a full-screen pass each frame there).\n"
+    "heat_haze = on\n"
     "\n"
     "# Skip the game's movies: on or off.\n"
     "skip_movies = off\n"
@@ -588,10 +611,9 @@ static const char kDefaultSettings[] =
     "# (the game's sound driver runs and nothing plays, to measure). on and software need\n"
     "# sdmc:/3ds/dspfirm.cdc (made once by the DSP1 homebrew); without it the game runs without sound.\n"
     "audio = on\n"
-    "# JAudio updates each voice every N subframes of 2.5 ms: 2 (the default: about half the work, the\n"
-    "# same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway) or 1 (the\n"
-    "# game's own).\n"
-    "audio_update_interval = 2\n"
+    "# JAudio updates each voice every N subframes of 2.5 ms: 1 (the game's own) or 2 (about half the\n"
+    "# work, the same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway).\n"
+    "audio_update_interval = 1\n"
     "# Where JAudio's sequencer and voice updates run: game (JAudio's own audio thread, taking turns\n"
     "# with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart\n"
     "# from it by a lock, as the GameCube kept them apart by interrupts).\n"
@@ -602,11 +624,86 @@ static const char kDefaultSettings[] =
     "\n"
     "# Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5). Each costs\n"
     "# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.\n"
-    "shine_shadow_shells = 1\n"
+    "shine_shadow_shells = 0\n"
     "\n"
-    "# Small mipmapped textures drawn with their smaller levels, as the GameCube does (on), or\n"
-    "# at full size everywhere (off). On is faster and shimmers less in the distance.\n"
-    "mipmaps = on\n"
+    "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
+    "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
+    "# stretching it (wide, the default: more of the world at the sides; the HUD stays stretched).\n"
+    "aspect = wide\n"
+    "# The movies' shape: all at the widescreen movies' 1.87:1 (wide), all at 4:3 (4:3), all filling\n"
+    "# the whole screen (stretch, the default; a 4:3 movie's baked-in bars are cropped), or each at\n"
+    "# its own file's shape (original).\n"
+    "# movie_aspect = stretch\n"
+    "# The pixels the game draws, at most 512x256. Fewer are less work for the GPU, but less\n"
+    "# detail, and screen copies (the water's, FLUDD's) come out coarser. 400x240 (the default) is\n"
+    "# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.\n"
+    "render_size = 400x240\n"
+    "\n"
+    "# Mipmapped textures drawn with their smaller levels, as the GameCube does (all), only the\n"
+    "# small ones (small: at most 256x256 with 3 levels or more, a little less memory), or at full\n"
+    "# size everywhere (off: shimmers in the distance, and slower).\n"
+    "mipmaps = all\n"
+    "\n"
+    "# [lossy] Large textures kept at half or a quarter size while they are drawn too far away for\n"
+    "# the difference to show (auto, the default: frees VRAM, so more textures fit there and the GPU\n"
+    "# draws faster), or at full size as the GameCube does (off). Also: mipmapped textures without\n"
+    "# their largest level (mips: close-up surfaces lose detail), and large textures without levels\n"
+    "# at half size too (all). docs/LOSSY.md lists the defaults that are not exact.\n"
+    "texture_reduce = auto\n"
+    "\n"
+    "# [lossy] Objects so small on screen that they could only be a speck left out, saving the time\n"
+    "# each draw costs: the number is their size in pixels from middle to edge (2: about 4 pixels\n"
+    "# across; 4 saves more, but pop-in far away can be seen when looked for). 0: none left out.\n"
+    "tiny_draws = 2\n"
+    "\n"
+    "# [lossy] The same for animated objects (characters, enemies), with a smaller size of its own\n"
+    "# as a moving thing popping is easier to see (1: about 2 pixels across). 0: none left out.\n"
+    "tiny_skinned = 1\n"
+    "\n"
+    "# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:\n"
+    "# the GPU reads them faster while the processor uses memory, as it always does in play), or\n"
+    "# read from main memory only (off). The same picture either way.\n"
+    "vertex_vram = on\n"
+    "\n"
+    "# Maps the game draws and copies back each frame (the goop's, one byte a texel) of one size\n"
+    "# kept together, one in each colour channel of a shared texture (on: less video memory, the\n"
+    "# same picture), or each in a texture of its own (off).\n"
+    "goop_pack = on\n"
+    "\n"
+    "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
+    "# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did\n"
+    "# before).\n"
+    "map_passes = full\n"
+    "\n"
+    "# The HUD's and menus' pictures (not the fonts), made for 640x480: at half size (half, the\n"
+    "# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).\n"
+    "hud_textures = half\n"
+    "\n"
+    "# Where the HUD is drawn: on the bottom screen (bottom, the default: the shines, coins and lives\n"
+    "# then stay shown, and the status text there is not), or over the picture on the top screen, as\n"
+    "# the GameCube shows it (top).\n"
+    "hud_screen = bottom\n"
+    "\n"
+    "# With the HUD on the bottom screen: redrawn only where it changed (changes, the default: the\n"
+    "# same picture for less work) or all of it every frame (always).\n"
+    "hud_redraw = changes\n"
+    "\n"
+    "# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour\n"
+    "# steps) or exact (exact: 32 bits where 16 do not hold them).\n"
+    "hud_texture_format = rgba4\n"
+    "\n"
+    "# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with\n"
+    "# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones\n"
+    "# (cmpr, the default: the colours between each block's two are off by at most 4 of 255, the rest\n"
+    "# exact, for ~0.2 MB more in Delfino Plaza), or none (off: every texel exact, in 24 or 32 bits\n"
+    "# where 16 do not hold it: ~2.4 MB more there).\n"
+    "texture_16bit = cmpr\n"
+    "\n"
+    "# Grey textures in 4-bit steps (the game's I4 data and the like) in 4 bits a texel in main memory\n"
+    "# (on, the default: every texel exact, half the memory of 8 bits; a copy in GPU memory is 8 bits,\n"
+    "# as the GPU breaks down reading 4-bit ones there), or in 8 bits everywhere (off: as fast, more\n"
+    "# memory).\n"
+    "texture_4bit = on\n"
     "\n"
     "# The game's GX state resets written as precomputed blocks (on), with the same result as its\n"
     "# own calls (off), which cost several ms a frame. Off is for comparing the two.\n"
@@ -654,10 +751,45 @@ static const char kDefaultSettings[] =
     "# GameCube's arithmetic (on), or drawn as translated (off).\n"
     "tev_compiler = on\n"
     "\n"
-    "# Draws with projective texgens (the sea's and Bowser's hot tub's lookups of the screen) on the\n"
-    "# GPU path through a second shader (on), or on the CPU path (off). Not working yet: its first\n"
-    "# try locked a New 3DS's GPU up at the title screen, and the title's sky still comes out black.\n"
-    "# gpu_projective = off\n"
+    "# Texture data and display lists nothing reported writing to are hashed again, in case something\n"
+    "# did, every 8 and 30 frames as sms-pc-port does (often), or every 120 (seldom: about 380 KB less\n"
+    "# hashing a frame in Delfino Plaza, and such a write, as a texture Delfino Plaza changes when a\n"
+    "# movie starts, shows up to 120 frames late).\n"
+    "write_check = often\n"
+    "\n"
+    "# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;\n"
+    "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
+    "# faster). Shadow Mario's colours: on (offsets worked out at his vertices on the CPU, the rest of\n"
+    "# him drawn by the GPU), split (all of him on the CPU path, triangles split finer) or off:\n"
+    "indirect_shadow_mario = on\n"
+    "# The heat haze's shimmer (with heat_haze on): on (drawn on the GPU), split (as water, on the\n"
+    "# CPU path) or off:\n"
+    "indirect_heat_haze = on\n"
+    "# How the GPU draws the haze: steps through its shimmer (1-4; fewer blur and double what it\n"
+    "# moves, each costs the GPU about 0.8 ms a frame), sharp (on: each step's blend kept short, so\n"
+    "# edges stay whole, as on the GameCube), and how far it moves things, in percent of the\n"
+    "# GameCube's. With headroom, steps 4, sharp on and warp 50 are the closest to the GameCube that\n"
+    "# still looked right on the 3DS's screen (its full warp looks busy there).\n"
+    "indirect_heat_haze_steps = 2\n"
+    "indirect_heat_haze_sharp = off\n"
+    "indirect_heat_haze_warp = 100\n"
+    "# Water's ripples (off by default: their draws then take the CPU path, which transforms and\n"
+    "# lights their many vertices on the CPU; about 30 ms a frame in Bianco Hills in Azahar):\n"
+    "indirect_water = off\n"
+    "# How finely the heat haze and water are split for it: pieces of at least this many pixels of\n"
+    "# the GameCube's 640x448 screen (4, 8, 16, 32, 64 or 128: smaller is closer to the GameCube and\n"
+    "# costs more), and at most this many vertices a frame added by it (past them, offset at the\n"
+    "# draws' own vertices only).\n"
+    "indirect_heat_haze_piece = 8\n"
+    "indirect_heat_haze_vertices = 6000\n"
+    "indirect_water_piece = 32\n"
+    "indirect_water_vertices = 4000\n"
+    "\n"
+    "# Draws with projective texgens (lookups of the screen or of a projected texture: shadows, the\n"
+    "# sea, Bowser's hot tub) on the GPU path through a second shader (on, the default), or on the\n"
+    "# CPU path, which transforms their vertices on the CPU (off). The same picture either way; on,\n"
+    "# Bowser's fight ran about 2.5 times as fast in Azahar.\n"
+    "gpu_projective = on\n"
     "\n"
     "# The news ticker's glyphs wholly outside its window left out (on), or every glyph of the\n"
     "# message drawn each frame as the original (off). The same pixels: the window's scissor\n"
@@ -675,6 +807,26 @@ static const char kDefaultSettings[] =
     "# 2 ms a frame on a New 3DS and far more in Azahar. The frame and the threads' times are always\n"
     "# timed.\n"
     "# perf_timers = off\n"
+    "\n"
+    "# The queue of GX commands from the game thread to the GX thread, in KB (256 to 2048). A bigger\n"
+    "# one lets the game run further ahead while the GX thread catches up, using more main memory.\n"
+    "# gx_queue_kb = 1024\n"
+    "# The queue from the GX thread to the render thread, in KB (1024, 2048, 4096 or 8192). Bigger\n"
+    "# helps only if the [perf] lines show the GX thread waiting on a full queue.\n"
+    "# render_queue_kb = 1024\n"
+    "\n"
+    "# Movies. movie_overlap (on): a frame's decoding starts at once, and only its last step, which\n"
+    "# writes the picture, waits for the frame before to finish drawing (off: the whole decoding waits).\n"
+    "# movie_upload: how each frame's planes become textures: direct (the decoder writes them in\n"
+    "# the GPU's layout itself), pad (copied as they are into a larger texture), stretch (resampled\n"
+    "# up to the next power of two, as before) or half (lossy: resampled down to the power of two\n"
+    "# below, some rows and columns left out).\n"
+    "# movie_decode = half [lossy] (with direct): each frame decoded at half its size, about the size\n"
+    "# the movies are drawn at on the top screen, and drawn bilinear: full speed, and a little softer.\n"
+    "# full decodes them at their own size (docs/LOSSY.md).\n"
+    "# movie_overlap = on\n"
+    "# movie_upload = direct\n"
+    "# movie_decode = half\n"
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
@@ -700,17 +852,39 @@ static const char kDefaultSettings[] =
     "# profile run.\n"
     "profile_low_touch = steps\n";
 
-// Small mipmapped textures with their mip levels (GX3DS_SetMips; settings.txt mipmaps).
+// Mipmapped textures with their mip levels: 2 all, 1 the small ones, 0 none (GX3DS_SetMips;
+// settings.txt mipmaps).
 #ifndef SMS3DS_MIPS_DEFAULT
-#define SMS3DS_MIPS_DEFAULT 1
+#define SMS3DS_MIPS_DEFAULT 2
 #endif
-#ifndef SMS3DS_ETC1_DEFAULT  // etc1_textures when settings.txt does not say (Makefile ETC1=1: on)
-#define SMS3DS_ETC1_DEFAULT 0
-#endif
-extern "C" void GX3DS_SetMips(int on);
-extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
+extern "C" void GX3DS_SetMips(int mode);
+// settings.txt texture_reduce: auto (the default, lossy: docs/LOSSY.md), off, mips (mipmapped
+// textures without level 0) or all (also large 3D textures without levels at half size);
+// gx3ds_backend.cpp.
+extern "C" void GX3DS_SetTextureReduce(int mode);
+extern "C" void GX3DS_SetTinyDraws(float px);
+extern "C" void GX3DS_SetTinySkinned(float px);
+extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
+extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
+extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
+extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
+extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
+extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
+extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
+extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
+extern "C" void GX3DS_SetMapSame(int on);  // gx3ds_backend.cpp: autorun.txt map_same
+extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
+extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
+// gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
+// indirect_water_piece, indirect_water_vertices
+extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
+extern "C" void GX3DS_SetHaze(int steps, int warpPercent, int sharp);
+// sms-pc-port (patch 0055): settings.txt write_check, how often unreported writes are looked for.
+extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists);
+extern "C" void GX3DS_SetIndirectSplit(int kind, int piecePx, int maxVertices);  // kind 1 heat haze, 2 water
 extern "C" int pica_set_projective_shader(int on);  // pica_draw.c: settings.txt gpu_projective
+extern "C" int pica_gx_projective(void);           // ... its shader loaded
 // The game's GX state resets as precomputed blocks (sms-pc-port patch 0031; settings.txt gx_state_blocks).
 #ifndef SMS3DS_STATE_BLOCKS_DEFAULT
 #define SMS3DS_STATE_BLOCKS_DEFAULT 1
@@ -743,40 +917,49 @@ extern "C" void GX3DS_StartZoneSampler(void);  // gx3ds_backend.cpp: autorun.txt
 extern "C" void SMS3DS_ProfGpuSteps(void);      // prof_3ds.cpp: autorun.txt profile_steps = gpu
 extern "C" void SMS3DS_ProfRevertSteps(void);   // ... profile_steps = reverts
 extern "C" void SMS3DS_ProfCacheSteps(void);    // ... profile_steps = cache
+extern "C" void SMS3DS_ProfRankSteps(void);     // ... profile_steps = rank
 extern "C" void SMS3DS_ProfFixedSteps(void);    // ... profile_steps = fixed
 extern "C" void SMS3DS_ProfTradeSteps(void);    // ... profile_steps = trades
-extern "C" void SMS3DS_ProfLiteSteps(void);     // ... profile_steps = lite
-extern "C" void SMS3DS_SetLite(int on, int drawDist, int shadowDist);  // prof_3ds.cpp: settings.txt lite
-extern "C" void SMS3DS_SetStageFar(int stage, int dist);  // ... lite_stage_draw_distance
-extern "C" void SMS3DS_SetLiteParts(int particles, int seaStep, int actorDist, int shineOff);
-extern "C" void SMS3DS_SetLiteMantaShadows(int n);  // prof_3ds.cpp: settings.txt lite_manta_shadows
-extern "C" void SMS3DS_ProfLitePlusSteps(void);  // ... profile_steps = liteplus
 extern "C" void SMS3DS_ProfLightingSteps(void);  // ... profile_steps = lighting
+extern "C" void SMS3DS_ProfGxCostSteps(void);    // ... profile_steps = gxcost
+extern "C" void SMS3DS_ProfContentionSteps(void);  // ... profile_steps = contention
+extern "C" void SMS3DS_ProfReadbackSteps(void);  // ... profile_steps = readback
 extern "C" void GX3DS_SetGxPoll(int on);        // gx3ds_backend.cpp: settings.txt gx_poll
+extern "C" void THP3DS_SetOverlap(int on);       // thp_3ds.cpp: settings.txt movie_overlap
+extern "C" void GX3DS_SetMovieUpload(int mode);  // gx3ds_backend.cpp: settings.txt movie_upload
+extern "C" void GX3DS_SetMovieDecode(int half);  // gx3ds_backend.cpp: settings.txt movie_decode
+extern "C" void GX3DS_SetQueueKB(int kb);       // gx3ds_backend.cpp: settings.txt gx_queue_kb
+extern "C" void GX3DS_SetRenderQueueKB(int kb); // gx3ds_backend.cpp: settings.txt render_queue_kb
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
 extern "C" void GX3DS_SetDrawStateCheck(int on);  // ... draws taking the last draw's setup checked
 extern "C" int GXPC_Detail;  // patch 0027: the GX thread's command timing, as in profile runs
 extern "C" void GXPC_SetStateBlockCompiled(int on);  // patch 0039 (gx_state_block_compiled)
 extern "C" void pica_set_heap_flush(int on);  // pica_draw.c (heap_flush)
+extern "C" void pica_set_render_size(int w, int h);  // pica_draw.c (render_size)
+extern "C" void pica_set_aspect_43(int on);          // pica_draw.c (aspect)
+extern "C" void SMS3DS_DumpButtonGlyphs(const char* path);  // prompts_3ds.cpp (autorun glyph_dump)
+extern "C" void GX3DS_SetShadowMarioGpu(int on);  // gx3ds_backend.cpp (settings.txt indirect_shadow_mario)
 extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt profile_low_touch)
 // Sound on the 3DS's DSP (platform/3ds/audio_3ds.cpp; settings.txt audio, audio_cycle): 1 on,
 // 0 off, 2 software mixer, 3 silent.
 #ifndef SMS3DS_AUDIO_DEFAULT
 #define SMS3DS_AUDIO_DEFAULT 1
 #endif
-// Subframes between JAudio's updates of each voice (settings.txt audio_update_interval; the game's own
-// is 1). 2 halves most of that work in Delfino Plaza (0.5-0.6 ms a frame) and sounded the same.
+// Subframes between JAudio's updates of each voice (settings.txt audio_update_interval): the game's
+// own, 1, unless settings.txt asks for 2, which halves most of that work in Delfino Plaza (0.5-0.6 ms
+// a frame) and sounded the same.
 #ifndef SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT
-#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 2
+#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 1
 #endif
 extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
 extern "C" void SMS3DS_AudioSetUpdateInterval(int subframes);
 extern "C" void SMS3DS_AudioSetThread(int core2);
 extern "C" void SMS3DS_AudioExit(void);
 
-// Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them).
+// Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
+// game draws it).
 #ifndef SMS3DS_SHINE_SHELLS_DEFAULT
-#define SMS3DS_SHINE_SHELLS_DEFAULT 1
+#define SMS3DS_SHINE_SHELLS_DEFAULT 0
 #endif
 extern "C" {
 int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
@@ -812,6 +995,142 @@ static bool setting_value(const char* path, const char* name, char* out, size_t 
 	return found;
 }
 
+// Where settings are read from: settings.txt, or with an autorun.txt its copy with the run's values
+// in (settings_for_run).
+static const char* s_settingsPath = SMS_DIR "/settings.txt";
+
+// The name of a "name = value" line (also "# name = ..." when commented is true) into key: false
+// when the line is not one.
+static bool line_key(const char* line, bool commented, char* key, size_t keySize)
+{
+	const char* p = line;
+	while (*p == ' ' || *p == '\t') p++;
+	if (commented && *p == '#') {
+		p++;
+		while (*p == ' ' || *p == '\t') p++;
+	}
+	size_t k = 0;
+	while (((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_') && k + 1 < keySize) key[k++] = *p++;
+	key[k] = 0;
+	while (*p == ' ' || *p == '\t') p++;
+	return k > 0 && *p == '=';
+}
+// Whether `key` is a setting: settings.txt or the defaults (kDefaultSettings) name it, set or
+// commented out.
+static bool setting_known(const char* key, const char* settingsText)
+{
+	char k[48];
+	const char* texts[2] = {settingsText, kDefaultSettings};
+	for (const char* text : texts)
+		for (const char* l = text; l && *l;) {
+			if (line_key(l, true, k, sizeof k) && strcmp(k, key) == 0) return true;
+			const char* nl = strchr(l, '\n');
+			l = nl ? nl + 1 : nullptr;
+		}
+	return false;
+}
+// autorun.txt's values for settings (test runs: scripts/local/run.sh, console.sh): with an
+// autorun.txt, settings.txt is copied to settings-run.txt with each setting autorun.txt also gives
+// set to autorun.txt's value (added when settings.txt leaves it out), and everything that reads
+// settings reads the copy: main.cpp's own settings and sms-pc-port's (SMS_SETTINGS,
+// port_runtime.cpp). So a run tests with chosen settings (the quality trades left out, say)
+// whatever the SD card's settings.txt says, without changing it. Keys only autorun.txt knows
+// (boot_stage, shots, ...) stay out of the copy. Without an autorun.txt the copy is deleted and
+// settings.txt is read.
+static void settings_for_run(void)
+{
+	static const char kFile[] = SMS_DIR "/settings.txt", kRun[] = SMS_DIR "/settings-run.txt",
+	                  kAuto[] = SMS_DIR "/autorun.txt";
+	if (FILE* f = fopen(kFile, "r")) {  // settings.txt with the 3DS's defaults when there is none
+		fclose(f);
+	} else if ((f = fopen(kFile, "w"))) {
+		fputs(kDefaultSettings, f);
+		fclose(f);
+		fprintf(stderr, "[3ds] wrote %s with the 3DS defaults\n", kFile);
+	}
+	FILE* a = fopen(kAuto, "r");
+	if (!a) {
+		remove(kRun);
+		return;
+	}
+	struct Override {
+		char key[48], value[96];
+		bool used;
+	};
+	static Override ov[64];
+	int nov = 0;
+	char line[256];
+	while (nov < 64 && fgets(line, sizeof line, a)) {
+		Override& o = ov[nov];
+		if (!line_key(line, false, o.key, sizeof o.key)) continue;
+		const char* v = strchr(line, '=') + 1;
+		while (*v == ' ' || *v == '\t') v++;
+		size_t k = 0;
+		while (v[k] && v[k] != '\n' && v[k] != '\r' && v[k] != '#' && k + 1 < sizeof o.value) {
+			o.value[k] = v[k];
+			k++;
+		}
+		while (k > 0 && (o.value[k - 1] == ' ' || o.value[k - 1] == '\t')) k--;
+		o.value[k] = 0;
+		bool dup = false;  // the first of a key counts, as setting_value reads it
+		for (int i = 0; i < nov && !dup; i++) dup = strcmp(ov[i].key, o.key) == 0;
+		if (k && !dup) {
+			o.used = false;
+			nov++;
+		}
+	}
+	fclose(a);
+	// settings.txt whole, then the copy: its lines with the run's values put in, the rest added.
+	static char text[16 << 10];
+	size_t len = 0;
+	if (FILE* f = fopen(kFile, "r")) {
+		len = fread(text, 1, sizeof text - 1, f);
+		fclose(f);
+	}
+	text[len] = 0;
+	FILE* out = fopen(kRun, "w");
+	if (!out) return;
+	char key[48];
+	for (const char* l = text; *l;) {
+		const char* nl = strchr(l, '\n');
+		const size_t n = nl ? size_t(nl - l + 1) : strlen(l);
+		int hit = -1;
+		if (line_key(l, false, key, sizeof key))
+			for (int i = 0; i < nov && hit < 0; i++)
+				if (!ov[i].used && strcmp(ov[i].key, key) == 0) hit = i;
+		if (hit >= 0) {
+			fprintf(out, "%s = %s\n", ov[hit].key, ov[hit].value);
+			ov[hit].used = true;
+		} else {
+			fwrite(l, 1, n, out);
+		}
+		l += n;
+	}
+	if (len && text[len - 1] != '\n') fputc('\n', out);
+	static char given[1024];
+	size_t ng = 0;
+	given[0] = 0;
+	int applied = 0;
+	for (int i = 0; i < nov; i++) {
+		if (!ov[i].used && setting_known(ov[i].key, text)) {
+			fprintf(out, "%s = %s\n", ov[i].key, ov[i].value);
+			ov[i].used = true;
+		}
+		if (!ov[i].used || ng + 1 >= sizeof given) continue;
+		const int w = snprintf(given + ng, sizeof given - ng, "%s%s = %s", applied ? ", " : "", ov[i].key, ov[i].value);
+		applied++;
+		if (w > 0) ng = ng + size_t(w) < sizeof given ? ng + size_t(w) : sizeof given - 1;
+	}
+	fclose(out);
+	if (!applied) {
+		remove(kRun);
+		return;
+	}
+	s_settingsPath = kRun;
+	setenv("SMS_SETTINGS", kRun, 1);
+	fprintf(stderr, "[3ds] autorun.txt gives %d settings, read from %s: %s\n", applied, kRun, given);
+}
+
 // Whether settings.txt gives `name` a value (a line "name = value").
 static bool setting_given(const char* path, const char* name)
 {
@@ -834,8 +1153,17 @@ static bool setting_given(const char* path, const char* name)
 	return found;
 }
 
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_StackPaint(size_t size);  // heapmap_3ds.cpp
+extern "C" { int SMS3DS_GameHeapMeasure = 1; }  // the game heaps' least free space (decomp patch 0046)
+#else
+extern "C" { int SMS3DS_GameHeapMeasure = 0; }
+#endif
 static void* game_thread(void*)
 {
+#if defined(SMS3DS_HEAPMAP)
+	SMS3DS_StackPaint(256u << 10);  // (kGameStack)
+#endif
 	static char a0[] = "sms3ds";
 	static char a1[] = DISC_PATH;
 	char* argv[] = {a0, a1, NULL};
@@ -846,24 +1174,20 @@ static void* game_thread(void*)
 	mkdir(SMS_DIR, 0777);
 	chdir(SMS_DIR "/");
 	setenv("SMS_SAVE_DIR", SMS_DIR "/card-a", 0);
-	static const char kSettingsPath[] = SMS_DIR "/settings.txt";
+	// settings.txt, or its copy with autorun.txt's values (settings_for_run, at launch, which also
+	// writes settings.txt with the 3DS's defaults when there is none, so they can be seen and changed).
+	const char* const kSettingsPath = s_settingsPath;
 	setenv("SMS_SETTINGS", kSettingsPath, 0);
-	// settings.txt with the 3DS's defaults when there is none, so they can be seen and changed.
-	if (FILE* f = fopen(kSettingsPath, "r")) {
-		fclose(f);
-	} else if ((f = fopen(kSettingsPath, "w"))) {
-		fputs(kDefaultSettings, f);
-		fclose(f);
-		fprintf(stderr, "[3ds] wrote %s with the 3DS defaults\n", kSettingsPath);
+	{  // settings.txt game_memory = full: the GameCube's 24 MB of main memory, not 21 (sms-port patch 0059)
+		char gm[16];
+		if (setting_value(kSettingsPath, "game_memory", gm, sizeof gm) && strcmp(gm, "full") == 0) setenv("SMS_MEM_MB", "24", 1);
 	}
 	// Gameplay at the game's own 30 fps unless settings.txt says otherwise. sms-pc-port defaults
 	// to 60, which runs the game's logic twice as often: on a New 3DS that doubled the CPU work
 	// per second of play and halved the speed of a game that already cannot keep up. (An
 	// environment variable wins over settings.txt, so it is only set when the file has none.)
 	if (!setting_given(kSettingsPath, "frame_rate")) setenv("SMS_FRAME_RATE", "30", 0);
-	// No heat-wave shimmer unless settings.txt asks for it: a screen copy and a full-screen
-	// distortion pass every frame in the sunny stages (Delfino Airstrip and Plaza among them).
-	if (!setting_given(kSettingsPath, "heat_haze")) setenv("SMS_HEAT_HAZE", "0", 0);
+	// The heat-wave shimmer is the game's own unless settings.txt turns it off (heat_haze = off).
 	// Sound on the 3DS's DSP unless settings.txt says otherwise (audio = off, software or silent).
 	// With audio = off, or when the DSP cannot be used (no sdmc:/3ds/dspfirm.cdc), MSound gets an
 	// empty sound configuration and the AI DMA stays idle (sms-pc-port's noaudio.cpp,
@@ -900,9 +1224,56 @@ static void* game_thread(void*)
 		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5)\n",
 		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s");
 		int mips = SMS3DS_MIPS_DEFAULT;
-		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = strcmp(v, "off") != 0;
+		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
-		fprintf(stderr, "[3ds] small mipmapped textures: %s (mipmaps)\n", mips ? "with their mip levels" : "level 0 only");
+		int reduce = 3;  // auto: lossy, but no difference seen on the console (docs/LOSSY.md)
+		if (setting_value(kSettingsPath, "texture_reduce", v, sizeof v))
+			reduce = !strcmp(v, "off") ? 0 : !strcmp(v, "mips") ? 1 : !strcmp(v, "all") ? 2 : 3;
+		GX3DS_SetTextureReduce(reduce);
+		float tinyPx = 2.f;  // lossy, but not seen (docs/LOSSY.md)
+		if (setting_value(kSettingsPath, "tiny_draws", v, sizeof v)) tinyPx = float(atof(v));
+		GX3DS_SetTinyDraws(tinyPx);
+		if (tinyPx > 0.f) fprintf(stderr, "[3ds] draws within %.1f pixels of their middle (about %.0f across) left out (tiny_draws, lossy)\n", double(tinyPx), double(2.f * tinyPx));
+		else fprintf(stderr, "[3ds] tiny draws: all drawn (tiny_draws = 0)\n");
+		float tinySkinPx = 1.f;  // lossy (docs/LOSSY.md)
+		if (setting_value(kSettingsPath, "tiny_skinned", v, sizeof v)) tinySkinPx = float(atof(v));
+		GX3DS_SetTinySkinned(tinySkinPx);
+		if (tinySkinPx > 0.f)
+			fprintf(stderr, "[3ds] animated objects within %.1f pixels of their middle (about %.0f across) left out (tiny_skinned, lossy)\n",
+			        double(tinySkinPx), double(2.f * tinySkinPx));
+		else fprintf(stderr, "[3ds] tiny animated objects: all drawn (tiny_skinned = 0)\n");
+		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
+		pica_set_vertex_vram(vertexVram);
+		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
+		const bool goopPack = !setting_value(kSettingsPath, "goop_pack", v, sizeof v) || strcmp(v, "off") != 0;
+		pica_set_goop_pack(goopPack);
+		fprintf(stderr, "[3ds] maps' copies of one size share a texture, a channel each: %s (goop_pack)\n", goopPack ? "on" : "off");
+		fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce%s)\n",
+		        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
+		        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
+		        : reduce == 1 ? "mipmapped ones without level 0"
+		                      : "none, as on the GameCube",
+		        reduce ? ", lossy" : "");
+		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
+		bool mapFull = true;
+		if (setting_value(kSettingsPath, "map_passes", v, sizeof v)) mapFull = strcmp(v, "screen") != 0;
+		GX3DS_SetMapPasses(mapFull);
+		bool hudHalf = true, hudRgba4 = true;
+		if (setting_value(kSettingsPath, "hud_textures", v, sizeof v)) hudHalf = strcmp(v, "full") != 0;
+		if (setting_value(kSettingsPath, "hud_texture_format", v, sizeof v)) hudRgba4 = strcmp(v, "exact") != 0;
+		GX3DS_SetHudTextures(hudHalf, hudRgba4);
+		fprintf(stderr, "[3ds] HUD pictures: %s, %s (hud_textures, hud_texture_format)\n", hudHalf ? "half size" : "full size",
+		        hudRgba4 ? "16 bits where 32 would hold them" : "exact");
+		fprintf(stderr, "[3ds] goop maps drawn %s (map_passes)\n", mapFull ? "at their own resolution" : "at render_size's scale");
+		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
+		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
+		GX3DS_SetTex16(tex16);
+		bool tex4 = true;
+		if (setting_value(kSettingsPath, "texture_4bit", v, sizeof v)) tex4 = strcmp(v, "off") != 0;
+		GX3DS_SetTex4(tex4);
+		fprintf(stderr, "[3ds] 4-bit grey textures: %s (texture_4bit)\n", tex4 ? "in 4 bits in main memory, 8 in VRAM" : "in 8 bits");
+		fprintf(stderr, "[3ds] textures: %s (texture_16bit)\n",
+		        tex16 == 2 ? "16 bits a texel where they have colour" : tex16 ? "CMPR in 16 bits, the rest exactly" : "in formats that hold them exactly");
 		int blocks = SMS3DS_STATE_BLOCKS_DEFAULT;
 		if (setting_value(kSettingsPath, "gx_state_blocks", v, sizeof v)) blocks = strcmp(v, "off") != 0;
 		GXPC_SetStateBlocks(blocks);
@@ -929,42 +1300,15 @@ static void* game_thread(void*)
 			SMS3DS_NameCache = strcmp(v, "off") == 0 ? 0 : strcmp(v, "verify") == 0 ? 2 : 1;
 		if (setting_value(kSettingsPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
 		if (setting_value(kSettingsPath, "gx_poll", v, sizeof v)) GX3DS_SetGxPoll(strcmp(v, "off") != 0);
-		// lite = on: console-only quality trades for frame rate (prof_3ds.cpp, SMS3DS_SetLite): shadows near
-		// the camera only (lite_shadow_distance, default 2000; 0: Mario's and Yoshi's only), one particle
-		// in lite_particles (default 2),
-		// nothing drawn past lite_draw_distance (default 4000; 0: no limit), no mirror; and if given, NPCs and objects
-		// clipped past lite_actor_distance, the sea's grid every lite_sea_step, lite_shine_shadow = off.
-		// lite = plus: more of those, as measured on a New 3DS in Delfino Plaza (~36 -> ~33 ms a frame on
-		// top of lite): Mario's and Yoshi's shadows only, one particle in 4, the sea's grid every 2, the
-		// Shine's shadow not drawn, and no draw distance limit, NPCs and objects clipped as the game does
-		// (shorter ones looked unfinished, and moving through Plaza they saved nothing measurable). Each
-		// lite_* key still overrides (lite_draw_distance = 0: no limit). autorun.txt's lite before
-		// settings.txt's.
-		if (setting_value(SMS_DIR "/autorun.txt", "lite", v, sizeof v) || setting_value(kSettingsPath, "lite", v, sizeof v)) {
-			const bool plus = strcmp(v, "plus") == 0, on = plus || strcmp(v, "on") == 0;
-			const int dd = setting_value(kSettingsPath, "lite_draw_distance", v, sizeof v) ? atoi(v) : plus ? 0 : -1;
-			const int sd = setting_value(kSettingsPath, "lite_shadow_distance", v, sizeof v) ? atoi(v) : plus ? 0 : -1;
-			const int pn = setting_value(kSettingsPath, "lite_particles", v, sizeof v) ? atoi(v) : plus ? 4 : -1;
-			const int ss = setting_value(kSettingsPath, "lite_sea_step", v, sizeof v) ? atoi(v) : plus ? 2 : -1;
-			const int ad = setting_value(kSettingsPath, "lite_actor_distance", v, sizeof v) ? atoi(v) : -1;
-			const int so = setting_value(kSettingsPath, "lite_shine_shadow", v, sizeof v) ? strcmp(v, "off") == 0 : plus ? 1 : -1;
-			SMS3DS_SetLiteParts(pn, ss, ad, so);
-			// lite_manta_shadows = N: the Phantamanta's shadow volumes (Sirena Beach) for only the N mantas
-			// nearest Mario (default 8; 0: all of them, as the game).
-			SMS3DS_SetLiteMantaShadows(setting_value(kSettingsPath, "lite_manta_shadows", v, sizeof v) ? atoi(v) : -1);
-			// lite_stage_draw_distance = <stage>:<distance>,...: a stage's own draw distance in place of
-			// lite_draw_distance (0: no limit; stages as the log's [scene] area= gives them: 0 Delfino
-			// Airstrip, 1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor). lite = plus gives Bianco Hills
-			// kPlusBiancoFar: it lagged on a New 3DS (43 ms a frame, the GPU the limit). autorun.txt's first.
-			if (plus) SMS3DS_SetStageFar(2, kPlusBiancoFar);
-			char list[128];
-			if (setting_value(SMS_DIR "/autorun.txt", "lite_stage_draw_distance", list, sizeof list) ||
-			    setting_value(kSettingsPath, "lite_stage_draw_distance", list, sizeof list))
-				for (char* p = strtok(list, ","); p; p = strtok(nullptr, ",")) {
-					int stage, dist;
-					if (sscanf(p, " %d : %d", &stage, &dist) == 2) SMS3DS_SetStageFar(stage, dist);
-				}
-			SMS3DS_SetLite(on, dd, sd);
+		if (setting_value(kSettingsPath, "gx_queue_kb", v, sizeof v)) GX3DS_SetQueueKB(atoi(v));
+		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
+		if (setting_value(kSettingsPath, "movie_overlap", v, sizeof v)) THP3DS_SetOverlap(strcmp(v, "off") != 0);
+		if (setting_value(kSettingsPath, "movie_upload", v, sizeof v))
+			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : strcmp(v, "pad") == 0 ? 1 : 3);
+		{
+			const bool full = setting_value(kSettingsPath, "movie_decode", v, sizeof v) && strcmp(v, "full") == 0;
+			GX3DS_SetMovieDecode(!full);
+			if (!full) fprintf(stderr, "[3ds] movies decoded at half their size, drawn bilinear (movie_decode = half, lossy)\n");
 		}
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
@@ -978,17 +1322,38 @@ static void* game_thread(void*)
 				SMS3DS_DemoScenario = scenario;
 			}
 		}
+		if (setting_value(kAutoPath, "boot_once", v, sizeof v)) s_bootOnce = strcmp(v, "on") == 0;
+		char tour[192];  // (longer than v)
+		if (setting_value(kAutoPath, "stage_tour", tour, sizeof tour)) {
+			for (char* p = strtok(tour, ","); p && s_nTour < 16; p = strtok(nullptr, ","))
+				if (sscanf(p, "%d-%d:%d", &s_tour[s_nTour][0], &s_tour[s_nTour][1], &s_tour[s_nTour][2]) == 3) s_nTour++;
+			if (s_nTour) {  // boot into the first; the warps (not boot_stage) take it on from there
+				SMS3DS_DemoStage = s_tour[0][0];
+				SMS3DS_DemoScenario = s_tour[0][1];
+				s_bootOnce = true;
+			}
+		}
+		if (setting_value(kAutoPath, "test_movie", v, sizeof v)) SMS3DS_TestMovie = atoi(v);
+		// Input recording (settings.txt input_record = on, a hand-played session) and replay (autorun.txt
+		// input_replay = <file in sdmc:/sms/>): pad_3ds.c, by game frame.
+		{
+			char rp[64];
+			if (setting_value(kAutoPath, "input_replay", rp, sizeof rp)) {
+				char path[96];
+				snprintf(path, sizeof path, SMS_DIR "/%s", rp);
+				const int n = pad3ds_replay_load(path);
+				s_replay = n > 0;
+				fprintf(stderr, "[3ds] input_replay: %s, %d changes%s\n", path, n, n > 0 ? "" : " (not read: no replay)");
+			} else if ((setting_value(kAutoPath, "input_record", v, sizeof v) ||
+			            setting_value(kSettingsPath, "input_record", v, sizeof v)) && strcmp(v, "on") == 0) {
+				rename(SMS_DIR "/input.txt", SMS_DIR "/input-prev.txt");
+				s_recording = pad3ds_record_start();
+				fprintf(stderr, "[3ds] input_record: the pad's changes by game frame to " SMS_DIR "/input.txt%s\n",
+				        s_recording ? "" : " (no memory: off)");
+			}
+		}
 		if (setting_value(kAutoPath, "skip_movies", v, sizeof v) && strcmp(v, "on") == 0)
 			setenv("SMS_SKIP_MOVIES", "1", 1);
-		// etc1_textures = on: CMPR textures as ETC1 (ETC1A4 with alpha): less memory, more of them in VRAM,
-		// some loss of quality. Off by default (on in Makefile ETC1=1 builds); off turns it off there.
-		{
-			int etc1 = SMS3DS_ETC1_DEFAULT;
-			if (setting_value(kAutoPath, "etc1_textures", v, sizeof v) || setting_value(kSettingsPath, "etc1_textures", v, sizeof v))
-				etc1 = strcmp(v, "on") == 0;
-			GX3DS_SetEtc1(etc1);
-			fprintf(stderr, "[3ds] CMPR textures: %s (etc1_textures)\n", etc1 ? "as ETC1" : "as decoded (RGB565 or RGBA5551)");
-		}
 		// tev_compiler = off: materials drawn as the stage-by-stage translation gives them, never
 		// compiled through their algebra (gx3ds_tevsym.cpp; on by default).
 		{
@@ -999,19 +1364,87 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] materials the translation gets wrong: %s (tev_compiler)\n",
 			        tevc ? "compiled through their algebra" : "drawn as translated");
 		}
-		// gpu_projective = on: draws with projective texgens (the screen-copy lookups of the sea and of
-		// Bowser's hot tub's water) on the GPU path, through shaders/gx_proj.v.pica. Not working yet:
-		// the first try of it locked a New 3DS's GPU up at the title screen, and in Azahar the title's
-		// sky still comes out black. Off: the CPU path.
-		if ((setting_value(kAutoPath, "gpu_projective", v, sizeof v) || setting_value(kSettingsPath, "gpu_projective", v, sizeof v)) &&
-		    strcmp(v, "on") == 0) {
-			const int ok = pica_set_projective_shader(1);
-			fprintf(stderr, "[3ds] projective texgens: %s (gpu_projective)\n", ok ? "on the GPU path (gx_proj shader)" : "shader not loaded: CPU path");
+		// Indirect texturing by kind (on by default), and the water's split.
+		{
+			auto on = [&](const char* key) {
+				return !((setting_value(kAutoPath, key, v, sizeof v) || setting_value(kSettingsPath, key, v, sizeof v)) &&
+				         strcmp(v, "off") == 0);
+			};
+			auto num = [&](const char* key, int def) {
+				return setting_value(kAutoPath, key, v, sizeof v) || setting_value(kSettingsPath, key, v, sizeof v) ? atoi(v)
+				                                                                                                     : def;
+			};
+			const bool sm = on("indirect_shadow_mario");
+			// Shadow Mario: on (his offsets per vertex, drawn on the GPU), split (the CPU path's) or off.
+			const bool smSplit = (setting_value(kAutoPath, "indirect_shadow_mario", v, sizeof v) ||
+			                      setting_value(kSettingsPath, "indirect_shadow_mario", v, sizeof v)) &&
+			                     strcmp(v, "split") == 0;
+			GX3DS_SetShadowMarioGpu(!smSplit);
+			// The heat haze: on (on the GPU), split (as water, on the CPU path) or off.
+			const bool hazeSplit = (setting_value(kAutoPath, "indirect_heat_haze", v, sizeof v) ||
+			                        setting_value(kSettingsPath, "indirect_heat_haze", v, sizeof v)) &&
+			                       strcmp(v, "split") == 0;
+			const int haze = !on("indirect_heat_haze") ? 0 : hazeSplit ? 1 : 2;
+			const bool water = (setting_value(kAutoPath, "indirect_water", v, sizeof v) ||
+			                    setting_value(kSettingsPath, "indirect_water", v, sizeof v)) &&
+			                   strcmp(v, "on") == 0;
+			const int hp = num("indirect_heat_haze_piece", 8), hv = num("indirect_heat_haze_vertices", 6000);
+			const int wp = num("indirect_water_piece", 32), wv = num("indirect_water_vertices", 4000);
+			GX3DS_SetIndirect(sm, haze, water);
+			const int hs = num("indirect_heat_haze_steps", 2), hw = num("indirect_heat_haze_warp", 100);
+			const bool hsharp = (setting_value(kAutoPath, "indirect_heat_haze_sharp", v, sizeof v) ||
+			                     setting_value(kSettingsPath, "indirect_heat_haze_sharp", v, sizeof v)) &&
+			                    strcmp(v, "on") == 0;
+			GX3DS_SetHaze(hs, hw, hsharp);
+			GX3DS_SetIndirectSplit(1, hp, hv);
+			GX3DS_SetIndirectSplit(2, wp, wv);
+			fprintf(stderr, "[3ds] indirect texturing: Shadow Mario %s, heat haze %s (GPU: %d steps%s, warp %d%%; split: pieces of %d px, %d vertices a frame), "
+			        "water %s (%d px, %d vertices)\n", !sm ? "off" : smSplit ? "split" : "on (GPU)", haze == 2 ? "on (GPU)" : haze ? "split" : "off", hs, hsharp ? " sharp" : "", hw, hp, hv,
+			        water ? "on" : "off", wp, wv);
 		}
+		// Data nothing reported writing to: hashed again every 8 frames (textures) and 30 (display lists),
+		// as sms-pc-port does, or every 120 with write_check = seldom.
+		{
+			const bool seldom = (setting_value(kAutoPath, "write_check", v, sizeof v) ||
+			                     setting_value(kSettingsPath, "write_check", v, sizeof v)) &&
+			                    strcmp(v, "seldom") == 0;
+			GXPC_SetRecheckFrames(seldom ? 120 : 8, seldom ? 120 : 30);
+			fprintf(stderr, "[3ds] write check: textures every %d frames, display lists every %d (write_check = %s)\n",
+			        seldom ? 120 : 8, seldom ? 120 : 30, seldom ? "seldom" : "often");
+		}
+		// gpu_projective (read before the renderer starts, with hud_screen, in main):
+		fprintf(stderr, "[3ds] projective texgens: %s (gpu_projective)\n",
+		        pica_gx_projective() ? "on the GPU path (gx_proj shader)" : "on the CPU path");
 		// autorun.txt vram_textures = off: every texture drawn from FCRAM, as holding ZL at launch (testing).
 		if (setting_value(kAutoPath, "vram_textures", v, sizeof v) && strcmp(v, "off") == 0) {
 			pica_set_vram_textures(0);
 			fprintf(stderr, "[3ds] autorun.txt: textures in FCRAM only (no VRAM textures)\n");
+		}
+		// autorun.txt triangle_order = tipsify | off: stored runs' triangles reordered by tipsify alone, or
+		// not at all, instead of in spatial order then by tipsify (testing).
+		if (setting_value(kAutoPath, "triangle_order", v, sizeof v)) {
+			if (strcmp(v, "tipsify") == 0) GX3DS_SetSpatialOrder(0);
+			if (strcmp(v, "off") == 0) GX3DS_SetReorder(0);
+			fprintf(stderr, "[3ds] autorun.txt: triangles of stored runs %s (triangle_order)\n",
+			        strcmp(v, "off") == 0 ? "in their own order" : strcmp(v, "tipsify") == 0 ? "reordered by tipsify alone" : "in spatial order, then tipsify");
+		}
+		// autorun.txt chunk_cull = off: batches drawn whole, as before culling within them (testing).
+		if (setting_value(kAutoPath, "chunk_cull", v, sizeof v) && strcmp(v, "off") == 0) {
+			GX3DS_SetChunkCull(0);
+			fprintf(stderr, "[3ds] autorun.txt: no off-screen culling within batches (chunk_cull)\n");
+		}
+		// autorun.txt map_same = off: goop maps copied and read back every frame, as before copies the
+		// same as the last were left out (testing).
+		if (setting_value(kAutoPath, "map_same", v, sizeof v) && strcmp(v, "off") == 0) {
+			GX3DS_SetMapSame(0);
+			fprintf(stderr, "[3ds] autorun.txt: goop map copies made every frame (map_same)\n");
+		}
+		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
+		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
+		if (setting_value(kAutoPath, "vram_placement", v, sizeof v)) {
+			const int m = strcmp(v, "first") != 0;
+			pica_set_vram_placement(m);
+			fprintf(stderr, "[3ds] autorun.txt: VRAM textures %s (vram_placement)\n", m ? "to those drawn most" : "first come, first served");
 		}
 		if (setting_value(kAutoPath, "log_card_delay_ms", v, sizeof v)) {
 			s_logCardDelayMs = (uint32_t)atoi(v);
@@ -1028,6 +1461,9 @@ static void* game_thread(void*)
 		}
 		// skip_tev = N or N-M: draws of the renderer log's TEV setups #N (to #M) left out (with
 		// renderer_log; debugging)
+		// tev4_drop = 0-3: which texture of the four-texture character material is read as its
+		// average (0 the mask, 1 and 2 the two it chooses between, 3 the shading ramp; testing)
+		if (setting_value(kAutoPath, "tev4_drop", v, sizeof v)) GX3DS_SetFourTexDrop(atoi(v));
 		if (setting_value(kAutoPath, "skip_tev", v, sizeof v)) {
 			unsigned a = 0, b = 0;
 			if (sscanf(v, "%u-%u", &a, &b) < 2) b = a;
@@ -1095,13 +1531,16 @@ static void* game_thread(void*)
 			if (strcmp(v, "gpu") == 0) SMS3DS_ProfGpuSteps();
 			if (strcmp(v, "reverts") == 0) SMS3DS_ProfRevertSteps();
 			if (strcmp(v, "cache") == 0) SMS3DS_ProfCacheSteps();
+			if (strcmp(v, "rank") == 0) SMS3DS_ProfRankSteps();
 			if (strcmp(v, "fixed") == 0) SMS3DS_ProfFixedSteps();
 			if (strcmp(v, "trades") == 0) SMS3DS_ProfTradeSteps();
-			if (strcmp(v, "lite") == 0) SMS3DS_ProfLiteSteps();
-			if (strcmp(v, "liteplus") == 0) SMS3DS_ProfLitePlusSteps();
 			if (strcmp(v, "lighting") == 0) SMS3DS_ProfLightingSteps();
+			if (strcmp(v, "gxcost") == 0) SMS3DS_ProfGxCostSteps();
+			if (strcmp(v, "contention") == 0) SMS3DS_ProfContentionSteps();
+			if (strcmp(v, "readback") == 0) SMS3DS_ProfReadbackSteps();
 		}
 		if (setting_value(kAutoPath, "profile_auto_quit", v, sizeof v)) s_profAutoQuit = strcmp(v, "on") == 0;
+		if (setting_value(kAutoPath, "profile_auto_full", v, sizeof v)) s_profAutoFull = strcmp(v, "on") == 0;
 		if (SMS3DS_DemoStage >= 0 || s_profAuto > 0 || s_quitAfter > 0)
 			fprintf(stderr,
 			        "[3ds] autorun.txt: boot stage %d-%d, movies %s, the low touch's run after %d s of free play%s, "
@@ -1109,7 +1548,9 @@ static void* game_thread(void*)
 			        SMS3DS_DemoStage, SMS3DS_DemoScenario, getenv("SMS_SKIP_MOVIES") ? "skipped" : "played", s_profAuto,
 			        s_profAutoQuit ? " (then quit)" : "", s_quitAfter);
 		fprintf(stderr, "[3ds] the sea: %s (sea_precomputed)\n", SMS3DS_WaveMode ? "worked out once per column and row" : "vertex by vertex");
-		if (setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
+		// autorun.txt may give it too, for an unattended run by object (profile_auto).
+		if (setting_value(kAutoPath, "profile_low_touch", v, sizeof v) ||
+		    setting_value(kSettingsPath, "profile_low_touch", v, sizeof v))
 			SMS3DS_ProfSetLowTouch(strcmp(v, "objects") == 0 ? 5 : 4);
 		fprintf(stderr, "[3ds] J3D drawn natively: %s, in %s, %s (native_j3d, native_j3d_buffers, native_j3d_packages)\n",
 		        nativeJ3D == 1 ? "on" : nativeJ3D == 2 ? "check" : nativeJ3D == 3 ? "verify" : "off", bufs,
@@ -1144,6 +1585,9 @@ static void check_mem1_guard(uint32_t frame)
 }
 #if defined(SMS3DS_HEAPCHECK)
 extern "C" void SMS3DS_HeapCheckPoll(uint32_t frame);  // heapcheck_3ds.cpp, HEAPCHECK=1 builds
+#endif
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_HeapMapPoll(uint32_t frame);  // heapmap_3ds.cpp, HEAPMAP=1 builds
 #endif
 static void draw_status(const uint32_t* s) {
 	check_mem1_guard(s[0]);
@@ -1216,6 +1660,10 @@ static void status_thread(void*) {
 		uint32_t s[7];
 		GX3DS_GetStats(s);
 		if (s_statusDraw) draw_status(s);
+#if defined(SMS3DS_HEAPMAP)
+		SMS3DS_HeapMapPoll(s[0]);  // (whether or not the status screen is drawn)
+#endif
+		if (s_recording) pad3ds_record_flush(SMS_DIR "/input.txt");
 		static unsigned n;
 		if (++n % 2 == 0) flush_log();  // the log's SD write, once a second, off the game's core too
 	}
@@ -1237,6 +1685,22 @@ static void status_thread(void*) {
 // thread and the code addresses on its stack, and HID stays mapped (the process's end frees it).
 static u32 s_mainThreadId;
 extern "C" char __start__[], __exidx_start[];  // 3dsx.ld: code and read-only data
+// PGO=gen builds (scripts/build_game_lib.sh): the profile's counts, written to sdmc:/sms/pgo/ while
+// the SD card is still there. The build strips the objects' own folders from their file names.
+extern "C" void SMS3DS_PgoDump(void) __attribute__((weak));
+extern "C" const int SMS3DS_PgoStrip __attribute__((weak));
+static void pgo_dump()
+{
+	if (!SMS3DS_PgoDump || !&SMS3DS_PgoStrip) return;
+	mkdir(SMS_DIR "/pgo", 0777);
+	char strip[16];
+	snprintf(strip, sizeof strip, "%d", SMS3DS_PgoStrip);
+	setenv("GCOV_PREFIX", SMS_DIR "/pgo", 1);
+	setenv("GCOV_PREFIX_STRIP", strip, 1);
+	SMS3DS_PgoDump();
+	fprintf(stderr, "[3ds] PGO counts written to " SMS_DIR "/pgo\n");
+}
+
 extern "C" void __appExit(void)
 {
 	u32 id = 0;
@@ -1254,6 +1718,7 @@ extern "C" void __appExit(void)
 		fputc('\n', stderr);
 		dump_os_threads("at the fatal error");
 	}
+	pgo_dump();
 	// aptExit before the SD card is closed, so that the log says whether it returned (after a close
 	// from the HOME Menu the process did not end, somewhere past graphics).
 	fprintf(stderr, "[3ds] quit: aptExit\n");
@@ -1296,18 +1761,24 @@ void __libctru_exit(int rc)
 static const size_t kMemReserve = 4u << 20;
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
+// The reserve given back, if it is held (1): operator new's handler, and a thread start that found no
+// room for its stack (sms-port patch 0058, os_thread.cpp).
+extern "C" int SMS3DS_MemReserveGiveBack(const char* why)
+{
+	if (!s_memReserve) return 0;
+	const struct mallinfo mi = mallinfo();
+	free(s_memReserve);
+	s_memReserve = nullptr;
+	s_memReserveSpent = 1;
+	fprintf(stderr, "[mem] out of memory for %s (%lu KB in use, arena %lu of %lu KB): the %lu KB reserve given back, the "
+	        "caches to be emptied\n", why, (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10,
+	        (unsigned long)__ctru_heap_size >> 10, (unsigned long)(kMemReserve >> 10));
+	return 1;
+}
 static void out_of_memory()
 {
+	if (SMS3DS_MemReserveGiveBack("an allocation")) return;  // (operator new tries again)
 	const struct mallinfo mi = mallinfo();
-	if (s_memReserve) {
-		free(s_memReserve);
-		s_memReserve = nullptr;
-		s_memReserveSpent = 1;
-		fprintf(stderr, "[mem] out of memory (%lu KB in use, arena %lu of %lu KB): the %lu KB reserve given back, the caches "
-		        "to be emptied\n", (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10,
-		        (unsigned long)__ctru_heap_size >> 10, (unsigned long)(kMemReserve >> 10));
-		return;  // (operator new tries again)
-	}
 	fprintf(stderr, "[mem] out of memory: %lu KB in use, arena %lu of %lu KB (the rest free in pieces too small), no reserve left\n",
 	        (unsigned long)mi.uordblks >> 10, (unsigned long)mi.arena >> 10, (unsigned long)__ctru_heap_size >> 10);
 	fflush(stderr);
@@ -1334,9 +1805,6 @@ int main()
 	svcGetThreadId(&s_mainThreadId, CUR_THREAD_HANDLE);  // (__appExit: who ended the process)
 	osSetSpeedupEnable(true);
 	gfxInitDefault();
-	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread);
-	// this status text lives on the bottom screen.
-	consoleInit(GFX_BOTTOM, NULL);
 
 	// Everything the port prints goes to the SD card (sdmc:/sms/log.txt).
 	// The previous run's log is kept as log-prev.txt (FAT's rename does not replace a file).
@@ -1348,6 +1816,29 @@ int main()
 	// last second (Luma's crash dump has the rest).
 	static char logBuf[64 << 10];
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
+	settings_for_run();
+	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread). The
+	// bottom one shows the HUD (settings.txt hud_screen, bottom by default: the renderer
+	// draws it there, double-buffered in RGB565), or with hud_screen = top this status text.
+	{
+		char v[12];
+		// gpu_projective (on by default): draws with projective texgens (shadows, the sea, Bowser's hot
+		// tub's water) on the GPU path, through shaders/gx_proj.v.pica, in place of the CPU path; off
+		// leaves them on the CPU path. Before the renderer starts: pica_init loads that shader.
+		if (!(setting_value(s_settingsPath, "gpu_projective", v, sizeof v) && strcmp(v, "off") == 0))
+			pica_set_projective_shader(1);
+		const bool hudBottom = !(setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "top") == 0);
+		if (hudBottom) {
+			gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+			gfxSetDoubleBuffering(GFX_BOTTOM, true);
+			s_statusDraw = false;
+			GX3DS_SetHudScreen(1);
+			GX3DS_SetHudRedraw(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "always") == 0);
+		} else {
+			consoleInit(GFX_BOTTOM, NULL);
+		}
+		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
+	}
 
 	bool isNew = false;
 	APT_CheckNew3DS(&isNew);
@@ -1364,21 +1855,21 @@ int main()
 	{
 		char v[8];
 		s_debugInput = (setting_value(SMS_DIR "/autorun.txt", "debug_input", v, sizeof v) ||
-		                setting_value(SMS_DIR "/settings.txt", "debug_input", v, sizeof v)) &&
+		                setting_value(s_settingsPath, "debug_input", v, sizeof v)) &&
 		               strcmp(v, "on") == 0;
 	}
 	fprintf(stderr, "[3ds] debug input: %s (debug_input)\n",
 	        s_debugInput ? "on (the touch screen, L+SELECT, buttons held at launch)" : "off");
 	{
 		char v[8];
-		pad3ds_soft_r = setting_value(SMS_DIR "/settings.txt", "r_press", v, sizeof v) && strcmp(v, "soft") == 0;
+		pad3ds_soft_r = setting_value(s_settingsPath, "r_press", v, sizeof v) && strcmp(v, "soft") == 0;
 	}
 	fprintf(stderr, "[3ds] R: %s press (r_press; SELECT switches)\n", pad3ds_soft_r ? "soft" : "hard");
 	{
 		char v[12];
 		pad3ds_zr_opposite =
-		    setting_value(SMS_DIR "/settings.txt", "zr_press", v, sizeof v) && strcmp(v, "opposite") == 0;
-		if (setting_value(SMS_DIR "/settings.txt", "stick_deadzone", v, sizeof v)) {
+		    setting_value(s_settingsPath, "zr_press", v, sizeof v) && strcmp(v, "opposite") == 0;
+		if (setting_value(s_settingsPath, "stick_deadzone", v, sizeof v)) {
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
@@ -1454,6 +1945,14 @@ int main()
 		pica_set_vram_textures(0);
 		printf("ZL held: textures in FCRAM only\n");
 		fprintf(stderr, "[3ds] ZL held at launch: textures in FCRAM only (no VRAM textures)\n");
+	}
+	// autorun.txt vertex_vram_check = on: the VRAM copies of resident vertices checked ([vmcheck] lines).
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "vertex_vram_check", v, sizeof v) && !strcmp(v, "on")) {
+			pica_set_vertex_vram_check(1);
+			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
+		}
 	}
 	// Holding ZR at launch checks VRAM texture copies against their originals ([vram] lines).
 	if (testHeld & KEY_ZR) {
@@ -1533,11 +2032,45 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "vram_hog_kb", v, sizeof v)) pica_set_vram_hog_kb((uint32_t)atoi(v));
 	}
 	printf("GPU self-test... ");
+	// The picture's size and shape are fixed when the renderer starts, which the GPU test below does.
+	// autorun.txt can give them too, to compare them without editing settings.txt.
+	{
+		const char* const kSet = s_settingsPath;
+		static const char kAuto[] = SMS_DIR "/autorun.txt";
+		// Without a setting: wide at 400x240, the screen's own shape and pixels.
+		char v[32];
+		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v) ||
+		    (snprintf(v, sizeof v, "wide"), true)) {
+			pica_set_aspect_43(strcmp(v, "4:3") == 0);
+			s_frame43 = strcmp(v, "4:3") == 0;
+			// wide: the game camera's width widened to the screen's 5:3 (sms-pc-port's widescreen, 1.25
+			// times the 4:3 width), so the stretch that shows the frame on the screen restores its shape.
+			// Only the camera: the HUD and other 2D stay stretched as with aspect = stretch.
+			if (strcmp(v, "wide") == 0)
+				setenv("SMS_WIDESCREEN", "5:3", 1);
+			else
+				setenv("SMS_WIDESCREEN", "off", 1);  // settings.txt's own widescreen would not fit the screen
+		}
+		if (setting_value(kAuto, "movie_aspect", v, sizeof v) || setting_value(kSet, "movie_aspect", v, sizeof v))
+			SMS3DS_MovieAspect = !strcmp(v, "original") ? 0 : !strcmp(v, "4:3") ? 2 : !strcmp(v, "stretch") ? 3 : 1;
+		int rw = 400, rh = 240;
+		if (setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v))
+			sscanf(v, "%dx%d", &rw, &rh);
+		pica_set_render_size(rw, rh);
+	}
+	// autorun.txt glyph_dump = on (testing): the 3DS button glyphs into sdmc:/sms/glyphs.ppm.
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "glyph_dump", v, sizeof v) && strcmp(v, "on") == 0)
+			SMS3DS_DumpButtonGlyphs(SMS_DIR "/glyphs.ppm");
+	}
 	const bool gpuOk = pica_selftest() != 0;
 	printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
 	// Touching the screen at launch times what a vertex costs the GPU under different vertex
-	// formats and memory ([vbench] lines, about a second).
-	if (gpuOk && (testHeld & KEY_TOUCH)) {
+	// formats and memory ([vbench] lines, a few seconds); also autorun.txt vertex_bench = on.
+	char vbOn[8] = "";
+	setting_value(SMS_DIR "/autorun.txt", "vertex_bench", vbOn, sizeof vbOn);
+	if (gpuOk && ((testHeld & KEY_TOUCH) || !strcmp(vbOn, "on"))) {
 		printf("GPU vertex benchmark... ");
 		pica_vertex_bench();
 		printf("done\n");
@@ -1559,11 +2092,14 @@ int main()
 	}
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, 4u << 20);  // the game's call chains are deep
+	// The game thread's stack: painted and measured (HEAPMAP=1 builds), the deepest point in a tour of
+	// every stage twice was 11 KB. It was 4 MB, which the heap (~85 MB, ~75 MB in use) could not spare.
+	static const size_t kGameStack = 256u << 10;
+	pthread_attr_setstacksize(&attr, kGameStack);
 	pthread_t th;
 	if (!gpuOk) {
 	} else if (s_gameCore >= 0) {
-		if (!threadCreate([](void* a) { game_thread(a); }, NULL, 4u << 20, 0x3F, s_gameCore, true)) {
+		if (!threadCreate([](void* a) { game_thread(a); }, NULL, kGameStack, 0x3F, s_gameCore, true)) {
 			printf("cannot start the game thread\n");
 			fprintf(stderr, "[3ds] threadCreate on core %d failed\n", s_gameCore);
 		} else {
@@ -1649,6 +2185,37 @@ int main()
 		// play state (TMarDirector state 4) drawing a scene (100 or more draw batches a frame; an
 		// arrival movie draws a few quads). The low touch's run starts after profile_auto seconds of
 		// it, and the app quits once that run is done or after quit_after seconds of it.
+		if (s_replay && pad3ds_replay_done()) {
+			fprintf(stderr, "[3ds] input_replay: done at game frame %lu, quitting\n", (unsigned long)pad3ds_frames());
+			break;
+		}
+		if (s_nTour && g_phase == 2) {
+			static int i;              // the tour's stage now (or the one being warped to)
+			static uint32_t played, frames0;
+			uint32_t st[7];
+			GX3DS_GetStats(st);
+			const SceneState sc = read_scene();
+			const bool here = sc.curr_stage == (unsigned)s_tour[i][0] && sc.curr_scen == (unsigned)s_tour[i][1];
+			if (here && sc.state == 5 && sc.mar_state == 4 && SMS3DS_WarpStage < 0) played += st[0] - frames0;
+			frames0 = st[0];
+			// Plaza, warped to, first asks whether to watch its arrival movie: A pressed a sixth of a
+			// second each second until free play starts answers it.
+			static unsigned aTick;
+			const bool askA = i > 0 && s_tour[i][0] == 1 && !(here && sc.state == 5 && sc.mar_state == 4);
+			if (askA) pad3ds_script = (++aTick % 60) < 10 ? (pad3ds_script | KEY_A) : (pad3ds_script & ~KEY_A);
+			else if (aTick) pad3ds_script &= ~KEY_A, aTick = 0;
+			if (played >= (uint32_t)s_tour[i][2]) {
+				if (++i >= s_nTour) {
+					fprintf(stderr, "[3ds] stage_tour: done, quitting\n");
+					break;
+				}
+				played = 0;
+				SMS3DS_WarpEpisode = s_tour[i][1];
+				SMS3DS_WarpStage = s_tour[i][0];
+				fprintf(stderr, "[3ds] stage_tour: %u-%u played; warping to %d-%d\n", sc.curr_stage, sc.curr_scen,
+				        s_tour[i][0], s_tour[i][1]);
+			}
+		}
 		if ((s_profAuto > 0 || s_profAutoQuit || s_quitAfter > 0) && g_phase == 2) {
 			static unsigned autoTick, autoSecs, playSecs, autoFrames0, autoBatches0;
 			static bool autoStarted;
@@ -1682,8 +2249,12 @@ int main()
 					autoSecs = freePlay ? autoSecs + 1 : 0;
 					if (autoSecs >= (unsigned)s_profAuto) {
 						autoStarted = true;
-						fprintf(stderr, "[3ds] autorun: the low touch's run starts after %u s of gameplay\n", autoSecs);
-						SMS3DS_ProfRequestGame();
+						fprintf(stderr, "[3ds] autorun: the %s run starts after %u s of gameplay\n",
+						        s_profAutoFull ? "whole profile" : "low touch's", autoSecs);
+						if (s_profAutoFull)
+							SMS3DS_ProfRequest();
+						else
+							SMS3DS_ProfRequestGame();
 					}
 				} else if (s_profAutoQuit && SMS3DS_ProfRunsDone) {  // also after a run started by touch
 					fprintf(stderr, "[3ds] autorun: the run is done, quitting\n");

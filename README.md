@@ -14,7 +14,7 @@ What works:
 - Saves, as memory card files on the SD card (`SD:/sms/card-a/`).
 - Launching from the Homebrew Launcher, or from the HOME Menu once the CIA is installed.
 
-Speed, measured on a New 3DS with the release's `settings.txt` (its `lite = plus` trades): Delfino
+Speed, measured on a New 3DS for an earlier release, with detail trades since removed: Delfino
 Plaza mostly at the game's own cap of 30 frames a second, Ricco Harbor about 29, Bianco Hills about
 25, and the slowest moments around 24. The final Bowser fight is slower (below).
 
@@ -83,13 +83,27 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 `SD:/sms/settings.txt` is read at start, and each setting there has a comment saying what it does.
 The ones a player may want:
 
-- `lite`: `plus` (the release's) trades some detail for speed: Mario's and Yoshi's shadows only, a
-  quarter of the particles, a coarser sea, no mirror or Shine shadow. Leave it out for the full
-  detail, which is slower.
 - `audio_thread = core2`: JAudio on its own core (the release's).
-- `etc1_textures = on`: compressed textures as ETC1, so more of them fit in the GPU's memory
-  (faster in Bianco Hills and Delfino Plaza; a little colour loss, about a second more per stage
-  load).
+- `texture_16bit`: `cmpr` (the default) keeps every texture's colours exact but the compressed
+  (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
+  (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
+  less memory, banding in smooth colours).
+- `texture_4bit`: `on` (the default) stores grey textures in 4-bit steps (the game's I4 data and
+  the like) in 4 bits a texel in main memory, exact, half the memory; a copy in the GPU's own memory
+  is 8 bits a texel, as a New 3DS's GPU breaks down reading 4-bit ones there. `off` stores them in 8
+  bits everywhere: as fast, more of the GPU's memory and main memory used.
+- `game_memory`: `reduced` (the default) gives the game 21 MB of main memory instead of the
+  GameCube's 24: its fixed 5 MB heap is 2 MB, measured in play to use about 0.7 MB, and the 3 MB
+  saved go to the 3DS's own heap, which was running out in long sessions. `full` gives back the
+  GameCube's 24 MB, should a stage ever run short.
+- `aspect`: the picture on the top screen: `stretch` stretches the GameCube's 4:3
+  over the screen's 5:3, `4:3` shows it unstretched with black bars at the sides, and `wide`
+  widens the 3D view to fill the screen unstretched (the default; the HUD stays stretched).
+- `movie_aspect`: the movies' shape: `stretch` (the default) fills the whole screen, cropping the
+  bars baked into a 4:3 movie, `wide` shows every movie at the widescreen movies' 1.87:1, `4:3`
+  every movie at 4:3, and `original` shows each at its own file's shape (some are 4:3, most 1.87:1).
+- `render_size`: the pixels the game draws, `400x240` by default (1:1 with the screen), at most
+  `512x256`; fewer is less GPU work but less detail.
 - `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if

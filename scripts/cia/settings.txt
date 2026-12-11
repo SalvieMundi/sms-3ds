@@ -124,11 +124,5 @@ stick_deadzone = 15
 # profile run.
 profile_low_touch = steps
 
-# Console speed trades (lite = plus: Mario's and Yoshi's shadows only, a quarter of the particles,
-# the sea's grid every 2, no mirror or Shine shadow; Bianco Hills drawn to 20000).
-lite = plus
 # JAudio on its own thread on core 2.
 audio_thread = core2
-# CMPR textures as ETC1: less memory, more of them in VRAM (Bianco Hills ~7 ms a frame faster on a
-# New 3DS, Delfino Plaza ~3), a little colour loss, about a second more per stage load.
-etc1_textures = on

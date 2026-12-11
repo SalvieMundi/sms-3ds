@@ -65,9 +65,10 @@ endif
 ifeq ($(HEAPCHECK),1)
 CFLAGS   += -DSMS3DS_HEAPCHECK=1
 endif
-# ETC1=1: CMPR textures as ETC1 unless settings.txt says etc1_textures = off (a test build's default).
-ifeq ($(ETC1),1)
-CFLAGS   += -DSMS3DS_ETC1_DEFAULT=1
+# HEAPMAP=1: each growth of the heap's arena logged with the request and its caller
+# (source_game/heapmap_3ds.cpp). A debugging build.
+ifeq ($(HEAPMAP),1)
+CFLAGS   += -DSMS3DS_HEAPMAP=1
 endif
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS  := -g $(ARCH)
@@ -96,12 +97,24 @@ SMSLIBS  += -Wl,--wrap=GPUCMD_Add
 # The game, GX and pc-port platform units use 4-byte enums (GameCube ABI); libctru, newlib
 # and libstdc++ use variable-size ones. Expected, and checked where structs cross over.
 SMSLIBS  += -Wl,--no-enum-size-warning
+ifeq ($(HEAPMAP),1)
+ifeq ($(HEAPCHECK),1)
+$(error HEAPMAP=1 and HEAPCHECK=1 both wrap free: build one at a time)
+endif
+SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memalign -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj
+SMSLIBS  += -Wl,--wrap=_sbrk_r -Wl,--wrap=free
+SMSLIBS  += -Wl,--wrap=linearAlloc -Wl,--wrap=linearMemAlign -Wl,--wrap=linearFree
+endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj
 endif
 SMSLIBS  += -Wl,--whole-archive $(TOPDIR)/build/libsms_game.a $(TOPDIR)/build/libsms_platform.a $(TOPDIR)/build/libsms_gx.a -Wl,--no-whole-archive $(TOPDIR)/build/linktest/gx_stubs.o
 endif
 LIBS     := $(SMSLIBS) -lcitro3d -lctru -lm
+# PGO=gen (scripts/build_game_lib.sh): the profile's run time, which writes the counts at the quit.
+ifeq ($(PGO),gen)
+LIBS     := $(SMSLIBS) -lgcov -lcitro3d -lctru -lm
+endif
 LIBDIRS  := $(PORTLIBS) $(CTRULIB)
 
 #---------------------------------------------------------------------------------

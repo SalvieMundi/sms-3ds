@@ -33,7 +33,12 @@ which script to run again after a change to which folder. Two rules:
 | Key | What it does |
 |---|---|
 | `boot_stage = 1-0` | Boot straight into a stage and episode (1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor, ...) |
+| `boot_once = on` | `boot_stage` only for the boot: exits and deaths then go where the game sends them, instead of back to the boot stage |
+| `stage_tour = 2-0:300,3-0:300,...` | Boots the first stage, then after that many game frames of free play warps straight to the next stage-episode; quits after the last. Plaza (1-0) asks about its arrival movie when warped to, so put it last |
+| `input_record = on` | Records the pad's changes by game frame to `sdmc:/sms/input.txt` (the run before moves to `input-prev.txt`). Also read from settings.txt, to record a hand-played session |
+| `input_replay = <file>` | Plays a recording from `sdmc:/sms/` back instead of the pad, by game frame, and quits when it ends. Start it from the same stage and save as the recording |
 | `skip_movies = on` | Skip the movies |
+| `test_movie = N` | Play movie N (0-19, `TMovieDirector`'s table) in place of the first one, at boot |
 | `quit_after = 30` | Quit after that many seconds of play |
 | `buttons = 28:ZR+SUP:4` | Hold buttons at a time, for a while (A B X Y L R ZL ZR START SELECT, D-pad UP DOWN LEFT RIGHT, Circle Pad SUP SDOWN SLEFT SRIGHT, C-stick CUP CDOWN CLEFT CRIGHT) |
 | `shots = 29,31.5` | Save the frame at those times (`sdmc:/sms/shot-<tenths>.ppm`) |
@@ -64,7 +69,10 @@ land in `SD:/luma/dumps/arm11/`.
 - Say what you tested: Azahar or which console, which stages, and for anything about speed the
   frame times before and after.
 - Match the code around your change. Comments say why, not what. Where a change trades accuracy
-  for speed, put it behind a setting (as `lite` does) rather than making it the default.
+  for speed, put it behind a setting rather than making it the default. The
+  exception is a lossy optimization meant to go unnoticed by a player: it may be on by default only
+  with a setting that turns it off, `[lossy]` at the start of that setting's description, and an
+  entry in [docs/LOSSY.md](docs/LOSSY.md).
 - Nothing from the game: no disc files, extracted assets, art, music or links to them.
 - Nothing personal: no `/Users/<name>` paths or real names in files, patches or commit messages.
 - AI assistance is welcome, as long as you say so (a `Co-Authored-By:` line in the commit is

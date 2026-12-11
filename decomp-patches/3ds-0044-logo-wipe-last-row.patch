@@ -1,0 +1,39 @@
+--- a/src/GC2D/hx_wiper.c
++++ b/src/GC2D/hx_wiper.c
+@@ -1486,6 +1486,28 @@
+ 	u1 = x1 / (x1 - (cx + hw));
+ 	v1 = y1 / (y1 - (cy + hh));
+ 
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0044): the quad carried on to the viewport's bottom (480), its
++	// texture coordinates at the same rate, so every row of the frame keeps its texel. Ending
++	// exactly on the frame's last row (448), it left that row uncovered on the 3DS's rasterizer,
++	// and the picture under the mask showed through it; the GameCube drops the rows past 448.
++	{
++		const f32 y2 = (f32)hx.height, v2 = v1 + (1.0f - 2.0f * v1) * (y2 + 32.0f) / (f32)hx.height;
++		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
++		GXPosition3f32(0.0f, -32.0f, 0.0f);
++		GXColor1u32(0);
++		GXTexCoord2f32(u1, v1);
++		GXPosition3f32(hx.width, -32.0f, 0.0f);
++		GXColor1u32(0);
++		GXTexCoord2f32((1.0f - u1), v1);
++		GXPosition3f32(hx.width, y2, 0.0f);
++		GXColor1u32(0);
++		GXTexCoord2f32((1.0f - u1), v2);
++		GXPosition3f32(0.0f, y2, 0.0f);
++		GXColor1u32(0);
++		GXTexCoord2f32(u1, v2);
++	}
++#else
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition3f32(0.0f, -32.0f, 0.0f);
+ 	GXColor1u32(0);
+@@ -1499,6 +1521,7 @@
+ 	GXPosition3f32(0.0f, hx.height - 32, 0.0f);
+ 	GXColor1u32(0);
+ 	GXTexCoord2f32(u1, (1.0f - v1));
++#endif
+ }
+ 
+ static void Hxs_PenDraw(f32 x, f32 y, u32 num, const HxDrawPath* dp)

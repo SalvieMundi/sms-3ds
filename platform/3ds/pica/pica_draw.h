@@ -22,7 +22,7 @@ extern "C" {
 #define PICA_MAX_STAGES 6 /* texture combiner stages */
 
 typedef struct {
-	float x, y, z, w;            /* EFB pixels and GameCube depth, homogeneous */
+	float x, y, z, w;            /* EFB pixels and GameCube depth - 1, homogeneous */
 	float tc[PICA_MAX_TEX][2];   /* texture coordinates per unit (normalised; v = 0 is the image's top row) */
 	uint8_t rgba[4];
 } PicaVtx;
@@ -56,7 +56,7 @@ typedef struct {
 	uint8_t alpha_test2, alpha_func2, alpha_ref2; /* second pass for a test passing two alpha ranges */
 	PicaTex* tex[PICA_MAX_TEX];                /* texture units; null: unused */
 	uint8_t wrap_s[PICA_MAX_TEX], wrap_t[PICA_MAX_TEX]; /* GPU_TEXTURE_WRAP_PARAM */
-	uint8_t linear[PICA_MAX_TEX];              /* bilinear filtering: bit 0 magnified, bit 1 minified (GX's two) */
+	uint8_t linear[PICA_MAX_TEX];              /* bilinear filtering: bit 0 magnified, bit 1 minified, bit 2 between mip levels */
 	int16_t lod_bias[PICA_MAX_TEX];            /* mip LOD bias, 1/256 units (mipmapped textures) */
 	uint8_t depth_bias;                        /* depth moved slightly toward the camera (decals) */
 	uint8_t proj0;                             /* CPU vertices: unit 0's coordinate is projective, (s q, t q) in
@@ -70,7 +70,8 @@ typedef struct {
 /* Lazily initialises citro3d and the top-screen render target. Returns 0 on failure. */
 int pica_init(void);
 /* The GX shader with projective texgens on the GPU path (shaders/gx_proj.v.pica) in place of
- * gx_pass (settings.txt gpu_projective = on), before the game draws; pica_gx_projective: it is. */
+ * gx_pass (settings.txt gpu_projective = on): asked for before the renderer starts (pica_init loads
+ * it); 0 when too late. pica_gx_projective: it is loaded. */
 int pica_set_projective_shader(int on);
 int pica_gx_projective(void);
 
@@ -89,22 +90,13 @@ PicaTex* pica_tex_create(uint32_t w, uint32_t h);
 void pica_tex_upload(PicaTex* t, const uint8_t* rgba);
 /* The same in a smaller texel format (pica_tex_upload still takes RGBA8 and packs it): half or a
  * quarter of the memory and of the GPU's texture reads. */
-enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4 };
-/* ETC1 textures (PICA_TF_ETC1, ETC1A4: encoded from RGBA8 on upload): how many there are, their
- * KB, the encodes so far, the milliseconds they took and their colour error as PSNR (dB). */
-void pica_etc1_stats(uint32_t* count, uint32_t* kb, uint32_t* encodes, float* ms, float* db);
-/* An encode made elsewhere (the GX back end's worker), for those figures and the log's worst ones. */
-void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks);
-/* Texels already in t's layout (its tex.size bytes: an ETC1 encode) copied in. */
-void pica_tex_upload_raw(PicaTex* t, const void* data);
-/* t drawn from FCRAM, never given a VRAM copy (a texture about to be replaced: its ETC1 version). */
-void pica_tex_fcram_only(PicaTex* t);
-/* A worker thread for the GX back end (its ETC1 encodes), on core 2 at the lowest priority: 0 when
- * none could start. pica_worker_wait: its wait for work (signalled, or 100 ms), parking it once the
- * app quits and holding it while the app is suspended. */
-int pica_worker_start(void (*fn)(void*));
-void pica_worker_signal(void);
-void pica_worker_wait(void);
+enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_LA8, PICA_TF_L8, PICA_TF_ETC1, PICA_TF_ETC1A4,
+       /* L4 and I4: their VRAM copy is L8 (vram_try: the GPU breaks down reading L4 from VRAM) */
+       PICA_TF_RGB8 /* 24 bits, opaque */, PICA_TF_LA4 /* 4-bit grey and 4-bit alpha */,
+       PICA_TF_L4 /* 4-bit grey, opaque: half a byte a texel */,
+       /* intensity (grey, alpha the same as grey: GX's I8 and I4): stored as L8 and L4, and the
+        * combiner stages read a unit's alpha from its red while one is bound (set_stage) */
+       PICA_TF_I8, PICA_TF_I4 };
 PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt);
 int pica_tex_format(const PicaTex* t);
 void pica_tex_free(PicaTex* t);
@@ -115,12 +107,15 @@ void pica_tex_free(PicaTex* t);
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt);  /* fmt: PICA_TF_* */
 void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba);
 int pica_tex_where(const PicaTex* t);  /* 1 its VRAM copy is drawn, 2 kept in FCRAM (rewritten often), 0 FCRAM */
-/* LA8 textures (16 bits per texel), written directly: pica_tex_data is the texture's memory in the
- * PICA's tiled layout (8x8 tiles, Morton order, rows from the image's bottom); pica_tex_written
- * makes the writes visible to the GPU. */
-PicaTex* pica_tex_create_la8(uint32_t w, uint32_t h);
+/* Textures written directly (as PICA_TF_I8 by the GX back end): pica_tex_data is the texture's
+ * memory in the PICA's tiled layout (8x8 tiles, Morton order, rows from the image's bottom);
+ * pica_tex_written makes the writes visible to the GPU. */
 void* pica_tex_data(PicaTex* t);
 void pica_tex_written(PicaTex* t);
+/* The image fills (us, ut) of the texture from its corner at image row 0 (a picture copied at its
+ * own size into a power-of-two texture): draws scale their coordinates by them. 0, 0: no scale. */
+void pica_tex_set_uv_scale(PicaTex* t, float us, float ut);
+int pica_tex_uv_scale(const PicaTex* t, float* us, float* ut);
 uint32_t pica_tex_bytes(const PicaTex* t);
 /* Draw trace checks: level 0 against an upload of rgba (or raw, in its layout) as the GPU reads it,
  * the differing bytes returned; and the physical address of its memory (vram: of its VRAM copy). */
@@ -143,6 +138,11 @@ void pica_copy_tex_layout(float x, float y, float w, float h, int half, int exac
 PicaTex* pica_copy_tex_create(uint32_t tw, uint32_t th, int rgb565);
 /* The same where there is room already: no textures made to give way (a coarser copy's retries). */
 PicaTex* pica_copy_tex_try(uint32_t tw, uint32_t th, int rgb565);
+/* A one-byte map's copy texture (RGBA8): with goop_pack on, a channel of one shared with maps of its
+ * size. Freed with pica_tex_free as any. */
+PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th);
+void pica_set_goop_pack(int on);
+void pica_goop_pack_stats(uint32_t* maps, uint32_t* textures);
 int pica_copy_tex_fits(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
 /* Whether t is of that format and at least tw x th (a copy's texture kept at another size). */
 int pica_copy_tex_at_least(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
@@ -156,6 +156,11 @@ void pica_efb_copy_to_ch(PicaTex* dst, int alpha_one, int chan, const float win[
  * of them). */
 void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale);
 void pica_efb_uv(float x, float y, float* s, float* t);
+/* A map pass over GX pixels (0, 0) to (right, bottom): until called again with 0, 0, they go onto
+ * the EFB texture texel for texel (or as finely as its 512x256 holds them), the GX top row at its
+ * top, rather than at render_size's scale. The draws, scissors, clears and copies in between use
+ * it (a map the game draws back and copies, such as a goop map, kept at its own resolution). */
+void pica_efb_map_pass(float right, float bottom);
 /* Asks for the copy just made into t (an RGBA8 copy texture) to be written to the game's memory
  * at dest (two frames later): dw x dh texels of a one-byte GX format (8x4 tiles, tilesPerRow
  * tiles a row), channel chan (0-3: r, g, b, a; 4: luminance) of the source rectangle (EFB
@@ -163,8 +168,44 @@ void pica_efb_uv(float x, float y, float* s, float* t);
  * tilesPerRow of them a row). */
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h);
+/* The same, and *done set to doneVal once dest is written (the GX peeks: EFB values the game reads
+ * back, gx3ds_backend.cpp peekZ / peekColor). */
+void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
+                            float w, float h, volatile uint32_t* done, uint32_t doneVal);
+/* The readback asked for dest this frame tagged (the backend's frame number), for
+ * pica_efb_readback_same. */
+void pica_efb_readback_tag(const void* dest, uint32_t tag);
+/* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
+ * one less (two copies in a row came out the same); *tag: the latest one's tag. */
+int pica_efb_readback_same(const void* dest, uint32_t* tag);
+/* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
+ * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
+void pica_bottom_pass(int mode);
+/* A rectangle (GX pixels) for pica_bottom_pass's save and restore modes; 0 when the cache cannot hold it. */
+int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1);
+/* 1 once after the bottom screen's picture was cleared for a frame without the HUD (then 0 again). */
+int pica_bottom_lost(void);
+/* 1 if the two rectangles (pica_bottom_rect slots) share no tile of the bottom screen's picture. */
+int pica_bottom_apart(int slotA, int slotB);
+/* Before the renderer starts: make the bottom screen's picture (settings.txt hud_screen = bottom). */
+void pica_set_hud_bottom(int on);
+/* Before the renderer starts: keep 64 KB of VRAM to restore the HUD's unchanged parts from
+   (settings.txt hud_redraw = changes; always redraws all of it and needs none). */
+void pica_set_hud_cache(int on);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
+/* KB of the EFB copies' VRAM region lent to textures (they give it back at a new stage, or when a copy
+ * finds no room). */
+uint32_t pica_copy_region_lent_kb(void);
+/* A new stage loads: the textures lent the copies' region give it back, so the stage's copies find it
+ * whole. Any thread. */
+void pica_vram_new_stage(void);
+/* Resident vertex pages copied into VRAM (settings.txt vertex_vram; on by default). A draw of a
+ * page's bytes [from, end) of arena generation gen: where to draw the page from (its copy or it). */
+void pica_set_vertex_vram(int on);
+const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end);
+void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, uint32_t* copies, uint32_t* gaveTex,
+                            uint32_t* gaveCopies, uint32_t* swaps);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
 void pica_set_copy_arena_kb(uint32_t kb);
 /* Testing (autorun.txt vram_hog_kb): that much VRAM taken away at the start. */
@@ -189,6 +230,7 @@ typedef struct {
 	uint16_t stride;
 	int16_t off_nrm, off_clr, off_tex[3], off_mtx;
 	int16_t fixed_idx;
+	uint8_t ind_off; /* unit 0's coordinate moved per vertex: (s, t) floats from pica_gx_ind_off (v7) */
 } PicaGxLayout;
 
 typedef struct {
@@ -235,6 +277,13 @@ void pica_draw_triangles(const PicaVtx* verts, const uint16_t* idx, uint32_t nid
  * for pica_draw_gx its layout) is as it was the last time the caller gave this same number with
  * the same state object. The draw then skips comparing them with what was sent last. */
 extern uint32_t pica_draw_same;
+/* With PicaGxLayout.ind_off: the next pica_draw_gx's per-vertex offsets of unit 0's coordinate, two
+ * floats a vertex, numbered as its vertices (entries no index reaches may lie outside the buffer:
+ * never read). Added after the texgen, times q for a projective one, as the CPU path's split adds
+ * them. */
+extern const float* pica_gx_ind_off;
+/* The start of this frame's vertex ring (pica_ring_tail's memory, and pica_alloc_raw's). */
+const void* pica_ring_start(void);
 
 /* Clears colour (0xRRGGBBAA) and depth (24-bit) of the frame in progress, or of the next one. */
 void pica_clear(uint32_t rgba, uint32_t depth24);
@@ -310,12 +359,30 @@ int pica_cycle_gpu_test(void);
 int pica_gpu_test(void);
 void pica_set_gpu_test(int mode);  /* 0 normal, else a test (pica_draw.c, s_gpuTest: 1-9) */
 int pica_gpu_test_seen(void);     /* a test may have touched the frame being drawn: keep map copies */
+/* Before pica_init: the pixels the game draws (settings.txt render_size, at most 512x256) and the
+ * picture's shape on the top screen (aspect: 0 stretched to 5:3, 1 4:3 pillarboxed). */
+void pica_set_render_size(int w, int h);
+/* The drawn pixels per GX pixel across and down (render_size over 640x448). */
+void pica_render_scale(float* kx, float* ky);
+/* Textures moved out of VRAM to make one stretch for a larger one drawn often (so far). */
+uint32_t pica_vram_moved(void);
+/* The texture's VRAM copy without its first `skip` levels (drawn at that size; 0: all of it); the
+ * copy is made again when this changes, the texture drawn from FCRAM meanwhile. */
+void pica_tex_set_vram_skip(PicaTex* t, int skip);
+/* The texture drawn with its level 0 alone whenever it is drawn whole: its other levels are only
+ * for VRAM copies at a smaller size (pica_tex_set_vram_skip). */
+void pica_tex_level0_only(PicaTex* t);
+void pica_set_aspect_43(int on);
+float pica_efb_pixel_aspect(void); /* one EFB pixel's width over its height on the top screen */
 void pica_set_heap_flush(int on);  /* 0: no whole-linear-heap flush at frame end (pica_draw.c; on by default) */
 int pica_heap_flush(void);
 /* Non-zero: the draws that follow are scissored to 8x8 pixels (per-object GPU cost). */
 void pica_set_draw_cut(int cut);
 /* Textures in VRAM while space allows (on by default). */
 void pica_set_vram_textures(int on);
+/* 1 (default): VRAM to the textures draws bind most (vram_place); 0: first come, first served. */
+void pica_set_vram_placement(int byUse);
+uint32_t pica_vram_displaced(void); /* VRAM copies that gave way to textures bound more often */
 /* Checks VRAM texture copies against their originals now and then ([vram] log lines). */
 void pica_set_vram_check(int on);
 /* Unchanged GPU settings skipped piece by piece (on by default); off: a draw whose state differs
@@ -327,6 +394,9 @@ uint32_t pica_vram_copies(void);
 uint32_t pica_vram_evicted(void);
 uint32_t pica_vram_animated(void);
 void pica_tex_stats(uint32_t* vramKB, uint32_t* vramCount, uint32_t* linKB, uint32_t* linCount, uint32_t* vramFreeKB);
+/* 4-bit grey textures (L4, I4) holding an L8 copy in VRAM (the GPU reads L4 only from FCRAM): how many,
+ * their copies' KB, and KB expanded into such copies so far. */
+void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB);
 /* For a hang report: what the renderer is doing on the game thread, and draws in this frame. */
 const char* pica_where(void);
 uint32_t pica_frame_draws(void);

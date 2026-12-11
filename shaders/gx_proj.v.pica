@@ -12,11 +12,13 @@
 ;
 ; cpu = false: GameCube vertices as the GX front half decoded them, transformed here.
 ;   v0 position (x, y, z), v1 normal, v2 the colour channel's colour (0..255), v3-v5 up to three
-;   texture coordinate attributes (s, t), v6 the position matrix row index (GX PNMTX: 0, 3, ..27).
+;   texture coordinate attributes (s, t), v6 the position matrix row index (GX PNMTX: 0, 3, ..27),
+;   v7 an offset added to unit 0's coordinate (an indirect stage's, per vertex; else 0).
 ;   P: position matrix rows 0-29 (XF memory words 0-119). N: normal matrix rows (matrix k's are
 ;   N[3k..3k+2], XF words 256 + 3 * row).
 ;   F: view space -> clip (GX projection, viewport and the PICA projection, composed on the CPU).
-;   Texture unit u: source = W[2u].x pos + W[2u].y normal + W[2u].z v3 + W[2u].w v4 + W[2u+1].x v5,
+;   Texture unit u: source = W[2u].x pos + W[2u].y normal + W[2u].z v3 + W[2u].w v4 + W[2u+1].x v5
+;   + W[2u+1].y colour (the lit colour below: a colour texgen, its channel's red and green),
 ;   coordinate = (T[2u] . source, T[2u+1] . source) (texgen, texture/post matrix, EFB copy rect);
 ;   pj: unit 0's texgen is projective, its q = TQ . source goes out as texcoord0w (the divide per
 ;   pixel, as in cpu mode; else 1); with it, units 1 and 2's coordinates are divided per vertex by
@@ -248,6 +250,8 @@
 				add r7, r7, r8
 				mul r8, W[1].xxxx, v5
 				add r7, r7, r8
+				mul r8, W[1].yyyy, r5
+				add r7, r7, r8
 				dp4 r9.x, T[0], r7
 				dp4 r9.y, T[1], r7
 				ifu pj
@@ -255,6 +259,10 @@
 				.end
 			.end
 		.end
+		; unit 0's per-vertex offset (v7, 0 for most draws: the indirect stage's, PicaGxLayout.ind_off),
+		; times q for a projective coordinate: (s + o q) / q = s / q + o, as the CPU path adds it
+		mul r8, v7, r11.xxxx
+		add r9, r9, r8
 		mov outtc0, r9
 		mov outtc0w, r11.x
 
@@ -277,6 +285,8 @@
 				mul r8, W[2].wwww, v4
 				add r7, r7, r8
 				mul r8, W[3].xxxx, v5
+				add r7, r7, r8
+				mul r8, W[3].yyyy, r5
 				add r7, r7, r8
 				dp4 r9.x, T[2], r7
 				dp4 r9.y, T[3], r7
@@ -308,6 +318,8 @@
 				mul r8, W[4].wwww, v4
 				add r7, r7, r8
 				mul r8, W[5].xxxx, v5
+				add r7, r7, r8
+				mul r8, W[5].yyyy, r5
 				add r7, r7, r8
 				dp4 r9.x, T[4], r7
 				dp4 r9.y, T[5], r7

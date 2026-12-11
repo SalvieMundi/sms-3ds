@@ -1,0 +1,101 @@
+# Lossy optimizations
+
+The port's defaults aim to look and behave exactly like the GameCube. Where the New 3DS cannot keep
+up that way, a default may give up exactness in a way a player should not notice. Each such
+default is listed here and follows three rules:
+
+- a setting in `settings.txt` turns it off, and the setting's description begins with `[lossy]`;
+- the boot log says when it is on (`lossy` in its `[3ds]` line);
+- this file says what it changes, why that should not show, and how it was checked.
+
+To compare with the exact behaviour, turn the setting off. Accuracy trades that would be noticed
+stay off by default (CONTRIBUTING.md).
+
+## `texture_reduce = auto`
+
+**What changes:** large 3D textures (64 texels a side or more, without mip levels of their own, and
+not fonts) get half- and quarter-size copies made by 2x2 averaging when they are loaded. Their VRAM
+copy is the half or quarter one while every draw of the texture shows it at 2.4 or more (half) or
+4.8 or more (quarter) texels of the full texture per screen pixel for 60 frames in a row. It goes
+back to a larger copy within a few frames once a draw shows it under 2 (or 4) texels a pixel. Mipmapped
+textures likewise leave out their largest levels while they are drawn that far away. The game's own
+data and behaviour do not change; only the texels the GPU samples do.
+
+**Why it should not show:** at 2 texels a pixel the GPU already skips every other texel of the full
+texture when it samples without mip levels. The half-size copy holds the average of each 2x2 block,
+so the pixel shows a blend of texels it would otherwise pick from at random, which shimmers less.
+Textures drawn closer than that are at full size.
+
+**What it gains:** on Bianco Hills on a New 3DS, every texture whose format the GPU can read from
+VRAM fits there (2,369 KB were drawn from FCRAM, now none), and the GPU draws a frame about 4 ms
+faster (~50 to ~46 ms). Deciding which size to use costs about 1.4 ms a frame on the render thread.
+
+**Checked:** in Azahar, screenshots side by side with `off` through Bianco Hills' intro and play;
+on a New 3DS, by eye through the same runs. No difference was seen.
+
+## `tiny_draws = 2`
+
+**What changes:** a draw of a stored (resident) mesh with one matrix, whose part on screen fits in a
+box no more than 2 drawn pixels from its middle to its side (about 4 pixels across), is left out.
+The box is the one around the mesh's chunks that are on screen, so a draw counts as tiny only when
+all of it is. Animated (skinned) meshes, such as characters, are left to `tiny_skinned` below; draws
+without stored boxes are never left out. The game's own data and behaviour do not change; only those draws' pixels do.
+
+**Why it should not show:** at that size an object covers a handful of pixels at most, far away.
+
+**What it gains:** on a New 3DS in Pinna Park, standing still, ~146 draws a frame left out: the
+frame from ~71 to ~69 ms, the renderer's submit time from ~12.1 to ~10.6 ms, and the GPU's drawing
+from 39.9 to 35.6 ms. In Azahar, ~31 draws a frame are left out in Bianco Hills.
+
+**Checked:** by eye in Azahar, in Bianco Hills and Pinna Park, standing still and during Pinna
+Park's opening chase, at 1, 2, 4, 6 and 8 pixels; and played by hand at 6, 4 and 2. Nothing was
+seen until 12, where far objects visibly went missing. At 2, played by hand while looking for it,
+nothing could be caught popping in or out. At 4 (about twice the draws left out in Pinna
+Park) far objects can be caught popping in and out when looked for, so it is not the default, but
+it is the next step if more speed is needed.
+
+## `tiny_skinned = 1`
+
+**What changes:** an animated (skinned) stored mesh, such as a character or an enemy, whose whole
+body on screen fits within 1 drawn pixel of its middle (about 2 pixels across) is left out. Its size
+comes from one box per bone around the vertices that bone moves, each moved by the bone's matrix as
+it is when drawn, so the measure follows the pose; a mesh partly near the camera is always drawn.
+The same boxes also leave out animated meshes wholly off screen, which is exact (nothing on screen
+changes) and is not part of this setting. The game's own data and behaviour do not change; only
+those draws' pixels do.
+
+**Why it should not show:** at that size a character is a dot of one or two pixels, far away; the
+cutoff is half of `tiny_draws`' because a moving thing popping is easier to see than a still one.
+
+**What it gains:** on a New 3DS in Pinna Park (Shadow Mario's chase and the park's crowd), ~60 tiny
+and ~10-20 off-screen animated draws a frame left out: the renderer from ~69.5 to ~65.5 ms a frame,
+measured with this switched on and off every other perf window in one run. The check itself costs
+~1.1 ms a frame there and is counted in that.
+
+**Checked:** by eye on the console in Pinna Park, during the opening chase: no object
+seen popping in or out.
+
+
+## `movie_decode = half`
+
+**What changes:** the game's movies (THP) are decoded at half their width and height: each 8x8 block
+of the JPEG picture is turned into 4x4 pixels from its 4x4 lowest frequencies, as JPEG decoders do
+when asked for a smaller picture, and the result is drawn with bilinear filtering instead of the
+player's nearest sampling. A 448-line movie becomes 224 lines, drawn on the 240-line top screen. The
+game's own data and behaviour do not change; only the movie's pixels do. Plaza's warp gates, whose
+movie the game reads back on the CPU, are decoded at full size as before.
+
+**Why it should not show:** the top screen shows the movie at about half its size anyway, so at
+full size every other row and column of pixels was never seen; half-size decoding keeps the blur
+of those pixels instead of picking among them. The bilinear filtering also softens the JPEG blocks
+the movies were made with.
+
+**What it gains:** on a New 3DS, the opening movie decodes at 26-30 frames a second instead of
+21-25.5 (a frame's pixels in 5.6-8.7 ms on core 1 instead of 10-15). With each plane's two textures
+(the decoder no longer waiting for the render side) it holds its own 30 frames a second, decoding a
+frame in 10-12 ms.
+
+**Checked:** on a New 3DS by eye through the opening movie, against full size: it looked smoother
+and no worse (a little softer, the JPEG blocks less visible). A first version drawn with the
+player's nearest sampling doubled or skipped rows of pixels; drawing it bilinear fixed that. In
+Azahar, the opening movie's frames and Plaza's warp gate by screenshot.

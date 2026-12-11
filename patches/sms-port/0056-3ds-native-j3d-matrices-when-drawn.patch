@@ -1,0 +1,143 @@
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -362,6 +362,9 @@
+ };
+ // The bytes of a kStreamOpJ3DShape before its groups, its op byte included (sms3ds_j3d.h).
+ enum { kJ3DShapeHead = 4 + offsetof(SMS3DSJ3DShapeOp, group) };
++// Each matrix a kStreamOpJ3DShape carries: its position matrix (3x4) and normal matrix (3x3), as
++// the game's memory held them when it drew the shape.
++enum { kJ3DShapeMtxBytes = 0x30 + 0x24 };
+ // (The BP registers hold 24 bits of a 32-byte-aligned offset from MEM1: images and copy
+ // destinations below MEM1, in the program image, do not survive them.)
+ void apiStreamStart();  // gx_api.cpp: the API's copy of the registers, from g
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -1320,14 +1320,31 @@
+         if (op->group[i].list && GXPC_StreamCopyDL(reinterpret_cast<const void*>(uintptr_t(op->group[i].list)), op->group[i].size))
+             return 0;
+     apiForget(7);
+-    // the op byte, then (kJ3DShapeHead counts it) the check flag, the groups, a 0, the fields
+-    uint8_t a[kJ3DShapeHead - 1 + sizeof(op->group)];
++    // the op byte, then (kJ3DShapeHead counts it) the check flag, the groups, the matrices sent,
++    // the fields, the groups, then each matrix the groups load (kJ3DShapeMtxBytes each, in order)
++    static uint8_t a[kJ3DShapeHead - 1 + sizeof(op->group) + 8 * 10 * kJ3DShapeMtxBytes];
+     a[0] = SMS3DS_J3DNative == 2;
+     a[1] = uint8_t(op->ngroups);
+-    a[2] = 0;
+     memcpy(a + 3, op, kJ3DShapeHead - 4);
+     memcpy(a + kJ3DShapeHead - 1, op->group, op->ngroups * sizeof(op->group[0]));
+-    GXPC_StreamOp(kStreamOpJ3DShape, a, kJ3DShapeHead - 1 + op->ngroups * uint32_t(sizeof(op->group[0])));
++    uint32_t n = kJ3DShapeHead - 1 + op->ngroups * uint32_t(sizeof(op->group[0])), nmtx = 0;
++    // The matrices as they are now, when the game draws the shape: the GX thread reads the op up
++    // to a frame later, and the game rewrites some in place before its frame ends (a static map
++    // object in Bianco Hills: its matrices for the next camera, after every draw buffer has been
++    // drawn). The console's GPU had read them by then; read later, that object was drawn with the
++    // next frame's camera against the rest of the map's, and a leg of a bridge standing in a wall
++    // went behind the wall for a frame.
++    for (uint32_t i = 0; i < op->ngroups; i++)
++        for (uint32_t k = 0; k < op->group[i].nslots; k++) {
++            const uint32_t idx = op->group[i].idx[k];
++            if (idx == 0xFFFF) continue;
++            memcpy(a + n, reinterpret_cast<const uint8_t*>(uintptr_t(op->drawMtx)) + idx * 0x30, 0x30);
++            memcpy(a + n + 0x30, reinterpret_cast<const uint8_t*>(uintptr_t(op->nrmMtx)) + idx * 0x24, 0x24);
++            n += kJ3DShapeMtxBytes;
++            nmtx++;
++        }
++    a[2] = uint8_t(nmtx);
++    GXPC_StreamOp(kStreamOpJ3DShape, a, n);
+     GXPC_StreamNoteDL(vcd, 0xC0);
+     for (uint32_t i = 0; i < op->ngroups; i++)
+         if (op->group[i].list)
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1292,7 +1292,8 @@
+     case kStreamOpProfObj: return 5;
+     case kStreamOpOrigin: return 2;
+     case kStreamOpJ3DMat: return 10;
+-    case kStreamOpJ3DShape: return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group);
++    case kStreamOpJ3DShape:
++        return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group) + p[3] * uint32_t(kJ3DShapeMtxBytes);
+     case kStreamOpBlockDef: return avail < 5 ? 5 : 5 + 3 * (uint32_t(p[3]) << 8 | p[4]);
+     case kStreamOpBlock: return avail < 5 ? 5 : 5 + 4 * (uint32_t(p[3]) << 8 | p[4]);
+     default: return 1;  // kStreamOpFlush, kStreamOpTexInval, kStreamOpJ3DEnd
+@@ -3114,16 +3115,22 @@
+     return same ? -1 : NJ_R_DATA;
+ }
+ 
+-// An indexed matrix load's words, read as loadIndexedXF reads them.
+-static void natMtxWords(uint32_t baseHost, uint32_t stride, uint32_t idx, uint32_t n, uint32_t* out) {
+-    const uint8_t* base = static_cast<const uint8_t*>(physToPtr(ptrToPhys(reinterpret_cast<const void*>(uintptr_t(baseHost)))));
+-    const bool be = natBE(base);
+-    const uint8_t* src = base + size_t(idx) * stride;
+-    // (a word at a time, as loadIndexedXF: the little-endian matrices the port works out as they are)
++// The op's matrices (gx_api.cpp sends them with it, as the game's memory held them when it drew
++// the shape), and where each group's first one is.
++static const uint8_t* s_natMtx;
++static uint8_t s_natMtx0[8];
++// Slot k of group gi's position (12 words) or normal (9 words) matrix, as loadIndexedXF reads it.
++static void natMtx(const SMS3DSJ3DShapeOp& op, uint32_t gi, uint32_t k, bool nrm, uint32_t* out) {
++    uint32_t m = s_natMtx0[gi];
++    for (uint32_t j = 0; j < k; j++) m += op.group[gi].idx[j] != 0xFFFF;
++    const uint8_t* src = s_natMtx + m * kJ3DShapeMtxBytes + (nrm ? 0x30 : 0);
++    const uint32_t base = nrm ? op.nrmMtx : op.drawMtx;  // (its byte order goes by where it is)
++    const bool be = natBE(static_cast<const uint8_t*>(physToPtr(ptrToPhys(reinterpret_cast<const void*>(uintptr_t(base))))));
++    const uint32_t n = nrm ? 9 : 12;
+     if (be) {
+-        for (uint32_t k = 0; k < n; k++) out[k] = be32(src + k * 4);
++        for (uint32_t i = 0; i < n; i++) out[i] = be32(src + i * 4);
+     } else {
+-        for (uint32_t k = 0; k < n; k++) memcpy(&out[k], src + k * 4, 4);
++        memcpy(out, src, n * 4);
+     }
+ }
+ 
+@@ -3145,8 +3152,11 @@
+         const SMS3DSJ3DShapeOp::Group& gr = op.group[gi];
+         for (uint32_t k = 0; k < gr.nslots; k++) {
+             if (gr.idx[k] == 0xFFFF) continue;
+-            loadIndexedXF(0x20, gr.idx[k], (11u << 12) | (k * 12));
+-            loadIndexedXF(0x28, gr.idx[k], (8u << 12) | (0x400 + k * 9));
++            uint32_t w[12];  // (the indexed loads, with the matrices the op carries)
++            natMtx(op, gi, k, false, w);
++            writeXF(uint16_t(k * 12), 12, w);
++            natMtx(op, gi, k, true, w);
++            writeXF(uint16_t(0x400 + k * 9), 9, w);
+         }
+         if (gr.list) callDisplayList(reinterpret_cast<const uint8_t*>(uintptr_t(gr.list)), gr.size);
+     }
+@@ -3172,9 +3182,9 @@
+     for (uint32_t k = 0; k < gr.nslots; k++) {
+         if (gr.idx[k] == 0xFFFF) continue;
+         uint32_t w[12];
+-        natMtxWords(op.drawMtx, 0x30, gr.idx[k], 12, w);
++        natMtx(op, gi, k, false, w);
+         for (uint32_t i = 0; i < 12; i++) add(k * 12 + i, w[i]);
+-        natMtxWords(op.nrmMtx, 0x24, gr.idx[k], 9, w);
++        natMtx(op, gi, k, true, w);
+         for (uint32_t i = 0; i < 9; i++) add(0x400 + k * 9 + i, w[i]);
+     }
+     bool differs = false;
+@@ -3566,9 +3576,9 @@
+             for (uint32_t k = 0; k < op.group[gi].nslots; k++) {
+                 if (op.group[gi].idx[k] == 0xFFFF) continue;
+                 uint32_t w[12];
+-                natMtxWords(op.drawMtx, 0x30, op.group[gi].idx[k], 12, w);
++                natMtx(op, gi, k, false, w);
+                 for (uint32_t i = 0; i < 12; i++) npXF(k * 12 + i, w[i]);
+-                natMtxWords(op.nrmMtx, 0x24, op.group[gi].idx[k], 9, w);
++                natMtx(op, gi, k, true, w);
+                 for (uint32_t i = 0; i < 9; i++) npXF(0x400 + k * 9 + i, w[i]);
+             }
+         return;
+@@ -3677,6 +3687,11 @@
+         memcpy(&op, p + 4, kJ3DShapeHead - 4);
+         op.ngroups = p[2] <= 8 ? p[2] : 8;
+         memcpy(op.group, p + kJ3DShapeHead, op.ngroups * sizeof(op.group[0]));
++        s_natMtx = p + kJ3DShapeHead + op.ngroups * sizeof(op.group[0]);
++        for (uint32_t gi = 0, m = 0; gi < op.ngroups; gi++) {
++            s_natMtx0[gi] = uint8_t(m);
++            for (uint32_t k = 0; k < op.group[gi].nslots; k++) m += op.group[gi].idx[k] != 0xFFFF;
++        }
+         natShape(op, p[1] != 0);
+     } else {
+         natCheckEnd();

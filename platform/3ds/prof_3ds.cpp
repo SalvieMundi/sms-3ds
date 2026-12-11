@@ -68,6 +68,16 @@
 // other cores' L2 traffic and space cost it far more than memory bandwidth); the whole-linear-heap
 // flush at each frame's end (pica_set_heap_flush) 0.6. GPU tests other than 0 leave the EFB
 // copies' readbacks out, and the goop map's copies (pica_gpu_test_seen).
+// New 3DS, Bianco Hills standing still, aspect wide, render_size 400x240 (2026-12-05; profile_steps
+// = gxcost, contention and readback): the game thread's GX
+// writes muted at the API took its work 40.3 -> 35.6 ms, at the pipe 41.4 -> 33.0, while the GX
+// steps stayed and the movement list, which makes no GX calls, went 14 -> 7.7: the calls cost
+// little, the other cores and the GPU slow the game's own code. By GPU test: the EFB copies'
+// readbacks left out -1.8 ms of game thread (render thread -5.3, GPU -8.4), vertices fetched and
+// shaded with nothing rasterised -2.6, positions only at 8x8 -2.5, no draws -7.1 (the draws' vertex
+// and index fetch from main memory). The readbacks fetching only the tiles they sample
+// (profile_steps = readback) saved the GPU 3.4-4.0 ms, the render thread 0.7-1.0 and the game
+// thread 0.6-0.7 against the whole texture.
 // Each part skips kSettle frames first: the GPU runs up to two frames behind the game thread.
 // Sampling, in builds made with SAMPLE=1 (scripts/build_game_lib.sh, build_platform_lib.sh,
 // build_gx_lib.sh), or SAMPLE_ONLY for the game's own units alone: the game's, the platform
@@ -104,6 +114,7 @@ int pica_heap_flush(void);
 // (pica_draw.c), no polling before the game and GX threads sleep (gx3ds_backend.cpp), the voices
 // decoded in ndsp's thread (audio_3ds.cpp).
 void pica_set_readback_late(int on);
+void pica_set_readback_full(int on);  // pica_draw.c: the readbacks fetch their whole texture
 void pica_set_gpucmd_libctru(int on);
 void pica_set_draw_same_off(int on);
 void GX3DS_SetGamePoll(int on);
@@ -203,17 +214,6 @@ unsigned long SMS3DS_PrintGlyphs[2];
 unsigned long SMS3DS_WaveChecked, SMS3DS_WaveDiffs;
 void SMS3DS_ProfSetLowTouch(int part);  // the low touch's run: 4 the game thread's steps, 5 by object
 int SMS3DS_ProfSkipOn;  // part 5: an object's drawing is being left out (SMS3DS_ProfSkip; decomp patch 3ds-0021)
-// The lite setting (settings.txt lite, SMS3DS_SetLite): a console-only quality trade for frame rate,
-// off by default. Shadows only near the camera besides Mario's and Yoshi's, half the particles
-// (decomp patch 3ds-0033), nothing drawn wholly past a distance (sms-port patch 0051's
-// GXPC_CullFar), no mirror (its objects and its EFB copy left out through SMS3DS_ProfSkip).
-float SMS3DS_LiteShadowDist2;
-int SMS3DS_LiteParticles;  // one particle in this many (decomp patch 3ds-0033; 0 or 1: all)
-int SMS3DS_LiteMirror;
-float SMS3DS_LiteFar;
-float SMS3DS_LiteActorFar;  // NPCs' and map objects' clip distance cap (decomp patch 3ds-0034; 0: the game's)
-int SMS3DS_LiteSeaStep;     // the sea's grid, every this many columns and rows (decomp patch 3ds-0034)
-int SMS3DS_LiteMantaShadows;  // the Phantamanta's shadow volumes for only this many mantas, those nearest Mario (decomp patch 3ds-0035; 0: all)
 uint64_t GX3DS_GameWaitTicks(void);  // gx3ds_backend.cpp: the game thread's waits for the GX thread
 double port_idle_seconds(void);      // os_thread.cpp: the game's pacing waits so far
 int SMS3DS_ProfSkip(const void* vtable, const char* name);
@@ -223,6 +223,8 @@ void SMS3DS_ProfPhase(int phase);
 void SMS3DS_ProfObjBegin(const void* vtable, const char* name);
 void SMS3DS_ProfObjEnd(void);
 void SMS3DS_ProfFrame(void);
+void SMS3DS_ProfSwitch(void* from, void* to);
+void* OSGetCurrentThread(void);
 void SMS3DS_ProfRequest(void);
 void SMS3DS_ProfRequestGame(void);
 int SMS3DS_ProfState(void);
@@ -288,9 +290,21 @@ struct Open {
 	Entry* e;
 	uint64_t start, child, b0, childBytes;
 	uint32_t v0, childVerts, p0, childPuts;
+	uint64_t away0, childAway, wait0, childWait;
 };
 Open s_stack[64];
 int s_depth;
+
+// Two kinds of time are left out of the objects they fell in and counted on their own, by phase:
+// - the game thread switched out to another emulated thread (JAudio's audio thread, the movie's
+//   threads), which takes its turns wherever the game thread lets interrupts through (kAwayTag,
+//   "(other emulated threads)"). The sky took 3-6 ms of it in the last-tick list: its model's
+//   entry is where interrupts are first let through there.
+// - the game thread waiting for the GX thread (kWaitTag, "(waiting for the GX thread)"), mostly
+//   for room in the stream's buffers. The HUD, drawn last, took 3 ms of it in Pianta Village.
+void* s_gameThread;
+uint64_t s_awayTicks, s_awayFrom;
+char kAwayTag, kWaitTag;  // their addresses stand in for a vtable
 
 uint64_t s_phaseTicks[PHASES], s_phaseLast, s_phaseBytes[PHASES], s_phaseB0;
 uint32_t s_phasePuts[PHASES], s_phaseP0;
@@ -313,9 +327,10 @@ uint64_t s_calls;
 // Drawing routines timed in profile runs (decomp patches 3ds-0016; from 9 on 3ds-0023, the HUD
 // and the shadows; from 22 on 3ds-0024, the parts of the reset the lights call; from 26 on
 // sms-port patch 0039, the state blocks and their commands' parts; from 30 on 3ds-0025, the HUD's
-// and the particles' parts and the shadows' GX setup), nested ones included: calls, ticks, GX stream bytes. The open ones are a
+// and the particles' parts and the shadows' GX setup; from 49 on 3ds-0030, the sky's; 60 and 61
+// on 3ds-0023, the HUD's updates), nested ones included: calls, ticks, GX stream bytes. The open ones are a
 // stack (they nest, on the game thread).
-enum { kZones = 60 };
+enum { kZones = 62 };
 const char* const kZoneName[kZones] = {"ReInitializeGX", "SMS_DrawInit", "J3DSys::drawInit", "TLightCommon::setLight",
                                        "TLightMario::setLight", "J3DDrawBuffer::draw", "JPAEmitterManager::draw",
                                        "TMapObjWave::draw", "ReInitializeGX + SMS_DrawInit",
@@ -339,7 +354,8 @@ const char* const kZoneName[kZones] = {"ReInitializeGX", "SMS_DrawInit", "J3DSys
                                        "sky calc: joint matrices", "sky calc: envelopes, skin, callback",
                                        "sky: anims out", "sky: viewCalc", "sky view: draw matrices",
                                        "sky view: normals, billboards, bump", "sky view: flushes, shape packets",
-                                       "sky: entry"};
+                                       "sky: entry", "HUD: its update (counters, gauges, appearing)",
+                                       "HUD: the balloon's update"};
 uint64_t s_zoneTicks[kZones], s_zoneBytes[kZones];
 uint32_t s_zoneCalls[kZones];
 struct ZoneOpen {
@@ -751,8 +767,8 @@ struct GameStep {
 	int cacheWay;  // pica_set_cache_way + 1 (0: this build's)
 	int trade;     // kTr*: what of the game is left out (profile_steps = trades)
 	int farCull;   // GXPC_CullFar: draws wholly farther than this left out (0: none)
-	int lite;      // the lite setting: 0 as set, 1 off, 2 on (profile_steps = lite)
-	int litePlus;  // kLp*: more trims on top of it (profile_steps = liteplus)
+	int light;     // kLight*: the shader's lighting simplified (profile_steps = lighting)
+	int rbFull;    // the EFB copies' readbacks fetch their whole texture, as before (profile_steps = readback)
 };
 // A window's role: normal (or the batch off), the batch on, a ceiling (compared with the normal
 // windows either side), a warm-up (not compared: the first window's render-thread time ran high),
@@ -773,6 +789,15 @@ const GameStep kStdSteps[kGsN] = {
     {"this build, every check run, the name cache checked, native J3D verified (not for timing)", 2, 0, 0, 0, 0, 1, 0,
      3, 1, 0, 2, 2, -1, -1, -1, kRoleChecks, 0, 0, 0, 2},
 };
+// autorun.txt profile_steps = rank (main.cpp, SMS3DS_ProfRankSteps): the game-logic objects (hit
+// check, movement, calc-anim, last-tick) ranked by their own time (reportLogicRank), between a
+// warm-up and a normal window for the frame's time without the objects' timers (they cost some 10 ms).
+enum { kRankN = 3 };
+const GameStep kRankSteps[kRankN] = {
+    kStdSteps[kGsWarm],
+    {"the game-logic objects ranked (objects timed)", 1, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, kRoleRank, 0, 0, 0, -1},
+    kStdSteps[kGsN1],
+};
 // autorun.txt profile_steps = gpu (main.cpp, SMS3DS_ProfGpuSteps): the GPU's ceilings instead, each
 // between normal windows (on hardware; Azahar's GPU costs nothing): no draws (what the GPU does
 // whatever is drawn: copies, clears, presenting), pixels cut to 8x8, the textures outside VRAM
@@ -792,6 +817,58 @@ const GameStep kGpuSteps[kGpuN] = {
     SMS3DS_STEP("GPU: the picture shrunk 8x (nothing crosses the sides)", 4, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
     kStdSteps[kGsChecks],
+};
+#undef SMS3DS_STEP
+// autorun.txt profile_steps = gxcost (main.cpp, SMS3DS_ProfGxCostSteps): what the game thread's GX
+// writes cost it, each ceiling between normal windows: muted at the API (GXPC_SetMute 1: the
+// calls keep only the API's copy, so the game thread pays for neither the write filter nor the
+// encoding, and nothing reaches the other cores), and at the pipe (2: the API runs in full and only
+// the bytes are dropped, so the game thread still pays for its calls while the GX thread, the
+// render thread and the GPU sit idle). Normal less API-muted is the most making the GX calls
+// cheaper could save; pipe-muted less API-muted is what the calls themselves cost.
+#define SMS3DS_STEP(name, mute, role) {name, 2, 0, 0, mute, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1}
+enum { kGxCostN = 6 };
+const GameStep kGxCostSteps[kGxCostN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GX writes muted at the API (its GX calls cost nothing)", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GX writes muted at the pipe (calls made, nothing drawn)", 2, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+};
+#undef SMS3DS_STEP
+// autorun.txt profile_steps = contention (main.cpp, SMS3DS_ProfContentionSteps): how the GPU's work
+// slows the game thread (on a New 3DS its movement list, which makes no GX calls, took 14 ms with the
+// GPU drawing and 10.4 with it idle), split by GPU test (pica_draw.c): 9 draws everything and only
+// leaves out the EFB copies' readbacks (as every test does); 2 fetches and shades every vertex but
+// rasterises nothing; 6 is 1 (8x8 pixels) with only positions fetched; 3 draws nothing.
+#define SMS3DS_STEP(name, gpu, role) {name, 2, 0, gpu, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1}
+enum { kContentionN = 10 };
+const GameStep kContentionSteps[kContentionN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: the copies' readbacks left out (all drawn)", 9, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: vertices fetched and shaded, nothing rasterised", 2, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: positions only, pixels cut to 8x8", 6, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws (its fixed work)", 3, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+};
+#undef SMS3DS_STEP
+// autorun.txt profile_steps = readback (main.cpp, SMS3DS_ProfReadbackSteps): the EFB copies'
+// readbacks fetching only the tiles they sample (this build) against the whole texture, in turn.
+#define SMS3DS_STEP(name, full, role) \
+	{name, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, full}
+enum { kReadbackN = 6 };
+const GameStep kReadbackSteps[kReadbackN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("readbacks fetch the whole texture (as before)", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("readbacks fetch the whole texture (as before)", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
 };
 #undef SMS3DS_STEP
 // autorun.txt profile_steps = reverts (main.cpp, SMS3DS_ProfRevertSteps): what of build 39a2f81 made
@@ -905,96 +982,41 @@ const GameStep kTradeSteps[kTradeN] = {
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
-// autorun.txt profile_steps = lite (main.cpp, SMS3DS_ProfLiteSteps): the lite setting off and on in
-// turn, phases untimed (the frame as in normal play); then every check.
-#define SMS3DS_STEP(name, lite, role) {name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, lite}
-enum { kLiteN = 10 };
-const GameStep kLiteSteps[kLiteN] = {
-    SMS3DS_STEP("warm-up (not compared)", 1, kRoleWarm),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    SMS3DS_STEP("lite off", 1, kRoleNormal),
-    SMS3DS_STEP("lite on", 2, kRoleOn),
-    kStdSteps[kGsChecks],
-};
-#undef SMS3DS_STEP
-// autorun.txt profile_steps = liteplus (main.cpp, SMS3DS_ProfLitePlusSteps): the lite setting on
-// throughout, and one more trim at a time between plain lite windows: the Shine's shadow volume
-// left out, the sea's grid at every other column and row (a quarter of its vertices), shadows for
-// Mario and Yoshi only, a quarter of the particles, NPCs and map objects clipped past 2500, nothing
-// drawn past 3000, the HUD not drawn (for reference); then all but the HUD, then all of them.
-// Phases untimed; the game thread's own work is its frame less its waits for the GX thread and the
-// pacing wait. Then every check.
-enum { kLpShine = 1, kLpSea = 2, kLpShadows = 4, kLpParticles = 8, kLpActors = 16, kLpFar = 32, kLpHud = 64,
-       kLpAllButHud = 63 };
-#define SMS3DS_STEP(name, plus, role) \
-	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 2, plus}
-enum { kLitePlusN = 21 };
-const GameStep kLitePlusSteps[kLitePlusN] = {
-    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + no Shine shadow", kLpShine, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + sea at a quarter of its vertices", kLpSea, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + shadows for Mario only", kLpShadows, kRoleCeiling),
-    SMS3DS_STEP("lite + a quarter of the particles", kLpParticles, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + NPCs and objects clipped past 2500", kLpActors, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + nothing drawn past 3000", kLpFar, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + no HUD drawn", kLpHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all but the HUD", kLpAllButHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all of them", kLpAllButHud | kLpHud, kRoleCeiling),
-    SMS3DS_STEP("lite", 0, kRoleNormal),
-    SMS3DS_STEP("lite + all but the HUD", kLpAllButHud, kRoleCeiling),
-    kStdSteps[kGsChecks],
-};
-#undef SMS3DS_STEP
 // autorun.txt profile_steps = lighting (main.cpp, SMS3DS_ProfLightingSteps): what GX lighting in
 // the vertex shader costs. Between windows of this build: the shader's attenuated lights drawn
 // without attenuation, and no lighting in the shader (each lit draw's factor flat, as without
-// normals: no normal matrices or per-vertex lights). The lite setting as set (autorun.txt
-// lite = plus for the play settings). Phases untimed; then every check.
-enum { kLpNoAttn = 128, kLpFlatLight = 256 };
-#define SMS3DS_STEP(name, plus, role) \
-	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, 0, plus}
+// normals: no normal matrices or per-vertex lights). Phases untimed; then every check.
+enum { kLightNoAttn = 1, kLightFlat = 2 };
+#define SMS3DS_STEP(name, light, role) \
+	{name, 0, 0, 0, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0, 0, 0, light}
 enum { kLightingN = 11 };
 const GameStep kLightingSteps[kLightingN] = {
     SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("lights not attenuated", kLpNoAttn, kRoleCeiling),
+    SMS3DS_STEP("lights not attenuated", kLightNoAttn, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("no lighting in the shader", kLpFlatLight, kRoleCeiling),
+    SMS3DS_STEP("no lighting in the shader", kLightFlat, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("lights not attenuated", kLpNoAttn, kRoleCeiling),
+    SMS3DS_STEP("lights not attenuated", kLightNoAttn, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
-    SMS3DS_STEP("no lighting in the shader", kLpFlatLight, kRoleCeiling),
+    SMS3DS_STEP("no lighting in the shader", kLightFlat, kRoleCeiling),
     SMS3DS_STEP("this build", 0, kRoleNormal),
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
 int s_trade;  // this window's kTr* (SMS3DS_ProfSkip)
-void litePlusApply(int plus);  // more trims on top of the lite setting (below)
 double s_gameOwn[32], s_gameWaitMs[32], s_gameIdleMs[32];  // untimed steps: the game thread's own work, waits, pacing
 uint64_t s_gameWait0;
 double s_gameIdle0;
 void skipGate();          // SMS3DS_ProfSkipOn from what is left out now (below)
-void liteApply(bool on);  // the lite setting's parts on or off (below)
-bool s_liteOn;            // the lite setting as set (SMS3DS_SetLite)
 double s_gameSkips[32];  // each step's performs left out a frame
 enum { kStepMax2 = kGpuN > kGsN ? kGpuN : kGsN, kStepMax3 = kRvN > kStepMax2 ? kRvN : kStepMax2,
        kStepMax4 = kCacheN > kStepMax3 ? kCacheN : kStepMax3, kStepMax5 = kFixedN > kStepMax4 ? kFixedN : kStepMax4,
-       kStepMax6 = kTradeN > kStepMax5 ? kTradeN : kStepMax5, kStepMax7 = kLiteN > kStepMax6 ? kLiteN : kStepMax6,
-       kStepMax8 = kLitePlusN > kStepMax7 ? kLitePlusN : kStepMax7,
-       kGameStepMax = kLightingN > kStepMax8 ? kLightingN : kStepMax8 };
+       kStepMax6 = kTradeN > kStepMax5 ? kTradeN : kStepMax5,
+       kStepMax9 = kLightingN > kStepMax6 ? kLightingN : kStepMax6,
+       kStepMax10 = kGxCostN > kStepMax9 ? kGxCostN : kStepMax9,
+       kStepMax11 = kContentionN > kStepMax10 ? kContentionN : kStepMax10,
+       kGameStepMax = kReadbackN > kStepMax11 ? kReadbackN : kStepMax11 };
 static_assert(kGameStepMax <= 32, "s_gameSkips");
 // The run's steps: the standard ones, or the GPU's ceilings.
 const GameStep* s_steps = kStdSteps;
@@ -1061,6 +1083,7 @@ void setGameStep(int k) {
 	SMS3DS_NameCache = g && g->nameCache >= 0 ? g->nameCache : s_nameCacheSaved;
 	const int rv = g ? g->revert : 0;
 	pica_set_readback_late(!(rv & kRvReadback));
+	pica_set_readback_full(g ? g->rbFull : 0);
 	GX3DS_SetGamePoll(!(rv & kRvPolls));
 	GX3DS_SetGxPoll(rv & kRvPolls ? 0 : s_gxPollSaved);
 	SMS3DS_AudioFeedHere(rv & kRvFeeder);
@@ -1068,12 +1091,10 @@ void setGameStep(int k) {
 	pica_set_draw_same_off(rv & kRvSame);
 	pica_set_cache_way(g && g->cacheWay ? g->cacheWay - 1 : s_cacheWaySaved);
 	s_trade = g ? g->trade : 0;
-	liteApply(g && g->lite ? g->lite == 2 : s_liteOn);
-	if (g && g->litePlus) litePlusApply(g->litePlus);
-	GX3DS_SetLightMode(g && (g->litePlus & kLpFlatLight) ? 2 : g && (g->litePlus & kLpNoAttn) ? 1 : 0);
+	GX3DS_SetLightMode(g && (g->light & kLightFlat) ? 2 : g && (g->light & kLightNoAttn) ? 1 : 0);
 	skipGate();
 	GX3DS_SetSkipColourCopies(s_trade & kTrMirror);
-	GXPC_CullFar = g && g->farCull ? float(g->farCull) : SMS3DS_LiteFar;
+	GXPC_CullFar = g && g->farCull ? float(g->farCull) : 0.0f;
 	if (g) pica_set_gpu_test(g->gpuTest);
 	if (g && g->hog) {
 		if (!hogStart(g->hog)) fprintf(stderr, "[prof] game thread: no memory or thread for a %lu KB hog\n", (unsigned long)(g->hog >> 10));
@@ -1143,7 +1164,7 @@ void reportGameStep(int k) {
 		snprintf(hog, sizeof hog,
 		         "; J3D's draw buffers %.2f ms, particles %.2f, shadows %.2f, HUD %.2f, the sea %.2f",
 		         s_gameZoneMs[k][5], s_gameZoneMs[k][6], s_gameZoneMs[k][16], s_gameZoneMs[k][9], s_gameZoneMs[k][7]);
-	if (s_steps[k].trade || s_steps[k].lite == 2) {
+	if (s_steps[k].trade) {
 		const size_t at0 = strlen(hog);
 		snprintf(hog + at0, sizeof hog - at0, "; %.1f performs a frame left out", s_gameSkips[k]);
 	}
@@ -1794,66 +1815,10 @@ static bool tradeSkip(const void* vt) {
 	if ((s_trade & kTrNpcHalf) && s_phase == 7 && (s_frame & 1) && isNpcManager(vt)) return true;
 	return false;
 }
-// The lite setting's mirror: its camera, actor, models and map buffer, and the EFB copy into its
-// texture (the EFB copy controller named 鏡描画ステージ, "mirror drawing stage", in Shift-JIS).
-extern "C" const char _ZTVN6JDrama11TEfbCtrlTexE[];
-static bool liteMirrorSkip(const void* vt, const char* name) {
-	static const char kMirrorStage[] = "\x8b\xbe\x95\x60\x89\xe6\x83\x58\x83\x65\x81\x5b\x83\x57";
-	if (isClass(vt, _ZTVN6JDrama11TEfbCtrlTexE) && name && strcmp(name, kMirrorStage) == 0) {
-		static bool s_logged;
-		if (!s_logged) fprintf(stderr, "[3ds] lite: the mirror's EFB copy left out\n");
-		s_logged = true;
-		return true;
-	}
-	return isClass(vt, _ZTV13TMirrorCamera) || isClass(vt, _ZTV12TMirrorActor) || isClass(vt, _ZTV19TMirrorModelManager) ||
-	       isClass(vt, _ZTV17TMirrorMapDrawBuf);
-}
 namespace {
-void skipGate() { SMS3DS_ProfSkipOn = s_trade != 0 || s_skipNow != nullptr || SMS3DS_LiteMirror; }
-// The lite setting's parts, as set by SMS3DS_SetLite (or its defaults when only a profile run turns
-// it on): shadows' distance, particles, mirror, draw distance.
-float s_liteShadowDist = 2000.0f, s_liteFar = 4000.0f, s_liteActorFar = 0.0f;
-int s_liteParticles = 2, s_liteSeaStep = 1;
-// Split into its smallest pieces the Phantamanta is ~70 mantas, and their shadow volumes (each drawn
-// twice: Sirena Beach's first episode) were 75% of a frame's vertices: 82 ms frames on a New 3DS.
-int s_liteMantaShadows = 8;
-bool s_liteShine = true;  // the Shine's shadow volume drawn
-// Stages with a draw distance of their own (settings.txt lite_stage_draw_distance; lite = plus gives
-// Bianco Hills one): -1 none (lite_draw_distance's), 0 no limit. s_stageNow: the stage loaded (main.cpp).
-float s_stageFar[64] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-int s_stageNow = -1;
-float liteFarNow() { return s_stageNow >= 0 && s_stageNow < 64 && s_stageFar[s_stageNow] >= 0.0f ? s_stageFar[s_stageNow] : s_liteFar; }
-void liteApply(bool on) {
-	// (a distance of 0: Mario's and Yoshi's shadows only)
-	SMS3DS_LiteShadowDist2 = !on ? 0.0f : s_liteShadowDist > 1.0f ? s_liteShadowDist * s_liteShadowDist : 1.0f;
-	SMS3DS_LiteParticles = on ? s_liteParticles : 0;
-	SMS3DS_LiteMirror = on;
-	SMS3DS_LiteFar = on ? liteFarNow() : 0.0f;
-	SMS3DS_LiteActorFar = on ? s_liteActorFar : 0.0f;
-	SMS3DS_LiteSeaStep = on ? s_liteSeaStep : 0;
-	SMS3DS_LiteMantaShadows = on ? s_liteMantaShadows : 0;
-	SMS3DS_ProfDrawSkip = (SMS3DS_ProfDrawSkip & ~1) | (on && !s_liteShine ? 1 : 0);  // 1: the Shine's shadow volume
-	GXPC_CullFar = SMS3DS_LiteFar;
-	skipGate();
-}
-void litePlusApply(int plus) {
-	if (plus & kLpShine) SMS3DS_ProfDrawSkip |= 1;
-	if (plus & kLpSea) SMS3DS_LiteSeaStep = 2;
-	if (plus & kLpShadows) SMS3DS_LiteShadowDist2 = 1.0f;
-	if (plus & kLpParticles) SMS3DS_LiteParticles = 4;
-	if (plus & kLpActors) SMS3DS_LiteActorFar = 2500.0f;
-	if (plus & kLpFar) SMS3DS_LiteFar = 3000.0f;
-	if (plus & kLpHud) s_trade |= kTrHud;
-}
+void skipGate() { SMS3DS_ProfSkipOn = s_trade != 0 || s_skipNow != nullptr; }
 }  // namespace
 int SMS3DS_ProfSkip(const void* vtable, const char* name) {
-	if (SMS3DS_LiteMirror && liteMirrorSkip(vtable, name)) {
-		s_skipFired++;
-		return 1;
-	}
 	if (s_trade) {
 		if (!tradeSkip(vtable)) return 0;
 		s_skipFired++;
@@ -1922,7 +1887,7 @@ void SMS3DS_ProfObjBegin(const void* vtable, const char* name) {
 	}
 	Entry* e = lookup(vtable, s_phase, name);
 	if (e && !e->name) e->name = name;
-	s_stack[s_depth++] = {e, now, 0, GX3DS_StreamWritten(), 0, GX3DS_GameVerts, 0, GXPC_StreamPuts, 0};
+	s_stack[s_depth++] = {e, now, 0, GX3DS_StreamWritten(), 0, GX3DS_GameVerts, 0, GXPC_StreamPuts, 0, s_awayTicks, 0, GX3DS_GameWaitTicks(), 0};
 	markObj(e);
 }
 
@@ -1932,7 +1897,8 @@ void SMS3DS_ProfObjEnd(void) {
 	if (s_depth <= 0) return;
 	if (--s_depth >= int(sizeof s_stack / sizeof s_stack[0])) return;
 	const Open& o = s_stack[s_depth];
-	const uint64_t dur = now - o.start;
+	const uint64_t away = s_awayTicks - o.away0, wait = GX3DS_GameWaitTicks() - o.wait0;
+	const uint64_t dur = now - o.start - away - wait;
 	const uint64_t bytes = GX3DS_StreamWritten() - o.b0;
 	const uint32_t puts = GXPC_StreamPuts - o.p0;
 	if (o.e) {
@@ -1941,7 +1907,21 @@ void SMS3DS_ProfObjEnd(void) {
 		o.e->puts += puts > o.childPuts ? puts - o.childPuts : 0;
 		o.e->calls++;
 	}
+	if (away > o.childAway) {
+		if (Entry* a = lookup(&kAwayTag, s_phase, nullptr)) {
+			a->name = "(other emulated threads)";
+			a->ticks += away - o.childAway;
+		}
+	}
+	if (wait > o.childWait) {
+		if (Entry* a = lookup(&kWaitTag, s_phase, nullptr)) {
+			a->name = "(waiting for the GX thread)";
+			a->ticks += wait - o.childWait;
+		}
+	}
 	if (s_depth > 0) {
+		s_stack[s_depth - 1].childWait += wait;
+		s_stack[s_depth - 1].childAway += away;
 		s_stack[s_depth - 1].child += dur;
 		s_stack[s_depth - 1].childBytes += bytes;
 		s_stack[s_depth - 1].childPuts += puts;
@@ -1949,10 +1929,22 @@ void SMS3DS_ProfObjEnd(void) {
 	markObj(s_depth > 0 ? s_stack[s_depth - 1].e : nullptr);  // the draws that follow are the parent's
 }
 
+// At every switch of the emulated CPU (audio_3ds.cpp's port_os_switch_hook).
+void SMS3DS_ProfSwitch(void* from, void* to) {
+	if (!s_gameThread || from == to) return;
+	if (from == s_gameThread) {
+		s_awayFrom = svcGetSystemTick();
+	} else if (to == s_gameThread && s_awayFrom) {
+		s_awayTicks += svcGetSystemTick() - s_awayFrom;
+		s_awayFrom = 0;
+	}
+}
+
 // Called by the game thread at the top of every frame (gameLoop), with no object perform open.
 void SMS3DS_ProfFrame(void) {
 	const uint64_t now = svcGetSystemTick();
 	if (!s_game.tls) s_game.tls = getThreadLocalStorage();  // the sampling hooks record this thread
+	if (!s_gameThread) s_gameThread = OSGetCurrentThread();
 	if (SMS3DS_ProfOn) SMS3DS_ProfPhase(-1);
 	if (s_sampling) {
 		const uint32_t d = s_shadow.depth;
@@ -2381,65 +2373,32 @@ extern "C" void SMS3DS_ProfGpuSteps(void) {
 	s_stepN = kGpuN;
 	s_stepVerify = kGpuN - 1;
 }
-// settings.txt lite = on (main.cpp): the lite setting, with its draw distance (game units; 0: no
-// limit; negative: the default, 4000) and its shadows' distance (0: Mario's and Yoshi's only;
-// negative: the default, 2000).
-extern "C" void SMS3DS_SetLite(int on, int drawDist, int shadowDist) {
-	if (drawDist >= 0) s_liteFar = float(drawDist);
-	if (shadowDist >= 0) s_liteShadowDist = float(shadowDist);
-	s_liteOn = on != 0;
-	liteApply(s_liteOn);
-	if (s_liteOn)
-		fprintf(stderr, "[3ds] lite: on (shadows only within %.0f besides Mario's and Yoshi's, one particle in %d, nothing "
-		        "drawn wholly past %.0f (0: no limit), no mirror, NPCs and objects clipped past %.0f (0: the game's), the sea's grid every "
-		        "%d, the Shine's shadow %s, the Phantamanta's shadow for the %d mantas nearest Mario (0: all))\n", double(s_liteShadowDist),
-		        s_liteParticles, double(s_liteFar), double(s_liteActorFar), s_liteSeaStep, s_liteShine ? "drawn" : "not drawn",
-		        s_liteMantaShadows);
+// autorun.txt profile_steps = gxcost (main.cpp): what the game thread's GX writes cost it (kGxCostSteps).
+// No verify step: s_stepVerify -1.
+extern "C" void SMS3DS_ProfGxCostSteps(void) {
+	s_steps = kGxCostSteps;
+	s_stepN = kGxCostN;
+	s_stepVerify = -1;
 }
-// settings.txt lite_stage_draw_distance (main.cpp), before SMS3DS_SetLite: stage's own draw distance
-// (0: no limit; negative: lite_draw_distance's).
-extern "C" void SMS3DS_SetStageFar(int stage, int dist) {
-	if (stage >= 0 && stage < 64) s_stageFar[stage] = dist < 0 ? -1.0f : float(dist);
+// autorun.txt profile_steps = contention (main.cpp): the GPU's slowing of the game thread, by part
+// (kContentionSteps). No verify step.
+extern "C" void SMS3DS_ProfContentionSteps(void) {
+	s_steps = kContentionSteps;
+	s_stepN = kContentionN;
+	s_stepVerify = -1;
 }
-// The main thread's scene watch: the stage that loads (its draw distance, with the lite setting on).
-extern "C" void SMS3DS_LiteStage(int stage) {
-	const float before = liteFarNow();
-	s_stageNow = stage;
-	if (!s_liteOn || liteFarNow() == before) return;
-	SMS3DS_LiteFar = liteFarNow();
-	GXPC_CullFar = SMS3DS_LiteFar;
-	fprintf(stderr, "[3ds] lite: stage %d, nothing drawn wholly past %.0f (0: no limit)\n", stage, double(SMS3DS_LiteFar));
-}
-// settings.txt's further lite keys (main.cpp), before SMS3DS_SetLite: lite_particles (one in N),
-// lite_sea_step, lite_actor_distance, lite_shine_shadow (off); a negative value keeps the default.
-extern "C" void SMS3DS_SetLiteParts(int particles, int seaStep, int actorDist, int shineOff) {
-	if (particles >= 0) s_liteParticles = particles;
-	if (seaStep >= 0) s_liteSeaStep = seaStep;
-	if (actorDist >= 0) s_liteActorFar = float(actorDist);
-	if (shineOff >= 0) s_liteShine = !shineOff;
-}
-// settings.txt lite_manta_shadows (main.cpp), before SMS3DS_SetLite: the mantas whose shadow volumes
-// are drawn, the nearest Mario (0: all; negative: the default, 8).
-extern "C" void SMS3DS_SetLiteMantaShadows(int n) {
-	if (n >= 0) s_liteMantaShadows = n;
-}
-// autorun.txt profile_steps = liteplus (main.cpp): more trims on top of lite (kLitePlusSteps).
-extern "C" void SMS3DS_ProfLitePlusSteps(void) {
-	s_steps = kLitePlusSteps;
-	s_stepN = kLitePlusN;
-	s_stepVerify = kLitePlusN - 1;
+// autorun.txt profile_steps = readback (main.cpp): the readbacks' partial fetch against the whole
+// texture (kReadbackSteps). No verify step.
+extern "C" void SMS3DS_ProfReadbackSteps(void) {
+	s_steps = kReadbackSteps;
+	s_stepN = kReadbackN;
+	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = lighting (main.cpp): GX lighting's cost (kLightingSteps).
 extern "C" void SMS3DS_ProfLightingSteps(void) {
 	s_steps = kLightingSteps;
 	s_stepN = kLightingN;
 	s_stepVerify = kLightingN - 1;
-}
-// autorun.txt profile_steps = lite (main.cpp): the lite setting off and on in turn (kLiteSteps).
-extern "C" void SMS3DS_ProfLiteSteps(void) {
-	s_steps = kLiteSteps;
-	s_stepN = kLiteN;
-	s_stepVerify = kLiteN - 1;
 }
 // autorun.txt profile_steps = trades (main.cpp): the quality trade-offs' ceilings (kTradeSteps).
 extern "C" void SMS3DS_ProfTradeSteps(void) {
@@ -2458,6 +2417,12 @@ extern "C" void SMS3DS_ProfCacheSteps(void) {
 	s_steps = kCacheSteps;
 	s_stepN = kCacheN;
 	s_stepVerify = kCacheN - 1;
+}
+// autorun.txt profile_steps = rank (main.cpp): the game-logic objects ranked (kRankSteps; no checks).
+extern "C" void SMS3DS_ProfRankSteps(void) {
+	s_steps = kRankSteps;
+	s_stepN = kRankN;
+	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = reverts (main.cpp): parts of this build put back one at a time (kRvSteps).
 extern "C" void SMS3DS_ProfRevertSteps(void) {

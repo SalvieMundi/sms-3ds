@@ -9,7 +9,7 @@
  }
  uint32_t GXPC_CullRuns, GXPC_CullVerts;
  int GXPC_CullOff;
-+// A shorter draw distance (prof_3ds.cpp: the lite setting's, and the trades profile run's ceilings):
++// A shorter draw distance (prof_3ds.cpp: the trades profile run's ceilings):
 +// a run whose box lies wholly farther than this from the camera (view depth, game units; 0: off) is
 +// not drawn either. Counted apart.
 +float GXPC_CullFar;
