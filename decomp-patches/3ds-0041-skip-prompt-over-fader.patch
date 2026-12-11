@@ -1,0 +1,74 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -1030,6 +1030,10 @@
+ #include <Player/WaterGun.hpp>
+ #include <string.h>
+ 
++#if defined(__3DS__)
++void SMS3DS_MovieSkipPromptDraw(const JDrama::TRect& screen);  // MovieDirector.cpp (3ds-0041)
++#endif
++
+ // patch zzzz-savestate-02: closes the pause menu as Continue does.
+ void PauseMenuCloseForStateLoad();
+ 
+@@ -1388,6 +1392,10 @@
+ 			mFader->update();
+ 			mFader->draw(
+ 			    JDrama::TRect(0, 0, mode.fbWidth, mode.efbHeight));
++#if defined(__3DS__)
++			// 3DS port (decomp patch 3ds-0041): a movie's "(A) Skip" over the fader's wipes.
++			SMS3DS_MovieSkipPromptDraw(JDrama::TRect(0, 0, mode.fbWidth, mode.efbHeight));
++#endif
+ #ifdef TARGET_PC
+ 			// the save state menu over everything (port_savestate_menu.h)
+ 			SaveStateMenuDraw(JDrama::TRect(0, 0, mode.fbWidth, mode.efbHeight));
+--- a/src/System/MovieDirector.cpp
++++ b/src/System/MovieDirector.cpp
+@@ -241,12 +241,36 @@
+ 	const TMovieDirector* mDirector;
+ };
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0041): drawn after the screen fader (TApplication's loop calls
++// SMS3DS_MovieSkipPromptDraw), so a wipe does not cover it; the director whose prompt it is.
++static const TMovieDirector* s_skipPromptDirector;
++static void drawSkipPrompt(const TMovieDirector* director, J2DOrthoGraph& graph);
++
++void TMovieSkipPrompt::perform(u32, JDrama::TGraphics*) { s_skipPromptDirector = mDirector; }
++
++void SMS3DS_MovieSkipPromptDraw(const JDrama::TRect& screen)
++{
++	const TMovieDirector* director = s_skipPromptDirector;
++	if (!director || !gpSystemFont || !TMovieSkipPrompt::shown(director))
++		return;
++	// Its own projection, viewport and scissor (setPort): the fader's wipes leave theirs (hx_wiper.c's
++	// Hx_CameraInit), which drew the prompt flipped off the top of the screen.
++	J2DOrthoGraph graph(screen.x1, screen.y1, screen.x2 - screen.x1, screen.y2 - screen.y1);
++	graph.setPort();
++	drawSkipPrompt(director, graph);
++}
++
++static void drawSkipPrompt(const TMovieDirector*, J2DOrthoGraph& graph)
++{
++#else
+ void TMovieSkipPrompt::perform(u32 cue, JDrama::TGraphics* graphics)
+ {
+ 	if (!(cue & CUE_DRAW) || !gpSystemFont || !shown(mDirector))
+ 		return;
+ 
+ 	J2DOrthoGraph graph(graphics->getViewport());
++#endif
+ 	graph.setup2D();
+ 
+ 	const int size = 22, margin = 18;
+@@ -510,6 +534,10 @@
+ 
+ TMovieDirector::~TMovieDirector()
+ {
++#if defined(__3DS__)
++	if (s_skipPromptDirector == this)
++		s_skipPromptDirector = nullptr;
++#endif
+ 	if (JKRMemArchive* arc
+ 	    = (JKRMemArchive*)JKRFileLoader::getVolume("endsave"))
+ 		arc->unmountFixed();

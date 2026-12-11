@@ -25,6 +25,8 @@
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <algorithm>
 #include <atomic>
 
 extern "C" {
@@ -37,6 +39,7 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 void THP3DS_DecodeOutput(void* out[3], u32 len[3]);
 void THP3DS_DecodeWaitIdle(void);
 void THP3DS_SetOverlap(int on);
+int THP3DS_ProbeDecode(void* file, void* y, void* u, void* v, void* work);
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow);
 void THP3DS_HuffRow(s16* blocks);
 void THP3DS_IdctRow(const s16* blocks, u32 row);
@@ -48,6 +51,11 @@ int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint
 void GX3DS_MovieDirectWritten(void* const planes[3]);
 void GX3DS_MovieDirectDrop(void* const planes[3]);
 void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3], int half);
+uint32_t GX3DS_MovieRgbCoeffs(uint16_t c[8]);
+uint16_t* GX3DS_MovieRgbBuffer(uint32_t bytes);
+void GX3DS_MovieRgbPublish(const void* y, const uint16_t* buf, uint32_t w, uint32_t h, uint32_t ver);
+void GX3DS_MovieRgbForget(void);
+void GX3DS_MovieRgbShow(const void* y);
 int OSDisableInterrupts(void);
 int OSRestoreInterrupts(int level);
 void* OSGetCurrentThread(void);
@@ -104,6 +112,79 @@ uint32_t s_waitFrame;  // the render side's frame the planes' writer waits for
 // side then only flushes them); in place: written to the game's planes after all (no helper).
 bool s_direct, s_inPlace;
 
+// Small movies (Delfino Plaza's gates, 128x144) play while a stage is drawn, when the render thread
+// fills core 2 and the GX thread core 1: below them, the worker and helper got only their idle
+// moments, and a frame took ~350 ms (Azahar), 2-3 decoded a second of the 30 asked for. Such a frame
+// is a few ms of work, so for them both run above those threads (s_small); the full-screen movies,
+// whose frames are ~20 times larger, keep the threads' priority below them.
+const u32 kSmallLines = 256;
+std::atomic<int> s_small(0);
+s32 s_basePrio = 0x30;  // the game thread's, which the worker and helper are created at
+u32 s_curW, s_curH;     // this frame's size (THP3DS_DecodeRows)
+void prioFor(s32& cur) {
+	const s32 want = s_small.load() ? std::max<s32>(0x18, s_basePrio - 2) : s_basePrio;
+	if (want != cur && R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, want))) cur = want;
+}
+
+// A small movie's frame also as RGB565 in the GPU's layout, converted here: the gates' material
+// converts in more combiner stages than the PICA has, so the render thread converted each new frame
+// on the CPU (gx3ds_backend's thpRgbTexture, ~15 ms a picture in Azahar), and now only copies the
+// result in. The formula is Y2R's, with the coefficients the render side found in the material; Y2R
+// itself took 45-47 ms a 128x144 frame on a New 3DS (its service, not the pixels); here 4.3 ms in
+// Azahar. Written before the frame goes back to the player, into a buffer the render side no longer
+// needs (GX3DS_MovieRgbBuffer), and drawn from the frame GX3DS_MovieRgbShow gives it.
+uint32_t s_rgbVer;                                 // the coefficients the tables below are for
+int32_t s_tR[256], s_tGU[256], s_tGV[256], s_tB[256];  // per U or V value, in 1/32 (offsets in the U terms)
+uint64_t s_rgbTicks;                               // converting, on the worker
+uint32_t s_rgbFrames;
+bool s_probe;    // THP3DS_ProbeDecode's frame: decoded in place on the calling thread
+bool s_rgbDone;  // this frame's picture was published (shown once the decode thread has it back)
+
+inline uint8_t i8At(const uint8_t* plane, u32 w, u32 x, u32 y) {  // a GameCube I8 plane (8x4 tiles)
+	return plane[((y >> 2) * (w >> 3) + (x >> 3)) * 32 + (y & 3) * 8 + (x & 7)];
+}
+inline u32 morton8(u32 x, u32 y) {
+	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+}
+inline int32_t clamp255(int32_t v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// Y2R's formula (libctru's y2r.h): R = trunc(Y + r_V V + 0.75 + r_offset), c[1-4] 2.8 fixed point,
+// c[5-7] 11.5; the result in 8x8 blocks with rows from the bottom, image row 0 last, as the render
+// side copies it in.
+void rgbConvert(const void* y, const void* u, const void* v, u32 w, u32 h) {
+	uint16_t c[8];
+	const uint32_t ver = GX3DS_MovieRgbCoeffs(c);
+	if (!ver || c[0] != 256 || (w & 15) || (h & 15) || w > 512 || h > kSmallLines) return;  // (render side converts)
+	uint16_t* out = GX3DS_MovieRgbBuffer(w * h * 2);
+	if (!out) return;
+	if (ver != s_rgbVer) {
+		for (int i = 0; i < 256; i++) {
+			s_tR[i] = (int32_t(c[1]) * i >> 3) + int16_t(c[5]) + 24;
+			s_tGV[i] = -int32_t(c[2]) * i;
+			s_tGU[i] = -int32_t(c[3]) * i;
+			s_tB[i] = (int32_t(c[4]) * i >> 3) + int16_t(c[7]) + 24;
+		}
+		s_rgbVer = ver;
+	}
+	const int32_t gOff = int16_t(c[6]) + 24;
+	const uint8_t *py = (const uint8_t*)y, *pu = (const uint8_t*)u, *pv = (const uint8_t*)v;
+	for (u32 iy = 0; iy < h; iy++) {
+		const u32 line = h - 1 - iy;  // (rows from the bottom)
+		uint16_t* row = out + (line >> 3) * (w >> 3) * 64;
+		for (u32 x = 0; x < w; x++) {
+			const int32_t Y = i8At(py, w, x, iy) * 32;
+			const int U = i8At(pu, w / 2, x / 2, iy / 2), V = i8At(pv, w / 2, x / 2, iy / 2);
+			const int32_t r = clamp255((Y + s_tR[V]) >> 5);
+			const int32_t g = clamp255((Y + ((s_tGV[V] + s_tGU[U]) >> 3) + gOff) >> 5);
+			const int32_t b = clamp255((Y + s_tB[U]) >> 5);
+			row[(x >> 3) * 64 + morton8(x & 7, line & 7)] = uint16_t((r >> 3) << 11 | (g >> 2) << 5 | b >> 3);
+		}
+	}
+	GX3DS_MovieRgbPublish(y, out, w, h, ver);
+	s_rgbDone = true;
+	s_rgbFrames++;
+}
+
 void waitRender(uint32_t frame) {
 	// Signed difference (the counters wrap); 100 ms at most, should frames stop being drawn.
 	const uint64_t w0 = svcGetSystemTick();
@@ -134,8 +215,10 @@ bool pixelsOfNextRow(u32 rows, uint64_t& ticks) {
 }
 
 void helper(void*) {
+	s32 prio = s_basePrio;
 	for (;;) {
 		LightEvent_Wait(&s_helperGo);
+		prioFor(prio);
 		const u32 rows = s_rows;
 		if (s_overlap) {
 			waitRender(s_waitFrame);
@@ -159,11 +242,9 @@ bool startHelper() {
 	LightEvent_Init(&s_rowRead, RESET_ONESHOT);
 	LightEvent_Init(&s_rowBuilt, RESET_ONESHOT);
 	LightEvent_Init(&s_helperGo, RESET_ONESHOT);
-	s32 prio = 0x30;
-	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	// Core 1 (the system core) runs app threads only with a time limit set; the renderer may
 	// already have asked for 80% when core 2 was not available.
-	if (R_FAILED(APT_SetAppCpuTimeLimit(80)) || !threadCreate(helper, nullptr, 32u << 10, prio, 1, true)) {
+	if (R_FAILED(APT_SetAppCpuTimeLimit(80)) || !threadCreate(helper, nullptr, 32u << 10, s_basePrio, 1, true)) {
 		fprintf(stderr, "[thp] no helper thread on core 1: each frame decodes on one core\n");
 		return false;
 	}
@@ -174,6 +255,7 @@ bool startHelper() {
 void worker(void*) {
 	for (;;) {
 		LightEvent_Wait(&s_go);
+		s_rgbDone = false;
 		void* const planes[3] = {s_job.y, s_job.u, s_job.v};
 		void* data[3];
 		uint32_t pw[3], ph[3];
@@ -195,6 +277,10 @@ void worker(void*) {
 		if (s_direct) {
 			if (s_inPlace) GX3DS_MovieDirectDrop(planes);
 			else GX3DS_MovieDirectWritten(planes), s_directFrames++;
+		} else if (s_small.load() && s_result == 0) {
+			const uint64_t c0 = svcGetSystemTick();
+			rgbConvert(s_job.y, s_job.u, s_job.v, s_curW, s_curH);
+			s_rgbTicks += svcGetSystemTick() - c0;
 		}
 		s_doneTick = svcGetSystemTick();
 		s_busy.store(0);
@@ -210,10 +296,9 @@ void poll() {
 
 bool start() {
 	LightEvent_Init(&s_go, RESET_ONESHOT);
-	s32 prio = 0x30;
-	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	svcGetThreadPriority(&s_basePrio, CUR_THREAD_HANDLE);
 	// Core 2, below the GX render thread (which runs one step above the game thread).
-	if (!threadCreate(worker, nullptr, 64u << 10, prio, 2, true)) {
+	if (!threadCreate(worker, nullptr, 64u << 10, s_basePrio, 2, true)) {
 		fprintf(stderr, "[thp] no worker thread on core 2: movies decode on the game's core\n");
 		return false;
 	}
@@ -226,6 +311,22 @@ bool start() {
 
 // Called on the worker by __THPDecompressYUV; 0: no helper, the caller decodes the rows itself.
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
+	if (s_probe) return 0;
+	static s32 workerPrio = s_basePrio;  // (only the worker comes here)
+	s_curW = blocksPerRow / 6 * 16, s_curH = rows * 16;  // (4:2:0: six blocks a 16x16 MCU)
+	s_small.store(s_curH <= kSmallLines);
+	prioFor(workerPrio);
+	// Converted here, a small movie's planes are no longer read by the render side (it copies the
+	// result in, under a lock): no waiting for it, which held the gates to ~5 frames a second.
+	uint16_t coef[8];
+	if (s_small.load() && !s_direct && GX3DS_MovieRgbCoeffs(coef)) s_waitFrame = GX3DS_FramesRendered();
+	// A small frame is a few ms on one core; the helper on core 1 (the system core, where app threads
+	// get at most 80% of the time) held it ~10-30 ms waiting for its turn.
+	if (s_small.load()) {
+		s_inPlace = true;
+		if (s_overlap) waitRender(s_waitFrame);
+		return 0;
+	}
 	if (s_helper == 0) s_helper = startHelper() ? 1 : -1;
 	const u32 slots = s_overlap ? rows : kSlots;
 	if (s_helper < 0 || rows == 0) s_inPlace = true;
@@ -295,6 +396,7 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		s_backTick = svcGetSystemTick();
 		s_wakeTicks += s_backTick - s_doneTick;
 		result = s_result;
+		if (s_rgbDone) GX3DS_MovieRgbShow(tileY);  // (here, on the game's core: see GX3DS_MovieRgbShow)
 	}
 	// The textures changed behind the GX layer's back (LCStoreData no longer flushes).
 	void* out[3];
@@ -311,10 +413,13 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, pixels there %.1f, waiting for core 1 %.1f; "
 		        "pixels on core 1 %.1f; %.1f frames decoded per second; %u waited %.1f ms/frame for the "
 		        "render side to finish with their planes; %u written straight into their textures; "
-		        "back on the game's core %.1f ms/frame after decoding, then %.1f ms/frame in the player before the next\n",
+		        "back on the game's core %.1f ms/frame after decoding, then %.1f ms/frame in the player before the next; "
+		        "%u converted to RGB here (%.2f ms/frame)\n",
 		        s_ticks / ms, (s_ticks - s_waitTicks - s_workerPixTicks) / ms, s_workerPixTicks / ms, s_waitTicks / ms, s_helperTicks / ms,
 		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms, s_directFrames,
-		        s_wakeTicks / ms, s_playerTicks / ms);
+		        s_wakeTicks / ms, s_playerTicks / ms, s_rgbFrames, s_rgbTicks / ms);
+		s_rgbTicks = 0;
+		s_rgbFrames = 0;
 		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = s_workerPixTicks = s_wakeTicks = s_playerTicks = 0;
 		s_renderWaits = s_directFrames = 0;
 		s_logTick = now;
@@ -326,6 +431,18 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 void THP3DS_DecodeWaitIdle(void) {
 	while (s_busy.load()) svcSleepThread(200000);
 	GX3DS_ForgetMoviePlanes();
+	GX3DS_MovieRgbForget();
 }
 
 void THP3DS_SetOverlap(int on) { s_overlap = on != 0; }
+
+// One frame into the game's planes on the calling thread, at full size, for the player to look at
+// before playing (decomp patch 3ds-0043: the bars baked into a movie).
+int THP3DS_ProbeDecode(void* file, void* y, void* u, void* v, void* work) {
+	while (s_busy.load()) svcSleepThread(200000);
+	s_probe = true;
+	THP3DS_SetPicaOut(nullptr, nullptr, nullptr, 0);
+	const int result = __real_THPVideoDecode(file, y, u, v, work);
+	s_probe = false;
+	return result;
+}

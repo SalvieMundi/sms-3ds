@@ -72,6 +72,15 @@ extern int GXPC_CullOff;  // patch 0014: skip off-screen display-list draws
 #endif
 extern "C" int SMS3DS_DemoStage, SMS3DS_DemoScenario;
 int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
+// autorun.txt test_movie = N (0-19, the movie director's table): played in place of the first movie.
+extern "C" int SMS3DS_TestMovie;
+int SMS3DS_TestMovie = -1;
+// settings.txt movie_aspect (0 original, 1 wide, 2 4:3, 3 stretch; decomp patch 3ds-0040), and the
+// shape the game's frame is shown at on the top screen.
+extern "C" int SMS3DS_MovieAspect;
+int SMS3DS_MovieAspect = 3;
+static bool s_frame43;
+extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 400.0 / 240.0; }
 // Unattended runs, driven from a computer (as in Azahar): sdmc:/sms/autorun.txt may give
 // boot_stage (<stage>-<scenario>: booted into and returned to, as a demo build's; past the title and
 // the file select, so no save is loaded: a new game's flags, Delfino Plaza's gates closed), skip_movies
@@ -605,6 +614,10 @@ static const char kDefaultSettings[] =
     "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
     "# stretching it (wide, the default: more of the world at the sides; the HUD stays stretched).\n"
     "aspect = wide\n"
+    "# The movies' shape: all at the widescreen movies' 1.87:1 (wide), all at 4:3 (4:3), all filling\n"
+    "# the whole screen (stretch, the default; a 4:3 movie's baked-in bars are cropped), or each at\n"
+    "# its own file's shape (original).\n"
+    "# movie_aspect = stretch\n"
     "# The pixels the game draws, at most 512x256. Fewer are less work for the GPU, but less\n"
     "# detail, and screen copies (the water's, FLUDD's) come out coarser. 400x240 (the default) is\n"
     "# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.\n"
@@ -1280,6 +1293,7 @@ static void* game_thread(void*)
 				SMS3DS_DemoScenario = scenario;
 			}
 		}
+		if (setting_value(kAutoPath, "test_movie", v, sizeof v)) SMS3DS_TestMovie = atoi(v);
 		if (setting_value(kAutoPath, "skip_movies", v, sizeof v) && strcmp(v, "on") == 0)
 			setenv("SMS_SKIP_MOVIES", "1", 1);
 		// tev_compiler = off: materials drawn as the stage-by-stage translation gives them, never
@@ -1957,6 +1971,7 @@ int main()
 		if (setting_value(kAuto, "aspect", v, sizeof v) || setting_value(kSet, "aspect", v, sizeof v) ||
 		    (snprintf(v, sizeof v, "wide"), true)) {
 			pica_set_aspect_43(strcmp(v, "4:3") == 0);
+			s_frame43 = strcmp(v, "4:3") == 0;
 			// wide: the game camera's width widened to the screen's 5:3 (sms-pc-port's widescreen, 1.25
 			// times the 4:3 width), so the stretch that shows the frame on the screen restores its shape.
 			// Only the camera: the HUD and other 2D stay stretched as with aspect = stretch.
@@ -1965,6 +1980,8 @@ int main()
 			else
 				setenv("SMS_WIDESCREEN", "off", 1);  // settings.txt's own widescreen would not fit the screen
 		}
+		if (setting_value(kAuto, "movie_aspect", v, sizeof v) || setting_value(kSet, "movie_aspect", v, sizeof v))
+			SMS3DS_MovieAspect = !strcmp(v, "original") ? 0 : !strcmp(v, "4:3") ? 2 : !strcmp(v, "stretch") ? 3 : 1;
 		int rw = 400, rh = 240;
 		if (setting_value(kAuto, "render_size", v, sizeof v) || setting_value(kSet, "render_size", v, sizeof v))
 			sscanf(v, "%dx%d", &rw, &rh);

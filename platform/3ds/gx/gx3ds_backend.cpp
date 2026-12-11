@@ -234,6 +234,7 @@ static const uint8_t* r_arena;     // non-null: r_verts is in a resident page (d
 static bool r_amtx;                // a resident batch with matrix indices: its runs' matrices follow
 static uint8_t r_pnMax, r_texMtx[8];
 static uint32_t s_rFrames;         // display copies the render side has done
+static std::atomic<uint32_t> s_rDone{0};  // the same, for other threads
 
 // ---- profiler -------------------------------------------------------------------------------
 // Per-frame time of each renderer phase, in ARM11 system ticks (268,111,856 Hz), averaged over
@@ -3621,16 +3622,128 @@ static bool isThpPrefix(const TevSetup& t) {
 // The frame of the planes isThpPrefix's stages read, as an RGB texture the size of the Y plane:
 // out = y + off + cu * u + cv * v per component (as translateThp), clamped. Converted when the
 // planes or the constants change, once a frame at most; the last few frames' textures are kept
-// (the player's three texture sets take turns).
+// (the player's three texture sets take turns). A small movie's frame (Delfino Plaza's gates) comes
+// converted on the decoder's side (thp_3ds.cpp) when the constants fit Y2R's formula: then it
+// is only copied in, at its own size in the texture's corner.
 struct ThpRgb {
 	const uint8_t* y;
 	uint64_t hash;
 	uint32_t frame, pw, ph;
+	uint32_t gen;  // the decoder's picture copied in (RgbVer::id), 0: converted here
 	PicaTex* tex;
 };
 static ThpRgb s_thpRgb[4];
 static std::vector<uint8_t> s_thpPlane[3], s_thpOut;
 
+// The decoder's RGB pictures by Y plane (s_mdLock). The player frees a plane set once the game has
+// drawn it for the last time, while the render side draws those frames up to a frame later; with the
+// decoder no longer waiting for it, a set's next picture can come before the render side has drawn
+// the last (the gates' frames jumping ahead and back on a New 3DS). So each picture keeps the first
+// game frame that may draw it, and a set keeps its pictures until the render side is past them: it
+// draws the newest its frame may show. That frame is set on the game's core, in the game's own order
+// (GX3DS_MovieRgbShow): the game draws only the set on display, never a freed one, so its draws of the
+// old picture all came before the set was freed and those of the new one come after the decode
+// thread has it back, both there. (The retrace that switches sets comes from a timer, anywhere in a
+// frame; the GX thread's count of frames can be most of one behind the game's.)
+struct RgbVer {
+	const uint16_t* buf;
+	uint32_t from, w, h, ver, id;
+	bool shown;  // from set (until then no frame draws it)
+};
+struct MovieRgb {
+	const void* y;
+	RgbVer v[4];  // oldest first
+	uint32_t n, used;
+};
+static MovieRgb s_mrgb[4];
+static uint32_t s_mrgbUse, s_mrgbId;
+static uint16_t* s_mrgbBuf[16];  // the decoder's buffers
+static uint32_t s_mrgbBytes[16];
+static uint16_t s_mrgbCoef[8];  // Y2R-form coefficients of the last gate material seen
+static uint32_t s_mrgbVer;      // their version, 0: none (or not in Y2R's form)
+static MovieRgb* mrgbFind(const void* y) {
+	for (MovieRgb& m : s_mrgb)
+		if (m.y && m.y == y) return &m;
+	return nullptr;
+}
+static void mrgbPrune(MovieRgb& m) {  // pictures every frame still to be drawn is past
+	const uint32_t r = s_rDone.load() + 1;
+	while (m.n >= 2 && m.v[1].shown && int32_t(r - m.v[1].from) >= 0) {
+		memmove(&m.v[0], &m.v[1], (m.n - 1) * sizeof m.v[0]);
+		m.n--;
+	}
+}
+extern "C" uint32_t GX3DS_MovieRgbCoeffs(uint16_t c[8]) {
+	MdLock l;
+	memcpy(c, s_mrgbCoef, sizeof s_mrgbCoef);
+	return s_mrgbVer;
+}
+// Decoder side: a buffer no picture still to be drawn uses (null: none).
+extern "C" uint16_t* GX3DS_MovieRgbBuffer(uint32_t bytes) {
+	MdLock l;
+	for (MovieRgb& m : s_mrgb) mrgbPrune(m);
+	for (int i = 0; i < 16; i++) {
+		bool held = false;
+		for (const MovieRgb& m : s_mrgb)
+			for (uint32_t k = 0; k < m.n; k++) held = held || m.v[k].buf == s_mrgbBuf[i];
+		if (held) continue;
+		if (s_mrgbBuf[i] && s_mrgbBytes[i] >= bytes) return s_mrgbBuf[i];
+		free(s_mrgbBuf[i]);
+		s_mrgbBuf[i] = static_cast<uint16_t*>(malloc(bytes));
+		s_mrgbBytes[i] = s_mrgbBuf[i] ? bytes : 0;
+		return s_mrgbBuf[i];
+	}
+	return nullptr;
+}
+// Decoder side: buf holds y's set's new picture, handed back to the player now.
+extern "C" void GX3DS_MovieRgbPublish(const void* y, const uint16_t* buf, uint32_t w, uint32_t h, uint32_t ver) {
+	MdLock l;
+	MovieRgb* m = mrgbFind(y);
+	if (!m) {
+		m = &s_mrgb[0];
+		for (MovieRgb& c : s_mrgb)
+			if (!c.y || c.used < m->used) m = &c;
+		*m = MovieRgb{};
+		m->y = y;
+	}
+	m->used = ++s_mrgbUse;
+	mrgbPrune(*m);
+	if (m->n == 4) memmove(&m->v[0], &m->v[1], 3 * sizeof m->v[0]), m->n--;
+	m->v[m->n++] = RgbVer{buf, 0, w, h, ver, ++s_mrgbId, false};
+}
+uint32_t gameFrameRecording();
+// Game's core, the decode thread having y's set back: its new picture is drawn from the next frame
+// the game records (this one's draws of the set, if any, were before it was freed).
+extern "C" void GX3DS_MovieRgbShow(const void* y) {
+	const uint32_t from = gameFrameRecording() + 1;
+	MdLock l;
+	if (MovieRgb* m = mrgbFind(y))
+		for (uint32_t k = 0; k < m->n; k++)
+			if (!m->v[k].shown) m->v[k].from = from, m->v[k].shown = true;
+}
+extern "C" void GX3DS_MovieRgbForget(void) {
+	MdLock l;
+	for (MovieRgb& m : s_mrgb) m = MovieRgb{};
+}
+// The conversion's constants as Y2R coefficients (2.8 fixed-point factors per unit of Y, U and V;
+// 11.5 offsets; R = trunc(Y + r_V V + 0.75 + r_offset), as libctru's y2r.h): false when they do not
+// fit its form (R without U, B without V, G with both subtracted).
+static bool y2rCoeffs(const float off[3], const float cu[3], const float cv[3], uint16_t c[8]) {
+	auto fac = [](float f, uint16_t& o) {
+		const long v = lroundf(f * 256.f);
+		o = uint16_t(v);
+		return v >= 0 && v < 1024;
+	};
+	auto offs = [](float f, uint16_t& o) {  // (+0.5 - 0.75: rounded where Y2R truncates after its 0.75)
+		const long v = lroundf((f * 255.f - 0.25f) * 32.f);
+		o = uint16_t(int16_t(v));
+		return v > -32768 && v < 32768;
+	};
+	if (fabsf(cu[0]) > 1e-4f || fabsf(cv[2]) > 1e-4f) return false;
+	c[0] = 256;
+	return fac(cv[0], c[1]) && fac(-cv[1], c[2]) && fac(-cu[1], c[3]) && fac(cu[2], c[4]) && offs(off[0], c[5]) &&
+	       offs(off[1], c[6]) && offs(off[2], c[7]);
+}
 static PicaTex* thpRgbTexture(const TevSetup& t) {
 	const int map[3] = {t.pairMap[t.stagePair[0]], t.pairMap[t.stagePair[1]], t.pairMap[t.stagePair[2]]};  // U, V, Y
 	const uint8_t* src[3];
@@ -3649,37 +3762,6 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 	for (ThpRgb& c : s_thpRgb)
 		if (c.tex && c.y == src[2]) e = &c;
 	if (e && e->frame == s_rFrames) return e->tex;
-	uint64_t hash = hashBytes(konst, sizeof konst) ^ (uint64_t(ra) << 32 | bg);
-	for (int i = 0; i < 3; i++) hash = hash * 0x100000001B3ull ^ hashBytes(src[i], texLevelBytes(1, w[i], h[i]));
-	const uint32_t pw = pow2Side(w[2], kMaxThpSide), ph = pow2Side(h[2], kMaxThpSide);
-	if (e && e->hash == hash && e->pw == pw && e->ph == ph) {
-		e->frame = s_rFrames;
-		return e->tex;
-	}
-	if (!e) {  // the least recently used
-		e = &s_thpRgb[0];
-		for (ThpRgb& c : s_thpRgb)
-			if (!c.tex || c.frame < e->frame) e = &c;
-	}
-	if (e->tex && (e->pw != pw || e->ph != ph)) {
-		s_texBytes -= pica_tex_bytes(e->tex);
-		pica_tex_free(e->tex);
-		e->tex = nullptr;
-	}
-	if (!e->tex) {
-		e->tex = pica_tex_create_fmt(pw, ph, PICA_TF_RGB565);
-		if (!e->tex) return nullptr;
-		s_texBytes += pica_tex_bytes(e->tex);
-	}
-	e->y = src[2];
-	e->hash = hash;
-	e->frame = s_rFrames;
-	e->pw = pw;
-	e->ph = ph;
-	for (int i = 0; i < 3; i++) {
-		s_thpPlane[i].resize(size_t(w[i]) * h[i] * 4);
-		decodeTexture(src[i], 1, w[i], h[i], nullptr, 0, s_thpPlane[i].data());
-	}
 	auto kc = [&](uint32_t i, int comp) {  // konst i, comp 0-3: r, g, b, a (0..1)
 		const uint32_t kra = konst[2 * i], kbg = konst[2 * i + 1];
 		return float(comp == 0 ? kra & 0xFF : comp == 1 ? (kbg >> 12) & 0xFF : comp == 2 ? kbg & 0xFF : (kra >> 12) & 0xFF) /
@@ -3689,6 +3771,93 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 	const float off[3] = {2 * c0r, a0, 2 * c0b};
 	const float cu[3] = {2 * kc(0, 0), -kc(0, 3), 2 * kc(0, 2)};
 	const float cv[3] = {2 * kc(1, 0), -kc(1, 3), 2 * kc(1, 2)};
+	const uint32_t pw = pow2Side(w[2], kMaxThpSide), ph = pow2Side(h[2], kMaxThpSide);
+	auto entry = [&]() -> ThpRgb* {  // e, or the least recently used, with a pw x ph texture
+		if (!e) {
+			e = &s_thpRgb[0];
+			for (ThpRgb& c : s_thpRgb)
+				if (!c.tex || c.frame < e->frame) e = &c;
+		}
+		if (e->tex && (e->pw != pw || e->ph != ph)) {
+			s_texBytes -= pica_tex_bytes(e->tex);
+			pica_tex_free(e->tex);
+			e->tex = nullptr;
+		}
+		if (!e->tex) {
+			e->tex = pica_tex_create_fmt(pw, ph, PICA_TF_RGB565);
+			if (!e->tex) return nullptr;
+			s_texBytes += pica_tex_bytes(e->tex);
+		}
+		e->y = src[2];
+		e->frame = s_rFrames;
+		e->pw = pw;
+		e->ph = ph;
+		return e;
+	};
+	{
+		MdLock l;
+		uint16_t c[8];
+		if (!y2rCoeffs(off, cu, cv, c)) {
+			s_mrgbVer = 0;
+		} else if (!s_mrgbVer || memcmp(c, s_mrgbCoef, sizeof c) != 0) {
+			memcpy(s_mrgbCoef, c, sizeof c);
+			static uint32_t ver;
+			s_mrgbVer = ++ver;
+		}
+		const MovieRgb* mr = mrgbFind(src[2]);
+		const RgbVer* m = nullptr;  // the newest picture this frame may show
+		if (mr)
+			for (uint32_t k = 0; k < mr->n; k++)
+				if (mr->v[k].shown && int32_t(s_rFrames + 1 - mr->v[k].from) >= 0) m = &mr->v[k];
+		if (m && m->ver == s_mrgbVer && m->w == w[2] && m->h == h[2] && m->w <= pw && m->h <= ph) {
+			if (e && e->gen == m->id && e->pw == pw && e->ph == ph) {
+				e->frame = s_rFrames;
+				return e->tex;
+			}
+			if (!entry()) return nullptr;
+			// The decoder's blocks have rows from the bottom: the image's last row
+			// first, at the texture's row ph - h from the bottom, so image row 0 is the top one, where a
+			// full texture has it.
+			uint16_t* d = static_cast<uint16_t*>(pica_tex_data(e->tex));
+			if (!d) return nullptr;
+			const uint32_t iw = m->w, ih = m->h;
+			if (iw == pw) {
+				memcpy(d + size_t(ph - ih) * pw, m->buf, size_t(iw) * ih * 2);
+			} else {  // (block rows of iw / 8 blocks into rows of pw / 8)
+				for (uint32_t by = 0; by < ih / 8; by++)
+					memcpy(d + (size_t((ph - ih) / 8 + by) * (pw / 8)) * 64, m->buf + size_t(by) * (iw / 8) * 64,
+					       size_t(iw / 8) * 128);
+			}
+			auto at = [&](uint32_t x, uint32_t y) -> uint16_t& {  // image (x, y)
+				const uint32_t ry = ph - 1 - y;
+				return d[((ry >> 3) * (pw >> 3) + (x >> 3)) * 64 + morton8(x & 7, ry & 7)];
+			};
+			// The row and column past the image repeat its last (bilinear filtering at the edge reads them).
+			if (iw < pw)
+				for (uint32_t y = 0; y < ih; y++) at(iw, y) = at(iw - 1, y);
+			if (ih < ph)
+				for (uint32_t x = 0; x < std::min(iw + 1, pw); x++) at(x, ih) = at(std::min(x, iw - 1), ih - 1);
+			pica_tex_set_uv_scale(e->tex, iw == pw && ih == ph ? 0.f : float(iw) / pw, iw == pw && ih == ph ? 0.f : float(ih) / ph);
+			pica_tex_written(e->tex);
+			e->gen = m->id;
+			e->hash = 0;
+			s_texUploads++;
+			return e->tex;
+		}
+	}
+	uint64_t hash = hashBytes(konst, sizeof konst) ^ (uint64_t(ra) << 32 | bg);
+	for (int i = 0; i < 3; i++) hash = hash * 0x100000001B3ull ^ hashBytes(src[i], texLevelBytes(1, w[i], h[i]));
+	if (e && !e->gen && e->hash == hash && e->pw == pw && e->ph == ph) {
+		e->frame = s_rFrames;
+		return e->tex;
+	}
+	if (!entry()) return nullptr;
+	e->hash = hash;
+	e->gen = 0;
+	for (int i = 0; i < 3; i++) {
+		s_thpPlane[i].resize(size_t(w[i]) * h[i] * 4);
+		decodeTexture(src[i], 1, w[i], h[i], nullptr, 0, s_thpPlane[i].data());
+	}
 	// Per component, the u and v terms by texel value (with the offset and rounding in the u
 	// table), in 1/255 units: out = y + tu[u] + tv[v].
 	int16_t tu[3][256], tv[3][256];
@@ -3718,6 +3887,7 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 			o[3] = 255;
 		}
 	}
+	pica_tex_set_uv_scale(e->tex, 0.f, 0.f);  // (stretched to fill it)
 	pica_tex_upload(e->tex, s_thpOut.data());
 	s_texUploads++;
 	return e->tex;
@@ -7637,7 +7807,6 @@ static uint8_t* s_ring;
 static uint32_t s_ringCap, s_ringMask;
 static std::atomic<uint32_t> s_head{0}, s_tail{0};  // bytes queued (game), bytes done (render)
 static uint32_t s_wpos;                               // game: where the next record goes
-static std::atomic<uint32_t> s_rDone{0};              // display copies the render side finished
 static std::atomic<int> s_rSleeping{0}, s_gSleeping{0};
 static bool s_rtWanted = true;
 static int s_rtCore = -1;                             // the render thread's core; -1: none
@@ -9930,6 +10099,10 @@ static void streamStart() {
 }
 
 static bool streamOn() { return s_streamOn; }
+// Game thread (or the threads taking turns with it): the frame it records, counted there (the GX
+// thread's s_gFrames lags while it parses the queue).
+uint32_t gameFrameRecording() { return (s_streamOn ? s_sFramesSent : s_gFrames) + 1; }
+extern "C" uint32_t GX3DS_GameFramesSent(void) { return gameFrameRecording() - 1; }  // (THPPlayer's PlayControl)
 extern "C" uint64_t GXPC_OpTicks[10];
 extern uint32_t GXPC_WrAll[2][3], GXPC_WrSame[2][3], GXPC_BpSame[256], GXPC_CpSame[256];  // patch 0022
 extern uint32_t GXPC_WrFilter[2][3];
