@@ -16,6 +16,7 @@
 #include "gx_internal.h"
 #include "../pica/pica_draw.h"
 #include "gx3ds_tevsym.h"
+#include "slab_alloc.h"
 #include <float.h>
 #include <malloc.h>
 
@@ -1202,8 +1203,8 @@ static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
 static uint32_t s_texUploads, s_copyTexDraws;
 
-static std::unordered_map<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
-static std::unordered_map<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
+static SlabMap<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
+static SlabMap<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
 
 // EFB copies: each destination address the game copies the EFB to gets a texture holding a
 // window of the EFB around the source rectangle of its latest copy (platform/3ds/pica,
@@ -1412,6 +1413,7 @@ void LightLock_Lock(int32_t* lock);
 void LightLock_Unlock(int32_t* lock);
 }
 static int32_t s_mdLock = 1;  // (what LightLock_Init stores: unlocked)
+
 static MovieDirect* mdFind(const void* plane) {
 	for (MovieDirect& m : s_md)
 		if (m.plane == plane) return &m;
@@ -3467,7 +3469,7 @@ static bool translateTevFallback(TevSetup& tev, const bool pwhite[kMaxPairs], Pi
 // (tevStructKey): later setups that differ only there (colours animated every frame) reuse the
 // translation without a check, or compile with the variant chosen, without the search.
 static const int kTevSymAccept = 24, kTevSymMargin = 8;  // thousandths (as tevSymError)
-static std::unordered_map<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
+static SlabMap<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
 
 static uint64_t tevStructKey(const TevSetup& t, const bool pwhite[kMaxPairs]) {
 	uint64_t h = 1469598103934665603ull;
@@ -4815,7 +4817,7 @@ struct TevCacheEntry {
 	unsigned dumpId;
 	uint32_t usedFrame;  // the render frame it was last found in (s_rFrames)
 };
-static std::unordered_map<uint64_t, TevCacheEntry> s_tevCache;
+static SlabMap<uint64_t, TevCacheEntry> s_tevCache;
 
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
@@ -6721,7 +6723,7 @@ struct DensGeo {
 	std::vector<uint8_t> triCell;  // each triangle's cell
 	uint32_t frame;
 };
-static std::unordered_map<uint64_t, DensGeo> s_densGeo;
+static SlabMap<uint64_t, DensGeo> s_densGeo;
 // Its memory. Keyed by the arena's generation too (the resident vertices'), the meshes of a stage left
 // behind were never found again, yet kept until 4096 of them: after four stages on a New 3DS (2013
 // meshes) the heap ran out back in Delfino Plaza, and its caches were emptied over and over (lag).
@@ -6878,7 +6880,7 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 	                   uint64_t(uintptr_t(r_spans ? (const void*)r_spans[0].idx : (const void*)r_idx)), uint64_t(r_nidx) << 32 | r_nspans,
 	                   (r_fmt & VF_MTX) ? 0 : defPm};
 	if (s_densGen != arenaGeneration()) {  // none of them can be found again
-		std::unordered_map<uint64_t, DensGeo>().swap(s_densGeo);
+		SlabMap<uint64_t, DensGeo>().swap(s_densGeo);
 		s_densBytes = 0;
 		s_densGen = arenaGeneration();
 	}
@@ -6996,13 +6998,13 @@ struct SkinGeo {
 	std::vector<SkinBox> boxes;  // empty: a position not finite, never left out
 	uint32_t frame;
 };
-static std::unordered_map<uint64_t, SkinGeo> s_skinGeo;
+static SlabMap<uint64_t, SkinGeo> s_skinGeo;
 static uint64_t s_skinGen;
 static const uint32_t kSkinNewPerFrame = 8, kSkinMaxMeshes = 2048;
 static size_t skinGeoCount() { return s_skinGeo.size(); }
 static SkinGeo* skinGeoFor() {
 	if (s_skinGen != arenaGeneration()) {  // none of them can be found again
-		std::unordered_map<uint64_t, SkinGeo>().swap(s_skinGeo);
+		SlabMap<uint64_t, SkinGeo>().swap(s_skinGeo);
 		s_skinGen = arenaGeneration();
 	}
 	const uint64_t key[5] = {uint64_t(uintptr_t(r_verts)), r_bmin, arenaGeneration(),
@@ -10943,3 +10945,51 @@ void GX3DS_GetStats(uint32_t out[7]) {
 }
 
 }  // extern "C"
+
+// slab_alloc.h: the hash tables' nodes, in 64 KB slabs of their own.
+extern "C" {  // libctru (as declared in namespace gx above)
+void LightLock_Lock(int32_t* lock);
+void LightLock_Unlock(int32_t* lock);
+}
+namespace slab {
+namespace {
+int32_t s_lock = 1;  // LightLock (libctru), unlocked
+void* s_free[kClasses];
+uint8_t* s_cur;   // the slab being carved
+size_t s_left;    // bytes left in it
+size_t s_slabs;
+struct Guard {
+	Guard() { ::LightLock_Lock(&s_lock); }
+	~Guard() { ::LightLock_Unlock(&s_lock); }
+};
+}  // namespace
+void* alloc(size_t bytes) {
+	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
+	const size_t sz = (c + 1) * kStep;
+	Guard g;
+	if (void* p = s_free[c]) {
+		s_free[c] = *static_cast<void**>(p);
+		return p;
+	}
+	if (s_left < sz) {
+		s_cur = static_cast<uint8_t*>(malloc(kSlabBytes));
+		if (!s_cur) {
+			s_left = 0;
+			return nullptr;
+		}
+		s_left = kSlabBytes;
+		s_slabs++;
+	}
+	void* p = s_cur;
+	s_cur += sz;
+	s_left -= sz;
+	return p;
+}
+void release(void* p, size_t bytes) {
+	if (!p) return;
+	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
+	Guard g;
+	*static_cast<void**>(p) = s_free[c];
+	s_free[c] = p;
+}
+}  // namespace slab
