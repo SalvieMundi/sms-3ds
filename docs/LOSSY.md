@@ -91,8 +91,9 @@ of those pixels instead of picking among them. The bilinear filtering also softe
 the movies were made with.
 
 **What it gains:** on a New 3DS, the opening movie decodes at 26-30 frames a second instead of
-21-25.5 (a frame's pixels in 5.6-8.7 ms on core 1 instead of 10-15), so it plays at or near its own
-30 frames a second.
+21-25.5 (a frame's pixels in 5.6-8.7 ms on core 1 instead of 10-15). With each plane's two textures
+(the decoder no longer waiting for the render side) it holds its own 30 frames a second, decoding a
+frame in 10-12 ms.
 
 **Checked:** on a New 3DS by eye through the opening movie, against full size: it looked smoother
 and no worse (a little softer, the JPEG blocks less visible). A first version drawn with the
