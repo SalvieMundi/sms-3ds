@@ -376,8 +376,20 @@ subframe; JAudio divides its envelope and slide rates by the interval, so their 
 Measured (`log-audio-6.txt`, interval 2, against `log-audio-5.txt`, interval 1; Plaza, per frame): channel
 updates 1.16 ms instead of 1.77, JAudio 4.02 instead of 4.51, the audio thread 4.54 instead of 4.97. About
 0.5-0.6 ms a frame saved: less than half of the channel updates, because `TDSPChannel::updateAll` still
-walks all 64 voice slots every subframe. It sounded the same, so 2 is the default since 2026-10-21
-(`SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT` in `source_game/main.cpp`); 1 gives the game's own updates.
+walks all 64 voice slots every subframe. It sounded the same, and 2 was the default from 2026-10-21
+until the default went back to the game's own 1 (`SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT` in
+`source_game/main.cpp`); 2 stays a setting.
+
+Measured again 2026-12-10 (New 3DS, Pianta Village 8-0 standing still, 40 s of free play, after section
+9's changes): interval 2 saved 1.3 ms of JAudio a frame (6.85 to 5.52; channel updates 3.38 to 2.11),
+but the game thread only 0.5 ms (49.7 to 49.2) and the frame nothing (53.5 both): at Pianta the game
+thread waits for the GX and render threads, so the saving became waiting. Gelato Beach 4-0, where
+the game thread is the limit and the other threads had room, the same way: JAudio 4.73 to 3.85, the
+game thread 42.2 to 41.7, the frame 45.6 to 45.5, and the game's wait for the GX thread up from 2.3 to
+2.8 ms. On the console it sounded
+the same as 1; in Azahar, which runs below full speed there and stretches its audio, the music
+audibly wavered in tempo with 2. The default stays 1; worth trying again where the game thread is
+clearly the limit.
 
 **JASystem as one unit** (2026-12-06, `scripts/build_game_lib.sh`, `UNITY_AUDIO=0` turns it off): the
 profile's small functions above (`isOsc`, `getUpdateInterval`, `JASDSPChannelGetLogicalChannel`, ...) are
