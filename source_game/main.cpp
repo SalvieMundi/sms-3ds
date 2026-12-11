@@ -1153,8 +1153,14 @@ static bool setting_given(const char* path, const char* name)
 	return found;
 }
 
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_StackPaint(size_t size);  // heapmap_3ds.cpp
+#endif
 static void* game_thread(void*)
 {
+#if defined(SMS3DS_HEAPMAP)
+	SMS3DS_StackPaint(256u << 10);  // (kGameStack)
+#endif
 	static char a0[] = "sms3ds";
 	static char a1[] = DISC_PATH;
 	char* argv[] = {a0, a1, NULL};
@@ -2073,11 +2079,14 @@ int main()
 	}
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, 4u << 20);  // the game's call chains are deep
+	// The game thread's stack: painted and measured (HEAPMAP=1 builds), the deepest point in a tour of
+	// every stage twice was 11 KB. It was 4 MB, which the heap (~85 MB, ~75 MB in use) could not spare.
+	static const size_t kGameStack = 256u << 10;
+	pthread_attr_setstacksize(&attr, kGameStack);
 	pthread_t th;
 	if (!gpuOk) {
 	} else if (s_gameCore >= 0) {
-		if (!threadCreate([](void* a) { game_thread(a); }, NULL, 4u << 20, 0x3F, s_gameCore, true)) {
+		if (!threadCreate([](void* a) { game_thread(a); }, NULL, kGameStack, 0x3F, s_gameCore, true)) {
 			printf("cannot start the game thread\n");
 			fprintf(stderr, "[3ds] threadCreate on core %d failed\n", s_gameCore);
 		} else {
@@ -2176,6 +2185,12 @@ int main()
 			const bool here = sc.curr_stage == (unsigned)s_tour[i][0] && sc.curr_scen == (unsigned)s_tour[i][1];
 			if (here && sc.state == 5 && sc.mar_state == 4 && SMS3DS_WarpStage < 0) played += st[0] - frames0;
 			frames0 = st[0];
+			// Plaza, warped to, first asks whether to watch its arrival movie: A pressed a sixth of a
+			// second each second until free play starts answers it.
+			static unsigned aTick;
+			const bool askA = i > 0 && s_tour[i][0] == 1 && !(here && sc.state == 5 && sc.mar_state == 4);
+			if (askA) pad3ds_script = (++aTick % 60) < 10 ? (pad3ds_script | KEY_A) : (pad3ds_script & ~KEY_A);
+			else if (aTick) pad3ds_script &= ~KEY_A, aTick = 0;
 			if (played >= (uint32_t)s_tour[i][2]) {
 				if (++i >= s_nTour) {
 					fprintf(stderr, "[3ds] stage_tour: done, quitting\n");

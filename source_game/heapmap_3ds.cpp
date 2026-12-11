@@ -98,8 +98,34 @@ void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
 	return __real__sbrk_r(r, incr);
 }
 
+// The game thread's stack (kGameStack in main.cpp), painted below the entry's frame so the poll can
+// find the deepest point used. The bottom 64 KB are left unpainted: threadCreate's block starts a
+// little below the stack's real bottom, and reaching it would mean using all of it anyway.
+static const uint32_t kPaint = 0x5AC3D1E7u;
+static uint32_t* s_stackLo;
+static uint32_t* s_stackHi;
+static uint32_t s_stackMax;
+void SMS3DS_StackPaint(size_t size) {
+	uint8_t* sp = (uint8_t*)__builtin_frame_address(0);
+	s_stackHi = (uint32_t*)(((uintptr_t)sp - (8u << 10)) & ~3u);
+	s_stackLo = (uint32_t*)(((uintptr_t)sp - size + (64u << 10)) & ~3u);
+	for (uint32_t* q = s_stackLo; q < s_stackHi; q++) *q = kPaint;
+}
+static void stackReport(uint32_t frame) {
+	if (!s_stackLo) return;
+	uint32_t* q = s_stackLo;
+	while (q < s_stackHi && *q == kPaint) q++;
+	const uint32_t used = (uint32_t)((uint8_t*)s_stackHi - (uint8_t*)q) + (8u << 10);
+	if (used > s_stackMax) {
+		s_stackMax = used;
+		fprintf(stderr, "[heapmap] f=%lu: game thread stack, deepest so far %lu KB\n", (unsigned long)frame,
+		        (unsigned long)(used >> 10));
+	}
+}
+
 // The status thread, each redraw: the growths since the last, then the heap's state if any.
 void SMS3DS_HeapMapPoll(uint32_t frame) {
+	stackReport(frame);
 	const uint32_t h = s_head;
 	if (h == s_tail) return;
 	uint32_t total = 0;
