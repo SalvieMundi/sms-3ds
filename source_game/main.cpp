@@ -790,6 +790,9 @@ static const char kDefaultSettings[] =
     "# The queue of GX commands from the game thread to the GX thread, in KB (256 to 2048). A bigger\n"
     "# one lets the game run further ahead while the GX thread catches up, using more main memory.\n"
     "# gx_queue_kb = 1024\n"
+    "# The queue from the GX thread to the render thread, in KB (1024, 2048, 4096 or 8192). Bigger\n"
+    "# helps only if the [perf] lines show the GX thread waiting on a full queue.\n"
+    "# render_queue_kb = 1024\n"
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
@@ -899,6 +902,7 @@ extern "C" void SMS3DS_ProfContentionSteps(void);  // ... profile_steps = conten
 extern "C" void SMS3DS_ProfReadbackSteps(void);  // ... profile_steps = readback
 extern "C" void GX3DS_SetGxPoll(int on);        // gx3ds_backend.cpp: settings.txt gx_poll
 extern "C" void GX3DS_SetQueueKB(int kb);       // gx3ds_backend.cpp: settings.txt gx_queue_kb
+extern "C" void GX3DS_SetRenderQueueKB(int kb); // gx3ds_backend.cpp: settings.txt render_queue_kb
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
 extern "C" void GX3DS_SetDrawStateCheck(int on);  // ... draws taking the last draw's setup checked
 extern "C" int GXPC_Detail;  // patch 0027: the GX thread's command timing, as in profile runs
@@ -1257,6 +1261,7 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
 		if (setting_value(kSettingsPath, "gx_poll", v, sizeof v)) GX3DS_SetGxPoll(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "gx_queue_kb", v, sizeof v)) GX3DS_SetQueueKB(atoi(v));
+		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
 		// lite = on: console-only quality trades for frame rate (prof_3ds.cpp, SMS3DS_SetLite): shadows near
 		// the camera only (lite_shadow_distance, default 2000; 0: Mario's and Yoshi's only), one particle
 		// in lite_particles (default 2),
