@@ -39,6 +39,7 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 void THP3DS_DecodeOutput(void* out[3], u32 len[3]);
 void THP3DS_DecodeWaitIdle(void);
 void THP3DS_SetOverlap(int on);
+int THP3DS_ProbeDecode(void* file, void* y, void* u, void* v, void* work);
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow);
 void THP3DS_HuffRow(s16* blocks);
 void THP3DS_IdctRow(const s16* blocks, u32 row);
@@ -136,6 +137,7 @@ uint32_t s_rgbVer;                                 // the coefficients the table
 int32_t s_tR[256], s_tGU[256], s_tGV[256], s_tB[256];  // per U or V value, in 1/32 (offsets in the U terms)
 uint64_t s_rgbTicks;                               // converting, on the worker
 uint32_t s_rgbFrames;
+bool s_probe;    // THP3DS_ProbeDecode's frame: decoded in place on the calling thread
 bool s_rgbDone;  // this frame's picture was published (shown once the decode thread has it back)
 
 inline uint8_t i8At(const uint8_t* plane, u32 w, u32 x, u32 y) {  // a GameCube I8 plane (8x4 tiles)
@@ -309,6 +311,7 @@ bool start() {
 
 // Called on the worker by __THPDecompressYUV; 0: no helper, the caller decodes the rows itself.
 int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow) {
+	if (s_probe) return 0;
 	static s32 workerPrio = s_basePrio;  // (only the worker comes here)
 	s_curW = blocksPerRow / 6 * 16, s_curH = rows * 16;  // (4:2:0: six blocks a 16x16 MCU)
 	s_small.store(s_curH <= kSmallLines);
@@ -432,3 +435,14 @@ void THP3DS_DecodeWaitIdle(void) {
 }
 
 void THP3DS_SetOverlap(int on) { s_overlap = on != 0; }
+
+// One frame into the game's planes on the calling thread, at full size, for the player to look at
+// before playing (decomp patch 3ds-0043: the bars baked into a movie).
+int THP3DS_ProbeDecode(void* file, void* y, void* u, void* v, void* work) {
+	while (s_busy.load()) svcSleepThread(200000);
+	s_probe = true;
+	THP3DS_SetPicaOut(nullptr, nullptr, nullptr, 0);
+	const int result = __real_THPVideoDecode(file, y, u, v, work);
+	s_probe = false;
+	return result;
+}
