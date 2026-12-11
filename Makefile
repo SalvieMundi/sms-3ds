@@ -102,6 +102,10 @@ endif
 SMSLIBS  += -Wl,--whole-archive $(TOPDIR)/build/libsms_game.a $(TOPDIR)/build/libsms_platform.a $(TOPDIR)/build/libsms_gx.a -Wl,--no-whole-archive $(TOPDIR)/build/linktest/gx_stubs.o
 endif
 LIBS     := $(SMSLIBS) -lcitro3d -lctru -lm
+# PGO=gen (scripts/build_game_lib.sh): the profile's run time, which writes the counts at the quit.
+ifeq ($(PGO),gen)
+LIBS     := $(SMSLIBS) -lgcov -lcitro3d -lctru -lm
+endif
 LIBDIRS  := $(PORTLIBS) $(CTRULIB)
 
 #---------------------------------------------------------------------------------
