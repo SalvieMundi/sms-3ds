@@ -1,0 +1,28 @@
+--- a/platform/os/os_thread.cpp
++++ b/platform/os/os_thread.cpp
+@@ -9,6 +9,11 @@
+ // keeps the GameCube's uniprocessor, strict-priority semantics that the game's
+ // locking relies on.
+ #include "port_compat.h"
++
++#if defined(__3DS__)
++// source_game/main.cpp: frees the memory reserve if it is held (1), for a failed thread start.
++extern "C" __attribute__((weak)) int SMS3DS_MemReserveGiveBack(const char* why);
++#endif
+ #include "port_win64_stack.h"
+ #include "crash.h"
+ #include "crash_line.h"
+@@ -391,6 +396,13 @@
+ #else
+ 		int create_result = pthread_create(&hn->th, &a, host_entry, next);
+ #endif
++#if defined(__3DS__) && !defined(_WIN64)
++		// 3DS port: no room for its stack (the heap full, or the rest of it in pieces): the memory
++		// reserve held for this (source_game/main.cpp) is given back and the thread tried again,
++		// as operator new does, instead of ending the game.
++		if (create_result != 0 && SMS3DS_MemReserveGiveBack && SMS3DS_MemReserveGiveBack("a thread's stack"))
++			create_result = pthread_create(&hn->th, &a, host_entry, next);
++#endif
+ 		if (create_result != 0) {
+ #if defined(__3DS__)
+ 			{
