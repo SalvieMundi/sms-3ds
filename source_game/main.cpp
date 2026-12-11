@@ -78,7 +78,7 @@ int SMS3DS_TestMovie = -1;
 // settings.txt movie_aspect (0 original, 1 wide, 2 4:3, 3 stretch; decomp patch 3ds-0040), and the
 // shape the game's frame is shown at on the top screen.
 extern "C" int SMS3DS_MovieAspect;
-int SMS3DS_MovieAspect = 1;
+int SMS3DS_MovieAspect = 3;
 static bool s_frame43;
 extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 400.0 / 240.0; }
 // Unattended runs, driven from a computer (as in Azahar): sdmc:/sms/autorun.txt may give
@@ -615,8 +615,9 @@ static const char kDefaultSettings[] =
     "# stretching it (wide, the default: more of the world at the sides; the HUD stays stretched).\n"
     "aspect = wide\n"
     "# The movies' shape: all at the widescreen movies' 1.87:1 (wide), all at 4:3 (4:3), all filling\n"
-    "# the whole screen (stretch), or each at its own file's shape (original). Without it, as aspect.\n"
-    "# movie_aspect = wide\n"
+    "# the whole screen (stretch, the default; a 4:3 movie's baked-in bars are cropped), or each at\n"
+    "# its own file's shape (original).\n"
+    "# movie_aspect = stretch\n"
     "# The pixels the game draws, at most 512x256. Fewer are less work for the GPU, but less\n"
     "# detail, and screen copies (the water's, FLUDD's) come out coarser. 400x240 (the default) is\n"
     "# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.\n"
@@ -1971,7 +1972,6 @@ int main()
 		    (snprintf(v, sizeof v, "wide"), true)) {
 			pica_set_aspect_43(strcmp(v, "4:3") == 0);
 			s_frame43 = strcmp(v, "4:3") == 0;
-			SMS3DS_MovieAspect = s_frame43 ? 2 : strcmp(v, "stretch") == 0 ? 3 : 1;
 			// wide: the game camera's width widened to the screen's 5:3 (sms-pc-port's widescreen, 1.25
 			// times the 4:3 width), so the stretch that shows the frame on the screen restores its shape.
 			// Only the camera: the HUD and other 2D stay stretched as with aspect = stretch.
