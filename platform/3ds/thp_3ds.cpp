@@ -44,10 +44,10 @@ uint32_t GX3DS_FrameRecording(void);
 uint32_t GX3DS_FramesRendered(void);
 void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v);
 void GX3DS_ForgetMoviePlanes(void);
-int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3]);
+int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half);
 void GX3DS_MovieDirectWritten(void* const planes[3]);
 void GX3DS_MovieDirectDrop(void* const planes[3]);
-void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3]);
+void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3], int half);
 int OSDisableInterrupts(void);
 int OSRestoreInterrupts(int level);
 void* OSGetCurrentThread(void);
@@ -77,6 +77,10 @@ OSThreadQueue3ds s_waiters;
 int s_state;  // 0 not started, 1 worker running, -1 no worker (decode in place)
 uint64_t s_ticks, s_frames, s_logTick;
 uint32_t s_directFrames;  // frames written straight into the textures (movie_upload = direct)
+// Where a frame's time goes outside the decoding, on the game's side: s_doneTick when the worker
+// finished, s_backTick when the decode thread had the frame back (wake-up: their difference), then
+// the player's own time until it asks for the next frame (its free plane set, its read buffer).
+uint64_t s_doneTick, s_backTick, s_wakeTicks, s_playerTicks;
 
 // Row pipeline: kSlots row buffers; the worker fills row r into slot r % kSlots once the helper
 // has finished row r - kSlots.
@@ -173,9 +177,10 @@ void worker(void*) {
 		void* const planes[3] = {s_job.y, s_job.u, s_job.v};
 		void* data[3];
 		uint32_t pw[3], ph[3];
-		s_direct = GX3DS_MovieDirect(planes, data, pw, ph) != 0;
+		int half = 0;
+		s_direct = GX3DS_MovieDirect(planes, data, pw, ph, &half) != 0;
 		s_inPlace = false;
-		THP3DS_SetPicaOut(s_direct ? data : nullptr, pw, ph);
+		THP3DS_SetPicaOut(s_direct ? data : nullptr, pw, ph, half);
 		// (Written straight into the textures too: the set was last drawn a frame before this one at
 		// least, as the player frees a set only after the frame that drew it, and the render side
 		// runs at most a frame ahead of the GPU.)
@@ -184,11 +189,12 @@ void worker(void*) {
 		const uint64_t t0 = svcGetSystemTick();
 		s_result = __real_THPVideoDecode(s_job.file, s_job.y, s_job.u, s_job.v, s_job.work);
 		s_ticks += svcGetSystemTick() - t0;
-		THP3DS_SetPicaOut(nullptr, nullptr, nullptr);
+		THP3DS_SetPicaOut(nullptr, nullptr, nullptr, 0);
 		if (s_direct) {
 			if (s_inPlace) GX3DS_MovieDirectDrop(planes);
 			else GX3DS_MovieDirectWritten(planes), s_directFrames++;
 		}
+		s_doneTick = svcGetSystemTick();
 		s_busy.store(0);
 		s_wake.store(1);
 		port_irq_kick();
@@ -277,12 +283,15 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 	} else {
 		void* self = OSGetCurrentThread();  // each movie makes a new decode thread
 		if (OSGetThreadPriority(self) > 15) OSSetThreadPriority(self, 15);
+		if (s_backTick) s_playerTicks += svcGetSystemTick() - s_backTick;
 		s_job = {file, tileY, tileU, tileV, work, GX3DS_FrameRecording()};
 		s_busy.store(1);
 		LightEvent_Signal(&s_go);
 		const int level = OSDisableInterrupts();
 		while (s_busy.load()) OSSleepThread(&s_waiters);
 		OSRestoreInterrupts(level);
+		s_backTick = svcGetSystemTick();
+		s_wakeTicks += s_backTick - s_doneTick;
 		result = s_result;
 	}
 	// The textures changed behind the GX layer's back (LCStoreData no longer flushes).
@@ -299,10 +308,12 @@ int __wrap_THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, voi
 		fprintf(stderr,
 		        "[thp] decode %.1f ms/frame (last 150 frames): bit stream on core 2 %.1f, pixels there %.1f, waiting for core 1 %.1f; "
 		        "pixels on core 1 %.1f; %.1f frames decoded per second; %u waited %.1f ms/frame for the "
-		        "render side to finish with their planes; %u written straight into their textures\n",
+		        "render side to finish with their planes; %u written straight into their textures; "
+		        "back on the game's core %.1f ms/frame after decoding, then %.1f ms/frame in the player before the next\n",
 		        s_ticks / ms, (s_ticks - s_waitTicks - s_workerPixTicks) / ms, s_workerPixTicks / ms, s_waitTicks / ms, s_helperTicks / ms,
-		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms, s_directFrames);
-		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = s_workerPixTicks = 0;
+		        150.0 * SYSCLOCK_ARM11 / double(now - s_logTick), s_renderWaits, s_renderWaitTicks / ms, s_directFrames,
+		        s_wakeTicks / ms, s_playerTicks / ms);
+		s_ticks = s_waitTicks = s_helperTicks = s_renderWaitTicks = s_workerPixTicks = s_wakeTicks = s_playerTicks = 0;
 		s_renderWaits = s_directFrames = 0;
 		s_logTick = now;
 	}

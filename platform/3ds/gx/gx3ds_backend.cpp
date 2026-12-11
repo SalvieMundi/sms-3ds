@@ -1338,6 +1338,11 @@ static std::atomic<uint32_t> s_moviePlaneNext;
 // whose memory a draw reads on the CPU (thpRgbTexture: Delfino Plaza's gates) stay with pad.
 static int s_movieUpload = 3;
 extern "C" void GX3DS_SetMovieUpload(int mode) { s_movieUpload = mode >= 0 && mode <= 3 ? mode : 3; }
+// movie_decode = half (lossy, with direct): the decoder makes each plane at half its size (a block's
+// 4x4 lowest frequencies), about the size the movies are drawn at on the top screen; their textures
+// are made at that size, from every other texel of the plane at its first frame.
+static int s_movieHalf = 0;
+extern "C" void GX3DS_SetMovieDecode(int half) { s_movieHalf = half != 0; }
 struct MovieDirect {
 	const void* plane;  // the game's plane (null: a free slot)
 	PicaTex* tex;       // its texture (null: only gx set)
@@ -1400,8 +1405,9 @@ static void movieWantGx(const void* plane) {
 	if (MovieDirect* m = mdSlot(plane)) m->gx = true, m->tex = nullptr;
 }
 // Decoder side (thp_3ds.cpp): the three planes' textures, when all three are the decoder's to fill.
-extern "C" int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3]) {
+extern "C" int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half) {
 	if (s_movieUpload != 3) return 0;
+	*half = s_movieHalf;
 	MdLock l;
 	for (int i = 0; i < 3; i++) {
 		const MovieDirect* m = mdFind(planes[i]);
@@ -1457,32 +1463,37 @@ static inline uint32_t pow2Below(uint32_t v) {
 	return p;
 }
 
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad);
-static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph, bool pad = false) {
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift = 0);
+static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph, bool pad = false,
+                     int shift = 0) {
 	uint8_t* dst = static_cast<uint8_t*>(pica_tex_data(t));
 	if (!dst) return;
-	i8ToL8(src, w, h, dst, pw, ph, pad);
-	pica_tex_set_uv_scale(t, pad ? float(w) / pw : 0.f, pad ? float(h) / ph : 0.f);
+	i8ToL8(src, w, h, dst, pw, ph, pad, shift);
+	pica_tex_set_uv_scale(t, pad ? float(w >> shift) / pw : 0.f, pad ? float(h >> shift) / ph : 0.f);
 	pica_tex_written(t);
 }
 // An I8 texture as PICA_TF_I8 (I in L8; the combiner reads its alpha from red) in the PICA's
 // layout, resampled (nearest) to pw x ph.
 // pad: the image at its own size from the corner where image row 0 is (as a full one's), with one
-// more row and column repeating its last, which bilinear filtering at its edge reads.
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad) {
+// more row and column repeating its last, which bilinear filtering at its edge reads; shift 1: at
+// half its size, every other texel (movie_decode = half's first frame).
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift) {
 	const uint32_t tileCols = (w + 7) / 8;
-	const uint32_t cw = pad ? std::min(pw, w + 1) : pw, ch = pad ? std::min(ph, h + 1) : ph;  // columns, rows written
+	const uint32_t iw = pad ? w >> shift : w, ih = pad ? h >> shift : h;  // the image's size in the texture
+	const uint32_t cw = pad ? std::min(pw, iw + 1) : pw, ch = pad ? std::min(ph, ih + 1) : ph;  // columns, rows written
 	static std::vector<uint32_t> colSrc, colDst;  // per output column: source offset within a tile row, destination
 	colSrc.resize(cw);
 	colDst.resize(cw);
 	for (uint32_t x = 0; x < cw; x++) {
-		const uint32_t sx = pad ? std::min(x, w - 1) : x * w / pw;
+		const uint32_t sx = pad ? std::min(x, iw - 1) << shift : x * w / pw;
 		colSrc[x] = (sx >> 3) * 32 + (sx & 7);
 		colDst[x] = (x >> 3) * 64;
 	}
 	for (uint32_t ry = ph - ch; ry < ph; ry++) {
 		const uint32_t iy = ph - 1 - ry;  // stored row ry holds image row ph - 1 - ry
-		const uint32_t sy = pad ? std::min(iy, h - 1) : iy * h / ph;
+		const uint32_t sy = pad ? std::min(iy, ih - 1) << shift : iy * h / ph;
 		const uint8_t* srow = src + size_t(sy >> 2) * tileCols * 32 + (sy & 3) * 8;
 		uint8_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
 		const uint32_t my = ry & 7;
@@ -1727,6 +1738,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	const int movie = fmt == 1 && moviePlane(ptr) ? s_movieUpload : -1;  // (movie_upload)
 	if (movie == 2) pw = pow2Below(w), ph = pow2Below(h);
+	const int movieShift = movie == 3 && s_movieHalf ? 1 : 0;  // (movie_decode = half)
+	if (movieShift) pw = pow2Side(w >> 1), ph = pow2Side(h >> 1);
 	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
 	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
 	// and the intro movie ran at 80 ms a frame instead of 34. Nor a goop map drawn back in its map
@@ -1818,8 +1831,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_texBytes += pica_tex_bytes(e.tex);
 	}
 	if (i8Direct) {
-		uploadI8(ptr, w, h, e.tex, pw, ph, movie == 1 || movie == 3);
-		if (movie == 3) movieRegister(ptr, e.tex, w, h, pw, ph);
+		uploadI8(ptr, w, h, e.tex, pw, ph, movie == 1 || movie == 3, movieShift);
+		if (movie == 3) movieRegister(ptr, e.tex, w >> movieShift, h >> movieShift, pw, ph);
 		uint64_t sum = 0;  // average intensity (texel order does not matter for it); a movie's from every 16th
 		uint8_t lo = 255;
 		const uint32_t step = movie >= 0 ? 16 : 1, n = (w * h + step - 1) / step;
@@ -7050,6 +7063,9 @@ static void drawTriangles() {
 			// game's usual filters (4 linear, 6 trilinear) at nearest within a level.
 			const uint32_t minf = (mode0 >> 5) & 7;
 			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+			// movie_decode = half: the player samples its planes nearest (THPDraw.c, GX_NEAR), which at
+			// half the size, drawn at about its own size, doubled or dropped a row every few: linear.
+			if (s_movieHalf && moviePlane(rs.texImage[tev.pairMap[pr]])) st.linear[u] = 1 | 2;
 			st.lod_bias[u] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);  // s2.5 -> 1/256
 			// A perspective draw reading a one-byte map copy is the goop layer on the ground.
 			if (ucopy[u] && (ucopy[u]->fmt == 1 || (ucopy[u]->fmt >= 7 && ucopy[u]->fmt <= 10)) &&

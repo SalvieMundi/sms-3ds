@@ -792,8 +792,11 @@ static const char kDefaultSettings[] =
     "# the GPU's layout itself), pad (copied as they are into a larger texture), stretch (resampled\n"
     "# up to the next power of two, as before) or half (lossy: resampled down to the power of two\n"
     "# below, some rows and columns left out).\n"
+    "# movie_decode = half [lossy] (with direct): each frame decoded at half its size, about the size\n"
+    "# the movies are drawn at on the top screen: faster, and a little softer.\n"
     "# movie_overlap = on\n"
     "# movie_upload = direct\n"
+    "# movie_decode = full\n"
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
@@ -894,6 +897,7 @@ extern "C" void SMS3DS_ProfReadbackSteps(void);  // ... profile_steps = readback
 extern "C" void GX3DS_SetGxPoll(int on);        // gx3ds_backend.cpp: settings.txt gx_poll
 extern "C" void THP3DS_SetOverlap(int on);       // thp_3ds.cpp: settings.txt movie_overlap
 extern "C" void GX3DS_SetMovieUpload(int mode);  // gx3ds_backend.cpp: settings.txt movie_upload
+extern "C" void GX3DS_SetMovieDecode(int half);  // gx3ds_backend.cpp: settings.txt movie_decode
 extern "C" void GX3DS_SetQueueKB(int kb);       // gx3ds_backend.cpp: settings.txt gx_queue_kb
 extern "C" void GX3DS_SetRenderQueueKB(int kb); // gx3ds_backend.cpp: settings.txt render_queue_kb
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
@@ -1258,6 +1262,10 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "movie_overlap", v, sizeof v)) THP3DS_SetOverlap(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "movie_upload", v, sizeof v))
 			GX3DS_SetMovieUpload(strcmp(v, "stretch") == 0 ? 0 : strcmp(v, "half") == 0 ? 2 : strcmp(v, "pad") == 0 ? 1 : 3);
+		if (setting_value(kSettingsPath, "movie_decode", v, sizeof v) && strcmp(v, "half") == 0) {
+			GX3DS_SetMovieDecode(1);
+			fprintf(stderr, "[3ds] movies decoded at half their size, drawn bilinear (movie_decode = half, lossy)\n");
+		}
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
 			SMS3DS_RankCheck = strcmp(v, "on") == 0;
