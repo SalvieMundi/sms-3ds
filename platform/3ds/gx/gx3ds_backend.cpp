@@ -1129,6 +1129,7 @@ struct TexEntry {
 	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
 	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
 	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
+	int8_t movie = -1;                           // made as a movie plane: movie_upload's mode then; -1 not one
 	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
 	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
 	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
@@ -1300,11 +1301,12 @@ static inline uint32_t pow2Side(uint32_t v, uint32_t most = kMaxTexSide) {
 	return p;
 }
 
+static bool movieHolds(const PicaTex* t);
 static void evictTextures() {
 	while (s_texBytes > kTexBudget) {
 		auto victim = s_texCache.end();
 		for (auto it = s_texCache.begin(); it != s_texCache.end(); ++it)
-			if (it->second.usedFrame != s_rFrames &&
+			if (it->second.usedFrame != s_rFrames && !movieHolds(it->second.tex) &&
 			    (victim == s_texCache.end() || it->second.usedFrame < victim->second.usedFrame))
 				victim = it;
 		if (victim == s_texCache.end()) return;  // everything is in use this frame
@@ -1321,31 +1323,246 @@ static inline uint32_t morton8(uint32_t x, uint32_t y) {
 	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
 }
 
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph);
-static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph) {
+// Movie planes (THP's Y, U and V, I8, rewritten every frame), named by the decoder
+// (thp_3ds.cpp) so their upload can differ: movie_upload 0 (stretch) resamples them, nearest, up
+// to the next power of two (640x448 to 1024x512: 786 KB written a frame for 430 KB of planes);
+// 1 (pad) copies them at their own size into that texture's corner, the draw scaling its
+// coordinates to match (pica_tex_set_uv_scale): exact, and only the planes' bytes written; 2
+// (half) resamples them down to the power of two below (512x256 and 256x128): the fewest bytes,
+// rows and columns left out.
+static std::atomic<const void*> s_moviePlanes[12];
+static std::atomic<uint32_t> s_moviePlaneNext;
+// 3 (direct): as pad for a plane's first frame; its texture is then handed to the decoder, whose
+// pixel writer fills it in the GPU's own layout (decomp patch 0010, THP3DS_SetPicaOut), and the
+// render side only flushes it and refreshes its VRAM copy (movieServe): no upload at all. Planes
+// whose memory a draw reads on the CPU (thpRgbTexture: Delfino Plaza's gates) stay with pad.
+static int s_movieUpload = 3;
+extern "C" void GX3DS_SetMovieUpload(int mode) { s_movieUpload = mode >= 0 && mode <= 3 ? mode : 3; }
+// movie_decode = half (lossy, with direct): the decoder makes each plane at half its size (a block's
+// 4x4 lowest frequencies), about the size the movies are drawn at on the top screen; their textures
+// are made at that size, from every other texel of the plane at its first frame.
+static int s_movieHalf = 1;
+extern "C" void GX3DS_SetMovieDecode(int half) { s_movieHalf = half != 0; }
+// Each plane has two textures, drawn in turn: the decoder writes the one not being drawn, so it waits
+// only for the render side to finish the last frame that drew that one, not the frame being recorded.
+struct MovieDirect {
+	const void* plane;  // the game's plane (null: a free slot)
+	PicaTex* tex;       // its texture from the texture cache (null: only gx set)
+	PicaTex* alt;       // the second texture, the registry's own
+	uint8_t* data[2];
+	uint32_t w, h, pw, ph;
+	uint32_t gen, seen;  // frames the decoder wrote / the render side flushed
+	uint32_t freeAt[2];  // the render side's frame count by which each texture's last draw is done
+	uint8_t cur;         // the texture drawn (0: tex, 1: alt)
+	bool gx;             // its memory is read on the CPU: the decoder writes the game's plane
+};
+static MovieDirect s_md[12];
+struct MovieRetired {
+	PicaTex* tex;
+	uint32_t at;  // freed once the render side has done this many frames
+};
+static MovieRetired s_mdRetired[12];
+extern "C" {  // libctru (3ds/synchronization.h; LightLock is newlib's _LOCK_T): sleeps while held, where a
+              // spin would starve the decoder, which shares core 2 with the render thread
+void LightLock_Lock(int32_t* lock);
+void LightLock_Unlock(int32_t* lock);
+}
+static int32_t s_mdLock = 1;  // (what LightLock_Init stores: unlocked)
+static MovieDirect* mdFind(const void* plane) {
+	for (MovieDirect& m : s_md)
+		if (m.plane == plane) return &m;
+	return nullptr;
+}
+static MovieDirect* mdSlot(const void* plane) {
+	if (MovieDirect* m = mdFind(plane)) return m;
+	for (MovieDirect& m : s_md)
+		if (!m.plane) return &(m = MovieDirect{plane});
+	return nullptr;
+}
+struct MdLock {
+	MdLock() { LightLock_Lock(&s_mdLock); }
+	~MdLock() { LightLock_Unlock(&s_mdLock); }
+};
+extern "C" uint32_t GX3DS_FrameRecording(void);
+static void movieRetire(PicaTex* t, uint32_t at) {  // (s_mdLock held)
+	if (!t) return;
+	for (MovieRetired& r : s_mdRetired)
+		if (!r.tex) {
+			r = {t, at};
+			return;
+		}
+	for (MovieRetired& r : s_mdRetired) r.at = std::max(r.at, at);  // (full: kept until all can go)
+}
+// Render side, each frame: second textures whose last draw is done are freed.
+static void movieFreeRetired() {
+	MdLock l;
+	for (MovieRetired& r : s_mdRetired)
+		if (r.tex && int32_t(s_rFrames - r.at) >= 0) {
+			s_texBytes -= pica_tex_bytes(r.tex);
+			pica_tex_free(r.tex);
+			r.tex = nullptr;
+		}
+}
+// Render side: a plane's texture after a pad upload, for the decoder from its next frame; its second
+// texture starts as a copy of it.
+static void movieRegister(const void* plane, PicaTex* t, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
+	MdLock l;
+	MovieDirect* m = mdSlot(plane);
+	if (!m || m->gx) return;
+	if (m->alt && (m->pw != pw || m->ph != ph)) movieRetire(m->alt, s_rFrames + 2), m->alt = nullptr;
+	if (!m->alt) {
+		m->alt = pica_tex_create_fmt(pw, ph, PICA_TF_I8);
+		if (m->alt) s_texBytes += pica_tex_bytes(m->alt);
+		m->freeAt[1] = 0;
+	}
+	if (!m->alt) {
+		m->tex = nullptr;
+		return;
+	}
+	float us = 0.f, ut = 0.f;
+	pica_tex_uv_scale(t, &us, &ut);
+	pica_tex_set_uv_scale(m->alt, us, ut);
+	m->tex = t, m->w = w, m->h = h, m->pw = pw, m->ph = ph;
+	m->data[0] = static_cast<uint8_t*>(pica_tex_data(t));
+	m->data[1] = static_cast<uint8_t*>(pica_tex_data(m->alt));
+	memcpy(m->data[1], m->data[0], pica_tex_bytes(t));
+	pica_tex_written(m->alt);
+	m->gen = m->seen = 0;
+	m->cur = 0;
+}
+// Render side: the texture to draw when the decoder fills t's plane itself (null otherwise); a frame
+// it wrote since is flushed here.
+static PicaTex* movieServe(const void* plane, PicaTex* t) {
+	bool fresh;
+	PicaTex* use;
+	{
+		MdLock l;
+		MovieDirect* m = mdFind(plane);
+		if (!m || m->gx || m->tex != t) return nullptr;
+		fresh = m->gen != m->seen;
+		m->seen = m->gen;
+		use = m->cur ? m->alt : m->tex;
+		m->freeAt[m->cur] = s_rFrames + 1;
+	}
+	if (fresh) pica_tex_written(use);
+	return use;
+}
+static bool movieHolds(const PicaTex* t) {
+	MdLock l;
+	for (const MovieDirect& m : s_md)
+		if (m.plane && m.tex == t) return true;
+	return false;
+}
+static void movieWantGx(const void* plane) {
+	MdLock l;
+	if (MovieDirect* m = mdSlot(plane)) m->gx = true, m->tex = nullptr;
+}
+// Decoder side (thp_3ds.cpp): the three planes' textures, when all three are the decoder's to fill.
+// Decoder side: the textures to write (those not being drawn), and in *freeAt the render side's frame
+// count by which their last draw is done.
+extern "C" int GX3DS_MovieDirect(void* const planes[3], void* data[3], uint32_t pw[3], uint32_t ph[3], int* half,
+                                 uint32_t* freeAt) {
+	if (s_movieUpload != 3) return 0;
+	*half = s_movieHalf;
+	MdLock l;
+	uint32_t at = 0;
+	for (int i = 0; i < 3; i++) {
+		const MovieDirect* m = mdFind(planes[i]);
+		if (!m || m->gx || !m->tex) return 0;
+		const int w = m->cur ^ 1;
+		data[i] = m->data[w], pw[i] = m->pw, ph[i] = m->ph;
+		if (i == 0 || int32_t(m->freeAt[w] - at) > 0) at = m->freeAt[w];
+	}
+	*freeAt = at;
+	return 1;
+}
+// Decoder side, the frame written: the row and column past the image repeat its last (bilinear
+// filtering at the edge reads them), and the render side flushes it at its next draw.
+extern "C" void GX3DS_MovieDirectWritten(void* const planes[3]) {
+	MdLock l;
+	for (int i = 0; i < 3; i++) {
+		MovieDirect* m = mdFind(planes[i]);
+		if (!m || !m->tex) continue;
+		uint8_t* const d = m->data[m->cur ^ 1];
+		auto at = [m, d](uint32_t x, uint32_t y) -> uint8_t& {  // image (x, y)
+			const uint32_t ry = m->ph - 1 - y;
+			return d[((ry >> 3) * (m->pw >> 3) + (x >> 3)) * 64 + morton8(x & 7, ry & 7)];
+		};
+		if (m->w < m->pw)
+			for (uint32_t y = 0; y < m->h; y++) at(m->w, y) = at(m->w - 1, y);
+		if (m->h < m->ph)
+			for (uint32_t x = 0; x < std::min(m->w + 1, m->pw); x++) at(x, m->h) = at(std::min(x, m->w - 1), m->h - 1);
+		m->cur ^= 1;
+		m->gen++;
+	}
+}
+// Decoder side: a frame written to the game's planes after all (no helper core): uploaded again.
+extern "C" void GX3DS_MovieDirectDrop(void* const planes[3]) {
+	MdLock l;
+	for (int i = 0; i < 3; i++)
+		if (MovieDirect* m = mdFind(planes[i])) m->tex = nullptr, m->cur = 0;
+}
+extern "C" void GX3DS_NoteMoviePlanes(const void* y, const void* u, const void* v) {
+	for (const void* p : {y, u, v}) {
+		bool known = false;
+		for (auto& m : s_moviePlanes) known = known || m.load(std::memory_order_relaxed) == p;
+		if (!known) s_moviePlanes[s_moviePlaneNext.fetch_add(1) % 12].store(p, std::memory_order_relaxed);
+	}
+}
+extern "C" void GX3DS_ForgetMoviePlanes(void) {  // the player frees them: their memory may become anything
+	for (auto& m : s_moviePlanes) m.store(nullptr, std::memory_order_relaxed);
+	MdLock l;
+	for (MovieDirect& m : s_md) {
+		movieRetire(m.alt, GX3DS_FrameRecording() + 1);  // (drawn up to the frame being recorded)
+		m = MovieDirect{};
+	}
+}
+static bool moviePlane(const void* p) {
+	for (auto& m : s_moviePlanes)
+		if (m.load(std::memory_order_relaxed) == p) return true;
+	return false;
+}
+static inline uint32_t pow2Below(uint32_t v) {
+	uint32_t p = 8;
+	while (p * 2 <= v && p < kMaxTexSide) p <<= 1;
+	return p;
+}
+
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift = 0);
+static void uploadI8(const uint8_t* src, uint32_t w, uint32_t h, PicaTex* t, uint32_t pw, uint32_t ph, bool pad = false,
+                     int shift = 0) {
 	uint8_t* dst = static_cast<uint8_t*>(pica_tex_data(t));
 	if (!dst) return;
-	i8ToL8(src, w, h, dst, pw, ph);
+	i8ToL8(src, w, h, dst, pw, ph, pad, shift);
+	pica_tex_set_uv_scale(t, pad ? float(w >> shift) / pw : 0.f, pad ? float(h >> shift) / ph : 0.f);
 	pica_tex_written(t);
 }
 // An I8 texture as PICA_TF_I8 (I in L8; the combiner reads its alpha from red) in the PICA's
 // layout, resampled (nearest) to pw x ph.
-static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph) {
+// pad: the image at its own size from the corner where image row 0 is (as a full one's), with one
+// more row and column repeating its last, which bilinear filtering at its edge reads; shift 1: at
+// half its size, every other texel (movie_decode = half's first frame).
+static void i8ToL8(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pw, uint32_t ph, bool pad,
+                   int shift) {
 	const uint32_t tileCols = (w + 7) / 8;
+	const uint32_t iw = pad ? w >> shift : w, ih = pad ? h >> shift : h;  // the image's size in the texture
+	const uint32_t cw = pad ? std::min(pw, iw + 1) : pw, ch = pad ? std::min(ph, ih + 1) : ph;  // columns, rows written
 	static std::vector<uint32_t> colSrc, colDst;  // per output column: source offset within a tile row, destination
-	colSrc.resize(pw);
-	colDst.resize(pw);
-	for (uint32_t x = 0; x < pw; x++) {
-		const uint32_t sx = x * w / pw;
+	colSrc.resize(cw);
+	colDst.resize(cw);
+	for (uint32_t x = 0; x < cw; x++) {
+		const uint32_t sx = pad ? std::min(x, iw - 1) << shift : x * w / pw;
 		colSrc[x] = (sx >> 3) * 32 + (sx & 7);
 		colDst[x] = (x >> 3) * 64;
 	}
-	for (uint32_t ry = 0; ry < ph; ry++) {
-		const uint32_t sy = (ph - 1 - ry) * h / ph;  // stored row ry holds image row ph - 1 - ry
+	for (uint32_t ry = ph - ch; ry < ph; ry++) {
+		const uint32_t iy = ph - 1 - ry;  // stored row ry holds image row ph - 1 - ry
+		const uint32_t sy = pad ? std::min(iy, ih - 1) << shift : iy * h / ph;
 		const uint8_t* srow = src + size_t(sy >> 2) * tileCols * 32 + (sy & 3) * 8;
 		uint8_t* drow = dst + size_t(ry >> 3) * (pw >> 3) * 64;
 		const uint32_t my = ry & 7;
-		for (uint32_t x = 0; x < pw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
+		for (uint32_t x = 0; x < cw; x++) drow[colDst[x] + morton8(x & 7, my)] = srow[colSrc[x]];
 	}
 }
 
@@ -1528,6 +1745,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.usedFrame = s_rFrames;
 	e.draws++;
 	s_mapEntry[map & 7] = &e;
+	if (e.tex && s_movieUpload == 3 && fmt == 1 && moviePlane(ptr))
+		if (PicaTex* mt = movieServe(ptr, e.tex)) return mt;
 	if (!e.tex) e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
 	// Down a step at once when a draw showed it closer than its step allows; up one when every draw
 	// has shown it far enough for the next for kReduceWait frames (and as long since its last upload).
@@ -1583,6 +1802,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) return e.tex;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
+	const int movie = fmt == 1 && moviePlane(ptr) ? s_movieUpload : -1;  // (movie_upload)
+	if (movie == 2) pw = pow2Below(w), ph = pow2Below(h);
+	const int movieShift = movie == 3 && s_movieHalf ? 1 : 0;  // (movie_decode = half)
+	if (movieShift) pw = pow2Side(w >> 1), ph = pow2Side(h >> 1);
 	// (hud_textures) Not data rewritten lately nor larger than 256 a side: the movies' frames (THP,
 	// three planes rewritten every frame, the largest 640 wide) were box-filtered on every upload,
 	// and the intro movie ran at 80 ms a frame instead of 34. Nor a goop map drawn back in its map
@@ -1600,7 +1823,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
 	while (shrink > 0 && ((pow2Side(w) >> shrink) < 8 || (pow2Side(h) >> shrink) < 8)) shrink--;
 	const bool half3d = shrink > 0;
-	const bool i8Direct = fmt == 1 && !(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat);
+	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
 		bool blank = true;
@@ -1650,6 +1873,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	pw >>= top, ph >>= top;  // (a mipmapped texture's sides are powers of 2: its level 1 is half of them)
 	if (picture2d && s_hudRgba4 && tf == PICA_TF_RGBA8) tf = PICA_TF_RGBA4;
 	if (e.tex && (e.levels != levels || pica_tex_format(e.tex) != tf || e.half != half || e.top != top || e.extra != extra ||
+	              e.movie != movie ||
 	              (s_texReduce != 3 && e.reduce != applied))) {
 		s_texBytes -= pica_tex_bytes(e.tex);
 		pica_tex_free(e.tex);
@@ -1660,6 +1884,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.half = half;
 		e.top = uint8_t(top);
 		e.extra = uint8_t(extra);
+		e.movie = int8_t(movie);
 		if (s_texReduce != 3) e.reduce = uint8_t(applied);
 		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
 		                                 : pica_tex_create_fmt(pw, ph, tf);
@@ -1672,14 +1897,16 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		s_texBytes += pica_tex_bytes(e.tex);
 	}
 	if (i8Direct) {
-		uploadI8(ptr, w, h, e.tex, pw, ph);
-		uint64_t sum = 0;  // average intensity (texel order does not matter for it)
+		uploadI8(ptr, w, h, e.tex, pw, ph, movie == 1 || movie == 3, movieShift);
+		if (movie == 3) movieRegister(ptr, e.tex, w >> movieShift, h >> movieShift, pw, ph);
+		uint64_t sum = 0;  // average intensity (texel order does not matter for it); a movie's from every 16th
 		uint8_t lo = 255;
-		for (uint32_t i = 0; i < w * h; i++) {
+		const uint32_t step = movie >= 0 ? 16 : 1, n = (w * h + step - 1) / step;
+		for (uint32_t i = 0; i < w * h; i += step) {
 			sum += ptr[i];
 			lo = ptr[i] < lo ? ptr[i] : lo;
 		}
-		const uint32_t avg = uint32_t(sum / (uint64_t(w) * h));
+		const uint32_t avg = uint32_t(sum / n);
 		s_texAvg[e.tex] = avg * 0x01010101u;
 		s_texMinA[e.tex] = lo;
 		e.dataHash = dh;
@@ -1796,7 +2023,8 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 	uint32_t diff, bytes, first;
 	if (fmt == 1 && pica_tex_format(t) == PICA_TF_I8) {
 		i8.assign(size_t(pw) * ph, 0);
-		i8ToL8(ptr, w, h, i8.data(), pw, ph);
+		float us, ut;
+		i8ToL8(ptr, w, h, i8.data(), pw, ph, pica_tex_uv_scale(t, &us, &ut) != 0);
 		diff = pica_tex_check(t, nullptr, i8.data(), &bytes, &first);
 	} else {
 		rgba.resize(size_t(w) * h * 4);
@@ -3413,6 +3641,7 @@ static PicaTex* thpRgbTexture(const TevSetup& t) {
 		w[i] = (img0 & 0x3FF) + 1;
 		h[i] = ((img0 >> 10) & 0x3FF) + 1;
 		if (!src[i] || ((img0 >> 20) & 15) != 1) return nullptr;  // I8 planes
+		if (moviePlane(src[i])) movieWantGx(src[i]);  // (read here on the CPU: the decoder writes the game's plane)
 	}
 	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0
 	const uint32_t konst[4] = {rs.kreg[0], rs.kreg[1], rs.kreg[2], rs.kreg[3]};
@@ -4918,6 +5147,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 				R[1][k] = R[1][k] * at + R[2][k] * bt;
 			}
 		}
+		float us, ut;
+		if (pica_tex_uv_scale(utex[un], &us, &ut))  // an image in the texture's corner (movie_upload pad)
+			for (int k = 0; k < 4; k++) R[0][k] *= us, R[1][k] *= ut;
 		memcpy(u.T[2 * un], R[0], 16);
 		memcpy(u.T[2 * un + 1], R[1], 16);
 		if (un == 0) memcpy(u.TQ, R[2], 16);
@@ -6897,6 +7129,9 @@ static void drawTriangles() {
 			// game's usual filters (4 linear, 6 trilinear) at nearest within a level.
 			const uint32_t minf = (mode0 >> 5) & 7;
 			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+			// movie_decode = half: the player samples its planes nearest (THPDraw.c, GX_NEAR), which at
+			// half the size, drawn at about its own size, doubled or dropped a row every few: linear.
+			if (s_movieHalf && moviePlane(rs.texImage[tev.pairMap[pr]])) st.linear[u] = 1 | 2;
 			st.lod_bias[u] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);  // s2.5 -> 1/256
 			// A perspective draw reading a one-byte map copy is the goop layer on the ground.
 			if (ucopy[u] && (ucopy[u]->fmt == 1 || (ucopy[u]->fmt >= 7 && ucopy[u]->fmt <= 10)) &&
@@ -7146,6 +7381,8 @@ static void drawTriangles() {
 				tc[0] = tc[0] * cm[0] + cm[1] * q;
 				tc[1] = tc[1] * cm[2] + cm[3] * q;
 			}
+			float us, ut;
+			if (pica_tex_uv_scale(utex[u], &us, &ut)) tc[0] *= us, tc[1] *= ut;  // (movie_upload pad)
 			if (indirect && ind[u].on) {  // the indirect stage's coordinates here (offsets: indSubdivide)
 				float* ic = &s_indCrd[(size_t(i) * PICA_MAX_TEX + u) * 2];
 				texCoord(ind[u].coord, v, L, r_fmt, defTex, ic[0], ic[1], nullptr, chanRG);
@@ -10259,6 +10496,7 @@ static void renderCopy(const CopyRec* cr) {
 	if (disp) {
 		s_rFrames++;
 		s_rDone.store(s_rFrames);
+		movieFreeRetired();
 		s_stats.frames++;
 		s_stats.batches += s_frame.batches;
 		s_stats.vertices += s_frame.vertices;

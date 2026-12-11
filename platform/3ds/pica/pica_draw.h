@@ -112,6 +112,10 @@ int pica_tex_where(const PicaTex* t);  /* 1 its VRAM copy is drawn, 2 kept in FC
  * pica_tex_written makes the writes visible to the GPU. */
 void* pica_tex_data(PicaTex* t);
 void pica_tex_written(PicaTex* t);
+/* The image fills (us, ut) of the texture from its corner at image row 0 (a picture copied at its
+ * own size into a power-of-two texture): draws scale their coordinates by them. 0, 0: no scale. */
+void pica_tex_set_uv_scale(PicaTex* t, float us, float ut);
+int pica_tex_uv_scale(const PicaTex* t, float* us, float* ut);
 uint32_t pica_tex_bytes(const PicaTex* t);
 /* Draw trace checks: level 0 against an upload of rgba (or raw, in its layout) as the GPU reads it,
  * the differing bytes returned; and the physical address of its memory (vram: of its VRAM copy). */

@@ -429,6 +429,9 @@ struct PicaTex {
 	 * rt are the shared one's; the shared one's packUsed has a bit per channel taken. */
 	struct PicaTex* pack;
 	uint8_t chan1, packUsed;
+	/* An image smaller than the texture, in its corner (pica_tex_set_uv_scale): draws scale their
+	 * coordinates by (us, ut). 0: the image fills the texture. */
+	float us, ut;
 };
 
 /* A texture freed while a frame may still be drawing with it waits for two frame starts. */
@@ -1753,6 +1756,16 @@ PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt)
 	return t;
 }
 int pica_tex_format(const PicaTex* t) { return t ? t->fmt : PICA_TF_RGBA8; }
+void pica_tex_set_uv_scale(PicaTex* t, float us, float ut)
+{
+	if (t) t->us = us, t->ut = ut;
+}
+int pica_tex_uv_scale(const PicaTex* t, float* us, float* ut)
+{
+	if (!t || t->us == 0.f) return 0;
+	*us = t->us, *ut = t->ut;
+	return 1;
+}
 static inline int alpha_in_red(const PicaTex* t) { return t && (t->fmt == PICA_TF_I8 || t->fmt == PICA_TF_I4); }
 void* pica_tex_data(PicaTex* t) { return t ? t->tex.data : NULL; }
 void pica_tex_written(PicaTex* t)
