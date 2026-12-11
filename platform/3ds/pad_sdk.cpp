@@ -42,6 +42,7 @@ extern "C" u32 PADRead(PADStatus* status)
 	if (void (*hook)(void) = pad3ds_frame_hook) hook();
 	Pad3DSStatus in;
 	pad3ds_read(&in);
+	pad3ds_input_frame(&in);  // recorded, or the replay's instead
 
 	for (int i = 0; i < 4; i++) {
 		memset(&status[i], 0, sizeof status[i]);

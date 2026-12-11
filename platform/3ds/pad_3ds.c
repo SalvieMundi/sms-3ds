@@ -132,3 +132,100 @@ void pad3ds_read(Pad3DSStatus* out)
 	*out = s_latest;
 	LightLock_Unlock(&s_lock);
 }
+
+/* ---- input recording and replay, by game frame ---------------------------------------------------
+ * settings.txt input_record = on: every change of the game's pad state (what PADRead hands the game)
+ * goes to sdmc:/sms/input.txt with the game frame it came in (PADRead's calls, one a frame), so a real
+ * session can be played again. autorun.txt input_replay = <file>: the game's pad state from that file
+ * instead, frame by frame, and the game quits after the last. Frames, not seconds: a replay keeps its
+ * place whatever the speed. The game thread only fills a ring; the status thread writes it out. */
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct {
+	uint32_t f;
+	Pad3DSStatus s;
+} PadRec;
+#define REC_RING 16384u
+static PadRec* s_rec;
+static volatile uint32_t s_recHead, s_recTail, s_recLost;
+static PadRec* s_play;
+static uint32_t s_playN, s_playI;
+static volatile int s_playDone;
+static uint32_t s_padFrames;
+static Pad3DSStatus s_recLast;
+
+int pad3ds_record_start(void)
+{
+	s_rec = (PadRec*)malloc(REC_RING * sizeof(PadRec));
+	return s_rec != NULL;
+}
+
+int pad3ds_replay_load(const char* path)
+{
+	FILE* f = fopen(path, "r");
+	if (!f) return 0;
+	uint32_t cap = 4096;
+	s_play = (PadRec*)malloc(cap * sizeof(PadRec));
+	char line[96];
+	while (s_play && fgets(line, sizeof line, f)) {
+		unsigned fr, b;
+		int sx, sy, cx, cy, tl, tr;
+		if (sscanf(line, "%u %x %d %d %d %d %d %d", &fr, &b, &sx, &sy, &cx, &cy, &tl, &tr) != 8) continue;
+		if (s_playN == cap) {
+			PadRec* n = (PadRec*)realloc(s_play, (cap *= 2) * sizeof(PadRec));
+			if (!n) break;
+			s_play = n;
+		}
+		PadRec* r = &s_play[s_playN++];
+		memset(r, 0, sizeof *r);
+		r->f = fr;
+		r->s.button = (uint16_t)b;
+		r->s.stickX = (int8_t)sx, r->s.stickY = (int8_t)sy;
+		r->s.substickX = (int8_t)cx, r->s.substickY = (int8_t)cy;
+		r->s.triggerL = (uint8_t)tl, r->s.triggerR = (uint8_t)tr;
+	}
+	fclose(f);
+	return (int)s_playN;
+}
+
+/* PADRead, once a game frame: the reading recorded, or replaced by the replay's. */
+void pad3ds_input_frame(Pad3DSStatus* in)
+{
+	const uint32_t f = s_padFrames++;
+	if (s_play) {
+		while (s_playI + 1 < s_playN && s_play[s_playI + 1].f <= f) s_playI++;
+		if (s_playN && s_play[s_playI].f <= f) *in = s_play[s_playI].s;
+		else memset(in, 0, sizeof *in);
+		if (s_playI + 1 >= s_playN && f > s_play[s_playN - 1].f) s_playDone = 1;
+		return;
+	}
+	if (!s_rec || (f && memcmp(in, &s_recLast, sizeof *in) == 0)) return;
+	s_recLast = *in;
+	const uint32_t h = s_recHead;
+	if (h - s_recTail >= REC_RING) {
+		s_recLost++;
+		return;
+	}
+	s_rec[h % REC_RING].f = f;
+	s_rec[h % REC_RING].s = *in;
+	__atomic_store_n(&s_recHead, h + 1, __ATOMIC_RELEASE);
+}
+
+/* The status thread: what has been recorded since, appended to the file. */
+void pad3ds_record_flush(const char* path)
+{
+	const uint32_t h = __atomic_load_n(&s_recHead, __ATOMIC_ACQUIRE);
+	if (!s_rec || h == s_recTail) return;
+	FILE* f = fopen(path, "a");
+	if (!f) return;
+	for (uint32_t t = s_recTail; t != h; t++) {
+		const PadRec* r = &s_rec[t % REC_RING];
+		fprintf(f, "%lu %04x %d %d %d %d %d %d\n", (unsigned long)r->f, r->s.button, r->s.stickX, r->s.stickY,
+		        r->s.substickX, r->s.substickY, r->s.triggerL, r->s.triggerR);
+	}
+	fclose(f);
+	s_recTail = h;
+}
+int pad3ds_replay_done(void) { return s_playDone; }
+uint32_t pad3ds_frames(void) { return s_padFrames; }
+uint32_t pad3ds_record_lost(void) { return s_recLost; }

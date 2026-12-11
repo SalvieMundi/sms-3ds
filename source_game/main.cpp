@@ -347,6 +347,14 @@ static int s_nFlagsOn;
 // autorun.txt boot_once = on: boot_stage only for the boot, so a test can leave the stage (an exit
 // or a death goes where the game sends it, as in a hand-played session) rather than back to it.
 static bool s_bootOnce;
+// autorun.txt stage_tour = <stage>-<episode>:<frames>,...: a tour that runs by itself. The first
+// is boot_stage's; once each has had that many game frames of free play, the next is warped to
+// directly (decomp patch 3ds-0045, as the game's own stage changes), and after the last the game
+// quits. Frames, not seconds: the same amount of play whatever the speed.
+static int s_tour[16][3], s_nTour;
+static bool s_recording, s_replay;  // input_record / input_replay (pad_3ds.c)
+extern "C" volatile int SMS3DS_WarpStage, SMS3DS_WarpEpisode;
+volatile int SMS3DS_WarpStage = -1, SMS3DS_WarpEpisode;
 
 static void log_scene(uint32_t frames, uint32_t batches)
 {
@@ -1145,8 +1153,14 @@ static bool setting_given(const char* path, const char* name)
 	return found;
 }
 
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_StackPaint(size_t size);  // heapmap_3ds.cpp
+#endif
 static void* game_thread(void*)
 {
+#if defined(SMS3DS_HEAPMAP)
+	SMS3DS_StackPaint(256u << 10);  // (kGameStack)
+#endif
 	static char a0[] = "sms3ds";
 	static char a1[] = DISC_PATH;
 	char* argv[] = {a0, a1, NULL};
@@ -1302,7 +1316,35 @@ static void* game_thread(void*)
 			}
 		}
 		if (setting_value(kAutoPath, "boot_once", v, sizeof v)) s_bootOnce = strcmp(v, "on") == 0;
+		char tour[192];  // (longer than v)
+		if (setting_value(kAutoPath, "stage_tour", tour, sizeof tour)) {
+			for (char* p = strtok(tour, ","); p && s_nTour < 16; p = strtok(nullptr, ","))
+				if (sscanf(p, "%d-%d:%d", &s_tour[s_nTour][0], &s_tour[s_nTour][1], &s_tour[s_nTour][2]) == 3) s_nTour++;
+			if (s_nTour) {  // boot into the first; the warps (not boot_stage) take it on from there
+				SMS3DS_DemoStage = s_tour[0][0];
+				SMS3DS_DemoScenario = s_tour[0][1];
+				s_bootOnce = true;
+			}
+		}
 		if (setting_value(kAutoPath, "test_movie", v, sizeof v)) SMS3DS_TestMovie = atoi(v);
+		// Input recording (settings.txt input_record = on, a hand-played session) and replay (autorun.txt
+		// input_replay = <file in sdmc:/sms/>): pad_3ds.c, by game frame.
+		{
+			char rp[64];
+			if (setting_value(kAutoPath, "input_replay", rp, sizeof rp)) {
+				char path[96];
+				snprintf(path, sizeof path, SMS_DIR "/%s", rp);
+				const int n = pad3ds_replay_load(path);
+				s_replay = n > 0;
+				fprintf(stderr, "[3ds] input_replay: %s, %d changes%s\n", path, n, n > 0 ? "" : " (not read: no replay)");
+			} else if ((setting_value(kAutoPath, "input_record", v, sizeof v) ||
+			            setting_value(kSettingsPath, "input_record", v, sizeof v)) && strcmp(v, "on") == 0) {
+				rename(SMS_DIR "/input.txt", SMS_DIR "/input-prev.txt");
+				s_recording = pad3ds_record_start();
+				fprintf(stderr, "[3ds] input_record: the pad's changes by game frame to " SMS_DIR "/input.txt%s\n",
+				        s_recording ? "" : " (no memory: off)");
+			}
+		}
 		if (setting_value(kAutoPath, "skip_movies", v, sizeof v) && strcmp(v, "on") == 0)
 			setenv("SMS_SKIP_MOVIES", "1", 1);
 		// tev_compiler = off: materials drawn as the stage-by-stage translation gives them, never
@@ -1537,6 +1579,9 @@ static void check_mem1_guard(uint32_t frame)
 #if defined(SMS3DS_HEAPCHECK)
 extern "C" void SMS3DS_HeapCheckPoll(uint32_t frame);  // heapcheck_3ds.cpp, HEAPCHECK=1 builds
 #endif
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_HeapMapPoll(uint32_t frame);  // heapmap_3ds.cpp, HEAPMAP=1 builds
+#endif
 static void draw_status(const uint32_t* s) {
 	check_mem1_guard(s[0]);
 #if defined(SMS3DS_HEAPCHECK)
@@ -1608,6 +1653,10 @@ static void status_thread(void*) {
 		uint32_t s[7];
 		GX3DS_GetStats(s);
 		if (s_statusDraw) draw_status(s);
+#if defined(SMS3DS_HEAPMAP)
+		SMS3DS_HeapMapPoll(s[0]);  // (whether or not the status screen is drawn)
+#endif
+		if (s_recording) pad3ds_record_flush(SMS_DIR "/input.txt");
 		static unsigned n;
 		if (++n % 2 == 0) flush_log();  // the log's SD write, once a second, off the game's core too
 	}
@@ -2030,11 +2079,14 @@ int main()
 	}
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, 4u << 20);  // the game's call chains are deep
+	// The game thread's stack: painted and measured (HEAPMAP=1 builds), the deepest point in a tour of
+	// every stage twice was 11 KB. It was 4 MB, which the heap (~85 MB, ~75 MB in use) could not spare.
+	static const size_t kGameStack = 256u << 10;
+	pthread_attr_setstacksize(&attr, kGameStack);
 	pthread_t th;
 	if (!gpuOk) {
 	} else if (s_gameCore >= 0) {
-		if (!threadCreate([](void* a) { game_thread(a); }, NULL, 4u << 20, 0x3F, s_gameCore, true)) {
+		if (!threadCreate([](void* a) { game_thread(a); }, NULL, kGameStack, 0x3F, s_gameCore, true)) {
 			printf("cannot start the game thread\n");
 			fprintf(stderr, "[3ds] threadCreate on core %d failed\n", s_gameCore);
 		} else {
@@ -2120,6 +2172,37 @@ int main()
 		// play state (TMarDirector state 4) drawing a scene (100 or more draw batches a frame; an
 		// arrival movie draws a few quads). The low touch's run starts after profile_auto seconds of
 		// it, and the app quits once that run is done or after quit_after seconds of it.
+		if (s_replay && pad3ds_replay_done()) {
+			fprintf(stderr, "[3ds] input_replay: done at game frame %lu, quitting\n", (unsigned long)pad3ds_frames());
+			break;
+		}
+		if (s_nTour && g_phase == 2) {
+			static int i;              // the tour's stage now (or the one being warped to)
+			static uint32_t played, frames0;
+			uint32_t st[7];
+			GX3DS_GetStats(st);
+			const SceneState sc = read_scene();
+			const bool here = sc.curr_stage == (unsigned)s_tour[i][0] && sc.curr_scen == (unsigned)s_tour[i][1];
+			if (here && sc.state == 5 && sc.mar_state == 4 && SMS3DS_WarpStage < 0) played += st[0] - frames0;
+			frames0 = st[0];
+			// Plaza, warped to, first asks whether to watch its arrival movie: A pressed a sixth of a
+			// second each second until free play starts answers it.
+			static unsigned aTick;
+			const bool askA = i > 0 && s_tour[i][0] == 1 && !(here && sc.state == 5 && sc.mar_state == 4);
+			if (askA) pad3ds_script = (++aTick % 60) < 10 ? (pad3ds_script | KEY_A) : (pad3ds_script & ~KEY_A);
+			else if (aTick) pad3ds_script &= ~KEY_A, aTick = 0;
+			if (played >= (uint32_t)s_tour[i][2]) {
+				if (++i >= s_nTour) {
+					fprintf(stderr, "[3ds] stage_tour: done, quitting\n");
+					break;
+				}
+				played = 0;
+				SMS3DS_WarpEpisode = s_tour[i][1];
+				SMS3DS_WarpStage = s_tour[i][0];
+				fprintf(stderr, "[3ds] stage_tour: %u-%u played; warping to %d-%d\n", sc.curr_stage, sc.curr_scen,
+				        s_tour[i][0], s_tour[i][1]);
+			}
+		}
 		if ((s_profAuto > 0 || s_profAutoQuit || s_quitAfter > 0) && g_phase == 2) {
 			static unsigned autoTick, autoSecs, playSecs, autoFrames0, autoBatches0;
 			static bool autoStarted;

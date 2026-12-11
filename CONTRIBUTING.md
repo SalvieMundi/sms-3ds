@@ -34,6 +34,9 @@ which script to run again after a change to which folder. Two rules:
 |---|---|
 | `boot_stage = 1-0` | Boot straight into a stage and episode (1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor, ...) |
 | `boot_once = on` | `boot_stage` only for the boot: exits and deaths then go where the game sends them, instead of back to the boot stage |
+| `stage_tour = 2-0:300,3-0:300,...` | Boots the first stage, then after that many game frames of free play warps straight to the next stage-episode; quits after the last. Plaza (1-0) asks about its arrival movie when warped to, so put it last |
+| `input_record = on` | Records the pad's changes by game frame to `sdmc:/sms/input.txt` (the run before moves to `input-prev.txt`). Also read from settings.txt, to record a hand-played session |
+| `input_replay = <file>` | Plays a recording from `sdmc:/sms/` back instead of the pad, by game frame, and quits when it ends. Start it from the same stage and save as the recording |
 | `skip_movies = on` | Skip the movies |
 | `test_movie = N` | Play movie N (0-19, `TMovieDirector`'s table) in place of the first one, at boot |
 | `quit_after = 30` | Quit after that many seconds of play |
