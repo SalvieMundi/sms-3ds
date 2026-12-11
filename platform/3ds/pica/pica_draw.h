@@ -97,21 +97,6 @@ enum { PICA_TF_RGBA8, PICA_TF_RGB565, PICA_TF_RGBA5551, PICA_TF_RGBA4, PICA_TF_L
        /* intensity (grey, alpha the same as grey: GX's I8 and I4): stored as L8 and L4, and the
         * combiner stages read a unit's alpha from its red while one is bound (set_stage) */
        PICA_TF_I8, PICA_TF_I4 };
-/* ETC1 textures (PICA_TF_ETC1, ETC1A4: encoded from RGBA8 on upload): how many there are, their
- * KB, the encodes so far, the milliseconds they took and their colour error as PSNR (dB). */
-void pica_etc1_stats(uint32_t* count, uint32_t* kb, uint32_t* encodes, float* ms, float* db);
-/* An encode made elsewhere (the GX back end's worker), for those figures and the log's worst ones. */
-void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks);
-/* Texels already in t's layout (its tex.size bytes: an ETC1 encode) copied in. */
-void pica_tex_upload_raw(PicaTex* t, const void* data);
-/* t drawn from FCRAM, never given a VRAM copy (a texture about to be replaced: its ETC1 version). */
-void pica_tex_fcram_only(PicaTex* t);
-/* A worker thread for the GX back end (its ETC1 encodes), on core 2 at the lowest priority: 0 when
- * none could start. pica_worker_wait: its wait for work (signalled, or 100 ms), parking it once the
- * app quits and holding it while the app is suspended. */
-int pica_worker_start(void (*fn)(void*));
-void pica_worker_signal(void);
-void pica_worker_wait(void);
 PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt);
 int pica_tex_format(const PicaTex* t);
 void pica_tex_free(PicaTex* t);

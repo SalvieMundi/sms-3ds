@@ -437,7 +437,6 @@ static PicaTex* s_dead[2][MAX_DEFERRED];
 static int s_ndead[2];
 
 static void tex_count(const PicaTex* t, int sign);
-static void etc_count(const PicaTex* t, int sign);
 static void vram_unpend(PicaTex* t);
 static void vram_drop(PicaTex* t);
 static void copy_tex_mem_free(PicaTex* t);
@@ -476,7 +475,6 @@ static void release_dead(void)
 		if (t->rt) {
 			copy_tex_mem_free(t);
 		} else {
-			etc_count(t, -1);
 			LIN_LOCK();
 			C3D_TexDelete(&t->tex);
 			LIN_UNLOCK();
@@ -1728,48 +1726,6 @@ static void tex_flush(PicaTex* t)
 	if (t->vram && !t->noVram) vram_copy(t);
 }
 
-/* ETC1 textures (settings.txt etc1_textures): encoded on upload (etc1_enc.c), counted for [perf]. */
-uint64_t etc1_encode_tex(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int alpha);
-static uint32_t s_etcCount, s_etcBytes, s_etcEncodes;
-static uint64_t s_etcTicks, s_etcErr, s_etcTexels;
-static inline int is_etc(int fmt) { return fmt == PICA_TF_ETC1 || fmt == PICA_TF_ETC1A4; }
-static void etc_count(const PicaTex* t, int sign)
-{
-	if (!is_etc(t->fmt)) return;
-	s_etcCount += (uint32_t)sign;
-	s_etcBytes += (uint32_t)sign * t->bytes;
-}
-static void etc_encode(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int fmt)
-{
-	const uint64_t t0 = svcGetSystemTick();
-	const uint64_t err = etc1_encode_tex(dst, w, h, rgba, fmt == PICA_TF_ETC1A4);
-	pica_etc1_note(w, h, fmt == PICA_TF_ETC1A4, err, svcGetSystemTick() - t0);
-}
-void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks)
-{
-	const int fmt = alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
-	s_etcTicks += ticks;
-	s_etcEncodes++;
-	s_etcErr += err;
-	s_etcTexels += (uint64_t)w * h;
-	/* the worst ones, for the log: under 32 dB (mean squared error over 3 channels above ~41) */
-	const double mse = (double)err / (3.0 * w * h);
-	if (mse > 41.0) {
-		static int s_said;
-		if (s_said++ < 40)
-			fprintf(stderr, "[pica] ETC1%s %lux%lu texture at %.1f dB\n", fmt == PICA_TF_ETC1A4 ? "A4" : "",
-			        (unsigned long)w, (unsigned long)h, 10.0 * log10(255.0 * 255.0 / mse));
-	}
-}
-void pica_etc1_stats(uint32_t* count, uint32_t* kb, uint32_t* encodes, float* ms, float* db)
-{
-	*db = s_etcTexels && s_etcErr ? (float)(10.0 * log10(255.0 * 255.0 * 3.0 * (double)s_etcTexels / (double)s_etcErr)) : 0.f;
-	*count = s_etcCount;
-	*kb = s_etcBytes >> 10;
-	*encodes = s_etcEncodes;
-	*ms = (float)((double)s_etcTicks * 1000.0 / SYSCLOCK_ARM11);
-}
-
 static PicaTex* tex_create(uint32_t w, uint32_t h, GPU_TEXCOLOR fmt, uint32_t bpp)
 {
 	if (!pica_init()) return NULL;
@@ -1781,7 +1737,7 @@ static PicaTex* tex_create(uint32_t w, uint32_t h, GPU_TEXCOLOR fmt, uint32_t bp
 		return NULL;
 	}
 	(void)bpp;
-	t->bytes = t->tex.size; /* (ETC1: half a byte a texel) */
+	t->bytes = t->tex.size;
 	tex_count(t, 1);
 	return t;
 }
@@ -1794,7 +1750,6 @@ PicaTex* pica_tex_create_fmt(uint32_t w, uint32_t h, int fmt)
 	if (fmt < 0 || fmt > PICA_TF_I4) fmt = PICA_TF_RGBA8;
 	PicaTex* t = tex_create(w, h, kGpu[fmt], kBpp[fmt]);
 	if (t) t->fmt = fmt;
-	if (t) etc_count(t, 1);
 	return t;
 }
 int pica_tex_format(const PicaTex* t) { return t ? t->fmt : PICA_TF_RGBA8; }
@@ -1864,37 +1819,11 @@ static void tex_swizzle_small(void* dst, uint32_t w, uint32_t h, const uint8_t* 
 void pica_tex_upload(PicaTex* t, const uint8_t* rgba)
 {
 	if (!t) return;
-	if (is_etc(t->fmt))
-		etc_encode(t->tex.data, t->tex.width, t->tex.height, rgba, t->fmt);
-	else if (t->fmt == PICA_TF_RGBA8)
+	if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)t->tex.data, t->tex.width, t->tex.height, rgba);
 	else
 		tex_swizzle_small(t->tex.data, t->tex.width, t->tex.height, rgba, t->fmt);
 	tex_flush(t);
-}
-
-void pica_tex_upload_raw(PicaTex* t, const void* data)
-{
-	if (!t) return;
-	memcpy(t->tex.data, data, t->tex.size);
-	tex_flush(t);
-}
-
-/* The GX back end's worker (its ETC1 encodes): on core 2 at the lowest priority, in the time the
- * render thread and the audio leave there. */
-static LightEvent s_workEvent;
-int pica_worker_start(void (*fn)(void*))
-{
-	LightEvent_Init(&s_workEvent, RESET_ONESHOT);
-	return threadCreate(fn, NULL, 32u << 10, 0x3F, 2, true) != NULL;
-}
-void pica_worker_signal(void) { LightEvent_Signal(&s_workEvent); }
-void pica_worker_wait(void)
-{
-	if (sms3ds_ending) sms3ds_park();
-	sms3ds_wait_resumed();
-	LightEvent_WaitTimeout(&s_workEvent, 100000000LL);
-	if (sms3ds_ending) sms3ds_park();
 }
 
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt)
@@ -1914,7 +1843,6 @@ PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, 
 	C3D_TexSetLodBias(&t->tex, lodBias);
 	t->bytes = C3D_TexCalcTotalSize(t->tex.size, levels - 1);
 	tex_count(t, 1);
-	etc_count(t, 1);
 	return t;
 }
 
@@ -1922,9 +1850,7 @@ void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba)
 {
 	if (!t || level > t->tex.maxLevel) return;
 	void* dst = C3D_Tex2DGetImagePtr(&t->tex, level, NULL);
-	if (is_etc(t->fmt))
-		etc_encode(dst, t->tex.width >> level, t->tex.height >> level, rgba, t->fmt);
-	else if (t->fmt == PICA_TF_RGBA8)
+	if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)dst, t->tex.width >> level, t->tex.height >> level, rgba);
 	else
 		tex_swizzle_small(dst, t->tex.width >> level, t->tex.height >> level, rgba, t->fmt);
@@ -1975,8 +1901,6 @@ uint32_t pica_tex_check(PicaTex* t, const uint8_t* rgba, const void* raw, uint32
 	}
 	if (raw)
 		memcpy(s_exp, raw, n);
-	else if (is_etc(t->fmt))
-		(void)etc1_encode_tex(s_exp, w, h, rgba, t->fmt == PICA_TF_ETC1A4);
 	else if (t->fmt == PICA_TF_RGBA8)
 		tex_swizzle((uint32_t*)s_exp, w, h, rgba);
 	else
@@ -3748,11 +3672,6 @@ int pica_copy_tex_fits(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565)
 int pica_copy_tex_at_least(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565)
 {
 	return t && t->tex.width >= tw && t->tex.height >= th && (t->tex.fmt == GPU_RGB565) == (rgb565 != 0);
-}
-
-void pica_tex_fcram_only(PicaTex* t)
-{
-	if (t) t->noVram = 1;
 }
 
 static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRoom);

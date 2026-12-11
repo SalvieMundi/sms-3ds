@@ -83,17 +83,11 @@ int SMS3DS_DemoStage = SMS_DEMO_STAGE, SMS3DS_DemoScenario = SMS_DEMO_SCENARIO;
 // gx_zones (on: the GX thread's zones sampled, in a GX_ZONES=1 build), status_screen (off: the
 // bottom screen not redrawn) and profile_steps (gpu: the profile run's windows are the GPU's
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
-// cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings;
-// lite: the lite setting off and on in turn; liteplus: more trims on top of it). It may also give
-// lite (on), as settings.txt does.
+// cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings).
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
 // autorun.txt profile_auto_full = on: profile_auto starts the whole profile run (its CPU part samples
 // the game thread by function in a SAMPLE=1 build) rather than the low touch's run.
 static int s_profAutoFull;
-// lite = plus: Bianco Hills' draw distance (lite_stage_draw_distance). In Azahar at its spawn view, of
-// ~90K vertices a frame 20000 leaves out ~31K (mostly behind the hills nearby), 15000 ~43K, 25000 ~21K;
-// 10000 and less showed in wide views.
-static const int kPlusBiancoFar = 20000;
 // autorun.txt buttons = <seconds>:<keys>[:<hold seconds>],... (keys A B X Y L R ZL ZR START SELECT
 // UP DOWN LEFT RIGHT, the Circle Pad pushed all the way SUP SDOWN SLEFT SRIGHT, the C-stick CUP CDOWN
 // CLEFT CRIGHT, joined by '+'): those held for 0.25 s (or the hold given) from that many seconds
@@ -171,7 +165,6 @@ void GX3DS_SetVerboseLog(int on);
 void GX3DS_SetSkipTev(unsigned id, unsigned to);  // gx3ds_backend.cpp: autorun.txt skip_tev (debugging)
 void GX3DS_SetFourTexDrop(int which);  // gx3ds_backend.cpp: autorun.txt tev4_drop (testing)
 void GX3DS_NewStage(void);  // gx3ds_backend.cpp: a new stage loads (the renderer's caches of the last go)
-void SMS3DS_LiteStage(int stage);  // prof_3ds.cpp: the stage that loads (its draw distance with lite on)
 extern volatile uint64_t GX3DS_MainBusyTicks;  // gx3ds_backend.cpp: the [perf] "status screen" share
 int GX3DS_GetGpuTransform(void);
 void GX3DS_GetPathStats(uint32_t out[2]);
@@ -357,7 +350,6 @@ static void log_scene(uint32_t frames, uint32_t batches)
 	// Another stage or scenario: a new stage loads, and the display lists cached for the last one
 	// go (the stages left behind filled the heap: crash dump 41).
 	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) GX3DS_NewStage();
-	if (!have_last || s.curr_stage != last.curr_stage) SMS3DS_LiteStage(s.curr_stage);  // (its draw distance)
 	if (!changed && now - last_ms < 1000)
 		return;
 	fprintf(stderr,
@@ -823,9 +815,6 @@ static const char kDefaultSettings[] =
 #ifndef SMS3DS_MIPS_DEFAULT
 #define SMS3DS_MIPS_DEFAULT 2
 #endif
-#ifndef SMS3DS_ETC1_DEFAULT  // etc1_textures when settings.txt does not say (Makefile ETC1=1: on)
-#define SMS3DS_ETC1_DEFAULT 0
-#endif
 extern "C" void GX3DS_SetMips(int mode);
 // settings.txt texture_reduce: auto (the default, lossy: docs/LOSSY.md), off, mips (mipmapped
 // textures without level 0) or all (also large 3D textures without levels at half size);
@@ -844,7 +833,6 @@ extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt c
 extern "C" void GX3DS_SetMapSame(int on);  // gx3ds_backend.cpp: autorun.txt map_same
 extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
-extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
 // indirect_water_piece, indirect_water_vertices
@@ -890,12 +878,6 @@ extern "C" void SMS3DS_ProfCacheSteps(void);    // ... profile_steps = cache
 extern "C" void SMS3DS_ProfRankSteps(void);     // ... profile_steps = rank
 extern "C" void SMS3DS_ProfFixedSteps(void);    // ... profile_steps = fixed
 extern "C" void SMS3DS_ProfTradeSteps(void);    // ... profile_steps = trades
-extern "C" void SMS3DS_ProfLiteSteps(void);     // ... profile_steps = lite
-extern "C" void SMS3DS_SetLite(int on, int drawDist, int shadowDist);  // prof_3ds.cpp: settings.txt lite
-extern "C" void SMS3DS_SetStageFar(int stage, int dist);  // ... lite_stage_draw_distance
-extern "C" void SMS3DS_SetLiteParts(int particles, int seaStep, int actorDist, int shineOff);
-extern "C" void SMS3DS_SetLiteMantaShadows(int n);  // prof_3ds.cpp: settings.txt lite_manta_shadows
-extern "C" void SMS3DS_ProfLitePlusSteps(void);  // ... profile_steps = liteplus
 extern "C" void SMS3DS_ProfLightingSteps(void);  // ... profile_steps = lighting
 extern "C" void SMS3DS_ProfGxCostSteps(void);    // ... profile_steps = gxcost
 extern "C" void SMS3DS_ProfContentionSteps(void);  // ... profile_steps = contention
@@ -1262,43 +1244,6 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "gx_poll", v, sizeof v)) GX3DS_SetGxPoll(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "gx_queue_kb", v, sizeof v)) GX3DS_SetQueueKB(atoi(v));
 		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
-		// lite = on: console-only quality trades for frame rate (prof_3ds.cpp, SMS3DS_SetLite): shadows near
-		// the camera only (lite_shadow_distance, default 2000; 0: Mario's and Yoshi's only), one particle
-		// in lite_particles (default 2),
-		// nothing drawn past lite_draw_distance (default 4000; 0: no limit), no mirror; and if given, NPCs and objects
-		// clipped past lite_actor_distance, the sea's grid every lite_sea_step, lite_shine_shadow = off.
-		// lite = plus: more of those, as measured on a New 3DS in Delfino Plaza (~36 -> ~33 ms a frame on
-		// top of lite): Mario's and Yoshi's shadows only, one particle in 4, the sea's grid every 2, the
-		// Shine's shadow not drawn, and no draw distance limit, NPCs and objects clipped as the game does
-		// (shorter ones looked unfinished, and moving through Plaza they saved nothing measurable). Each
-		// lite_* key still overrides (lite_draw_distance = 0: no limit). autorun.txt's lite before
-		// settings.txt's.
-		if (setting_value(SMS_DIR "/autorun.txt", "lite", v, sizeof v) || setting_value(kSettingsPath, "lite", v, sizeof v)) {
-			const bool plus = strcmp(v, "plus") == 0, on = plus || strcmp(v, "on") == 0;
-			const int dd = setting_value(kSettingsPath, "lite_draw_distance", v, sizeof v) ? atoi(v) : plus ? 0 : -1;
-			const int sd = setting_value(kSettingsPath, "lite_shadow_distance", v, sizeof v) ? atoi(v) : plus ? 0 : -1;
-			const int pn = setting_value(kSettingsPath, "lite_particles", v, sizeof v) ? atoi(v) : plus ? 4 : -1;
-			const int ss = setting_value(kSettingsPath, "lite_sea_step", v, sizeof v) ? atoi(v) : plus ? 2 : -1;
-			const int ad = setting_value(kSettingsPath, "lite_actor_distance", v, sizeof v) ? atoi(v) : -1;
-			const int so = setting_value(kSettingsPath, "lite_shine_shadow", v, sizeof v) ? strcmp(v, "off") == 0 : plus ? 1 : -1;
-			SMS3DS_SetLiteParts(pn, ss, ad, so);
-			// lite_manta_shadows = N: the Phantamanta's shadow volumes (Sirena Beach) for only the N mantas
-			// nearest Mario (default 8; 0: all of them, as the game).
-			SMS3DS_SetLiteMantaShadows(setting_value(kSettingsPath, "lite_manta_shadows", v, sizeof v) ? atoi(v) : -1);
-			// lite_stage_draw_distance = <stage>:<distance>,...: a stage's own draw distance in place of
-			// lite_draw_distance (0: no limit; stages as the log's [scene] area= gives them: 0 Delfino
-			// Airstrip, 1 Delfino Plaza, 2 Bianco Hills, 3 Ricco Harbor). lite = plus gives Bianco Hills
-			// kPlusBiancoFar: it lagged on a New 3DS (43 ms a frame, the GPU the limit). autorun.txt's first.
-			if (plus) SMS3DS_SetStageFar(2, kPlusBiancoFar);
-			char list[128];
-			if (setting_value(SMS_DIR "/autorun.txt", "lite_stage_draw_distance", list, sizeof list) ||
-			    setting_value(kSettingsPath, "lite_stage_draw_distance", list, sizeof list))
-				for (char* p = strtok(list, ","); p; p = strtok(nullptr, ",")) {
-					int stage, dist;
-					if (sscanf(p, " %d : %d", &stage, &dist) == 2) SMS3DS_SetStageFar(stage, dist);
-				}
-			SMS3DS_SetLite(on, dd, sd);
-		}
 		if (setting_value(kSettingsPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
 			SMS3DS_RankCheck = strcmp(v, "on") == 0;
@@ -1313,15 +1258,6 @@ static void* game_thread(void*)
 		}
 		if (setting_value(kAutoPath, "skip_movies", v, sizeof v) && strcmp(v, "on") == 0)
 			setenv("SMS_SKIP_MOVIES", "1", 1);
-		// etc1_textures = on: CMPR textures as ETC1 (ETC1A4 with alpha): less memory, more of them in VRAM,
-		// some loss of quality. Off by default (on in Makefile ETC1=1 builds); off turns it off there.
-		{
-			int etc1 = SMS3DS_ETC1_DEFAULT;
-			if (setting_value(kAutoPath, "etc1_textures", v, sizeof v) || setting_value(kSettingsPath, "etc1_textures", v, sizeof v))
-				etc1 = strcmp(v, "on") == 0;
-			GX3DS_SetEtc1(etc1);
-			fprintf(stderr, "[3ds] CMPR textures: %s (etc1_textures)\n", etc1 ? "as ETC1" : "as decoded (RGB565 or RGBA5551)");
-		}
 		// tev_compiler = off: materials drawn as the stage-by-stage translation gives them, never
 		// compiled through their algebra (gx3ds_tevsym.cpp; on by default).
 		{
@@ -1502,8 +1438,6 @@ static void* game_thread(void*)
 			if (strcmp(v, "rank") == 0) SMS3DS_ProfRankSteps();
 			if (strcmp(v, "fixed") == 0) SMS3DS_ProfFixedSteps();
 			if (strcmp(v, "trades") == 0) SMS3DS_ProfTradeSteps();
-			if (strcmp(v, "lite") == 0) SMS3DS_ProfLiteSteps();
-			if (strcmp(v, "liteplus") == 0) SMS3DS_ProfLitePlusSteps();
 			if (strcmp(v, "lighting") == 0) SMS3DS_ProfLightingSteps();
 			if (strcmp(v, "gxcost") == 0) SMS3DS_ProfGxCostSteps();
 			if (strcmp(v, "contention") == 0) SMS3DS_ProfContentionSteps();

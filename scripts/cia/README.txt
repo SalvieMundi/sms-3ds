@@ -13,9 +13,8 @@ What you need
 Setting up the SD card
 ----------------------
 1. Put your disc image at SD:/sms/GMSE01.iso.
-2. Copy sms/settings.txt to SD:/sms/settings.txt. It holds the settings tested on a New 3DS (the
-   lite = plus speed trades, sound on its own core, ETC1 textures). Without it, the game writes
-   its own defaults there, which are slower.
+2. Copy sms/settings.txt to SD:/sms/settings.txt. It holds the settings tested on a New 3DS (sound on its
+   own core). Without it, the game writes its own defaults there.
 3. Then either:
    - Homebrew Launcher: copy 3ds/sms3ds/sms3ds.3dsx to SD:/3ds/sms3ds/sms3ds.3dsx.
    - HOME Menu: build the .cia (below) and install it with FBI.
