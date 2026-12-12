@@ -175,6 +175,8 @@ void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPer
 /* The readback asked for dest this frame tagged (the backend's frame number), for
  * pica_efb_readback_same. */
 void pica_efb_readback_tag(const void* dest, uint32_t tag);
+/* The newest change number of the readbacks written into any part of [p, p + bytes) (0: none lately). */
+uint32_t pica_readback_gen(const void* p, uint32_t bytes);
 /* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
  * one less (two copies in a row came out the same); *tag: the latest one's tag. */
 int pica_efb_readback_same(const void* dest, uint32_t* tag);
