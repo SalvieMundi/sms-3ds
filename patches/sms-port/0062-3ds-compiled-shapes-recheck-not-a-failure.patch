@@ -1,0 +1,48 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -3617,6 +3617,13 @@
+ extern "C" uint32_t GXPC_J3DPkgBytes(void) { return gx::s_pkgBytes; }
+ namespace gx {
+ 
++// 3DS port: whether the last natPkgDraw failed because of the shape itself (its op's fields or lists
++// changed, or a page its block spans was written), rather than the periodic recheck, the cache's
++// epoch or there being no block yet. Only those count toward natPkgMake's "keeps failing": every
++// block is made again on its recheck (each kDlRecheckFrames frames), so counting those banned every
++// shape from its block for 1024 frames after its fourth recheck, and on Bianco Hills and Gelato
++// Beach almost every shape took the stage-1 path (~9 ms a frame in Azahar).
++static bool s_pkgOwnFault;
+ // True when the vertex state the entry was decoded with follows from the shape's vertex-format list
+ // and its op alone (no register left by earlier commands decides how its lists decode).
+ static bool natPkgDetermined(const NatShape& s, const DlEntry& e) {
+@@ -3641,7 +3648,9 @@
+     // One whose block keeps failing (a page it spans written every frame, say) is left to the
+     // stage-1 path for a while rather than made again on every draw.
+     if (int32_t(g_displayFrames - s.pkgSkipUntil) < 0) return;
+-    if (s.pkgMade && g_displayFrames - s.pkgMade < 60) {
++    if (!s_pkgOwnFault) {
++        s.pkgRecent = 0;
++    } else if (s.pkgMade && g_displayFrames - s.pkgMade < 60) {
+         if (++s.pkgRecent >= 4) {
+             s.pkgRecent = 0;
+             s.pkgSkipUntil = g_displayFrames + 1024;
+@@ -3731,17 +3740,19 @@
+ // stage-1 path, which compiles the shape again when it draws natively).
+ static bool natPkgDraw(const SMS3DSJ3DShapeOp& op, uint64_t& t) {
+     NatPkg* k = natPkgGet(op.shape);
++    s_pkgOwnFault = k != nullptr;  // (cleared again below for the reasons that are not the shape's)
+     if (!k || k->vcdvat != op.vcdvat || k->pos != op.pos || k->nrm != op.nrm || k->col != op.col || k->matA != op.matA ||
+         k->matB != op.matB || k->ngroups != op.ngroups || !op.ngroups)
+         return false;
+     for (uint32_t gi = 0; gi < op.ngroups; gi++)
+         if (k->list[gi] != op.group[gi].list || k->size[gi] != op.group[gi].size) return false;
++    s_pkgOwnFault = false;
+     if (k->epoch != s_dlEpoch || k->agen != arenaGeneration() || k->beGen != s_beGen || k->beDef != s_defaultArrayBE ||
+         g_displayFrames - k->frame >= kDlRecheckFrames || g.bpMask != 0xFFFFFF || !arenaEnabled() || traceFile())
+         return false;
+     if (!GXPC_J3DNoCheck)
+         for (uint32_t i = 0; i < k->nranges; i++)
+-            if (!unwrittenSince(k->ranges[i].p, k->ranges[i].n, k->clock)) return false;
++            if (!unwrittenSince(k->ranges[i].p, k->ranges[i].n, k->clock)) return s_pkgOwnFault = true, false;
+     njAdd(2, t);
+     GXPC_J3DStats[NJ_SHAPE]++;
+     GXPC_J3DPkgStats[0]++;
