@@ -1,0 +1,16 @@
+--- a/src/Map/BathWaterManager.cpp
++++ b/src/Map/BathWaterManager.cpp
+@@ -1105,6 +1105,13 @@
+ 		unk80150 = new (0x20) char[0x55668];
+ 		unk80154 = new (0x20) char[0x30023];
+ 		unk800A4 = new (0x20) char[0x10000];
++#if defined(__3DS__)
++		// Zeroed so the first frames, before the first depth copy lands, read as "not ready"
++		// (makeHeightMap) instead of as heights: after a stage change this memory still holds the
++		// last stage's bytes, which drew as tall columns for two frames (#103).
++		memset(unk800A4, 0, 0x10000);
++		DCStoreRange(unk800A4, 0x10000);
++#endif
+ 		unk800A8 = new (0x20) char[0x55668];
+ 		unk80144 = J3DModelLoaderDataBase::load(
+ 		    JKRGetResource("/scene/map/map/ball.bmd"),
