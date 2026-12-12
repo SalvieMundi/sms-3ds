@@ -4755,7 +4755,26 @@ static void alphaTestCompute(PicaState& st, uint32_t r) {
 	} else if (n == 255) {
 		st.alpha_func = kNotEqual;
 		st.alpha_ref = uint8_t(lo);
-	} else {  // a middle range: the first compare alone, as before
+	} else if (lo == 0 && hi == 255 && [&] {
+		           int m0 = 0, m1 = 255;
+		           while (!pass[m0]) m0++;
+		           while (!pass[m1]) m1--;
+		           return m1 - m0 + 1 == n;
+	           }()) {
+		// One middle range [m0, m1] (Gelato Beach's palm shadows: alpha < 50 XOR alpha < 255, so
+		// [50, 254]): one PICA test cannot bound both ends, so the bound that misjudges fewer alpha
+		// values (the first compare alone drew exactly the values that should fail: #117).
+		int m0 = 0, m1 = 255;
+		while (!pass[m0]) m0++;
+		while (!pass[m1]) m1--;
+		if (255 - m1 <= m0) {
+			st.alpha_func = kGequal;
+			st.alpha_ref = uint8_t(m0);
+		} else {
+			st.alpha_func = kLequal;
+			st.alpha_ref = uint8_t(m1);
+		}
+	} else {  // several middle ranges: the first compare alone, as before
 		st.alpha_test = c0 != 7;
 		st.alpha_func = kTestFunc[c0];
 		st.alpha_ref = uint8_t(ref0);
