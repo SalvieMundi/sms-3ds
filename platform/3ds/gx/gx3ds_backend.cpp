@@ -10036,9 +10036,11 @@ struct PeekSlot {
 	volatile uint32_t done;  // the seq it holds once written (render thread)
 	volatile uint32_t seq;
 	volatile int16_t x, y, w, h;  // EFB pixels
-	uint8_t* buf;                 // GX tiles: A8 (8x4), Z24X8 (4x4, 64 bytes)
+	uint8_t* buf;                 // GX tiles: A8 (8x4); depth: the copy's texels (pica_efb_readback_raw_z)
 };
-alignas(32) static uint8_t s_peekBufA[kPeekSlots][kPeekMax * kPeekMax], s_peekBufZ[kPeekSlots][kPeekMax * kPeekMax * 4];
+// Depth slots hold the copy texture's texels around the window (whole 8x8 tiles) and a header.
+static const uint32_t kPeekBufZ = kPeekMax * kPeekMax * 4 + 16384;
+alignas(32) static uint8_t s_peekBufA[kPeekSlots][kPeekMax * kPeekMax], s_peekBufZ[kPeekSlots][kPeekBufZ];
 static PeekSlot s_peekSlot[kPeekKinds][kPeekSlots] = {
     {{0, 0, 0, 0, 0, 0, s_peekBufA[0]}, {0, 0, 0, 0, 0, 0, s_peekBufA[1]}, {0, 0, 0, 0, 0, 0, s_peekBufA[2]}, {0, 0, 0, 0, 0, 0, s_peekBufA[3]}},
     {{0, 0, 0, 0, 0, 0, s_peekBufZ[0]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[1]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[2]}, {0, 0, 0, 0, 0, 0, s_peekBufZ[3]}}};
@@ -10084,7 +10086,8 @@ static bool peekRead(int kind, int x, int y, uint32_t* out) {
 	if (!best) return false;
 	const int u = x - best->x, v = y - best->y;
 	uint32_t val;
-	if (kind == 1) {
+	if (kind == 1 && (val = pica_rb_raw_z24(best->buf, u, v)) != 0xFFFFFFFFu) {
+	} else if (kind == 1) {
 		const uint8_t* t = best->buf + (uint32_t(v >> 2) * uint32_t((best->w + 3) / 4) + uint32_t(u >> 2)) * 64 +
 		                   uint32_t(v & 3) * 8 + uint32_t(u & 3) * 2;
 		val = uint32_t(t[1]) << 16 | uint32_t(t[32]) << 8 | t[33];
@@ -10552,7 +10555,9 @@ static void renderPeek(const uint8_t* body) {
 	PeekSlot& sl = s_peekSlot[r->kind][r->slot];
 	if (r->kind == 1) {
 		pica_efb_depth_copy_to(t, win, rowScale);
-		pica_efb_readback_flag(t, sl.buf, r->w, r->h, (r->w + 3) / 4, 6, rx, ry, rw, rh, &sl.done, r->seq);
+		// Left raw: the game peeks a handful of points, decoded as it reads them (peekRead), rather
+		// than every texel converted here (Sirena Beach's sun window: 128x112, ~2.7 ms a frame).
+		pica_efb_readback_raw_z(t, sl.buf, kPeekBufZ, r->w, r->h, rx, ry, rw, rh, &sl.done, r->seq);
 	} else {
 		const bool noAlpha = (rs.bp[BP_PE_CONTROL] & 7) != 1;  // EFB alpha reads as 1 without it
 		pica_efb_copy_to_ch(t, noAlpha, 3, win, rowScale);
