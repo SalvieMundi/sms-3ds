@@ -907,6 +907,7 @@ extern "C" void GXPC_SetFastStateLists(int on);
 	"Mirror_Opa,Mirror_Xlu,Sky_Opa,Sky_Xlu,AfterIndirect_Xlu,ChrOpa,ChrXlu"
 extern "C" void GXPC_SetNativeJ3D(int mode, const char* buffers);
 extern "C" int GXPC_J3DPackages;  // patch 0037: native shapes from compiled blocks (settings.txt native_j3d_packages)
+extern "C" int GXPC_DlRefillOn;   // patch 0061: lists whose arrays alone change refilled (settings.txt list_refill)
 extern "C" int SMS3DS_WaveMode;    // decomp patch 3ds-0022: the sea precomputed (settings.txt sea_precomputed)
 extern "C" void GXPC_SetStateBlockOps(int mode);  // patch 0038: state resets as one command (gx_state_block_ops)
 extern "C" int SMS3DS_ResetTexOnce;  // decomp patch 3ds-0024: the lights' reset loads its textures once
@@ -1290,6 +1291,8 @@ static void* game_thread(void*)
 		setting_value(kSettingsPath, "native_j3d_buffers", bufs, sizeof bufs);
 		GXPC_SetNativeJ3D(nativeJ3D, bufs);
 		if (setting_value(kSettingsPath, "native_j3d_packages", v, sizeof v)) GXPC_J3DPackages = strcmp(v, "off") != 0;
+		if (setting_value(SMS_DIR "/autorun.txt", "list_refill", v, sizeof v) || setting_value(kSettingsPath, "list_refill", v, sizeof v))
+			GXPC_DlRefillOn = strcmp(v, "off") != 0;
 		if (setting_value(kSettingsPath, "sea_precomputed", v, sizeof v)) SMS3DS_WaveMode = strcmp(v, "off") != 0;
 		if (setting_value(kSettingsPath, "gx_state_block_ops", v, sizeof v)) GXPC_SetStateBlockOps(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "reset_textures_once", v, sizeof v)) SMS3DS_ResetTexOnce = strcmp(v, "off") != 0;
