@@ -202,7 +202,7 @@ The port is built from, or takes code from:
 | [chasem-dev/sms-pc-port](https://github.com/chasem-dev/sms-pc-port) | The native PC port this one is built on (`ext/sms-pc-port/`, MIT): its stand-ins for the GameCube SDK, its GX front end and texture decoders, and its decomp patches. The 3DS changes to it are in `patches/sms-port/`. |
 | [chasem-dev/sms-switch](https://github.com/chasem-dev/sms-switch) | The POSIX shim headers in `platform/3ds/include/` (MIT), and the layout of a console port on top of sms-pc-port. |
 | [chasem-dev/sms-launcher](https://github.com/chasem-dev/sms-launcher) | The bring-your-own-disc model: the player's disc image is checked, and nothing from it ships. |
-| [devkitPro](https://devkitpro.org): devkitARM, [libctru](https://github.com/devkitPro/libctru), [citro3d](https://github.com/devkitPro/citro3d) | The toolchain, the 3DS system library and the GPU library. `platform/3ds/pica/c3d_uniforms.c` stands in for citro3d's uniforms object (zlib licence). |
+| [devkitPro](https://devkitpro.org): devkitARM, [libctru](https://github.com/devkitPro/libctru), [citro3d](https://github.com/devkitPro/citro3d) | The toolchain, the 3DS system library and the GPU library. citro3d (`ext/citro3d/`, zlib licence) is built from source with the edits in `patches/citro3d/`. |
 | [3DSGuy/Project_CTR](https://github.com/3DSGuy/Project_CTR) | makerom, which builds the .cia (`scripts/cia/`). |
 | [diasurgical/bannertool](https://github.com/diasurgical/bannertool) | bannertool (Steveice10's, in diasurgical's fork), which makes the HOME Menu icon and banner. |
 
@@ -224,7 +224,7 @@ projects keep their own licences and notices:
 
 - `platform/3ds/gx/gx3ds_texdecode.cpp` and the shim headers in `platform/3ds/include/` come from
   sms-pc-port and sms-switch (MIT, SoftwareAura LLC; `ext/sms-pc-port/LICENSE`);
-- `platform/3ds/pica/c3d_uniforms.c` stands in for citro3d's uniforms object (zlib licence);
+- citro3d (`ext/citro3d/`, built with the edits in `patches/citro3d/`) is under the zlib licence;
 - the decompilation (`decomp/`) is CC0, and sms-pc-port (`ext/sms-pc-port/`) is MIT.
 
 None of it covers Super Mario Sunshine itself, which belongs to Nintendo: the port plays your own
