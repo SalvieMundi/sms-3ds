@@ -1252,10 +1252,14 @@ void bench_write_back()
 // music voices with four sends, half auto-mixer voices, the game's two FX lines) against this
 // file's way, the same 16 voices decoded into buffers (and written back for the DSP). First the
 // decoder is checked against the mixer's own, on this CPU.
+int s_benchFull;  // SMS3DS_AudioBenchFull: autorun.txt audio_bench = on
+
 void bench()
 {
 	port_audio_hw_setup(NULL, 0, NULL);  // the ADPCM table (the game's setup comes later)
-	bench_write_back();
+	bench_write_back();  // (picks how the buffers are written back: always)
+	// The rest only measures, for the log line, and took about 0.75 s before the game started.
+	if (!s_benchFull) return;
 	u32 seed = 12345;
 	for (u32 i = 0; i < sizeof s_benchWave; i++) {
 		seed = seed * 1103515245u + 12345u;
@@ -1913,4 +1917,11 @@ void __wrap__ZN8JASystem6Kernel19registerMixCallbackEPFPslEh(s16* (*cb)(s32), u8
 extern "C" void SMS3DS_AudioHold(int on)
 {
 	s_warmHold = on;
+}
+
+// main.cpp, before SMS3DS_AudioInit: autorun.txt audio_bench = on (testing) adds the start-up
+// benchmark's [audio] bench line: the software mixer and the decoder timed, the decoder checked.
+extern "C" void SMS3DS_AudioBenchFull(int on)
+{
+	s_benchFull = on;
 }

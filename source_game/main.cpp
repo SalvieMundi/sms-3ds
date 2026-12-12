@@ -35,6 +35,7 @@ const char* pica_where(void);
 const char* pica_queue_state(void);
 uint32_t pica_frame_draws(void);
 int pica_selftest(void);
+int pica_init(void);
 void pica_vertex_bench(void);
 void pica_set_gpu_check(int on);
 void pica_set_split(int on);
@@ -1017,6 +1018,7 @@ extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt
 #define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 1
 #endif
 extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
+extern "C" void SMS3DS_AudioBenchFull(int on);
 extern "C" void SMS3DS_AudioSetUpdateInterval(int subframes);
 extern "C" void SMS3DS_AudioSetThread(int core2);
 extern "C" void SMS3DS_AudioExit(void);
@@ -1031,31 +1033,90 @@ int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
 }
 
 // The value settings.txt gives `name` (a line "name = value"), into out; false when it gives none.
+// Start-up reads about 120 settings, and opening the file on the SD card for each took about 4 s
+// in Azahar before the game started. Until SMS_main, each file is read once and kept; after, a
+// read goes to the file, which may have changed.
+static bool s_settingsCacheOn = true;
+struct SettingsFile {
+	char path[96];
+	char* text;  // NULL: no such file
+};
+static SettingsFile s_settingsFiles[8];
+static int s_nSettingsFiles;
+
+static const char* settings_text(const char* path, bool* cached)
+{
+	*cached = false;
+	if (!s_settingsCacheOn) return NULL;
+	for (int i = 0; i < s_nSettingsFiles; i++)
+		if (!strcmp(s_settingsFiles[i].path, path)) {
+			*cached = true;
+			return s_settingsFiles[i].text;
+		}
+	if (s_nSettingsFiles == 8 || strlen(path) >= sizeof s_settingsFiles[0].path) return NULL;
+	SettingsFile& e = s_settingsFiles[s_nSettingsFiles];
+	e.text = NULL;
+	if (FILE* f = fopen(path, "rb")) {
+		fseek(f, 0, SEEK_END);
+		const long n = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		if (n >= 0 && (e.text = (char*)malloc((size_t)n + 1))) e.text[fread(e.text, 1, (size_t)n, f)] = 0;
+		fclose(f);
+	}
+	strcpy(e.path, path);
+	s_nSettingsFiles++;
+	*cached = true;
+	return e.text;
+}
+
+// The files kept are dropped (settings_for_run writes the files; SMS_main ends the keeping).
+static void settings_cache_drop(bool end)
+{
+	for (int i = 0; i < s_nSettingsFiles; i++) free(s_settingsFiles[i].text);
+	s_nSettingsFiles = 0;
+	if (end) s_settingsCacheOn = false;
+}
+
+// One line: "name = value"; true and the value in out if it is the setting asked for.
+static bool setting_line(const char* line, const char* name, size_t n, char* out, size_t outSize)
+{
+	const char* p = line;
+	while (*p == ' ' || *p == '\t') p++;
+	if (strncmp(p, name, n) != 0) return false;
+	p += n;
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p++ != '=') return false;
+	while (*p == ' ' || *p == '\t') p++;
+	if (!*p || *p == '\n' || *p == '\r' || *p == '#') return false;
+	size_t k = 0;
+	while (p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != ' ' && p[k] != '\t' && p[k] != '#' && k + 1 < outSize) {
+		out[k] = p[k];
+		k++;
+	}
+	out[k] = 0;
+	return true;
+}
+
 static bool setting_value(const char* path, const char* name, char* out, size_t outSize)
 {
+	const size_t n = strlen(name);
+	bool cached;
+	const char* text = settings_text(path, &cached);
+	if (cached) {
+		if (!text) return false;
+		for (const char* line = text; *line;) {
+			if (setting_line(line, name, n, out, outSize)) return true;
+			const char* nl = strchr(line, '\n');
+			if (!nl) break;
+			line = nl + 1;
+		}
+		return false;
+	}
 	FILE* f = fopen(path, "r");
 	if (!f) return false;
 	char line[256];
-	const size_t n = strlen(name);
 	bool found = false;
-	while (!found && fgets(line, sizeof line, f)) {
-		const char* p = line;
-		while (*p == ' ' || *p == '\t') p++;
-		if (strncmp(p, name, n) != 0) continue;
-		p += n;
-		while (*p == ' ' || *p == '\t') p++;
-		if (*p++ != '=') continue;
-		while (*p == ' ' || *p == '\t') p++;
-		found = *p && *p != '\n' && *p != '\r' && *p != '#';
-		if (found) {
-			size_t k = 0;
-			while (p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != ' ' && p[k] != '\t' && p[k] != '#' && k + 1 < outSize) {
-				out[k] = p[k];
-				k++;
-			}
-			out[k] = 0;
-		}
-	}
+	while (!found && fgets(line, sizeof line, f)) found = setting_line(line, name, n, out, outSize);
 	fclose(f);
 	return found;
 }
@@ -1104,6 +1165,8 @@ static bool setting_known(const char* key, const char* settingsText)
 // settings.txt is read.
 static void settings_for_run(void)
 {
+	settings_cache_drop(false);  // (it writes them)
+
 	static const char kFile[] = SMS_DIR "/settings.txt", kRun[] = SMS_DIR "/settings-run.txt",
 	                  kAuto[] = SMS_DIR "/autorun.txt";
 	if (FILE* f = fopen(kFile, "r")) {  // settings.txt with the 3DS's defaults when there is none
@@ -1267,6 +1330,10 @@ static void* game_thread(void*)
 			mode = strcmp(v, "off") == 0 ? 0 : strcmp(v, "on") == 0 ? 1 : strcmp(v, "software") == 0 ? 2
 			     : strcmp(v, "silent") == 0 ? 3 : SMS3DS_AUDIO_DEFAULT;
 		if (setting_value(kSettingsPath, "audio_cycle", v, sizeof v)) cycle = atoi(v);
+		{
+			char b[8] = "";
+			SMS3DS_AudioBenchFull(setting_value(SMS_DIR "/autorun.txt", "audio_bench", b, sizeof b) && !strcmp(b, "on"));
+		}
 		if (!mode || !SMS3DS_AudioInit(mode, cycle)) {
 			mode = 0;
 			setenv("SMS_NO_AUDIO", "1", 0);
@@ -1624,6 +1691,7 @@ static void* game_thread(void*)
 		        GXPC_J3DPackages ? "compiled shapes" : "no compiled shapes");
 	}
 	g_phase = 1;
+	settings_cache_drop(true);
 	port_init(2, argv);
 	g_phase = 2;
 	fprintf(stderr, "[3ds] entering SMS_main\n");
@@ -2116,8 +2184,7 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "copy_arena_kb", v, sizeof v)) pica_set_copy_arena_kb((uint32_t)atoi(v));
 		if (setting_value(SMS_DIR "/autorun.txt", "vram_hog_kb", v, sizeof v)) pica_set_vram_hog_kb((uint32_t)atoi(v));
 	}
-	printf("GPU self-test... ");
-	// The picture's size and shape are fixed when the renderer starts, which the GPU test below does.
+	// The picture's size and shape are fixed when the renderer starts, which the GPU start below does.
 	// autorun.txt can give them too, to compare them without editing settings.txt.
 	{
 		const char* const kSet = s_settingsPath;
@@ -2149,8 +2216,20 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "glyph_dump", v, sizeof v) && strcmp(v, "on") == 0)
 			SMS3DS_DumpButtonGlyphs(SMS_DIR "/glyphs.ppm");
 	}
-	const bool gpuOk = pica_selftest() != 0;
-	printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
+	// autorun.txt gpu_selftest = on (testing): a few test frames, one draw path each, before the game,
+	// with a [gputest] log line per step, to find which one hangs the GPU. Off, the renderer just
+	// starts: the test's squares stayed on screen until the game's first frame.
+	char stOn[8] = "";
+	setting_value(SMS_DIR "/autorun.txt", "gpu_selftest", stOn, sizeof stOn);
+	bool gpuOk;
+	if (!strcmp(stOn, "on")) {
+		printf("GPU self-test... ");
+		gpuOk = pica_selftest() != 0;
+		printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
+	} else {
+		gpuOk = pica_init() != 0;
+		if (!gpuOk) printf("GPU start failed: see log; game not started\n");
+	}
 	// Touching the screen at launch times what a vertex costs the GPU under different vertex
 	// formats and memory ([vbench] lines, a few seconds); also autorun.txt vertex_bench = on.
 	char vbOn[8] = "";

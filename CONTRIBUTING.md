@@ -40,6 +40,8 @@ which script to run again after a change to which folder. Two rules:
 | `skip_movies = on` | Skip the movies |
 | `test_movie = N` | Play movie N (0-19, `TMovieDirector`'s table) in place of the first one, at boot |
 | `quit_after = 30` | Quit after that many seconds of play |
+| `gpu_selftest = on` | Before the game, draw a few test frames, one draw path each, with a `[gputest]` log line per step, to find which one hangs the GPU. Off by default: its squares stayed on screen until the game's first frame |
+| `audio_bench = on` | At start, time the software mixer and the voice decoder and check the decoder against the mixer's (an `[audio] bench` line). Off by default: it took about 0.75 s before the game started |
 | `buttons = 28:ZR+SUP:4` | Hold buttons at a time, for a while (A B X Y L R ZL ZR START SELECT, D-pad UP DOWN LEFT RIGHT, Circle Pad SUP SDOWN SLEFT SRIGHT, C-stick CUP CDOWN CLEFT CRIGHT) |
 | `shots = 29,31.5` | Save the frame at those times (`sdmc:/sms/shot-<tenths>.ppm`) |
 | `teleport = 27:1200,900,-3400,90;40:0,500,0` | Put Mario at x,y,z (and facing that many degrees) at the first moment of play from that many seconds on, in order, with no spaces. The bottom screen shows where Mario is and which way he faces, and so do the log's `[mar]` lines |
