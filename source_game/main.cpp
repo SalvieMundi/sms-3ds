@@ -161,6 +161,8 @@ static bool s_statusDraw = true;  // autorun.txt status_screen = off: the bottom
 // settings.txt (or autorun.txt) debug_input = on: the touch screen's, SELECT's and the launch holds'
 // debug and test modes (main). Off by default, so that a player's touch or held button changes nothing.
 static bool s_debugInput;
+// Tapping FLUDD's tank on the bottom screen presses X (settings.txt touch_fludd; needs hud_screen = bottom).
+static bool s_touchFludd;
 extern "C" int SMS3DS_TimelineOn, SMS3DS_ProfOn;  // prof_3ds.cpp: the frame timeline (autorun.txt timeline)
 extern "C" void SMS3DS_TimelineReport(void);
 // autorun.txt game_thread_core (profiling in Azahar, whose debugger stub reads fresh registers only
@@ -846,6 +848,10 @@ static const char kDefaultSettings[] =
     "# The Circle Pad's and the C-stick's dead zone, out of about 156 to the edge: within it a stick\n"
     "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
     "stick_deadzone = 15\n"
+    "\n"
+    "# Tapping FLUDD's tank on the bottom screen switches nozzles, as X does (on/off; with the HUD on\n"
+    "# the bottom screen).\n"
+    "touch_fludd = on\n"
     "\n"
     "# Aiming with the gyroscope, in first person and with R held: turning the console turns the aim\n"
     "# (on/off), as far as the console turns times the sensitivity, side to side (_h) and up and down\n"
@@ -1848,6 +1854,9 @@ int main()
 			consoleInit(GFX_BOTTOM, NULL);
 		}
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
+		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
+		fprintf(stderr, "[3ds] tapping FLUDD's tank on the bottom screen switches nozzles: %s (touch_fludd)\n",
+		        s_touchFludd ? "on" : "off");
 	}
 
 	bool isNew = false;
@@ -2303,6 +2312,19 @@ int main()
 		// Debug input stays on the touch screen, which the game does not use (its buttons all
 		// reach the game through pad_3ds.c): the top half cycles the top screen through the last
 		// frame's EFB copies, the bottom half logs the next frame's draws to sdmc:/sms/log.txt.
+		// Tapping FLUDD's tank (#90): X, as the button switches nozzles. The tank sits in the HUD's
+		// bottom right (GX x 400 on, its top near y 317, of 640x448), which the bottom screen shows at
+		// half width and 240/448 height; the area reaches a little above it for a finger. Only in play
+		// (the director's play state), so a tap in a menu or a cutscene presses nothing.
+		if ((pressed & KEY_TOUCH) && s_touchFludd && !s_debugInput) {
+			touchPosition tp;
+			hidTouchRead(&tp);
+			const SceneState sc = read_scene();
+			if (tp.px >= 224 && tp.py >= 144 && sc.state == 5 && sc.mar_state == 4) {
+				__atomic_or_fetch(&pad3ds_touch_buttons, (uint32_t)P3DS_BUTTON_X, __ATOMIC_ACQ_REL);
+				fprintf(stderr, "[touch] FLUDD's tank at %d,%d: X\n", tp.px, tp.py);
+			}
+		}
 		if ((pressed & KEY_TOUCH) && s_debugInput) {
 			touchPosition tp;
 			hidTouchRead(&tp);

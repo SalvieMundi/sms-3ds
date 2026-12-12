@@ -45,6 +45,9 @@ extern "C" u32 PADRead(PADStatus* status)
 	if (void (*hook)(void) = pad3ds_frame_hook) hook();
 	Pad3DSStatus in;
 	pad3ds_read(&in);
+	// A tap on the bottom screen's HUD (main.cpp): pressed for this one frame, released the next.
+	if (const uint32_t tap = __atomic_exchange_n(&pad3ds_touch_buttons, 0u, __ATOMIC_ACQ_REL))
+		in.button |= (uint16_t)tap;
 	pad3ds_input_frame(&in);  // recorded, or the replay's instead
 	// This frame's gyroscope turn, for the game's aim code (decomp patch 3ds-0053): taken every frame,
 	// used or not, so a turn made outside the aiming modes never lands on entering one.

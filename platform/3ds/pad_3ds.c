@@ -122,6 +122,7 @@ volatile int pad3ds_parked;
  * looked, in degrees (yaw: turning right is positive; pitch: tilting the top away, aiming up, is
  * positive), and the game thread takes it once a frame (pad3ds_gyro_take, from PADRead). Turned into
  * angles rather than stick pushes, so the aim turns as far as the console does times the settings. */
+volatile uint32_t pad3ds_touch_buttons;
 volatile int pad3ds_gyro = 1;
 volatile float pad3ds_gyro_sensitivity_h = 0.7f, pad3ds_gyro_sensitivity_v = 0.67f;
 static float s_gyroYaw, s_gyroPitch; /* under s_lock */
