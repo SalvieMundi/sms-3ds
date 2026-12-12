@@ -163,6 +163,8 @@ static bool s_statusDraw = true;  // autorun.txt status_screen = off: the bottom
 static bool s_debugInput;
 // Tapping FLUDD's tank on the bottom screen presses X (settings.txt touch_fludd; needs hud_screen = bottom).
 static bool s_touchFludd;
+// For the HUD (decomp patch 3ds-0054): FLUDD's X prompt is left out while tapping the tank is on.
+extern "C" int SMS3DS_TouchFludd(void) { return s_touchFludd; }
 extern "C" int SMS3DS_TimelineOn, SMS3DS_ProfOn;  // prof_3ds.cpp: the frame timeline (autorun.txt timeline)
 extern "C" void SMS3DS_TimelineReport(void);
 // autorun.txt game_thread_core (profiling in Azahar, whose debugger stub reads fresh registers only
