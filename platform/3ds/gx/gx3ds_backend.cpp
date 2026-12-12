@@ -315,6 +315,7 @@ extern "C" float GXPC_CullFar;  // patch 0051: the profiler's far-geometry ceili
 extern "C" uint32_t GXPC_CullFarRuns, GXPC_CullFarVerts;
 static uint32_t s_perfCullRuns0, s_perfCullVerts0;
 extern "C" size_t GXPC_DlCacheBytes(void);
+extern "C" uint32_t GXPC_DlRefillStats[4];  // gx_fifo.cpp (sms-port patch 0061)
 extern "C" uint32_t GXPC_J3DPkgBytes(void);  // sms-port patch 0053: the compiled shapes' memory
 extern "C" __attribute__((weak)) int SMS3DS_MemReserveSpent(void);  // main.cpp: the heap's reserve given back
 extern "C" __attribute__((weak)) void SMS3DS_MemReserveRestore(void);
@@ -875,6 +876,17 @@ static void perfFrameEnd() {
 			fprintf(stderr, "[perf]   copied into batches instead: %.0f verts/frame of display-list runs (no room %.0f, "
 			        "over 65535 %.0f, the rest lines and points), %.0f decoded (uncached lists, direct draws) | "
 			        "linear free %u KB\n", d[0], d[2], d[3], d[1], unsigned(pica_linear_free() >> 10));
+		}
+		{  // lists whose arrays alone change, decoded again from them (gx_fifo.cpp, sms-port patch 0061)
+			static uint32_t r0[4];
+			const uint32_t* r = GXPC_DlRefillStats;
+			fprintf(stderr, "[perf]   lists refilled from their arrays: %.1f/frame, %.0f verts/frame decoded for them",
+			        double(r[0] - r0[0]) / frames, double(r[1] - r0[1]) / frames);
+			if (r[2] != r0[2])
+				fprintf(stderr, " | (CHECK) %lu verts compared with a full decode, %lu differed",
+				        (unsigned long)(r[2] - r0[2]), (unsigned long)(r[3] - r0[3]));
+			fprintf(stderr, "\n");
+			memcpy(r0, r, sizeof r0);
 		}
 		s_perfArenaDraw0 = s_arenaDrawVerts;
 		s_perfArenaUp0 = s_arenaUploadBytes;

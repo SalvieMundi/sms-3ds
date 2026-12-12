@@ -1,0 +1,226 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1909,6 +1909,15 @@
+ #if defined(__3DS__)
+     float box[6] = {0, 0, 0, 0, 0, 0};  // model-space bounds (min xyz, max xyz), for culling
+     bool hasBox = false;
++    // Array refill (DlEntry::refill): each distinct vertex's bytes as the list gives them (indices,
++    // inline data), all of one VAT, decoded again from the arrays when only the arrays changed.
++    std::vector<uint8_t> src;
++    uint32_t srcSize = 0;
++    int8_t srcVat = -1;
++#if defined(GXPC_REFILL_CHECK)
++    std::vector<uint8_t> chkSrc;    // (check builds) every vertex's bytes, before merging
++    std::vector<uint32_t> chkMap;   // and the merged vertex each became
++#endif
+ #endif
+ };
+ // A command of a list that only sets state (J3D's material and vertex-format
+@@ -1963,6 +1972,16 @@
+     bool hashAlways = false;  // its bytes once changed with no write reported: compared on every call
+ #if defined(__3DS__)
+     bool pinned = false;  // a compiled shape draws its runs (native J3D): recording it again bumps s_dlEpoch
++    // 3DS port: a list whose bytes stay but whose arrays change (Bowser's bath: a static strip over
++    // an 84x84 grid of indices, its heights and normals rewritten every frame) would be recorded
++    // again and again, then run uncached: 14,000 vertices parsed and decoded a frame. Such a list
++    // is recorded once with each distinct vertex's list bytes kept (DlRun::src); when only its
++    // arrays changed, its runs' vertices are decoded again from those (7,000 for the bath), the
++    // indices kept as they are.
++    bool refill = false;     // its runs can be refilled from their arrays
++    bool refillRec = false;  // while recording: keep the runs' list bytes
++    bool arrayMiss = false;  // it once missed with only its arrays changed
++    bool refillTried = false;
+ #endif
+ };
+ // The entries (stable addresses) and an open-addressing index of them by
+@@ -2077,6 +2096,17 @@
+     if (e.runs.empty() || e.runs.back().cls != cls || e.runs.back().fmt != S.fmt)
+         e.runs.push_back(DlRun{cls, S.fmt, S.stride, 0, {}, {}});
+     DlRun& r = e.runs.back();
++#if defined(__3DS__)
++    if (e.refillRec) {
++        const uint32_t vs = layoutFor(vat).size;
++        if (r.srcVat < 0) {
++            r.srcVat = int8_t(vat);
++            r.srcSize = vs;
++        }
++        if (r.srcVat != vat || r.srcSize != vs) e.refillRec = false;  // mixed VATs in a run: not refilled
++        else r.src.insert(r.src.end(), p, p + size_t(count) * vs);
++    }
++#endif
+     r.verts.insert(r.verts.end(), out, out + size_t(count) * S.stride);
+     size_t at = r.idx.size();
+     r.idx.resize(at + size_t(count) * 3);
+@@ -2215,6 +2245,91 @@
+ // nothing about game memory now (the game may have rewritten the list since the copy was made):
+ // the entry's check time is left as it was, so a later call by address still hashes the list.
+ #if defined(__3DS__)
++}  // namespace gx
++extern "C" {
++// Array refill: on (settings.txt list_refill), and [perf] counters: lists refilled, vertices
++// decoded for them, (check builds) vertices compared with a full decode and those that differed.
++int GXPC_DlRefillOn = 1;
++uint32_t GXPC_DlRefillStats[4];
++}
++namespace gx {
++// After recording with refillRec: merges each run's vertices whose list bytes are the same (they
++// decode the same, whatever the arrays hold) and points its indices at the merged ones. False if a
++// run cannot be refilled.
++static bool dlRefillPrepare(DlEntry& e) {
++    for (DlRun& r : e.runs) {
++        const uint32_t n = r.nverts, ss = r.srcSize, st = r.stride;
++        if (r.srcVat < 0 || !ss || r.src.size() != size_t(n) * ss || r.verts.size() != size_t(n) * st) return false;
++        uint32_t cap = 16;
++        while (cap < n * 2) cap <<= 1;
++        std::vector<uint32_t> table(cap, ~0u), map(n);
++        std::vector<uint8_t> src, verts;
++        src.reserve(r.src.size());
++        verts.reserve(r.verts.size());
++        uint32_t cnt = 0;
++        for (uint32_t v = 0; v < n; v++) {
++            const uint8_t* b = r.src.data() + size_t(v) * ss;
++            uint32_t h = 2166136261u;
++            for (uint32_t k = 0; k < ss; k++) h = (h ^ b[k]) * 16777619u;
++            uint32_t i = h & (cap - 1);
++            while (table[i] != ~0u && memcmp(src.data() + size_t(table[i]) * ss, b, ss)) i = (i + 1) & (cap - 1);
++            if (table[i] == ~0u) {
++                table[i] = cnt++;
++                src.insert(src.end(), b, b + ss);
++                verts.insert(verts.end(), r.verts.begin() + size_t(v) * st, r.verts.begin() + size_t(v + 1) * st);
++            }
++            map[v] = table[i];
++        }
++        for (uint32_t& x : r.idx) x = map[x];
++#if defined(GXPC_REFILL_CHECK)
++        r.chkSrc.swap(r.src);
++        r.chkMap.swap(map);
++#endif
++        r.src.swap(src);
++        r.verts.swap(verts);
++        r.nverts = cnt;
++        r.arena.gen = 0;
++    }
++    return true;
++}
++// Decodes each run's vertices again from its list bytes and the arrays as they are now (the state
++// that selects the readers, VCD and VAT, was compared already). False if the readers no longer
++// give the format recorded.
++static bool dlRefill(DlEntry& e) {
++    for (DlRun& r : e.runs) {
++        const VtxLayout& L = layoutFor(r.srcVat);
++        DecSetup S;
++        buildSetup(S, L);
++        if (S.fmt != r.fmt || S.stride != r.stride || L.size != r.srcSize) return false;
++        if (S.fmt & VF_MTX) {
++            memcpy(s_mtxDefault, S.mtxDefault, 12);
++            s_mtxPresent = S.mtxPresent;
++        }
++        uint8_t* out = r.verts.data();
++        if (!L.pos.mode) memset(out, 0, r.verts.size());
++        for (int k = 0; k < S.nops; k++) S.ops[k].fn(S.ops[k], r.src.data(), L.size, out, r.stride, r.nverts);
++        GXPC_DlRefillStats[1] += r.nverts;
++#if defined(GXPC_REFILL_CHECK)
++        {
++            const uint32_t n = uint32_t(r.chkMap.size());
++            static std::vector<uint8_t> full;
++            full.assign(size_t(n) * r.stride, 0);
++            for (int k = 0; k < S.nops; k++) S.ops[k].fn(S.ops[k], r.chkSrc.data(), L.size, full.data(), r.stride, n);
++            for (uint32_t v = 0; v < n; v++) {
++                GXPC_DlRefillStats[2]++;
++                if (memcmp(full.data() + size_t(v) * r.stride, out + size_t(r.chkMap[v]) * r.stride, r.stride))
++                    GXPC_DlRefillStats[3]++;
++            }
++        }
++#endif
++        r.arena.gen = 0;
++        dlRunBox(r);
++    }
++    GXPC_DlRefillStats[0]++;
++    return true;
++}
++#endif
++#if defined(__3DS__)
+ static bool dlDataSame(DlEntry& e, const uint8_t* data, uint32_t size, bool copy, uint64_t ft);
+ #endif
+ static bool dlReusable(DlEntry& e, const uint8_t* data, uint32_t size, bool copy = false) {
+@@ -2266,7 +2381,21 @@
+             outside(e.arrays[i].base + e.arrays[i].lo, e.arrays[i].hi - e.arrays[i].lo);
+     }
+ #endif
++#if defined(__3DS__)
++    if (e.refill && !copy) {  // only the arrays may have changed: decode the runs again from them
++        const bool listSame = (trustWriteStamps() && !e.hashAlways && unwrittenSince(data, size, e.checkedClock) &&
++                               g_displayFrames - e.checkedFrame < kDlRecheckFrames) ||
++                              GXPC_HASH(data, size) == e.hash;
++        if (!listSame || !dlRefill(e)) return DL_FAIL(6);
++        e.checkedClock = clock;
++        e.checkedFrame = g_displayFrames;
++        return true;
++    }
++    const bool listSame = GXPC_HASH(data, size) == e.hash;
++    bool same = listSame;
++#else
+     bool same = GXPC_HASH(data, size) == e.hash;
++#endif
+     for (size_t i = 0; same && i < e.arrays.size(); i++)
+         same = GXPC_HASH(e.arrays[i].base + e.arrays[i].lo, e.arrays[i].hi - e.arrays[i].lo) == e.arrays[i].hash;
+ #if defined(__3DS__)
+@@ -2274,6 +2403,9 @@
+     dlFineAdd(3, ft);
+ #endif
+     if (!same) {
++#if defined(__3DS__)
++        if (listSame && !copy && !e.pinned && !e.stateOnly && GXPC_DlRefillOn) e.arrayMiss = true;
++#endif
+         if (unwritten) e.hashAlways = true;  // changed behind the write stamps' back
+         return DL_FAIL(6);
+     }
+@@ -2607,7 +2739,7 @@
+ #if defined(__3DS__)
+             // 3DS port: only triangles are kept resident (the back end draws them in place;
+             // runs with per-vertex matrices too, their matrices worked out once per run).
+-            if (arena && nidx && r.cls == PRIM_TRIS &&
++            if (arena && nidx && r.cls == PRIM_TRIS && !e.refill &&
+ #else
+             if (arena && nidx &&
+ #endif
+@@ -2640,6 +2772,9 @@
+ #if defined(__3DS__)
+     if (e.pinned) s_dlEpoch++;  // its runs are about to go
+ #endif
++#if defined(__3DS__)
++    const bool arrayMiss = e.arrayMiss, refillTried = e.refillTried;
++#endif
+     e = DlEntry();
+     e.misses = misses;
+     e.hashAlways = hashAlways;
+@@ -2649,6 +2784,15 @@
+     // to 1024. Upstream's three free misses, reset by every successful reuse, let lists that
+     // change every frame or two be recorded again and again (35-40 ms a frame on Delfino Airstrip).
+     if (misses >= 1) e.skip = 32u << (misses - 1 < 5 ? misses - 1 : 5);
++    // one whose arrays alone changed is recorded again at once, for refilling (only the first time:
++    // if that does not hold, it backs off as above)
++    e.arrayMiss = arrayMiss;
++    e.refillTried = refillTried;
++    if (arrayMiss && GXPC_DlRefillOn) {
++        e.refillRec = true;
++        if (!refillTried) e.skip = 0;
++        e.refillTried = true;
++    }
+ #else
+     if (misses >= 3) e.skip = 4u << (misses - 3 < 8 ? misses - 3 : 8);
+ #endif
+@@ -2716,6 +2860,13 @@
+         a.be = g.arrayBigEndian[i];
+         e.arrays.push_back(a);
+     }
++#if defined(__3DS__)
++    if (e.refillRec && !e.stateOnly && !e.runs.empty()) e.refill = dlRefillPrepare(e);
++    e.refillRec = false;
++    if (!e.refill)
++        for (DlRun& r : e.runs) std::vector<uint8_t>().swap(r.src);
++    for (const DlRun& r : e.runs) e.bytes += r.src.size();
++#endif
+     for (const DlRun& r : e.runs) e.bytes += r.verts.size() + r.idx.size() * 4;
+ #if defined(__3DS__)
+     for (DlRun& r : e.runs) dlRunBox(r);
