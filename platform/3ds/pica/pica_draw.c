@@ -324,6 +324,11 @@ int pica_init(void)
 	shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
 	C3D_BindProgram(&s_prog);
 	gx_shader_uniforms();
+	/* Every vertex uniform sent once, as zero. citro3d sends only the ones set since, and vunif sets
+	 * only the ones whose value differs from citro3d's copy, which starts at zero: one first wanted
+	 * as zero was never sent, and the GPU kept what the program before left there (some black
+	 * effects came out lime green). The old start-up self-test had been sending them. */
+	for (int i = 0; i < C3D_FVUNIF_COUNT; i++) C3D_FVUnifSet(GPU_VERTEX_SHADER, i, 0.0f, 0.0f, 0.0f, 0.0f);
 	s_projShader = s_projWanted && s_uTQ >= 0 && s_uTQ1 >= 0;
 
 	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_W, EFB_TEX_H, GPU_RGBA8)) goto fail;
