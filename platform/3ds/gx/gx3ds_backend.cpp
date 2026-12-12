@@ -774,12 +774,6 @@ static void perfFrameEnd() {
 				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
 				        "map copies left out, %lu copies left out as the same as the last (%u maps)\n", (unsigned long)mapN,
 				        (unsigned long)mapMiss, (unsigned long)mapSkip, (unsigned long)s_mapSameSkips, unsigned(s_mapSameN));
-			{
-				uint32_t gr, gf, gk;
-				pica_goop_stats(&gr, &gf, &gk);
-				fprintf(stderr, "[perf]   goop maps read in place: %lu reads, %lu readbacks kept as fetched, %lu converted whole for a draw so far\n",
-				        (unsigned long)gr, (unsigned long)gk, (unsigned long)gf);
-			}
 			texInventory(frames);
 		}
 		renderThreadPerf(frames);
@@ -1770,7 +1764,6 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			return c->tex;
 		}
 	}
-	pica_goop_flush(ptr);  // a goop map read from its memory: its readback kept as fetched goes there first
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
 	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
 	// mipmaps = all). Without them a tiled texture seen far off at level 0 thrashes the GPU's texture
@@ -8352,13 +8345,7 @@ struct MapSame {
 	uint32_t clock;     // writeClock() at that copy
 	const PicaTex* tex;
 	bool fixed;         // two copies in a row in this run came out the same: left out
-	uint16_t fails;     // runs of the same inputs whose copies still changed, since the last left out
 };
-// Whether this copy's readback may stay as fetched (pica_efb_readback_lazy: the game reads a goop
-// map in place). The same-as-last check needs the copies converted while a map's inputs repeat;
-// a map that keeps changing under the same inputs (Pianta Village's burning goop) is checked only
-// 3 frames in 16 once it has failed 8 times.
-static bool s_mapLazyOk = true;
 static MapSame s_mapSameAt[kMapCopies];
 static void mpBegin() {
 	s_mpHash = 0x6D61705061737331ull;
@@ -8462,7 +8449,7 @@ static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float row
 			for (uint32_t i = 1; i < s_mapSameN; i++)
 				if (s_mapSameAt[i].frame < m->frame) m = &s_mapSameAt[i];
 		}
-		*m = MapSame{dest, 0, 0, 0, 0, nullptr, false, 0};
+		*m = MapSame{dest, 0, 0, 0, 0, nullptr, false};
 	}
 	uint64_t h = s_mpHash;
 	bool ok = can;
@@ -8490,10 +8477,7 @@ static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float row
 		// this copy texture) wrote what the copy before it did.
 		uint32_t tag;
 		m->fixed = pica_efb_readback_same(dest, &tag) && tag > m->runFrom;
-		if (!m->fixed && tag > m->runFrom && m->fails < 0xFFFF) m->fails++;
 	}
-	if (m->fixed) m->fails = 0;
-	s_mapLazyOk = !cont || (m->fails >= 8 && (s_rFrames & 15) >= 3);
 	m->hash = h;
 	m->frame = s_rFrames;
 	m->tex = c ? c->tex : nullptr;
@@ -8898,9 +8882,6 @@ static void pixMetricCount() {
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* mem = g.texImage[map];
 	if (!mem || fmt > 1) return;
-	// A goop map's readback may still be kept as fetched (pica_efb_readback_lazy): into the memory
-	// first, or this counts the map as it was before.
-	pica_goop_flush(mem);
 	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t((g.bp[BP_TEV_KSEL + 2 * i] & 15) | (g.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4);
 	for (int r = 0; r < 4; r++) {
 		const uint32_t ra = g.bp[BP_TEV_REG + 2 * r], bg = g.bp[BP_TEV_REG + 2 * r + 1];
@@ -10660,7 +10641,6 @@ static void renderCopy(const CopyRec* cr) {
 			memcpy(c->win, win, sizeof win);
 			// A goop map's copy the same as its last (mapSame): its texture and memory hold it already.
 			const bool readsBack = cfmt == 1 || (cfmt >= 8 && cfmt <= 10);
-			s_mapLazyOk = true;
 			const bool same = readsBack && !leftOut && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
 			if (!same) c->clock = writeClock();
 			// Alpha reads as 1 when the EFB format has none (anything but RGBA6_Z24, as sms-pc-port's
@@ -10698,7 +10678,6 @@ static void renderCopy(const CopyRec* cr) {
 				// front half, not the hardware's 32-byte tile units).
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
 				pica_efb_readback_tag(d, s_rFrames);
-				pica_efb_readback_lazy(d, s_mapLazyOk);
 			}
 			logCopyKind(c, ctrl, pix);
 		}
@@ -10850,7 +10829,6 @@ void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
-	pica_goop_forget_all();
 	pica_vram_new_stage();
 }
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {
