@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <unordered_map>
 #include <vector>
+#include <memory>
 
 namespace gx {
 
@@ -171,7 +172,18 @@ private:
 	std::vector<uint8_t> heap_;
 };
 static BatchBuf s_vdata;
-static std::vector<uint32_t> s_idx;    // indices into s_vdata
+// An allocator whose resize leaves new elements unwritten: the batch's indices are always written
+// right after they are made room for (appendDecoded copies 42,000 a frame for Bowser's bath alone).
+template <class T> struct NoInitAlloc : std::allocator<T> {
+	template <class U> struct rebind {
+		using other = NoInitAlloc<U>;
+	};
+	NoInitAlloc() = default;
+	template <class U> NoInitAlloc(const NoInitAlloc<U>&) {}
+	template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+	template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+};
+static std::vector<uint32_t, NoInitAlloc<uint32_t>> s_idx;  // indices into s_vdata
 static uint32_t s_bcount;              // vertices in the batch
 static uint32_t s_bstride;
 static uint32_t s_bfmt;
@@ -315,7 +327,7 @@ extern "C" float GXPC_CullFar;  // patch 0051: the profiler's far-geometry ceili
 extern "C" uint32_t GXPC_CullFarRuns, GXPC_CullFarVerts;
 static uint32_t s_perfCullRuns0, s_perfCullVerts0;
 extern "C" size_t GXPC_DlCacheBytes(void);
-extern "C" uint32_t GXPC_DlRefillStats[4];  // gx_fifo.cpp (sms-port patch 0061)
+extern "C" uint32_t GXPC_DlRefillStats[6];  // gx_fifo.cpp (sms-port patch 0061)
 extern "C" uint32_t GXPC_J3DPkgBytes(void);  // sms-port patch 0053: the compiled shapes' memory
 extern "C" __attribute__((weak)) int SMS3DS_MemReserveSpent(void);  // main.cpp: the heap's reserve given back
 extern "C" __attribute__((weak)) void SMS3DS_MemReserveRestore(void);
@@ -878,10 +890,12 @@ static void perfFrameEnd() {
 			        "linear free %u KB\n", d[0], d[2], d[3], d[1], unsigned(pica_linear_free() >> 10));
 		}
 		{  // lists whose arrays alone change, decoded again from them (gx_fifo.cpp, sms-port patch 0061)
-			static uint32_t r0[4];
+			static uint32_t r0[6];
 			const uint32_t* r = GXPC_DlRefillStats;
-			fprintf(stderr, "[perf]   lists refilled from their arrays: %.1f/frame, %.0f verts/frame decoded for them",
-			        double(r[0] - r0[0]) / frames, double(r[1] - r0[1]) / frames);
+			fprintf(stderr, "[perf]   lists refilled from their arrays: %.1f/frame, %.0f verts/frame decoded for them, "
+			        "%.1f attributes/frame decoded again, %.1f left (arrays unwritten)",
+			        double(r[0] - r0[0]) / frames, double(r[1] - r0[1]) / frames, double(r[4] - r0[4]) / frames,
+			        double(r[5] - r0[5]) / frames);
 			if (r[2] != r0[2])
 				fprintf(stderr, " | (CHECK) %lu verts compared with a full decode, %lu differed",
 				        (unsigned long)(r[2] - r0[2]), (unsigned long)(r[3] - r0[3]));

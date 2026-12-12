@@ -16,7 +16,7 @@
  #endif
  };
  // A command of a list that only sets state (J3D's material and vertex-format
-@@ -1963,6 +1972,16 @@
+@@ -1963,6 +1972,19 @@
      bool hashAlways = false;  // its bytes once changed with no write reported: compared on every call
  #if defined(__3DS__)
      bool pinned = false;  // a compiled shape draws its runs (native J3D): recording it again bumps s_dlEpoch
@@ -30,10 +30,13 @@
 +    bool refillRec = false;  // while recording: keep the runs' list bytes
 +    bool arrayMiss = false;  // it once missed with only its arrays changed
 +    bool refillTried = false;
++    // Refilled lists: a hash per 4 KB piece of each array's range (as `arrays`), as the vertices
++    // last decoded from it saw it; 0: not known.
++    std::vector<std::vector<uint64_t>> pieceHash;
  #endif
  };
  // The entries (stable addresses) and an open-addressing index of them by
-@@ -2077,6 +2096,17 @@
+@@ -2077,6 +2099,17 @@
      if (e.runs.empty() || e.runs.back().cls != cls || e.runs.back().fmt != S.fmt)
          e.runs.push_back(DlRun{cls, S.fmt, S.stride, 0, {}, {}});
      DlRun& r = e.runs.back();
@@ -51,16 +54,17 @@
      r.verts.insert(r.verts.end(), out, out + size_t(count) * S.stride);
      size_t at = r.idx.size();
      r.idx.resize(at + size_t(count) * 3);
-@@ -2215,6 +2245,91 @@
+@@ -2215,6 +2248,162 @@
  // nothing about game memory now (the game may have rewritten the list since the copy was made):
  // the entry's check time is left as it was, so a later call by address still hashes the list.
  #if defined(__3DS__)
 +}  // namespace gx
 +extern "C" {
 +// Array refill: on (settings.txt list_refill), and [perf] counters: lists refilled, vertices
-+// decoded for them, (check builds) vertices compared with a full decode and those that differed.
++// decoded for them, (check builds) vertices compared with a full decode and those that differed,
++// attributes decoded again and attributes left as they were (their arrays unwritten).
 +int GXPC_DlRefillOn = 1;
-+uint32_t GXPC_DlRefillStats[4];
++uint32_t GXPC_DlRefillStats[6];
 +}
 +namespace gx {
 +// After recording with refillRec: merges each run's vertices whose list bytes are the same (they
@@ -102,10 +106,59 @@
 +    }
 +    return true;
 +}
++// Whether array ai of a refilled list changed since its vertices were last decoded from it. Write
++// stamps are per 4 KB page, so a flush of the array next to it marks its first page (the bath's
++// normals and texture coordinates share one): when only a few of its pieces are marked, those are
++// hashed and compared; when most are, it is taken as changed without hashing.
++static bool dlArrayChanged(DlEntry& e, size_t ai) {
++    const DlArray& a = e.arrays[ai];
++    std::vector<uint64_t>& ph = e.pieceHash[ai];
++    const uint8_t* p = a.base + a.lo;
++    const uint32_t n = a.hi - a.lo, pieces = uint32_t(ph.size());
++    uint32_t marked = 0;
++    static std::vector<uint32_t> which;
++    which.clear();
++    for (uint32_t i = 0; i < pieces; i++) {
++        const uint32_t off = i << 12, len = std::min<uint32_t>(4096u, n - off);
++        if (!unwrittenSince(p + off, len, e.checkedClock)) which.push_back(i);
++    }
++    marked = uint32_t(which.size());
++    if (!marked) return false;
++    if (marked * 2 > pieces) {
++        for (uint64_t& h : ph) h = 0;
++        return true;
++    }
++    bool changed = false;
++    for (uint32_t i : which) {
++        const uint32_t off = i << 12, len = std::min<uint32_t>(4096u, n - off);
++        const uint64_t h = GXPC_HASH(p + off, len);
++        if (h != ph[i] || !h) changed = true;
++        ph[i] = h;
++    }
++    return changed;
++}
++static void dlPieceHashes(DlEntry& e) {
++    e.pieceHash.assign(e.arrays.size(), {});
++    for (size_t ai = 0; ai < e.arrays.size(); ai++) {
++        const DlArray& a = e.arrays[ai];
++        const uint32_t n = a.hi - a.lo;
++        for (uint32_t off = 0; off < n; off += 4096)
++            e.pieceHash[ai].push_back(GXPC_HASH(a.base + a.lo + off, std::min<uint32_t>(4096u, n - off)));
++    }
++}
 +// Decodes each run's vertices again from its list bytes and the arrays as they are now (the state
 +// that selects the readers, VCD and VAT, was compared already). False if the readers no longer
-+// give the format recorded.
++// give the format recorded. Only the attributes whose arrays a write stamp touched are decoded
++// again (the bath's texture coordinates are written once, its heights and normals every frame);
++// inline data and matrix indices come from the list's bytes, which are unchanged. Every attribute
++// is, when the write stamps are not trusted for this list or its periodic recheck is due.
 +static bool dlRefill(DlEntry& e) {
++    const bool all = !trustWriteStamps() || e.hashAlways || g_displayFrames - e.checkedFrame >= kDlRecheckFrames;
++    // each array's verdict, worked out once for all runs (0 unknown, 1 unchanged, 2 changed)
++    uint8_t verdict[16] = {};
++    if (all)
++        for (auto& ph : e.pieceHash)
++            for (uint64_t& h : ph) h = 0;
 +    for (DlRun& r : e.runs) {
 +        const VtxLayout& L = layoutFor(r.srcVat);
 +        DecSetup S;
@@ -116,8 +169,29 @@
 +            s_mtxPresent = S.mtxPresent;
 +        }
 +        uint8_t* out = r.verts.data();
-+        if (!L.pos.mode) memset(out, 0, r.verts.size());
-+        for (int k = 0; k < S.nops; k++) S.ops[k].fn(S.ops[k], r.src.data(), L.size, out, r.stride, r.nverts);
++        if (all && !L.pos.mode) memset(out, 0, r.verts.size());
++        for (int k = 0; k < S.nops; k++) {
++            const DecOp& o = S.ops[k];
++            if (!all) {
++                bool changed = false;
++                if (o.idxBytes && o.base) {
++                    changed = true;  // (no recorded range: decoded)
++                    for (size_t ai = 0; ai < e.arrays.size(); ai++)
++                        if (e.arrays[ai].slot == o.slot) {
++                            uint8_t& v = verdict[o.slot & 15];
++                            if (!v) v = dlArrayChanged(e, ai) ? 2 : 1;
++                            changed = v == 2;
++                            break;
++                        }
++                }
++                if (!changed) {
++                    GXPC_DlRefillStats[5]++;
++                    continue;
++                }
++            }
++            GXPC_DlRefillStats[4]++;
++            o.fn(o, r.src.data(), L.size, out, r.stride, r.nverts);
++        }
 +        GXPC_DlRefillStats[1] += r.nverts;
 +#if defined(GXPC_REFILL_CHECK)
 +        {
@@ -143,7 +217,7 @@
  static bool dlDataSame(DlEntry& e, const uint8_t* data, uint32_t size, bool copy, uint64_t ft);
  #endif
  static bool dlReusable(DlEntry& e, const uint8_t* data, uint32_t size, bool copy = false) {
-@@ -2266,7 +2381,21 @@
+@@ -2266,7 +2455,21 @@
              outside(e.arrays[i].base + e.arrays[i].lo, e.arrays[i].hi - e.arrays[i].lo);
      }
  #endif
@@ -165,7 +239,7 @@
      for (size_t i = 0; same && i < e.arrays.size(); i++)
          same = GXPC_HASH(e.arrays[i].base + e.arrays[i].lo, e.arrays[i].hi - e.arrays[i].lo) == e.arrays[i].hash;
  #if defined(__3DS__)
-@@ -2274,6 +2403,9 @@
+@@ -2274,6 +2477,9 @@
      dlFineAdd(3, ft);
  #endif
      if (!same) {
@@ -175,7 +249,7 @@
          if (unwritten) e.hashAlways = true;  // changed behind the write stamps' back
          return DL_FAIL(6);
      }
-@@ -2607,7 +2739,7 @@
+@@ -2607,7 +2813,7 @@
  #if defined(__3DS__)
              // 3DS port: only triangles are kept resident (the back end draws them in place;
              // runs with per-vertex matrices too, their matrices worked out once per run).
@@ -184,7 +258,7 @@
  #else
              if (arena && nidx &&
  #endif
-@@ -2640,6 +2772,9 @@
+@@ -2640,6 +2846,9 @@
  #if defined(__3DS__)
      if (e.pinned) s_dlEpoch++;  // its runs are about to go
  #endif
@@ -194,7 +268,7 @@
      e = DlEntry();
      e.misses = misses;
      e.hashAlways = hashAlways;
-@@ -2649,6 +2784,15 @@
+@@ -2649,6 +2858,15 @@
      // to 1024. Upstream's three free misses, reset by every successful reuse, let lists that
      // change every frame or two be recorded again and again (35-40 ms a frame on Delfino Airstrip).
      if (misses >= 1) e.skip = 32u << (misses - 1 < 5 ? misses - 1 : 5);
@@ -210,12 +284,13 @@
  #else
      if (misses >= 3) e.skip = 4u << (misses - 3 < 8 ? misses - 3 : 8);
  #endif
-@@ -2716,6 +2860,13 @@
+@@ -2716,6 +2934,14 @@
          a.be = g.arrayBigEndian[i];
          e.arrays.push_back(a);
      }
 +#if defined(__3DS__)
 +    if (e.refillRec && !e.stateOnly && !e.runs.empty()) e.refill = dlRefillPrepare(e);
++    if (e.refill) dlPieceHashes(e);
 +    e.refillRec = false;
 +    if (!e.refill)
 +        for (DlRun& r : e.runs) std::vector<uint8_t>().swap(r.src);
