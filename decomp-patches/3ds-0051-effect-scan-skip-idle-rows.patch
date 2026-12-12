@@ -1,0 +1,110 @@
+--- a/include/System/EmitterViewObj.hpp
++++ b/include/System/EmitterViewObj.hpp
+@@ -73,6 +73,12 @@
+ 	/* 0x368 */ TInfo* unk368[19];
+ 	/* 0x3B4 */ int unk3B4;
+ 	/* 0x3B8 */ JPAEmitterManager* unk3B8;
++#ifdef __3DS__
++	// 3DS port: rows (effect types) perform's scan must visit: one whose slots were offered by
++	// getAvailableIdx since, or that still had a slot flagged when last scanned (#108).
++	u8 mRowLive10[214];
++	u8 mRowLive368[19];
++#endif
+ };
+ 
+ class TEmitterViewObj : public JDrama::TViewObj {
+--- a/src/System/EmitterViewObj.cpp
++++ b/src/System/EmitterViewObj.cpp
+@@ -1,3 +1,4 @@
++#include <string.h>
+ #include <System/EmitterViewObj.hpp>
+ #include <JSystem/JParticle/JPAEmitterManager.hpp>
+ #include <JSystem/JParticle/JPAEmitter.hpp>
+@@ -185,6 +186,10 @@
+     : JDrama::TViewObj(name)
+     , unk3B8(nullptr)
+ {
++#ifdef __3DS__
++	memset(mRowLive10, 0, sizeof mRowLive10);
++	memset(mRowLive368, 0, sizeof mRowLive368);
++#endif
+ }
+ 
+ void TMarioParticleManager::createEffectInfoAry(int param_1)
+@@ -194,6 +199,10 @@
+ 		unk10[i] = new TInfo[unk3B4];
+ 	for (int i = 0; i < 19; ++i)
+ 		unk368[i] = new TInfo[unk3B4];
++#ifdef __3DS__
++	memset(mRowLive10, 0, sizeof mRowLive10);
++	memset(mRowLive368, 0, sizeof mRowLive368);
++#endif
+ }
+ 
+ void TMarioParticleManager::perform(u32 cue, JDrama::TGraphics* graphics)
+@@ -207,6 +216,13 @@
+ 			unk3B8->calc();
+ 
+ 		for (int i = 486; i < 505; ++i) {
++#ifdef __3DS__
++			// A row whose slots all lack the flag, now and last frame, and are unchanged since,
++			// leaves every slot as it is: skipped (the scan read ~7,500 slots a frame).
++			if (!mRowLive368[i - 486])
++				continue;
++			bool live = false;
++#endif
+ 			for (int j = 0; j < unk3B4; ++j) {
+ 				TInfo* info = &unk368[i - 486][j];
+ 				if ((info->mPrevFrameFlags & INFO_FLAG_UNK4)
+@@ -232,10 +248,23 @@
+ 				}
+ 				info->mPrevFrameFlags = info->mFlags;
+ 				info->offFlag(INFO_FLAG_UNK4);
++#ifdef __3DS__
++				live |= (info->mPrevFrameFlags & INFO_FLAG_UNK4) != 0;  // next frame sees it end
++#endif
+ 			}
++#ifdef __3DS__
++			mRowLive368[i - 486] = live;
++#endif
+ 		}
+ 
+ 		for (int i = 253; i < 467; ++i) {
++#ifdef __3DS__
++			// A row whose slots all lack the flag, now and last frame, and are unchanged since,
++			// leaves every slot as it is: skipped (the scan read ~7,500 slots a frame).
++			if (!mRowLive10[i - 253])
++				continue;
++			bool live = false;
++#endif
+ 			for (int j = 0; j < unk3B4; ++j) {
+ 				TInfo* info = &unk10[i - 253][j];
+ 				if ((info->mPrevFrameFlags & INFO_FLAG_UNK4)
+@@ -261,7 +290,13 @@
+ 				}
+ 				info->mPrevFrameFlags = info->mFlags;
+ 				info->offFlag(INFO_FLAG_UNK4);
++#ifdef __3DS__
++				live |= (info->mPrevFrameFlags & INFO_FLAG_UNK4) != 0;  // next frame sees it end
++#endif
+ 			}
++#ifdef __3DS__
++			mRowLive10[i - 253] = live;
++#endif
+ 		}
+ 	}
+ 
+@@ -674,6 +709,13 @@
+ int TMarioParticleManager::getAvailableIdx(s32 param_1, u8 param_2,
+                                            const void* param_3)
+ {
++#ifdef __3DS__
++	// Every write to a slot's flags follows this call for its row: perform's scan visits it.
++	if (param_2 == 3)
++		mRowLive368[param_1] = 1;
++	if (param_2 == 1)
++		mRowLive10[param_1] = 1;
++#endif
+ 	for (int i = 0; i < unk3B4; ++i) {
+ 		if (param_2 == 3 && unk368[param_1][i].mEmitter != nullptr
+ 		    && unk368[param_1][i].unk0 == param_3)
