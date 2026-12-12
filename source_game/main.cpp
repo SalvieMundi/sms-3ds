@@ -35,6 +35,7 @@ const char* pica_where(void);
 const char* pica_queue_state(void);
 uint32_t pica_frame_draws(void);
 int pica_selftest(void);
+int pica_init(void);
 void pica_vertex_bench(void);
 void pica_set_gpu_check(int on);
 void pica_set_split(int on);
@@ -2116,8 +2117,7 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "copy_arena_kb", v, sizeof v)) pica_set_copy_arena_kb((uint32_t)atoi(v));
 		if (setting_value(SMS_DIR "/autorun.txt", "vram_hog_kb", v, sizeof v)) pica_set_vram_hog_kb((uint32_t)atoi(v));
 	}
-	printf("GPU self-test... ");
-	// The picture's size and shape are fixed when the renderer starts, which the GPU test below does.
+	// The picture's size and shape are fixed when the renderer starts, which the GPU start below does.
 	// autorun.txt can give them too, to compare them without editing settings.txt.
 	{
 		const char* const kSet = s_settingsPath;
@@ -2149,8 +2149,20 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "glyph_dump", v, sizeof v) && strcmp(v, "on") == 0)
 			SMS3DS_DumpButtonGlyphs(SMS_DIR "/glyphs.ppm");
 	}
-	const bool gpuOk = pica_selftest() != 0;
-	printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
+	// autorun.txt gpu_selftest = on (testing): a few test frames, one draw path each, before the game,
+	// with a [gputest] log line per step, to find which one hangs the GPU. Off, the renderer just
+	// starts: the test's squares stayed on screen until the game's first frame.
+	char stOn[8] = "";
+	setting_value(SMS_DIR "/autorun.txt", "gpu_selftest", stOn, sizeof stOn);
+	bool gpuOk;
+	if (!strcmp(stOn, "on")) {
+		printf("GPU self-test... ");
+		gpuOk = pica_selftest() != 0;
+		printf(gpuOk ? "ok\n" : "HUNG: see log; game not started\n");
+	} else {
+		gpuOk = pica_init() != 0;
+		if (!gpuOk) printf("GPU start failed: see log; game not started\n");
+	}
 	// Touching the screen at launch times what a vertex costs the GPU under different vertex
 	// formats and memory ([vbench] lines, a few seconds); also autorun.txt vertex_bench = on.
 	char vbOn[8] = "";
