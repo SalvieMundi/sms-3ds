@@ -4016,7 +4016,7 @@ typedef struct {
 	PicaTex* tex;
 	uint8_t* dest;
 	uint16_t dw, dh, tilesPerRow;
-	uint8_t chan; /* 0-3: r, g, b, a; 4: luminance */
+	uint8_t chan; /* 0-3: r, g, b, a; 4: luminance; 6: depth (Z24X8); 7: depth left raw */
 	uint16_t tw, th; /* the copy texture's size (RGBA8) */
 	float x, y, w, h; /* the source rectangle, EFB pixels */
 	float wx, wy, ww, wh; /* the texture's EFB window (its latest copy's) */
@@ -4201,6 +4201,16 @@ static int rb_v(const Readback* r, int y)
  * map, 256x256 at 400x240: about 160x137 of the 256x256 texture's texels), and the fetch's
  * size is what the GPU transfers, the render thread invalidates and the convert reads from. The
  * sampled columns and rows are monotonic in x and y, so the ends bound them. */
+/* What a raw depth readback's destination starts with: the copy's layout, so the game thread can
+ * decode the few points it wants (pica_rb_raw_z24) instead of the render thread converting every
+ * texel (Sirena Beach's sun check: a 128x112 depth window a frame, for a handful of peeks). The
+ * magic's first byte is never 0xFF, which a converted Z24X8 buffer always starts with. */
+#define RB_RAW_MAGIC 0x5A574152u /* "RAWZ" */
+typedef struct {
+	uint32_t magic;
+	uint16_t dw, dh, tw, th, tc0, tr0, ncols, pad;
+	float x, y, w, h, wx, wy, ww, wh;
+} RbRawHdr;
 static int s_rbFull; /* the whole texture fetched, as before (pica_set_readback_full: profiling) */
 void pica_set_readback_full(int on) { s_rbFull = on; }
 static void readback_region(Readback* r)
@@ -4209,7 +4219,7 @@ static void readback_region(Readback* r)
 	r->tr0 = 0;
 	r->ncols = (uint16_t)(r->tw / 8);
 	r->nrows = (uint16_t)(r->th / 8);
-	if (r->chan == 6 || s_rbFull) return; /* a depth copy: the whole texture */
+	if (r->chan == 6 || (s_rbFull && r->chan != 7)) return; /* a depth copy: the whole texture */
 	const int u0 = rb_u(r, 0), u1 = rb_u(r, (r->dw < RB_MAX_W ? r->dw : RB_MAX_W) - 1);
 	const int v0 = rb_v(r, 0), v1 = rb_v(r, r->dh - 1);
 	const int c0 = (u0 < u1 ? u0 : u1) >> 3, c1 = (u0 < u1 ? u1 : u0) >> 3;
@@ -4218,6 +4228,13 @@ static void readback_region(Readback* r)
 	r->tr0 = (uint16_t)r0;
 	r->ncols = (uint16_t)(c1 - c0 + 1);
 	r->nrows = (uint16_t)(r1 - r0 + 1);
+	/* Left raw: only if the part fits the destination (its size / 64 is in tilesPerRow), with
+	 * the header pica_rb_raw_z24 reads. Else converted as a depth copy, the whole texture. */
+	if (r->chan == 7 && sizeof(RbRawHdr) + (uint32_t)r->ncols * 256 * r->nrows > (uint32_t)r->tilesPerRow * 64) {
+		r->chan = 6;
+		r->tilesPerRow = (uint16_t)((r->dw + 3) / 4);
+		readback_region(r);
+	}
 }
 
 static void readback_queue(void)
@@ -4342,17 +4359,23 @@ static void readback_rows_z24(const Readback* r)
 	const uint32_t rowBytes = (uint32_t)tw * 8 * 4, tileRow = (uint32_t)r->tilesPerRow * 64;
 	const float sx = r->w / r->dw, sy = r->h / r->dh;
 	const float ku = tw / r->ww, kv = th / r->wh;
+	/* Each column's texel offset, worked out once rather than on every row: the float maths and
+	 * conversion per pixel cost Sirena Beach ~2.7 ms a frame for its sun's 128x112 depth window. */
+	const int cw = dw < RB_MAX_W ? dw : RB_MAX_W;
+	for (int x = 0; x < cw; x++) {
+		int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
+		u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
+		const int ux = u & 7;
+		s_rbCol[x] = ((uint32_t)(u >> 3) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4;
+	}
 	for (int y = 0; y < dh; y++) {
 		int v = (int)((r->y + (y + 0.5f) * sy - r->wy) * kv);
 		v = v < 0 ? 0 : v > th - 1 ? th - 1 : v;
 		const int vy = v & 7;
 		const uint8_t* trow = r->buf + (uint32_t)(v >> 3) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
 		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (int x = 0; x < dw; x++) {
-			int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
-			u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
-			const int ux = u & 7;
-			const uint8_t* px = trow + ((uint32_t)(u >> 3) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4;
+		for (int x = 0; x < cw; x++) {
+			const uint8_t* px = trow + s_rbCol[x];
 			uint8_t* d = drow + (x >> 2) * 64 + (x & 3) * 2;
 			d[0] = 0xFF;
 			d[1] = px[2];
@@ -4380,6 +4403,14 @@ static void readback_finish(void)
 		end_mark(PICA_END_RB_INVAL);
 		if (r->chan == 6) {  /* a depth copy */
 			readback_rows_z24(r);
+			goto published;
+		}
+		if (r->chan == 7) {
+			RbRawHdr h = {RB_RAW_MAGIC, r->dw, r->dh, r->tw, r->th, r->tc0, r->tr0, r->ncols, 0,
+			              r->x, r->y, r->w, r->h, r->wx, r->wy, r->ww, r->wh};
+			memcpy(r->dest + sizeof h, r->buf, (uint32_t)r->ncols * 256 * r->nrows);
+			memcpy(r->dest, &h, sizeof h);
+		published:
 			if (r->done) {
 				__dmb();
 				*r->done = r->doneVal;
@@ -4430,6 +4461,30 @@ static void readback_finish(void)
 	}
 	if (s_nrbArrived) s_rbDumpAll = 0;
 	s_nrbArrived = 0;
+}
+
+void pica_efb_readback_raw_z(PicaTex* t, void* dest, uint32_t cap, int dw, int dh, float x, float y, float w, float h,
+                             volatile uint32_t* done, uint32_t doneVal)
+{
+	pica_efb_readback_flag(t, dest, dw, dh, (int)(cap / 64 > 0xFFFF ? 0xFFFF : cap / 64), 7, x, y, w, h, done, doneVal);
+}
+
+uint32_t pica_rb_raw_z24(const void* dest, int x, int y)
+{
+	const uint8_t* b = (const uint8_t*)dest;
+	RbRawHdr h;
+	memcpy(&h, b, sizeof h);
+	if (h.magic != RB_RAW_MAGIC) return 0xFFFFFFFFu; /* converted (it didn't fit): the caller reads Z24X8 */
+	/* The same sampling as readback_rows_z24 (rb_u, rb_v), at one point */
+	int u = (int)((h.x + (x + 0.5f) * (h.w / h.dw) - h.wx) * (h.tw / h.ww));
+	int v = (int)((h.y + (y + 0.5f) * (h.h / h.dh) - h.wy) * (h.th / h.wh));
+	u = u < 0 ? 0 : u > h.tw - 1 ? h.tw - 1 : u;
+	v = v < 0 ? 0 : v > h.th - 1 ? h.th - 1 : v;
+	const int ux = u & 7, vy = v & 7;
+	const uint8_t* px = b + sizeof h + (uint32_t)((v >> 3) - h.tr0) * h.ncols * 256u +
+	                    ((uint32_t)((u >> 3) - h.tc0) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2) +
+	                     (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3)) * 4;
+	return (uint32_t)px[2] << 16 | (uint32_t)px[1] << 8 | px[0];
 }
 
 uint32_t pica_readbacks(void) { return s_rbDone; }

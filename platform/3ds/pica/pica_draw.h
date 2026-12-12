@@ -172,6 +172,14 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
  * back, gx3ds_backend.cpp peekZ / peekColor). */
 void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
                             float w, float h, volatile uint32_t* done, uint32_t doneVal);
+/* A depth copy's readback left as the copy texture's own texels (the part covering the source
+ * rectangle), for a reader that wants only a few points of it: pica_rb_raw_z24 decodes one. dest
+ * holds cap bytes; if the part doesn't fit, the readback is converted as chan 6 instead (dw x dh,
+ * (dw + 3) / 4 tiles a row), which pica_rb_raw_z24 also reads. */
+void pica_efb_readback_raw_z(PicaTex* t, void* dest, uint32_t cap, int dw, int dh, float x, float y, float w, float h,
+                             volatile uint32_t* done, uint32_t doneVal);
+/* The depth (24 bits) at destination texel (x, y) of a readback written by pica_efb_readback_raw_z. */
+uint32_t pica_rb_raw_z24(const void* dest, int x, int y);
 /* The readback asked for dest this frame tagged (the backend's frame number), for
  * pica_efb_readback_same. */
 void pica_efb_readback_tag(const void* dest, uint32_t tag);
