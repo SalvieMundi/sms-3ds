@@ -1,0 +1,213 @@
+diff -ruN a/source/base.c b/source/base.c
+--- a/source/base.c
++++ b/source/base.c
+@@ -6,6 +6,26 @@
+ 
+ C3D_Context __C3D_Context;
+ 
++/* (sms-3ds) C3Di_SentEpoch: a new number whenever the command list part being written is not the
++ * one of the last call, or was started again. */
++static u32* s_epochBuf;
++static u32 s_epochOff;
++static u32 s_epoch = 1;
++u32 C3Di_SentEpoch(void)
++{
++	if (gpuCmdBuf != s_epochBuf || gpuCmdBufOffset < s_epochOff)
++	{
++		s_epoch++;
++		s_epochBuf = gpuCmdBuf;
++	}
++	s_epochOff = gpuCmdBufOffset;
++	return s_epoch;
++}
++void C3Di_SentForget(void)
++{
++	s_epoch++;
++}
++
+ static aptHookCookie hookCookie;
+ 
+ __attribute__((weak)) void C3Di_LightEnvUpdate(C3D_LightEnv* env)
+@@ -48,6 +68,7 @@
+ 		case APTHOOK_ONRESTORE:
+ 		{
+ 			C3Di_RenderQueueEnableVBlank();
++			C3Di_SentForget();
+ 			ctx->flags |= C3DiF_AttrInfo | C3DiF_BufInfo | C3DiF_Effect | C3DiF_FrameBuf
+ 				| C3DiF_Viewport | C3DiF_Scissor | C3DiF_Program | C3DiF_VshCode | C3DiF_GshCode
+ 				| C3DiF_TexAll | C3DiF_TexEnvBuf | C3DiF_TexEnvAll | C3DiF_LightEnv | C3DiF_Gas;
+@@ -81,6 +102,7 @@
+ 	if (ctx->flags & C3DiF_Active)
+ 		return false;
+ 
++	C3Di_SentForget();
+ 	cmdBufSize = (cmdBufSize + 0xF) &~ 0xF; // 0x10-byte align
+ 	ctx->cmdBufSize = cmdBufSize/4;
+ 	ctx->cmdBuf = (u32*)linearAlloc(cmdBufSize);
+diff -ruN a/source/buffers.c b/source/buffers.c
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -46,8 +46,37 @@
+ 	ctx->flags |= C3DiF_BufInfo;
+ }
+ 
++/* (sms-3ds) What the buffer registers were last given, in s_sentEpoch: a bind sends only the
++ * words that changed since (most draws change one buffer's offset), not all 37. */
++static C3D_BufInfo s_sent;
++static u32 s_sentEpoch;
++
+ void C3Di_BufInfoBind(C3D_BufInfo* info)
+ {
+-	GPUCMD_AddWrite(GPUREG_ATTRIBBUFFERS_LOC, info->base_paddr >> 3);
+-	GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFER0_OFFSET, (u32*)info->buffers, sizeof(info->buffers)/sizeof(u32));
++	const u32 epoch = C3Di_SentEpoch();
++	const int n = sizeof(info->buffers)/sizeof(u32);
++	if (s_sentEpoch != epoch || info->base_paddr != s_sent.base_paddr)
++	{
++		GPUCMD_AddWrite(GPUREG_ATTRIBBUFFERS_LOC, info->base_paddr >> 3);
++		GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFER0_OFFSET, (u32*)info->buffers, n);
++	} else
++	{
++		const u32* a = (const u32*)info->buffers;
++		const u32* b = (const u32*)s_sent.buffers;
++		int i = 0;
++		while (i < n)
++		{
++			if (a[i] == b[i])
++			{
++				i ++;
++				continue;
++			}
++			int j = i + 1;
++			while (j < n && a[j] != b[j]) j ++;
++			GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFER0_OFFSET + i, (u32*)&a[i], j - i);
++			i = j;
++		}
++	}
++	s_sent = *info;
++	s_sentEpoch = C3Di_SentEpoch();
+ }
+diff -ruN a/source/drawElements.c b/source/drawElements.c
+--- a/source/drawElements.c
++++ b/source/drawElements.c
+@@ -9,6 +9,40 @@
+ 
+ 	C3Di_UpdateContext();
+ 
++	/* (sms-3ds) The draw's fixed commands written straight into the command buffer: the same words
++	 * GPUCMD_AddWrite and GPUCMD_AddMaskedWrite would add (the value, then the header), without a
++	 * call for each; through them as before when the buffer has no room for all fifteen. */
++	u32* out = gpuCmdBuf + gpuCmdBufOffset;
++	if (gpuCmdBuf && gpuCmdBufOffset + 30 <= gpuCmdBufSize)
++	{
++#define W(reg, mask, val) (out[0] = (val), out[1] = GPUCMD_HEADER(0, (mask), (reg)), out += 2)
++		W(GPUREG_PRIMITIVE_CONFIG, 2, primitive != GPU_TRIANGLES ? primitive : GPU_GEOMETRY_PRIM);
++		W(GPUREG_RESTART_PRIMITIVE, 0xF, 1);
++		W(GPUREG_INDEXBUFFER_CONFIG, 0xF, (pa - base) | (type << 31));
++		W(GPUREG_NUMVERTICES, 0xF, count);
++		W(GPUREG_VERTEX_OFFSET, 0xF, 0);
++		if (primitive == GPU_TRIANGLES)
++		{
++			W(GPUREG_GEOSTAGE_CONFIG, 2, 0x100);
++			W(GPUREG_GEOSTAGE_CONFIG2, 2, 0x100);
++		}
++		W(GPUREG_START_DRAW_FUNC0, 1, 0);
++		W(GPUREG_DRAWELEMENTS, 0xF, 1);
++		W(GPUREG_START_DRAW_FUNC0, 1, 1);
++		if (primitive == GPU_TRIANGLES)
++		{
++			W(GPUREG_GEOSTAGE_CONFIG, 2, 0);
++			W(GPUREG_GEOSTAGE_CONFIG2, 2, 0);
++		}
++		W(GPUREG_VTX_FUNC, 0xF, 1);
++		W(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
++		W(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
++#undef W
++		gpuCmdBufOffset = out - gpuCmdBuf;
++		C3Di_GetContext()->flags |= C3DiF_DrawUsed;
++		return;
++	}
++
+ 	// Set primitive type
+ 	GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 2, primitive != GPU_TRIANGLES ? primitive : GPU_GEOMETRY_PRIM);
+ 	// Start a new primitive (breaks off a triangle strip/fan)
+diff -ruN a/source/effect.c b/source/effect.c
+--- a/source/effect.c
++++ b/source/effect.c
+@@ -87,20 +87,45 @@
+ 	e->fragOpShadow = f32tof16(scale+bias) | (f32tof16(-scale)<<16);
+ }
+ 
++/* (sms-3ds) What the effect registers were last given, in s_sentEpoch: a bind sends only the
++ * registers whose values changed (each draw's state usually changes one or two of the fourteen). */
++static C3D_Effect s_sent;
++static u32 s_sentEpoch;
++#define CHANGED(field) (!same || e->field != s_sent.field)
++
+ void C3Di_EffectBind(C3D_Effect* e)
+ {
+-	GPUCMD_AddWrite(GPUREG_DEPTHMAP_ENABLE, e->zBuffer ? 1 : 0);
+-	GPUCMD_AddWrite(GPUREG_FACECULLING_CONFIG, e->cullMode & 0x3);
+-	GPUCMD_AddIncrementalWrites(GPUREG_DEPTHMAP_SCALE, (u32*)&e->zScale, 2);
+-	GPUCMD_AddIncrementalWrites(GPUREG_FRAGOP_ALPHA_TEST, (u32*)&e->alphaTest, 4);
+-	GPUCMD_AddMaskedWrite(GPUREG_GAS_DELTAZ_DEPTH, 0x8, (u32)GPU_MAKEGASDEPTHFUNC((e->depthTest>>4)&7) << 24);
+-	GPUCMD_AddWrite(GPUREG_BLEND_COLOR, e->blendClr);
+-	GPUCMD_AddWrite(GPUREG_BLEND_FUNC, e->alphaBlend);
+-	GPUCMD_AddWrite(GPUREG_LOGIC_OP, e->clrLogicOp);
+-	GPUCMD_AddMaskedWrite(GPUREG_COLOR_OPERATION, 7, e->fragOpMode);
+-	GPUCMD_AddWrite(GPUREG_FRAGOP_SHADOW, e->fragOpShadow);
+-	GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_TEST1, 1, e->earlyDepth ? 1 : 0);
+-	GPUCMD_AddWrite(GPUREG_EARLYDEPTH_TEST2, e->earlyDepth ? 1 : 0);
+-	GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_FUNC, 1, e->earlyDepthFunc);
+-	GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_DATA, 0x7, e->earlyDepthRef);
++	const int same = s_sentEpoch == C3Di_SentEpoch();
++	if (CHANGED(zBuffer))
++		GPUCMD_AddWrite(GPUREG_DEPTHMAP_ENABLE, e->zBuffer ? 1 : 0);
++	if (CHANGED(cullMode))
++		GPUCMD_AddWrite(GPUREG_FACECULLING_CONFIG, e->cullMode & 0x3);
++	if (CHANGED(zScale) || CHANGED(zOffset))
++		GPUCMD_AddIncrementalWrites(GPUREG_DEPTHMAP_SCALE, (u32*)&e->zScale, 2);
++	if (CHANGED(alphaTest) || CHANGED(stencilMode) || CHANGED(stencilOp) || CHANGED(depthTest))
++		GPUCMD_AddIncrementalWrites(GPUREG_FRAGOP_ALPHA_TEST, (u32*)&e->alphaTest, 4);
++	if (!same || ((e->depthTest >> 4) & 7) != ((s_sent.depthTest >> 4) & 7))
++		GPUCMD_AddMaskedWrite(GPUREG_GAS_DELTAZ_DEPTH, 0x8, (u32)GPU_MAKEGASDEPTHFUNC((e->depthTest>>4)&7) << 24);
++	if (CHANGED(blendClr))
++		GPUCMD_AddWrite(GPUREG_BLEND_COLOR, e->blendClr);
++	if (CHANGED(alphaBlend))
++		GPUCMD_AddWrite(GPUREG_BLEND_FUNC, e->alphaBlend);
++	if (CHANGED(clrLogicOp))
++		GPUCMD_AddWrite(GPUREG_LOGIC_OP, e->clrLogicOp);
++	if (CHANGED(fragOpMode))
++		GPUCMD_AddMaskedWrite(GPUREG_COLOR_OPERATION, 7, e->fragOpMode);
++	if (CHANGED(fragOpShadow))
++		GPUCMD_AddWrite(GPUREG_FRAGOP_SHADOW, e->fragOpShadow);
++	if (CHANGED(earlyDepth))
++	{
++		GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_TEST1, 1, e->earlyDepth ? 1 : 0);
++		GPUCMD_AddWrite(GPUREG_EARLYDEPTH_TEST2, e->earlyDepth ? 1 : 0);
++	}
++	if (CHANGED(earlyDepthFunc))
++		GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_FUNC, 1, e->earlyDepthFunc);
++	if (CHANGED(earlyDepthRef))
++		GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_DATA, 0x7, e->earlyDepthRef);
++	s_sent = *e;
++	s_sentEpoch = C3Di_SentEpoch();
+ }
++#undef CHANGED
+diff -ruN a/source/internal.h b/source/internal.h
+--- a/source/internal.h
++++ b/source/internal.h
+@@ -137,6 +137,13 @@
+ }
+ 
+ void C3Di_UpdateContext(void);
++
++/* (sms-3ds) Registers known to hold what was last sent: a bind that finds them so sends only the
++ * words that changed. Trusted only within one part of one command list (a new part, a list
++ * started again from its start, or C3Di_SentForget starts a new epoch), so a part that never ran
++ * cannot leave them wrong for long. */
++u32 C3Di_SentEpoch(void);
++void C3Di_SentForget(void);
+ void C3Di_AttrInfoBind(C3D_AttrInfo* info);
+ void C3Di_BufInfoBind(C3D_BufInfo* info);
+ void C3Di_FrameBufBind(C3D_FrameBuf* fb);

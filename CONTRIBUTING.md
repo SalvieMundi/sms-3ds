@@ -22,7 +22,7 @@ The steps are in the README's [Building from source](README.md#building-from-sou
 which script to run again after a change to which folder. Two rules:
 
 - **The submodules are never edited.** Changes to the game go in `decomp-patches/`, changes to
-  sms-pc-port in `patches/sms-port/`, as patch files the scripts apply to copies under `build/`.
+  sms-pc-port in `patches/sms-port/`, changes to citro3d in `patches/citro3d/`, as patch files the scripts apply to copies under `build/`.
 - **A `.cia` for your own tests:** `make MODE=game cia ISO=/path/to/GMSE01.iso`, after
   `scripts/cia/build_tools.sh` (macOS) or with `makerom` and `bannertool` on your `PATH`.
 
