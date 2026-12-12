@@ -4093,6 +4093,46 @@ typedef struct {
 } RbSame;
 static RbSame s_rbSame[RB_SAME_MAX];
 static int s_nrbSame;
+/* Each readback destination's change number: moved once a readback has been written into it, for
+ * what the GX thread works out from that memory and keeps while it stays (the goop counters). The
+ * memory changes otherwise only when the game sets it up, at a stage's start. */
+#define RB_GEN_MAX 32
+static struct {
+	const uint8_t* dest;
+	uint32_t bytes;
+	volatile uint32_t gen;
+} s_rbGen[RB_GEN_MAX];
+static uint32_t s_rbGenNext = 1, s_rbGenSlot;
+static void rb_written(const uint8_t* dest, uint32_t bytes)
+{
+	__dmb(); /* its texels before its number */
+	for (int i = 0; i < RB_GEN_MAX; i++)
+		if (s_rbGen[i].dest == dest && s_rbGen[i].bytes == bytes) {
+			s_rbGen[i].gen = s_rbGenNext++;
+			return;
+		}
+	const int i = (int)(s_rbGenSlot++ % RB_GEN_MAX);
+	s_rbGen[i].gen = 0;
+	__dmb();
+	s_rbGen[i].dest = dest;
+	s_rbGen[i].bytes = bytes;
+	__dmb();
+	s_rbGen[i].gen = s_rbGenNext++;
+}
+/* The newest number of a readback written into any part of [p, p + bytes) (they only grow). */
+uint32_t pica_readback_gen(const void* p, uint32_t bytes)
+{
+	const uint8_t* lo = (const uint8_t*)p;
+	uint32_t g = 0;
+	for (int i = 0; i < RB_GEN_MAX; i++) {
+		const uint32_t gi = s_rbGen[i].gen;
+		__dmb();
+		const uint8_t* d = s_rbGen[i].dest;
+		if (d && d < lo + bytes && lo < d + s_rbGen[i].bytes && gi > g) g = gi;
+	}
+	return g;
+}
+
 void pica_efb_readback_tag(const void* dest, uint32_t tag)
 {
 	for (int i = 0; i < s_nrbCur; i++)
@@ -4358,6 +4398,7 @@ static void readback_finish(void)
 			for (uint32_t k = 0; k < bytes; k++) before += r->dest[k] > 100;
 		if (s_rbDone == 0) rb_dump("cpu", r);
 		readback_rows(r);
+		rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
 		if (r->tag) rb_same_note(r, bytes);
 		if (s_rbDumpAll) {
 			char tag[16];

@@ -66,6 +66,10 @@ static uint32_t s_tevSymChecks, s_tevSymCompiles, s_tevSymUsed;  // tevSymImprov
 // Pixel metrics (pixMetricCount): counting since a clear (GX thread), its pixels passed and
 // triangles; the value a draw-sync callback reads (game thread, streamTokenPoll).
 static bool s_pmActive, s_pmInToken;
+// The goop counters' saved results (pixMetricCount): kept while the map's memory takes no readback
+// (pica_readback_gen) and the stage stays (a new stage's maps are set up where the last one's were).
+static std::atomic<uint32_t> s_pmStage{0};
+static uint32_t s_pmHistReused, s_pmRasterReused;
 static uint32_t s_pmCount, s_pmTris, s_pmTokenValue;
 static uint32_t s_tevEntries;
 // Vertex reuse in the resident runs drawn (runReuse): what the GPU's post-transform vertex cache
@@ -7912,6 +7916,8 @@ static void renderThreadPerf(double frames) {
 		fprintf(stderr, "[perf]   render thread: off (%s), records drawn on the game thread as queued | queue %.0f "
 		        "KB/frame\n", s_rtWanted ? "could not start" : "Left held at launch", kb);
 	}
+	fprintf(stderr, "[perf]   goop counters: %lu histograms and %lu rasterized counts reused so far (map unchanged)\n",
+	        (unsigned long)s_pmHistReused, (unsigned long)s_pmRasterReused);
 	static uint32_t s_toHeap0;
 	fprintf(stderr, "[perf]   %s thread queueing (in batch): registers %.2f, vertices %.2f, indices %.2f ms/frame | "
 	        "%.1f batches/frame moved out of the queue\n", streamOn() ? "GX" : "game", s_perfAvgMs[PERF_QSTATE], s_perfAvgMs[PERF_QVERT],
@@ -8728,8 +8734,14 @@ static void renderMain(void*) {
 // triangles rasterised at pixel centres (GX's top-left rule) with the GX thread's matrices, and
 // the map texel under each (nearest) tested. Texgens other than a plain matrix one count 0, as
 // every such draw did before.
+// floorf's result as an int, without the library call (for values well inside int's range).
+static inline int floorInt(float f) {
+	const int i = int(f);
+	return i - (float(i) > f);
+}
 template <class Pass>
-static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, Pass&& passes) {
+static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, uint64_t memoKey,
+                                Pass&& passes) {
 	const uint32_t tg = g.xfReg[XFR_TEXGEN + coord];
 	const uint32_t tproj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
 	if (type != 0 || (g.xfReg[XFR_DUALTEX] & 1) || !(row == 0 || (row >= 5 && row <= 12))) return 0;
@@ -8786,10 +8798,12 @@ static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint
 		return o;
 	};
 	auto texel = [&](int x, int y) -> int {
+		// (sizes are powers of two, as GX textures here are: masks, not the ARM11's software division)
 		auto wrap = [](int c, int n, uint32_t mode) {
-			if (mode == 1) return ((c % n) + n) % n;
+			const bool pow2 = (n & (n - 1)) == 0;
+			if (mode == 1) return pow2 ? c & (n - 1) : ((c % n) + n) % n;
 			if (mode == 2) {
-				const int p = ((c % (2 * n)) + 2 * n) % (2 * n);
+				const int p = pow2 ? c & (2 * n - 1) : ((c % (2 * n)) + 2 * n) % (2 * n);
 				return p < n ? p : 2 * n - 1 - p;
 			}
 			return c < 0 ? 0 : c >= n ? n - 1 : c;
@@ -8826,16 +8840,46 @@ static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint
 				const float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
 				const float iw = l0 * a.iw + l1 * b.iw + l2 * c.iw;
 				const float u = (l0 * a.u + l1 * b.u + l2 * c.u) / iw, v = (l0 * a.v + l1 * b.v + l2 * c.v) / iw;
-				if (passes(texel(int(floorf(u)), int(floorf(v))))) count++;
+				if (passes(texel(floorInt(u), floorInt(v)))) count++;
 			}
 		}
 	};
-	if (s_bArena) {
-		for (const IdxSpan& sp : s_bSpans)
-			for (uint32_t k = 0; k + 2 < sp.n; k += 3) tri(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
-	} else {
-		for (size_t k = 0; k + 2 < s_idx.size(); k += 3) tri(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
-	}
+	auto each = [&](auto&& f) {
+		if (s_bArena) {
+			for (const IdxSpan& sp : s_bSpans)
+				for (uint32_t k = 0; k + 2 < sp.n; k += 3) f(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
+		} else {
+			for (size_t k = 0; k + 2 < s_idx.size(); k += 3) f(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
+		}
+	};
+	// The count stays as it was while the map's memory, the stage and the draw's setup (memoKey) and
+	// its vertices where they land on screen with their texel coordinates all do: the counters draw
+	// the same meshes from the same place every frame.
+	struct RasterMemo {
+		const uint8_t* mem;
+		uint64_t key;
+		uint32_t count;
+	};
+	static RasterMemo s_rm[8];
+	static uint32_t s_rmNext;
+	memoKey ^= uint64_t(mode0 & 0xF) << 24 ^ (uint64_t(w) << 12 | h) ^ uint64_t(fmt) << 40;
+	auto mixf = [&](const SV& o) {
+		uint32_t b[5];
+		memcpy(b, &o, sizeof b);
+		for (uint32_t x : b) memoKey = (memoKey ^ x) * 1099511628211ull;
+	};
+	each([&](uint32_t a, uint32_t b, uint32_t c) {
+		mixf(vert(a));
+		mixf(vert(b));
+		mixf(vert(c));
+	});
+	for (const RasterMemo& e : s_rm)
+		if (e.mem == mem && e.key == memoKey) {
+			s_pmRasterReused++;
+			return e.count;
+		}
+	each(tri);
+	s_rm[s_rmNext++ & 7] = {mem, memoKey, count};
 	return count;
 }
 
@@ -8909,7 +8953,26 @@ static void pixMetricCount() {
 	// (a word at a time: goop maps are mostly clean, and a zero word is four clean texels)
 	static uint32_t hist[256];
 	memset(hist, 0, sizeof hist);
-	if (quad) {
+	// A map's histogram stays as it was while its memory does: most frames, its copy was left out as
+	// the same as the last and nothing was read back into it (9.7 ms of Bianco Hills' GX thread a
+	// frame on a New 3DS counted them all again).
+	struct HistMemo {
+		const uint8_t* mem;
+		uint32_t gen, stage, shape;
+		uint32_t hist[256];
+	};
+	static HistMemo s_hm[8];
+	static uint32_t s_hmNext;
+	const uint32_t gen = pica_readback_gen(mem, fmt == 1 ? w * h : w * h / 2), stage = s_pmStage.load(std::memory_order_relaxed);
+	const uint32_t shape = w << 16 | h << 4 | fmt;
+	HistMemo* hm = nullptr;
+	if (quad)
+		for (HistMemo& e : s_hm)
+			if (e.mem == mem && e.shape == shape && e.stage == stage) hm = &e;
+	if (hm && hm->gen == gen) {
+		memcpy(hist, hm->hist, sizeof hist);
+		s_pmHistReused++;
+	} else if (quad) {
 		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
 		uint32_t zeroWords = 0, i = 0;
 		if ((uintptr_t(mem) & 3) == 0) {
@@ -8932,6 +8995,12 @@ static void pixMetricCount() {
 			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
 		}
 		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
+		if (!hm) {
+			hm = &s_hm[s_hmNext++ & 7];
+			hm->mem = mem, hm->shape = shape, hm->stage = stage;
+		}
+		hm->gen = gen;
+		memcpy(hm->hist, hist, sizeof hist);
 	}
 	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
 	uint64_t key = 1469598103934665603ull;
@@ -8983,7 +9052,7 @@ static void pixMetricCount() {
 		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
 			if (hist[v] && passes(v)) count += hist[v];
 	} else {
-		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, passes);
+		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, key ^ (uint64_t(gen) << 32 | stage), passes);
 	}
 	s_pmCount += count;
 	if (s_verbose) {  // each map's count about every 5 s
@@ -10829,6 +10898,7 @@ void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
+	gx::s_pmStage.fetch_add(1);
 	pica_vram_new_stage();
 }
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {
