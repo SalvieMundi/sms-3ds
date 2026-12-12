@@ -4342,17 +4342,23 @@ static void readback_rows_z24(const Readback* r)
 	const uint32_t rowBytes = (uint32_t)tw * 8 * 4, tileRow = (uint32_t)r->tilesPerRow * 64;
 	const float sx = r->w / r->dw, sy = r->h / r->dh;
 	const float ku = tw / r->ww, kv = th / r->wh;
+	/* Each column's texel offset, worked out once rather than on every row: the float maths and
+	 * conversion per pixel cost Sirena Beach ~2.7 ms a frame for its sun's 128x112 depth window. */
+	const int cw = dw < RB_MAX_W ? dw : RB_MAX_W;
+	for (int x = 0; x < cw; x++) {
+		int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
+		u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
+		const int ux = u & 7;
+		s_rbCol[x] = ((uint32_t)(u >> 3) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4;
+	}
 	for (int y = 0; y < dh; y++) {
 		int v = (int)((r->y + (y + 0.5f) * sy - r->wy) * kv);
 		v = v < 0 ? 0 : v > th - 1 ? th - 1 : v;
 		const int vy = v & 7;
 		const uint8_t* trow = r->buf + (uint32_t)(v >> 3) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
 		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (int x = 0; x < dw; x++) {
-			int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
-			u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
-			const int ux = u & 7;
-			const uint8_t* px = trow + ((uint32_t)(u >> 3) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4;
+		for (int x = 0; x < cw; x++) {
+			const uint8_t* px = trow + s_rbCol[x];
 			uint8_t* d = drow + (x >> 2) * 64 + (x & 3) * 2;
 			d[0] = 0xFF;
 			d[1] = px[2];
