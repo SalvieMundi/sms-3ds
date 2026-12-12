@@ -112,7 +112,7 @@ The ones a player may want:
 - `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,
   turning the console turns the aim.
 - `gyro_sensitivity_h`, `gyro_sensitivity_v`: how far the aim turns for each degree the console
-  turns, side to side (0.6 by default) and up and down (0.67); 1.0 is one to one.
+  turns, side to side (0.7 by default) and up and down (0.67); 1.0 is one to one.
 - `debug_input = on`: the port's debug and test controls (the touch screen, L + SELECT, buttons
   held at launch). Off by default.
 

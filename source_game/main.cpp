@@ -851,7 +851,7 @@ static const char kDefaultSettings[] =
     "# (on/off), as far as the console turns times the sensitivity, side to side (_h) and up and down\n"
     "# (_v); 1.0 is one to one.\n"
     "gyro = on\n"
-    "gyro_sensitivity_h = 0.6\n"
+    "gyro_sensitivity_h = 0.7\n"
     "gyro_sensitivity_v = 0.67\n"
     "\n"
     "# What touching the bottom right of the bottom screen low down runs (debug_input = on): the game\n"
