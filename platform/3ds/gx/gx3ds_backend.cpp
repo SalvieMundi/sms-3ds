@@ -8898,6 +8898,9 @@ static void pixMetricCount() {
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* mem = g.texImage[map];
 	if (!mem || fmt > 1) return;
+	// A goop map's readback may still be kept as fetched (pica_efb_readback_lazy): into the memory
+	// first, or this counts the map as it was before.
+	pica_goop_flush(mem);
 	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t((g.bp[BP_TEV_KSEL + 2 * i] & 15) | (g.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4);
 	for (int r = 0; r < 4; r++) {
 		const uint32_t ra = g.bp[BP_TEV_REG + 2 * r], bg = g.bp[BP_TEV_REG + 2 * r + 1];
