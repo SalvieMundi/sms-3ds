@@ -51,6 +51,12 @@ extern volatile int pad3ds_zr_opposite;
 // The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
 // 15 unless it says otherwise): within it a stick reads centred.
 extern volatile int pad3ds_stick_deadzone;
+// Gyroscope aiming (#88; settings.txt gyro, gyro_sensitivity_h/_v): how far the console has turned
+// since the last call, in degrees times the sensitivities (yaw: right positive; pitch: aiming up positive).
+// PADRead takes it once a frame into sms3ds_gyro_yaw / sms3ds_gyro_pitch for the game's aim code.
+extern volatile int pad3ds_gyro;
+extern volatile float pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v;
+void pad3ds_gyro_take(float* yawDeg, float* pitchDeg);
 // Set by the main thread when quitting: the game thread stops at its next PADRead.
 extern volatile int pad3ds_quit;
 // Called by the game thread at each PADRead, at the start of its frame and before the frame's

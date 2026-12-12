@@ -30,6 +30,9 @@ extern "C" void PADSetSamplingRate(unsigned long) {}
 extern "C" void PADControlMotor(s32, u32) {}
 extern "C" void PADControlAllMotors(const u32*) {}
 
+extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch;
+float sms3ds_gyro_yaw, sms3ds_gyro_pitch;
+
 extern "C" u32 PADRead(PADStatus* status)
 {
 	// Suspended (the HOME Menu): the game waits here until it is back.
@@ -43,6 +46,9 @@ extern "C" u32 PADRead(PADStatus* status)
 	Pad3DSStatus in;
 	pad3ds_read(&in);
 	pad3ds_input_frame(&in);  // recorded, or the replay's instead
+	// This frame's gyroscope turn, for the game's aim code (decomp patch 3ds-0053): taken every frame,
+	// used or not, so a turn made outside the aiming modes never lands on entering one.
+	pad3ds_gyro_take(&sms3ds_gyro_yaw, &sms3ds_gyro_pitch);
 
 	for (int i = 0; i < 4; i++) {
 		memset(&status[i], 0, sizeof status[i]);

@@ -1,6 +1,7 @@
 #include "pad_3ds.h"
 #include <3ds.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* A stick on the GameCube's scale (the Circle Pad and the C-stick report about -156..156, the
@@ -117,10 +118,77 @@ void sms3ds_park(void)
 }
 volatile int pad3ds_parked;
 
+/* Gyroscope aiming (#88): the main thread adds up how far the console has turned since the game last
+ * looked, in degrees (yaw: turning right is positive; pitch: tilting the top away, aiming up, is
+ * positive), and the game thread takes it once a frame (pad3ds_gyro_take, from PADRead). Turned into
+ * angles rather than stick pushes, so the aim turns as far as the console does times the settings. */
+volatile int pad3ds_gyro = 1;
+volatile float pad3ds_gyro_sensitivity_h = 0.7f, pad3ds_gyro_sensitivity_v = 0.67f;
+static float s_gyroYaw, s_gyroPitch; /* under s_lock */
+static float s_gyroCoef;             /* raw units per degree a second (HID) */
+static u64 s_gyroTick;
+static int s_gyroState; /* 0 not started, 1 first reading next, 2 running, -1 unavailable */
+static float s_biasX, s_biasY; /* the sensor's reading when still, degrees a second */
+
+static void gyro_poll(void)
+{
+	if (!pad3ds_gyro || s_gyroState < 0) return;
+	if (s_gyroState == 0) {
+		if (R_FAILED(HIDUSER_EnableGyroscope()) || R_FAILED(HIDUSER_GetGyroscopeRawToDpsCoefficient(&s_gyroCoef))
+		    || s_gyroCoef <= 0.0f) {
+			s_gyroState = -1;
+			return;
+		}
+		s_gyroState = 1;
+		s_gyroTick = svcGetSystemTick();
+		return;
+	}
+	const u64 now = svcGetSystemTick();
+	float dt = (float)(now - s_gyroTick) / (float)SYSCLOCK_ARM11;
+	s_gyroTick = now;
+	if (dt > 0.1f) dt = 0.1f; /* (a suspend or a long stall: not a turn) */
+	angularRate r;
+	hidGyroRead(&r);
+	/* The sensor reads about a degree a second on every axis when still (measured on a New 3DS), which
+	 * left in creeps the aim. The offset is tracked while the console is still (within 4 degrees a
+	 * second of it) over about two seconds, and taken off; what is left under a degree a second is
+	 * noise. Axes: turning right reads negative on y (so yaw is -y), and x as it reads is the game's
+	 * pitch (checked on the console: up and down felt right, side to side wanted flipping). */
+	const float rx = (float)r.x / s_gyroCoef, ry = (float)r.y / s_gyroCoef;
+	if (s_gyroState == 1) s_biasX = rx, s_biasY = ry, s_gyroState = 2;
+	const float k = dt / 2.0f;
+	static float s_unsettled; /* seconds in a row away from the offset */
+	if (fabsf(rx - s_biasX) < 4.0f && fabsf(ry - s_biasY) < 4.0f) {
+		s_biasX += (rx - s_biasX) * k, s_biasY += (ry - s_biasY) * k;
+		s_unsettled = 0.0f;
+	} else if ((s_unsettled += dt) > 3.0f) {
+		/* (the first reading came while the console was moving: start the offset over from here) */
+		s_biasX = rx, s_biasY = ry, s_unsettled = 0.0f;
+	}
+	const float dz = 1.0f;
+	float yaw = -(ry - s_biasY), pitch = rx - s_biasX;
+	yaw = fabsf(yaw) < dz ? 0.0f : yaw;
+	pitch = fabsf(pitch) < dz ? 0.0f : pitch;
+	LightLock_Lock(&s_lock);
+	s_gyroYaw += yaw * dt;
+	s_gyroPitch += pitch * dt;
+	LightLock_Unlock(&s_lock);
+}
+
+void pad3ds_gyro_take(float* yawDeg, float* pitchDeg)
+{
+	LightLock_Lock(&s_lock);
+	*yawDeg = s_gyroYaw * pad3ds_gyro_sensitivity_h;
+	*pitchDeg = s_gyroPitch * pad3ds_gyro_sensitivity_v;
+	s_gyroYaw = s_gyroPitch = 0.0f;
+	LightLock_Unlock(&s_lock);
+}
+
 void pad3ds_poll(void)
 {
 	Pad3DSStatus st;
 	read_now(&st);
+	gyro_poll();
 	LightLock_Lock(&s_lock);
 	s_latest = st;
 	LightLock_Unlock(&s_lock);
@@ -139,7 +207,6 @@ void pad3ds_read(Pad3DSStatus* out)
  * session can be played again. autorun.txt input_replay = <file>: the game's pad state from that file
  * instead, frame by frame, and the game quits after the last. Frames, not seconds: a replay keeps its
  * place whatever the speed. The game thread only fills a ring; the status thread writes it out. */
-#include <stdio.h>
 #include <stdlib.h>
 typedef struct {
 	uint32_t f;
