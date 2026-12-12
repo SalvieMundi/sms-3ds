@@ -110,12 +110,17 @@ SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlP
 endif
 SMSLIBS  += -Wl,--whole-archive $(TOPDIR)/build/libsms_game.a $(TOPDIR)/build/libsms_platform.a $(TOPDIR)/build/libsms_gx.a -Wl,--no-whole-archive $(TOPDIR)/build/linktest/gx_stubs.o
 endif
-LIBS     := $(SMSLIBS) -lcitro3d -lctru -lm
+# citro3d: our build of the pinned submodule (scripts/build_citro3d.sh), not the system's.
+C3DLIB   := $(TOPDIR)/build/citro3d/lib/libcitro3d.a
+ifeq ($(wildcard $(C3DLIB)),)
+$(error $(C3DLIB) missing: run scripts/build_citro3d.sh)
+endif
+LIBS     := $(SMSLIBS) $(C3DLIB) -lctru -lm
 # PGO=gen (scripts/build_game_lib.sh): the profile's run time, which writes the counts at the quit.
 ifeq ($(PGO),gen)
-LIBS     := $(SMSLIBS) -lgcov -lcitro3d -lctru -lm
+LIBS     := $(SMSLIBS) -lgcov $(C3DLIB) -lctru -lm
 endif
-LIBDIRS  := $(PORTLIBS) $(CTRULIB)
+LIBDIRS  := $(TOPDIR)/build/citro3d $(PORTLIBS) $(CTRULIB)
 
 #---------------------------------------------------------------------------------
 ifneq ($(BUILD),$(notdir $(CURDIR)))

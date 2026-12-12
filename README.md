@@ -131,16 +131,18 @@ scripts/build_platform_lib.sh -j8   # build/libsms_platform.a: sms-pc-port's SDK
 scripts/undefined_symbols.sh        # what the game needs from the layers below it
 scripts/link_test.sh                # build/linktest/gx_stubs.o (its trial link then fails: expected)
 scripts/build_gx_lib.sh             # build/libsms_gx.a: GX's front half and the 3DS renderer
+scripts/build_citro3d.sh            # build/citro3d/lib/libcitro3d.a: citro3d with patches/citro3d/ applied
 make MODE=game -j8                  # sms3ds.3dsx
 ```
 
-The submodules (`decomp/`, `ext/sms-pc-port/`) are never modified: the scripts patch copies of
+The submodules (`decomp/`, `ext/sms-pc-port/`, `ext/citro3d/`) are never modified: the scripts patch copies of
 them under `build/`. What to run again after a change:
 
 - `source_game/`, `platform/3ds/pica/` or `shaders/`: `make MODE=game` only (they are the app's).
 - `platform/3ds/*.c*`: `scripts/build_platform_lib.sh`; `platform/3ds/gx/`: `scripts/build_gx_lib.sh`.
 - `decomp-patches/`: `scripts/apply_patches.sh`, then the game library.
 - `patches/sms-port/`: `scripts/prepare_pcport.sh`, then all three libraries.
+- `patches/citro3d/`: `scripts/build_citro3d.sh`, then `make MODE=game`.
 
 A local build's icon can be any 48x48 PNG at `meta/icon.png` (not in the repository). With the
 tools that `scripts/cia/build_tools.sh` builds (macOS, with mingw-w64 for the Windows ones),
@@ -157,8 +159,10 @@ platform/3ds/      3DS stand-ins for the GameCube SDK: pad, DSP audio, disc, mov
 shaders/           PICA200 vertex shaders (.v.pica)
 decomp/            the decompilation (chasem-dev/sms-english), a submodule
 ext/sms-pc-port/   the PC port (chasem-dev/sms-pc-port), a submodule
+ext/citro3d/       citro3d (devkitPro/citro3d, v1.7.1, the version devkitPro ships), a submodule
 decomp-patches/    3DS-only edits to the decomp
 patches/sms-port/  3DS-only edits to sms-pc-port
+patches/citro3d/   edits to citro3d (fewer GPU commands a draw)
 scripts/           the build steps; scripts/cia/: the CIA builder and the release packaging
 docs/              PORTING.md (prior art, design), STAGE1.md, audio-3ds.md, native-j3d.md
 source/            the first bring-up app (make without MODE=game)
