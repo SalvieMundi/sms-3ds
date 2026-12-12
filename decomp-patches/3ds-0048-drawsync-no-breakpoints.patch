@@ -1,0 +1,37 @@
+--- a/src/System/DrawSyncManager.cpp
++++ b/src/System/DrawSyncManager.cpp
+@@ -199,8 +199,10 @@
+ void TDrawSyncManager::drawSyncCallbackSub(u16 param_1)
+ {
+ 	if (param_1 == 0) {
++#if !defined(__3DS__)  // (3DS port: the token only moved the breakpoint FIFO on: see pushBreakPoint)
+ 		if (!(mFlags & 2))
+ 			OSSendMessage(&mMessageQueue, (void*)(size_t)param_1, 1);
++#endif
+ 		return;
+ 	}
+ 
+@@ -209,14 +211,23 @@
+ 		if (it->mCallback != nullptr && it->mRangeStart <= param_1
+ 		    && param_1 <= it->mRangeEnd) {
+ 			it->mCallback->drawSyncCallback(param_1);
++#if !defined(__3DS__)
+ 			if (!(mFlags & 2))
+ 				OSSendMessage(&mMessageQueue, (void*)(size_t)param_1, 1);
++#endif
+ 			return;
+ 		}
+ }
+ 
+ void TDrawSyncManager::pushBreakPoint()
+ {
++#if defined(__3DS__)
++	// 3DS port: GX breakpoints do nothing here (GXEnableBreakPt is empty), so the FIFO pointer this
++	// queues for the draw-sync thread is never used; the flush handed the GX stream's chunk over early
++	// and the message woke another emulated thread, for nothing. The draw-sync tokens around these
++	// calls (GXSetDrawSync, and their callbacks: the goop counter) still work as before.
++	return;
++#endif
+ 	if (mFlags & 3)
+ 		return;
+ 
