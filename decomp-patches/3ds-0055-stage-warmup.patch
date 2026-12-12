@@ -1,0 +1,30 @@
+--- a/src/System/MarDirectorDirect.cpp
++++ b/src/System/MarDirectorDirect.cpp
+@@ -87,6 +87,13 @@
+ 
+ // TODO: 99.7%, frame 0x158 vs retail 0x198 (TGraphics sits 0x40 higher, a
+ // dead low region) and r29/r30 swapped. Body from upstream (98.5 -> 99.7).
++#if defined(__3DS__)
++// The stage's warm-up (#111, main.cpp, settings.txt stage_warmup): its first frames after loading
++// are the port's first sight of everything in view and come slowly; the port keeps them off the
++// screen (the transition's cover stays) until frames settle. The game itself runs as ever.
++extern "C" void SMS3DS_StageReady(void);
++extern "C" void SMS3DS_StageFrame(void);
++#endif
+ int TMarDirector::direct()
+ {
+ 	int dt = 600 / (int)SMSGetVSyncTimesPerSec();
+@@ -106,7 +113,13 @@
+ 			GXPC_PrepareStage(gpApplication.mCurrArea.getStage());
+ #endif
+ 		unk260 = true;
++#if defined(__3DS__)
++		SMS3DS_StageReady();
++#endif
+ 	}
++#if defined(__3DS__)
++	SMS3DS_StageFrame();
++#endif
+ 
+ 	u32 desiredAppState = TApplication::APP_STATE_DEFAULT;
+ 

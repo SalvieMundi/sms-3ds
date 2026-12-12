@@ -318,6 +318,51 @@ static bool mario_where(float* p, int* deg)
 	return true;
 }
 
+// The stage's warm-up (#111; decomp patch 3ds-0055, MarDirectorDirect.cpp; settings.txt stage_warmup):
+// a stage's first frames after loading are the port's first sight of everything in view (textures
+// converted and uploaded, display lists cached) and come slowly, hundreds of milliseconds each. They
+// are kept off the top screen, which keeps the transition's cover, from the stage's first frame
+// until two frames in a row come in under 80 ms (a New 3DS plays at 30 to 50), or 5 s at most. The
+// game runs as ever: a frame is a tick or two however long it takes, so the opening loses a few.
+static bool s_warmupOn = true;
+static int s_warm;  // 0 off, 1 the stage's first frame, 2 timing
+static u64 s_warmStart, s_warmLast;
+static int s_warmFrames, s_warmCalm;
+static uint32_t s_warmFrom;
+extern "C" uint32_t GX3DS_GameFrameRecording(void);
+extern "C" void GX3DS_HideFrames(uint32_t from, uint32_t to);
+extern "C" void SMS3DS_AudioHold(int on);
+extern "C" void SMS3DS_StageReady(void)
+{
+	if (!s_warmupOn) return;
+	s_warm = 1;
+	s_warmFrom = GX3DS_GameFrameRecording();
+	GX3DS_HideFrames(s_warmFrom, 0xFFFFFFFFu);
+	SMS3DS_AudioHold(1);
+	s_warmStart = svcGetSystemTick();
+	s_warmFrames = s_warmCalm = 0;
+}
+extern "C" void SMS3DS_StageFrame(void)
+{
+	if (!s_warm) return;
+	const u64 now = svcGetSystemTick();
+	if (s_warm == 1) {  // (the frame the stage was set up in: its clock starts at the next)
+		s_warm = 2, s_warmLast = now;
+		return;
+	}
+	const double ms = (double)(now - s_warmLast) * 1000.0 / SYSCLOCK_ARM11;
+	const double total = (double)(now - s_warmStart) * 1000.0 / SYSCLOCK_ARM11;
+	s_warmLast = now;
+	s_warmFrames++;
+	s_warmCalm = ms < 80.0 ? s_warmCalm + 1 : 0;
+	if (s_warmCalm < 2 && total < 5000.0) return;
+	GX3DS_HideFrames(s_warmFrom, GX3DS_GameFrameRecording() - 1);  // (this frame on, shown)
+	SMS3DS_AudioHold(0);
+	fprintf(stderr, "[3ds] stage warm-up: %d frames hidden, %.0f ms (%s)\n", s_warmFrames + 1, total,
+	        s_warmCalm >= 2 ? "settled" : "the most allowed");
+	s_warm = 0;
+}
+
 // On the game thread at its PADRead (pad3ds_frame_hook), before the frame's game code moves Mario:
 // the teleport the main thread posted.
 static void teleport_now()
@@ -850,6 +895,10 @@ static const char kDefaultSettings[] =
     "# The Circle Pad's and the C-stick's dead zone, out of about 156 to the edge: within it a stick\n"
     "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
     "stick_deadzone = 15\n"
+    "\n"
+    "# A stage's first frames, slow while everything in view is seen for the first time, spent with the\n"
+    "# stage frozen before its opening starts (on/off).\n"
+    "stage_warmup = on\n"
     "\n"
     "# Tapping FLUDD's tank on the bottom screen switches nozzles, as X does (on/off; with the HUD on\n"
     "# the bottom screen).\n"
@@ -1857,6 +1906,8 @@ int main()
 		}
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
+		s_warmupOn = !(setting_value(s_settingsPath, "stage_warmup", v, sizeof v) && strcmp(v, "off") == 0);
+		fprintf(stderr, "[3ds] stage warm-up: %s (stage_warmup)\n", s_warmupOn ? "on" : "off");
 		fprintf(stderr, "[3ds] tapping FLUDD's tank on the bottom screen switches nozzles: %s (touch_fludd)\n",
 		        s_touchFludd ? "on" : "off");
 	}

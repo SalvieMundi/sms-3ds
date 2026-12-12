@@ -3953,6 +3953,9 @@ void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale)
 	if (s_nFrameCopies < MAX_VIEW_COPIES) s_frameCopies[s_nFrameCopies++] = dst;
 }
 
+static int s_presentHide;
+void pica_present_hide(int on) { s_presentHide = on != 0; }
+
 void pica_present(void)
 {
 	if (!pica_init()) return;
@@ -3970,13 +3973,14 @@ void pica_present(void)
 	}
 	s_botShown = s_botDrawn;
 	s_botDrawn = 0;
-	/* The EFB texture as one quad over the whole top screen (4:3: its middle, the sides cleared). */
-	if (s_aspect43) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB8: 0x000000FF is blue) */
+	/* The EFB texture as one quad over the whole top screen (4:3: its middle, the sides cleared). A
+	 * hidden frame (pica_present_hide: a stage's warm-up) leaves the top screen's picture as it was. */
+	if (s_aspect43 && !s_presentHide) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB8: 0x000000FF is blue) */
 	draw_on(s_top);
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;
 	if (s_view > 0 && s_view <= s_nLastFrameCopies) show = &s_lastFrameCopies[s_view - 1]->tex;
-	draw_efb_quad(1, show);
+	if (!s_presentHide) draw_efb_quad(1, show);
 	end_mark(PICA_END_PASS);
 	/* No ring flush: the frame's end writes back the whole linear heap (ovl_frame_end, and
 	 * C3D_FrameEnd(0) without overlap), rings included. Flushed again here by range, the ring's

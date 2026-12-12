@@ -110,6 +110,9 @@ The ones a player may want:
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
+- `stage_warmup`: `on` (the default) or `off`: a stage's first frames, slow while everything in view
+  is seen for the first time, are not shown (the screen keeps the loading cover) and its sound waits,
+  so it starts smoothly. The start of its opening fade or wipe is cut by as much.
 - `touch_fludd`: `on` (the default) or `off`: tapping FLUDD's tank on the bottom screen switches
   nozzles, as X does (with the HUD on the bottom screen).
 - `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,

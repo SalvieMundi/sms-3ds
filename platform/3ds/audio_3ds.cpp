@@ -254,6 +254,7 @@ u32 s_read;           // snapshots applied
 float s_credit;
 u32 s_minLeft = ~0u;  // the fewest snapshots left waiting after a frame's, in this window
 u32 s_paceFrames;
+volatile int s_warmHold;              // SMS3DS_AudioHold: the stage warm-up's frames are hidden
 u32 s_lastPublished, s_quietFrames;  // DSP frames since the audio thread last wrote a snapshot
 bool s_held;                          // ... so many that the channels are paused
 ndspWaveBuf s_sinkWb[kSinkBufs];
@@ -617,6 +618,20 @@ void pace()
 	const u32 p = s_published;
 	__dmb();
 	if (!p) return;
+	// The stage warm-up: no blocks are asked for (ndsp_frame), so JAudio's sequencer waits where it
+	// is, and the voices stay paused. Its long frames would otherwise let the audio thread fall
+	// behind and catch up in bursts, pausing and resuming the music over and over.
+	if (s_warmHold) {
+		if (!s_held) {
+			s_held = true;
+			for (int c = 0; c < kHwChans; c++)
+				if (s_feed[c].playing) ndspChnSetPaused(c, true);
+		}
+		s_lastPublished = p;
+		s_read = p;
+		s_quietFrames = 0;
+		return;
+	}
 	// No snapshot for 40 frames (196 ms): the audio thread is held up (a load reads the disc with
 	// the emulated CPU held). Pause the channels rather than hold their notes on: on the GameCube the
 	// sequencer would have moved on, and the software mixer would have run dry and gone quiet.
@@ -672,7 +687,7 @@ void ndsp_frame(void*)
 	if (s_dspFrames++ == 0) fprintf(stderr, "[audio] the ndsp thread's frame callback runs on core %d\n", (int)svcGetProcessorID());
 	if (s_sinkStarted) {
 		const int q = port_audio_out_queued();
-		if (q < kSinkTarget) {
+		if (q < kSinkTarget && !s_warmHold) {
 			if (s_blocksBy == kDriver)
 				LightEvent_Signal(&s_blockDue);  // JAudio's next block, on core 2
 			else
@@ -1891,4 +1906,11 @@ void __wrap__ZN8JASystem6Kernel19registerMixCallbackEPFPslEh(s16* (*cb)(s32), u8
 	s_thpMix = cb;
 	__real__ZN8JASystem6Kernel19registerMixCallbackEPFPslEh(cb ? &thp_mix : NULL, mode);
 	__audio_lock_exit(NULL, NULL);
+}
+
+// main.cpp's stage warm-up: hold the sound while its frames are hidden, so the music starts with the
+// first frame shown.
+extern "C" void SMS3DS_AudioHold(int on)
+{
+	s_warmHold = on;
 }
