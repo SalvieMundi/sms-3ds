@@ -51,6 +51,9 @@ extern volatile int pad3ds_zr_opposite;
 // The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
 // 15 unless it says otherwise): within it a stick reads centred.
 extern volatile int pad3ds_stick_deadzone;
+// Buttons a tap on the bottom screen's HUD presses (main.cpp, #90: FLUDD's tank is X), P3DS_* bits:
+// the next PADRead adds them to that one game frame and clears them, so a tap is one press.
+extern volatile uint32_t pad3ds_touch_buttons;
 // Gyroscope aiming (#88; settings.txt gyro, gyro_sensitivity_h/_v): how far the console has turned
 // since the last call, in degrees times the sensitivities (yaw: right positive; pitch: aiming up positive).
 // PADRead takes it once a frame into sms3ds_gyro_yaw / sms3ds_gyro_pitch for the game's aim code.
