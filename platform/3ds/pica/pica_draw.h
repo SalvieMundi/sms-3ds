@@ -303,6 +303,9 @@ void pica_clear_rect(float x, float y, float w, float h, uint32_t rgba, uint32_t
 
 /* Ends and presents the frame in progress (a GX display copy): the EFB onto the top screen. */
 void pica_present(void);
+/* The next pica_present's frame kept off the top screen (1), which keeps its last picture: a stage's
+ * warm-up (gx3ds_backend.cpp, GX3DS_HideFrames). */
+void pica_present_hide(int on);
 
 /* Draws and drops made because the ring or command buffer was full (for the status screen). */
 uint32_t pica_dropped(void);

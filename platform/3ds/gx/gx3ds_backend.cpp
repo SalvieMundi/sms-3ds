@@ -10282,6 +10282,17 @@ static bool streamOn() { return s_streamOn; }
 // Game thread (or the threads taking turns with it): the frame it records, counted there (the GX
 // thread's s_gFrames lags while it parses the queue).
 uint32_t gameFrameRecording() { return (s_streamOn ? s_sFramesSent : s_gFrames) + 1; }
+extern "C" uint32_t GX3DS_GameFrameRecording(void) { return gameFrameRecording(); }
+
+// Frames kept off the top screen, by the numbers gameFrameRecording gives (main.cpp: a stage's
+// warm-up, #111): the render side presents them without drawing them there, so the screen keeps
+// the picture before them (the transition's cover). from > to: none.
+static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};
+extern "C" void GX3DS_HideFrames(uint32_t from, uint32_t to)
+{
+	s_hideTo.store(to, std::memory_order_relaxed);
+	s_hideFrom.store(from, std::memory_order_release);
+}
 extern "C" uint32_t GX3DS_GameFramesSent(void) { return gameFrameRecording() - 1; }  // (THPPlayer's PlayControl)
 extern "C" uint64_t GXPC_OpTicks[10];
 extern uint32_t GXPC_WrAll[2][3], GXPC_WrSame[2][3], GXPC_BpSame[256], GXPC_CpSame[256];  // patch 0022
@@ -10830,6 +10841,8 @@ static void renderCopy(const CopyRec* cr) {
 		if (disp) {
 			{
 				PerfScope ps(PERF_PRESENT);
+				const uint32_t fr = s_rFrames + 1, from = s_hideFrom.load(std::memory_order_acquire);
+				pica_present_hide(fr >= from && fr <= s_hideTo.load(std::memory_order_relaxed));
 				pica_present();
 			}
 			perfFrameEnd();
