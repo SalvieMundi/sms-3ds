@@ -312,6 +312,8 @@ extern "C" uint32_t GXPC_DlFineCount[8];
 extern "C" uint32_t GXPC_DlCalls, GXPC_DlHits, GXPC_DlVerts, GXPC_DlRecords, GXPC_DlNew, GXPC_DlUncached;
 extern "C" uint32_t GXPC_J3DStats[16];  // native J3D (patch 0035, gx_fifo.cpp)
 extern "C" uint32_t GXPC_J3DPkgStats[4];  // its compiled shapes (patch 0037): drawn from, made, not compilable, kept
+extern "C" uint32_t GXPC_GuardStats[8];   // fixed-number guards firing (#101, gx_fifo.cpp)
+static uint32_t s_texEvicts;              // textures evicted for the budget (evictTextures, #101)
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
 extern "C" uint64_t GXPC_DlHashed;
@@ -644,6 +646,21 @@ static void perfFrameEnd() {
 				        "[perf]   native J3D compiled shapes per frame: %.1f shapes drawn from them, %.1f made, %.1f not "
 				        "compilable; %lu kept\n",
 				        pk[0], pk[1], pk[2], (unsigned long)GXPC_J3DPkgStats[3]);
+			{  // #101: how often each fixed-number guard fires
+				static uint32_t g0[9];
+				double gd[9];
+				for (int i = 0; i < 9; i++) {
+					const uint32_t v = i < 8 ? GXPC_GuardStats[i] : s_texEvicts;
+					gd[i] = (v - g0[i]) / frames;
+					g0[i] = v;
+				}
+				fprintf(stderr,
+				        "[perf]   guards per frame: list back-offs begun %.2f, calls run uncached by them %.1f | compiled "
+				        "shapes banned %.2f, draws refused by a ban %.1f | all compiled shapes dropped (a list of theirs "
+				        "recorded again) %.2f | hash-always flags set %.2f | list cache full %.2f | byte order changed "
+				        "%.2f | textures evicted %.2f\n",
+				        gd[0], gd[1], gd[2], gd[3], gd[4], gd[5], gd[6], gd[7], gd[8]);
+			}
 			static uint64_t t0[8], h0;
 			double t[8], tall = 0;
 			for (int i = 0; i < 8; i++) {
@@ -1357,6 +1374,7 @@ static void evictTextures() {
 		s_texBytes -= pica_tex_bytes(victim->second.tex);
 		pica_tex_free(victim->second.tex);
 		s_texCache.erase(victim);
+		s_texEvicts++;
 	}
 }
 

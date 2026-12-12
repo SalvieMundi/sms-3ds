@@ -1,0 +1,28 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -195,11 +195,14 @@
+ 
+ // ------------------------------------------------------------------ memory write stamps
+ // Every write the GPU side is told about (cache flushes, DVD and ARAM
+-// transfers) stamps the 4 KiB pages it covers with a running clock, so a
++// transfers) stamps the 1 KiB pages it covers with a running clock, so a
+ // cached decode can tell cheaply whether its source bytes may have changed.
+ // The first 64 MiB from the memory window's base are tracked (MEM1); other
+ // memory always counts as written.
+-enum : uint32_t { kStampShift = 12, kStampPages = (64u << 20) >> kStampShift };
++// 3DS port: 1 KiB, not 4: the game flushes data it changes every frame from pages it shares with
++// models that never change, and with 4 KiB pages ~100 compiled-shape draws a frame on Bianco Hills
++// were refused as changed with bytes that were not (#101). (256 KB of stamps instead of 64.)
++enum : uint32_t { kStampShift = 10, kStampPages = (64u << 20) >> kStampShift };
+ static std::atomic<uint32_t> s_pageStamp[kStampPages];
+ static std::atomic<uint32_t> s_writeClock{1};
+ 
+@@ -2307,7 +2310,7 @@
+     return true;
+ }
+ // Whether array ai of a refilled list changed since its vertices were last decoded from it. Write
+-// stamps are per 4 KB page, so a flush of the array next to it marks its first page (the bath's
++// stamps are per 1 KB page, so a flush of the array next to it marks its first page (the bath's
+ // normals and texture coordinates share one): when only a few of its pieces are marked, those are
+ // hashed and compared; when most are, it is taken as changed without hashing.
+ static bool dlArrayChanged(DlEntry& e, size_t ai) {
