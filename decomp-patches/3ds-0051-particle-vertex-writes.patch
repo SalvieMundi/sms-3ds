@@ -1,0 +1,348 @@
+--- a/libs/JSystem/src/JParticle/JPADrawVisitor.cpp
++++ b/libs/JSystem/src/JParticle/JPADrawVisitor.cpp
+@@ -1,3 +1,4 @@
++#include <string.h>
+ #include <JSystem/JParticle/JPADrawVisitor.hpp>
+ #include <JSystem/JParticle/JPAExTexShape.hpp>
+ #include <JSystem/JParticle/JPAResourceManager.hpp>
+@@ -12,6 +13,33 @@
+ #include <dolphin/gx.h>
+ #include <macros.h>
+ 
++#if defined(__3DS__)
++// 3DS port: a particle vertex (position and texture coordinate, five floats) as one write into the
++// GX pipe, not five: each inline writer reloads and stores the pipe's length again (the build uses
++// -fno-strict-aliasing), and particles write thousands of these a frame. The same bytes, in the same
++// order; when the pipe has no room, the original calls.
++static inline void JpaPosTex(f32 x, f32 y, f32 z, f32 s, f32 t)
++{
++	const uint32_t len = GXPC_PipeLen;
++	if (len + 20 <= GXPC_PipeFast) {
++		const f32 v[5] = {x, y, z, s, t};
++		uint8_t* p = GXPC_PipeBuf + len;
++		for (int i = 0; i < 5; i++) {
++			uint32_t u;
++			memcpy(&u, &v[i], 4);
++			u = __builtin_bswap32(u);
++			memcpy(p + i * 4, &u, 4);
++		}
++		GXPC_PipeLen = len + 20;
++		return;
++	}
++	GXPosition3f32(x, y, z);
++	GXTexCoord2f32(s, t);
++}
++#else
++#define JpaPosTex(x, y, z, s, t) (GXPosition3f32(x, y, z), GXTexCoord2f32(s, t))
++#endif
++
+ JPADrawClipBoard* JPADrawContext::pcb;
+ 
+ // from tww, fabricated?
+@@ -350,14 +378,10 @@
+ 	MTXMultVec(dc->pcb->mViewMtx, &pt, &pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -394,14 +418,10 @@
+ 	MTXMultVec(dc->pcb->mViewMtx, &pt, &pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -433,14 +453,10 @@
+ 	MTXMultVecSR(dc->pcb->mViewMtx, &pt, &pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ void JPADrawExecRotYBillBoard::exec(const JPADrawContext* dc,
+@@ -478,14 +494,10 @@
+ 	MTXMultVecSR(dc->pcb->mViewMtx, &pt, &pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -708,14 +720,10 @@
+ 	particle->getGlobalPosition(pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -785,14 +793,10 @@
+ 	particle->getGlobalPosition(pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -868,22 +872,14 @@
+ 	particle->getGlobalPosition(pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 8);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+-	GXPosition3f32(offs[4].x + pt.x, offs[4].y + pt.y, offs[4].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[5].x + pt.x, offs[5].y + pt.y, offs[5].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[6].x + pt.x, offs[6].y + pt.y, offs[6].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[7].x + pt.x, offs[7].y + pt.y, offs[7].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[4].x + pt.x, offs[4].y + pt.y, offs[4].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[5].x + pt.x, offs[5].y + pt.y, offs[5].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[6].x + pt.x, offs[6].y + pt.y, offs[6].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[7].x + pt.x, offs[7].y + pt.y, offs[7].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -961,22 +957,14 @@
+ 	particle->getGlobalPosition(pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 8);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+-	GXPosition3f32(offs[4].x + pt.x, offs[4].y + pt.y, offs[4].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[5].x + pt.x, offs[5].y + pt.y, offs[5].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[6].x + pt.x, offs[6].y + pt.y, offs[6].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[7].x + pt.x, offs[7].y + pt.y, offs[7].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[4].x + pt.x, offs[4].y + pt.y, offs[4].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[5].x + pt.x, offs[5].y + pt.y, offs[5].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[6].x + pt.x, offs[6].y + pt.y, offs[6].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[7].x + pt.x, offs[7].y + pt.y, offs[7].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -1026,14 +1014,10 @@
+ 	MTXMultVec(dc->pcb->mViewMtx, &pt, &pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -1067,14 +1051,10 @@
+ 	particle->getGlobalPosition(pt);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+-	GXPosition3f32(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(offs[0].x + pt.x, offs[0].y + pt.y, offs[0].z + pt.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(offs[1].x + pt.x, offs[1].y + pt.y, offs[1].z + pt.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(offs[2].x + pt.x, offs[2].y + pt.y, offs[2].z + pt.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(offs[3].x + pt.x, offs[3].y + pt.y, offs[3].z + pt.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -1115,22 +1095,14 @@
+ 	particle->getGlobalPosition(pos);
+ 
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 8);
+-	GXPosition3f32(pt[0].x + pos.x, pt[0].y + pos.y, pt[0].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(pt[1].x + pos.x, pt[1].y + pos.y, pt[1].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(pt[2].x + pos.x, pt[2].y + pos.y, pt[2].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(pt[3].x + pos.x, pt[3].y + pos.y, pt[3].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+-	GXPosition3f32(pt[4].x + pos.x, pt[4].y + pos.y, pt[4].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
+-	GXPosition3f32(pt[5].x + pos.x, pt[5].y + pos.y, pt[5].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
+-	GXPosition3f32(pt[6].x + pos.x, pt[6].y + pos.y, pt[6].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
+-	GXPosition3f32(pt[7].x + pos.x, pt[7].y + pos.y, pt[7].z + pos.z);
+-	GXTexCoord2f32(dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(pt[0].x + pos.x, pt[0].y + pos.y, pt[0].z + pos.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(pt[1].x + pos.x, pt[1].y + pos.y, pt[1].z + pos.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(pt[2].x + pos.x, pt[2].y + pos.y, pt[2].z + pos.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(pt[3].x + pos.x, pt[3].y + pos.y, pt[3].z + pos.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
++	JpaPosTex(pt[4].x + pos.x, pt[4].y + pos.y, pt[4].z + pos.z, dc->pcb->mTexCoords[0].x, dc->pcb->mTexCoords[0].y);
++	JpaPosTex(pt[5].x + pos.x, pt[5].y + pos.y, pt[5].z + pos.z, dc->pcb->mTexCoords[1].x, dc->pcb->mTexCoords[1].y);
++	JpaPosTex(pt[6].x + pos.x, pt[6].y + pos.y, pt[6].z + pos.z, dc->pcb->mTexCoords[2].x, dc->pcb->mTexCoords[2].y);
++	JpaPosTex(pt[7].x + pos.x, pt[7].y + pos.y, pt[7].z + pos.z, dc->pcb->mTexCoords[3].x, dc->pcb->mTexCoords[3].y);
+ 	GXEnd();
+ }
+ 
+@@ -1142,8 +1114,7 @@
+ 	JGeometry::TVec3<f32> pos;
+ 	particle->getGlobalPosition(pos);
+ 	GXBegin(GX_POINTS, GX_VTXFMT0, 1);
+-	GXPosition3f32(pos.x, pos.y, pos.z);
+-	GXTexCoord2f32(0.0f, 0.0f);
++	JpaPosTex(pos.x, pos.y, pos.z, 0.0f, 0.0f);
+ 	GXEnd();
+ }
+ 
+@@ -1169,10 +1140,8 @@
+ 	local_40.sub(f31_f30_f39, local_40);
+ 
+ 	GXBegin(GX_LINES, GX_VTXFMT0, 2);
+-	GXPosition3f32(f31_f30_f39.x, f31_f30_f39.y, f31_f30_f39.z);
+-	GXTexCoord2f32(0.0f, 0.0f);
+-	GXPosition3f32(local_40.x, local_40.y, local_40.z);
+-	GXTexCoord2f32(0.0f, 1.0f);
++	JpaPosTex(f31_f30_f39.x, f31_f30_f39.y, f31_f30_f39.z, 0.0f, 0.0f);
++	JpaPosTex(local_40.x, local_40.y, local_40.z, 0.0f, 1.0f);
+ 	GXEnd();
+ }
+ 
+@@ -1255,10 +1224,8 @@
+ 		mtx.mult(v1);
+ 		mtx.mult(v2);
+ 
+-		GXPosition3f32(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z);
+-		GXTexCoord2f32(0.0f, fVar2);
+-		GXPosition3f32(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z);
+-		GXTexCoord2f32(1.0f, fVar2);
++		JpaPosTex(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z, 0.0f, fVar2);
++		JpaPosTex(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z, 1.0f, fVar2);
+ 	}
+ 	GXEnd();
+ }
+@@ -1340,10 +1307,8 @@
+ 		mtx.mult(v1);
+ 		mtx.mult(v2);
+ 
+-		GXPosition3f32(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z);
+-		GXTexCoord2f32(0.0f, fVar2);
+-		GXPosition3f32(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z);
+-		GXTexCoord2f32(1.0f, fVar2);
++		JpaPosTex(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z, 0.0f, fVar2);
++		JpaPosTex(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z, 1.0f, fVar2);
+ 	}
+ 	GXEnd();
+ 
+@@ -1389,10 +1354,8 @@
+ 		mtx.mult(v1);
+ 		mtx.mult(v2);
+ 
+-		GXPosition3f32(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z);
+-		GXTexCoord2f32(0.0f, fVar2);
+-		GXPosition3f32(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z);
+-		GXTexCoord2f32(1.0f, fVar2);
++		JpaPosTex(v1.x + pt0.x, v1.y + pt0.y, v1.z + pt0.z, 0.0f, fVar2);
++		JpaPosTex(v2.x + pt0.x, v2.y + pt0.y, v2.z + pt0.z, 1.0f, fVar2);
+ 	}
+ 	GXEnd();
+ }
