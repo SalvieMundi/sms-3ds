@@ -847,6 +847,13 @@ static const char kDefaultSettings[] =
     "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
     "stick_deadzone = 15\n"
     "\n"
+    "# Aiming with the gyroscope, in first person and with R held: turning the console turns the aim\n"
+    "# (on/off), as far as the console turns times the sensitivity, side to side (_h) and up and down\n"
+    "# (_v); 1.0 is one to one.\n"
+    "gyro = on\n"
+    "gyro_sensitivity_h = 0.6\n"
+    "gyro_sensitivity_v = 0.67\n"
+    "\n"
     "# What touching the bottom right of the bottom screen low down runs (debug_input = on): the game\n"
     "# thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole\n"
     "# profile run.\n"
@@ -1876,6 +1883,19 @@ int main()
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
+	}
+	{
+		char v[12];
+		if (setting_value(s_settingsPath, "gyro", v, sizeof v)) pad3ds_gyro = strcmp(v, "off") != 0;
+		const char* key[2] = {"gyro_sensitivity_h", "gyro_sensitivity_v"};
+		volatile float* to[2] = {&pad3ds_gyro_sensitivity_h, &pad3ds_gyro_sensitivity_v};
+		for (int i = 0; i < 2; i++)
+			if (setting_value(s_settingsPath, key[i], v, sizeof v)) {
+				const float k = (float)atof(v);
+				*to[i] = k < 0.0f ? 0.0f : k > 10.0f ? 10.0f : k;
+			}
+		fprintf(stderr, "[3ds] gyroscope aiming: %s, sensitivity %.2f across, %.2f up and down (gyro, gyro_sensitivity_h/_v)\n",
+		        pad3ds_gyro ? "on" : "off", pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v);
 	}
 	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone)\n",
 	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone);

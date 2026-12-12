@@ -76,6 +76,7 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 | ZR | R pressed part of the way: FLUDD sprays while Mario moves (or R's opposite: `zr_press`) |
 | D-pad, START | D-pad, START |
 | SELECT | Switches R between the hard press (Mario stops to aim) and the soft one (as ZR) |
+| Gyroscope | Aims in first person and with R held (`gyro`) |
 | START + SELECT | Quit |
 
 ## Settings
@@ -108,6 +109,10 @@ The ones a player may want:
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
+- `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,
+  turning the console turns the aim.
+- `gyro_sensitivity_h`, `gyro_sensitivity_v`: how far the aim turns for each degree the console
+  turns, side to side (0.6 by default) and up and down (0.67); 1.0 is one to one.
 - `debug_input = on`: the port's debug and test controls (the touch screen, L + SELECT, buttons
   held at launch). Off by default.
 
