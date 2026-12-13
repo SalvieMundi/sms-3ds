@@ -8807,6 +8807,10 @@ extern "C" void GX3DS_SetStereo(int on) {
 	// 1 MB one in five passed half of it and was drawn once (flat frames among 3D ones: jitter).
 	if (s_stereoOn && s_ringWant < (2u << 20)) s_ringWant = 2u << 20;
 }
+// The game's question (Shimmer.cpp): will frames be drawn for both eyes (stereoFrameBegin's test).
+extern "C" int SMS3DS_StereoActive(void) {
+	return s_stereoOn && pica_stereo_ready() && pica_slider_3d() >= 0.02f;
+}
 static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};  // frames not shown (a stage's warm-up)
 static void stereoFrameBegin(uint32_t t) {
 	s_eye = -1;
