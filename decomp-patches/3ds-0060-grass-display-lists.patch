@@ -1,0 +1,172 @@
+--- a/src/MoveBG/MapObjGrass.cpp
++++ b/src/MoveBG/MapObjGrass.cpp
+@@ -260,8 +260,169 @@
+ // carrier) reserves with no code at all in either copy; initDrawFar() carries
+ // it identically, so the site is not distinguishable from the binary.
+ // TODO: what retail actually did with it is unknown -- nothing reads it.
++#if defined(__3DS__)
++// 3DS port [lossy] (settings.txt grass_matrices, docs/LOSSY.md): each group's blades recorded once
++// as display lists, the frame's camera-facing width and sway applied by position matrices.
++// Drawn as above, every blade's three vertices went through the game, GX and render threads each
++// frame (Pianta Village: 5850 blades, 17550 vertices, ~6 ms of the render thread's vertex copy on
++// a New 3DS). A vertex of a blade moves only by what all blades share: the base corners by minus
++// or plus the width (mDrawVec), the tip by one of ten sway values (by the blade's place in its
++// group, i % 10). So the lists hold each vertex where the blade stands, with the index of the
++// matrix that moves it, and stay resident; the frame loads the matrices. Slot 0, the view (other
++// draws may rely on it), is left as it is: slots 1 and 2 the base corners, 3-9 tips 0-6, then
++// 3-5 tips 7-9 for a second list. Not exact: the view and the shift are multiplied first, which
++// rounds differently by a fraction of a unit (the far blades' positions are the same integers).
++extern "C" int SMS3DS_GrassLists;  // source_game/main.cpp
++#include <malloc.h>
++namespace {
++struct GrassList {
++	void* dl;
++	u32 size;
++};
++struct GrassGroupLists {
++	const TMapObjGrassGroup* group;
++	GrassList part[2][2];  // [far][part]: part 0 the blades whose sway is 0-6, part 1 those of 7-9
++};
++// For the manager that made them, from the port's heap; freed when another manager draws (the
++// game frees its stage heaps whole, the groups with them).
++GrassGroupLists* sGrassLists;
++int sGrassListsN;
++const TMapObjGrassManager* sGrassListsOf;
++
++void grassListsFree()
++{
++	for (int i = 0; i < sGrassListsN; ++i)
++		for (int f = 0; f < 2; ++f)
++			for (int p = 0; p < 2; ++p)
++				free(sGrassLists[i].part[f][p].dl);
++	free(sGrassLists);
++	sGrassLists  = nullptr;
++	sGrassListsN = 0;
++}
++
++// The blades of one part of a group, as drawNear or drawFar writes them but unmoved: base corners
++// with matrix 3 (left) and 6 (right), the tip with its sway's (9 + 3k, or 9 + 3(k - 7)).
++GrassList grassListBuild(const TMapObjGrassGroup* g, int far, int part)
++{
++	GrassList l = { nullptr, 0 };
++	int n = 0;
++	for (int i = 0; i < g->unk68; ++i)
++		n += (i % 10 >= 7) == (part != 0);
++	if (n == 0)
++		return l;
++	const u32 vtx = far ? 1 + 6 + 1 : 1 + 12 + 1;
++	const u32 cap = ((u32)n * 3 * vtx + 3 + 32 + 31) & ~31u;
++	l.dl = memalign(32, cap);
++	if (!l.dl)
++		return l;
++	GXBeginDisplayList(l.dl, cap);
++	GXBegin(GX_TRIANGLES, GX_VTXFMT0, n * 3);
++	for (int i = 0; i < g->unk68; ++i) {
++		const int k = i % 10;
++		if ((k >= 7) != (part != 0))
++			continue;
++		const u8 tip = (u8)(9 + 3 * (part ? k - 7 : k));
++		if (far) {
++			const s16 x = g->unk70[i].x, z = g->unk70[i].z;
++			GXMatrixIndex1u8(3);
++			GXPosition3s16(x, g->unk70[i].y, z);
++			GXColor1x8(1);
++			GXMatrixIndex1u8(tip);
++			GXPosition3s16(x, g->unk74[i], z);
++			GXColor1x8(0);
++			GXMatrixIndex1u8(6);
++			GXPosition3s16(x, g->unk70[i].y, z);
++			GXColor1x8(1);
++		} else {
++			const f32 x = g->unk6C[i].x, z = g->unk6C[i].z;
++			GXMatrixIndex1u8(3);
++			GXPosition3f32(x, g->mPosition.y, z);
++			GXColor1x8(1);
++			GXMatrixIndex1u8(tip);
++			GXPosition3f32(x, g->unk6C[i].y, z);
++			GXColor1x8(0);
++			GXMatrixIndex1u8(6);
++			GXPosition3f32(x, g->mPosition.y, z);
++			GXColor1x8(1);
++		}
++	}
++	GXEnd();
++	l.size = GXEndDisplayList();
++	return l;
++}
++
++// Matrix slot `slot` = the view moved by (tx, 0, tz) first.
++void grassMtx(MtxPtr view, f32 tx, f32 tz, int slot)
++{
++	Mtx m;
++	for (int r = 0; r < 3; ++r) {
++		m[r][0] = view[r][0];
++		m[r][1] = view[r][1];
++		m[r][2] = view[r][2];
++		m[r][3] = view[r][0] * tx + view[r][2] * tz + view[r][3];
++	}
++	GXLoadPosMtxImm(m, (u32)(slot * 3));
++}
++}  // namespace
++
++// The near or far blades of every group in that state, by lists (the vertex format set by
++// initDrawNear / initDrawFar first).
++static void grassDrawLists(TMapObjGrassGroup* const* groups, int count, int far, const f32* sway, f32 dx,
++                           f32 dz)
++{
++	MtxPtr view = j3dSys.getViewMtx();
++	GXSetVtxDesc(GX_VA_PNMTXIDX, GX_DIRECT);
++	grassMtx(view, -dx, -dz, 1);
++	grassMtx(view, dx, dz, 2);
++	for (int part = 0; part < 2; ++part) {
++		for (int k = 0; k < (part ? 3 : 7); ++k)
++			grassMtx(view, sway[part ? 7 + k : k], 0.0f, 3 + k);
++		for (int i = 0; i < count; ++i) {
++			const TMapObjGrassGroup* g = groups[i];
++			if (far ? !g->shouldDrawFar() : !g->shouldDrawNear())
++				continue;
++			GrassList& l = sGrassLists[i].part[far][part];
++			if (!l.dl)
++				l = grassListBuild(g, far, part);
++			if (l.dl)
++				GXCallDisplayList(l.dl, l.size);
++		}
++	}
++	GXSetVtxDesc(GX_VA_PNMTXIDX, GX_NONE);
++}
++#endif
++
+ void TMapObjGrassManager::draw() const
+ {
++#if defined(__3DS__)
++	if (SMS3DS_GrassLists) {
++		if (sGrassListsOf != this || sGrassListsN != unk10) {
++			grassListsFree();
++			sGrassLists   = (GrassGroupLists*)calloc(unk10 > 0 ? unk10 : 1, sizeof *sGrassLists);
++			sGrassListsN  = sGrassLists ? unk10 : 0;
++			sGrassListsOf = this;
++		}
++		for (int i = 0; i < sGrassListsN; ++i)
++			if (sGrassLists[i].group != unk14[i]) {
++				for (int f = 0; f < 2; ++f)
++					for (int p = 0; p < 2; ++p) {
++						free(sGrassLists[i].part[f][p].dl);
++						sGrassLists[i].part[f][p].dl = nullptr;
++					}
++				sGrassLists[i].group = unk14[i];
++			}
++		if (sGrassListsN == unk10) {
++			f32 swayFar[10];
++			for (int k = 0; k < 10; ++k)
++				swayFar[k] = unk24[k];
++			initDrawNear();
++			grassDrawLists(unk14, unk10, 0, unk20, mDrawVec.x, mDrawVec.z);
++			initDrawFar();
++			grassDrawLists(unk14, unk10, 1, swayFar, mDrawVecS16.x, mDrawVecS16.z);
++			return;
++		}
++	}
++#endif
+ 	JGeometry::SMatrix34C<f32> scratch;
+ 	initDrawNear();
+ 	for (int i = 0; i < unk10; ++i)

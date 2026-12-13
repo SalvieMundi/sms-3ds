@@ -719,6 +719,11 @@ static const char kDefaultSettings[] =
     "# as a moving thing popping is easier to see (1: about 2 pixels across). 0: none left out.\n"
     "tiny_skinned = 1\n"
     "\n"
+    "# [lossy] Grass blades (Pianta Village) kept in video memory and moved each frame by a few\n"
+    "# matrices (on: much less work for the processor, positions rounded a fraction of a unit\n"
+    "# differently), or sent vertex by vertex every frame as the GameCube does (off).\n"
+    "grass_matrices = on\n"
+    "\n"
     "# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:\n"
     "# the GPU reads them faster while the processor uses memory, as it always does in play), or\n"
     "# read from main memory only (off). The same picture either way.\n"
@@ -1044,6 +1049,8 @@ extern "C" void SMS3DS_AudioExit(void);
 #endif
 extern "C" {
 int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
+extern "C" int SMS3DS_GrassLists;  // decomp patch 3ds-0060 (settings.txt grass_matrices)
+int SMS3DS_GrassLists = 1;
 }
 
 // The value settings.txt gives `name` (a line "name = value"), into out; false when it gives none.
@@ -1388,6 +1395,9 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] animated objects within %.1f pixels of their middle (about %.0f across) left out (tiny_skinned, lossy)\n",
 			        double(tinySkinPx), double(2.f * tinySkinPx));
 		else fprintf(stderr, "[3ds] tiny animated objects: all drawn (tiny_skinned = 0)\n");
+		SMS3DS_GrassLists = !setting_value(kSettingsPath, "grass_matrices", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (docs/LOSSY.md)
+		fprintf(stderr, SMS3DS_GrassLists ? "[3ds] grass blades kept as lists, moved by matrices (grass_matrices, lossy)\n"
+		                                  : "[3ds] grass blades sent vertex by vertex (grass_matrices = off)\n");
 		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
 		pica_set_vertex_vram(vertexVram);
 		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
