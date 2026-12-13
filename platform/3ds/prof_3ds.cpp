@@ -193,6 +193,9 @@ extern volatile uint8_t GXPC_Zone;
 extern volatile uint32_t GX3DS_ZoneHist[];
 extern int GX3DS_ZoneSampling;
 extern const int GX3DS_ZoneCount;
+extern volatile uint8_t GX3DS_RZone;  // the render thread's zone (#147, pica_draw.h's PicaRenderZone)
+extern volatile uint32_t GX3DS_RZoneHist[];
+extern const int GX3DS_RZoneCount;
 void GX3DS_StartZoneSampler(void);
 // J3D's material entries (decomp patch 3ds-0029, J3DJoint::entryIn) in profile runs: time by part
 // for the materials timed (one in four), and the counts (seen, timed, unlocked, entered).
@@ -2357,13 +2360,17 @@ static void zoneSampler(void*) {
 		svcSleepThread(100000);
 		const uint8_t z = GXPC_Zone;
 		GX3DS_ZoneHist[z < GX3DS_ZoneCount ? z : 0]++;
+		// The render thread shares this core: a sample taken while it ran is where it was stopped.
+		const uint8_t r = GX3DS_RZone;
+		GX3DS_RZoneHist[r < GX3DS_RZoneCount ? r : 0]++;
 	}
 }
 extern "C" void GX3DS_StartZoneSampler(void) {
 	static Thread t;
 	if (!t) t = threadCreate(zoneSampler, nullptr, 4u << 10, 0x18, 2, true);
 	GX3DS_ZoneSampling = t != nullptr;
-	fprintf(stderr, "[prof] GX zone sampler %s (zones only in a GX library built with GX_ZONES=1)\n",
+	fprintf(stderr, "[prof] GX and render zone sampler %s (zones only in a GX library built with GX_ZONES=1; pica's "
+	        "render zones with make ZONES=1)\n",
 	        t ? "on core 2, every 100 us" : "could not start");
 }
 

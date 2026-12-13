@@ -70,6 +70,12 @@ endif
 ifeq ($(HEAPMAP),1)
 CFLAGS   += -DSMS3DS_HEAPMAP=1
 endif
+# ZONES=1: pica_draw.c marks the render thread's zones inside submit and present (pica_draw.h's
+# PicaRenderZone), for autorun.txt gx_zones in a profile build; pair it with a GX library built
+# with GX_ZONES=1 (scripts/build_gx_lib.sh's OPT), which marks the rest.
+ifeq ($(ZONES),1)
+CFLAGS   += -DGX_ZONES=1
+endif
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
