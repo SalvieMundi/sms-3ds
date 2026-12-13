@@ -99,3 +99,34 @@ frame in 10-12 ms.
 and no worse (a little softer, the JPEG blocks less visible). A first version drawn with the
 player's nearest sampling doubled or skipped rows of pixels; drawing it bilinear fixed that. In
 Azahar, the opening movie's frames and Plaza's warp gate by screenshot.
+
+## `grass_matrices = on`
+
+**What changes:** the game draws its grass (Pianta Village's fields, a few tufts high in Bianco
+Hills) as one triangle a blade, all of them sent vertex by vertex every frame: 5,850 blades and
+17,550 vertices in Pianta Village. Each blade's vertices move only by what every blade shares: the
+two base corners by the camera-facing width, the tip by one of ten sway values. So each group of
+blades is recorded once as display lists (decomp patch 3ds-0060), each vertex where the blade
+stands with the index of a position matrix, and the frame loads those few matrices: the view moved
+by the width or the sway. The lists stay resident, so the game, GX and render threads no longer
+handle the vertices each frame. The game's own data and behaviour do not change; only where the
+GPU puts the blades' vertices does, by rounding: the view and the shift are multiplied first, which
+rounds differently by a small fraction of a unit (the far grass's positions are still the same
+whole numbers before the view).
+
+**Why it should not show:** the difference is far below a pixel. The game's own quirk is kept: the
+far grass's tips stand higher by the group's height (zero in Pianta Village; Bianco Hills' grass,
+the only grass up high, is always drawn as near grass).
+
+**Checked:** in Azahar at Pianta Village, the same moment with this on and off: the ground's
+30,600 pixels identical. A tour Pianta Village, Bianco Hills (near grass), Pianta Village again
+(lists freed and made again) without errors.
+On the New 3DS at Pianta Village, the same moment looked at up close in several patches: no
+difference seen.
+
+**What it gains:** New 3DS, Pianta Village, the setting flipped every few seconds in one run (22
+windows each): frame 50.1 to 45.1 ms, the game thread 48.0 to 43.1 ms, the GX thread 41.3 to 34.4 ms,
+the render thread 41.0 to 38.2 ms (its vertex copy 6.0 to 3.6 ms), the GPU 37.5 to 36.4 ms.
+
+**Off:** `grass_matrices = off` in `settings.txt` sends the blades vertex by vertex as the GameCube
+does.
