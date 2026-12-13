@@ -8807,9 +8807,14 @@ extern "C" void GX3DS_SetStereo(int on) {
 	// 1 MB one in five passed half of it and was drawn once (flat frames among 3D ones: jitter).
 	if (s_stereoOn && s_ringWant < (2u << 20)) s_ringWant = 2u << 20;
 }
+static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};  // frames not shown (a stage's warm-up)
 static void stereoFrameBegin(uint32_t t) {
 	s_eye = -1;
 	if (!s_stereoOn || !pica_stereo_ready()) return;
+	// A hidden frame leaves the screen's picture as it was: drawn once, or the left eye's would show
+	// (white in one eye, black in the other as a stage's warm-up starts).
+	const uint32_t fr = s_rFrames + 1;
+	if (fr >= s_hideFrom.load(std::memory_order_acquire) && fr <= s_hideTo.load(std::memory_order_relaxed)) return;
 	// A frame drawn over the last one's picture (no clear at its display copy: the save prompt over
 	// the stage) is drawn once: the right eye could not start from what the left eye did.
 	if (!s_frameCleared) {
@@ -10440,7 +10445,6 @@ extern "C" uint32_t GX3DS_GameFrameRecording(void) { return gameFrameRecording()
 // Frames kept off the top screen, by the numbers gameFrameRecording gives (main.cpp: a stage's
 // warm-up, #111): the render side presents them without drawing them there, so the screen keeps
 // the picture before them (the transition's cover). from > to: none.
-static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};
 extern "C" void GX3DS_HideFrames(uint32_t from, uint32_t to)
 {
 	s_hideTo.store(to, std::memory_order_relaxed);
