@@ -8602,7 +8602,10 @@ static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float row
 // Profile runs (prof_3ds.cpp, part 4; GX3DS_SetDropDraws): the render thread applies every record
 // but draws nothing, so its draw work and the GPU's are gone while the GX thread works as ever.
 static std::atomic<bool> s_dropDraws{false};
-static void renderDraw(const RecHdr* h) {
+// A draw's record carries the registers written before it: taken in even where the draw is left out
+// (the right eye's bottom screen pass), or the next frame started from other state (the save prompt's
+// menu drawn with no blending, #87).
+static void renderDrawState(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
 	mapPassDraw();
@@ -8613,6 +8616,14 @@ static void renderDraw(const RecHdr* h) {
 		rs.copyDest = d->copyDest;
 		s_rsGen++;
 	}
+}
+// A draw's own vertices (too big for the queue) freed once no eye reads them again.
+static inline void drawRecDone(const RecHdr* h) {
+	if (s_eye != 0) free(reinterpret_cast<const DrawRec*>(h + 1)->ext);
+}
+static void renderDraw(const RecHdr* h) {
+	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
+	renderDrawState(h);
 	const uint8_t* data = d->ext ? d->ext : reinterpret_cast<const uint8_t*>(h) + kDrawHead;
 	const size_t vbytes = d->arena ? 0 : (size_t(d->count) * d->stride + 3) & ~size_t(3);
 	r_class = PrimClass(d->cls);
@@ -8632,7 +8643,7 @@ static void renderDraw(const RecHdr* h) {
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
 	if (s_mapOn) mpNoteDraw(d, data, vbytes);
-	free(d->ext);
+	drawRecDone(h);
 }
 
 static void renderCopy(const CopyRec* c);
@@ -8851,7 +8862,10 @@ static void renderDrain() {
 		const bool right = s_eye == 1;
 		switch (h->type) {
 		case RC_STATE: renderState(body); break;
-		case RC_DRAW: if (!(right && s_eyeSkipBot)) renderDraw(h); break;
+		case RC_DRAW:
+			if (!(right && s_eyeSkipBot)) renderDraw(h);
+			else renderDrawState(h), drawRecDone(h);
+			break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
 		case RC_PEEK: if (!right) renderPeek(body); break;
 		case RC_SCREEN:
@@ -8878,6 +8892,11 @@ static void renderDrain() {
 		// A frame too big to keep (a stage's first: its vertices all copied in): drawn once, as
 		// the GX thread would otherwise wait for room the kept records hold.
 		if (s_eye == 0 && t - s_eyeStart > s_ringCap / 2) {
+			for (uint32_t r = s_eyeStart; r != t;) {  // the left eye's draws kept their own vertices
+				const RecHdr* k = reinterpret_cast<const RecHdr*>(s_ring + (r & s_ringMask));
+				if (k->type == RC_DRAW) free(reinterpret_cast<const DrawRec*>(k + 1)->ext);
+				r += k->size;
+			}
 			s_eye = -1;
 			s_eyeShift = 0.0f;
 			s_stereoDropped++;
