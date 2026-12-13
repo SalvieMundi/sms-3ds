@@ -440,6 +440,9 @@ void pica_fixed_stats(uint32_t out[7]);
 /* On: every draw is submitted and waited for on its own, and one the GPU never finishes is logged
  * ([gpucheck] lines) with its layout, textures and combiner stages. Very slow. */
 void pica_set_gpu_check(int on);
+/* Readbacks of one-channel maps packed four texels to a pixel on the GPU before they are fetched
+ * (on by default; off: fetched as RGBA8, as before: for A/B runs). */
+void pica_set_readback_pack(int on);
 /* Quitting: no more GPU work is submitted from any thread after this. */
 void pica_request_stop(void);
 
