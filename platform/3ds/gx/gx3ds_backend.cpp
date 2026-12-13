@@ -219,6 +219,7 @@ static State rs;
 // 1 the right) and its sideways shift at infinity (EFB pixels); kEyeConverge: the view distance
 // drawn at the screen's depth.
 static int s_eye = -1;
+static uint32_t s_stereoScreenSkips;  // draws reading a copy of the screen left out in 3D (#87)
 static float s_eyeShift;
 static const float kEyeConverge = 1000.0f;
 static const uint8_t* r_verts;     // r_count vertices of r_stride bytes, layout r_layout
@@ -7520,6 +7521,20 @@ static void drawTriangles() {
 			if (++s_stGen == 0) s_stGen = 1;
 		}
 	}
+	// In 3D, a draw reading a copy of the screen (the heat haze, the distance blur on the same mesh,
+	// water and Shadow Mario's warps) pastes a flat picture over the scene, and in the right eye
+	// that picture can be the left eye's: left out while the slider is up. Copies of a part of
+	// the screen (maps such as the goop's, small render targets) are drawn as usual.
+	if (s_eye >= 0 && !debug) {
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			const EfbCopy* c = ucopy[u];
+			if (!c || c->fmt == 1 || (c->fmt >= 7 && c->fmt <= 10)) continue;
+			if (c->w >= 480.f && c->h >= 336.f) {
+				s_stereoScreenSkips++;
+				return;
+			}
+		}
+	}
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
 	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
@@ -8759,6 +8774,9 @@ static const float kEyeMaxPx = 12.0f;     // the shift at infinity with the slid
 extern "C" void GX3DS_SetStereo(int on) {
 	s_stereoOn = on != 0;
 	pica_set_stereo(s_stereoOn);
+	// The right eye needs the whole frame kept in the ring: Bianco Hills' frames are ~490 KB, so with
+	// 1 MB one in five passed half of it and was drawn once (flat frames among 3D ones: jitter).
+	if (s_stereoOn && s_ringWant < (2u << 20)) s_ringWant = 2u << 20;
 }
 static void stereoFrameBegin(uint32_t t) {
 	s_eye = -1;
@@ -8770,6 +8788,10 @@ static void stereoFrameBegin(uint32_t t) {
 	memcpy(s_rsEye, &rs, sizeof(State));
 	memcpy(s_xrSentEye, s_xrSent, sizeof s_xrSent);
 	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
+	static uint32_t s_logFrames;
+	if (++s_logFrames % 600 == 0)
+		fprintf(stderr, "[3ds] stereo: %u screen-copy draws left out, %u frames drawn once (last 600 3D frames)\n",
+		        (unsigned)s_stereoScreenSkips, (unsigned)s_stereoDropped), s_stereoScreenSkips = s_stereoDropped = 0;
 	s_eyeStart = t;
 	s_eye = 0;
 	s_eyeShift = -kEyeMaxPx * slider;
