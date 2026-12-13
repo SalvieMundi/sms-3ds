@@ -204,6 +204,12 @@ struct IdxSpan {
 };
 static std::vector<IdxSpan> s_bSpans;
 static uint32_t s_bSpanIdx;        // indices in s_bSpans
+// The box of s_bSpans' runs' own vertices (min x y z, max x y z; empty: min above max): chunkCull
+// tests it before the chunks.
+static float s_bBox[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+static inline void bBoxReset() {
+	for (int k = 0; k < 3; k++) s_bBox[k] = FLT_MAX, s_bBox[3 + k] = -FLT_MAX;
+}
 static inline bool batchHasVertices() { return !s_idx.empty() || !s_bSpans.empty(); }
 static uint8_t* s_bArena;          // the resident page the batch draws from (display-list arena below), or null
 static uint32_t s_bmin, s_bmax;    // its vertices there: [s_bmin, s_bmax)
@@ -237,6 +243,7 @@ static const float kEyeConverge = 600.0f;
 static const uint8_t* r_verts;     // r_count vertices of r_stride bytes, layout r_layout
 static const uint16_t* r_idx;      // r_nidx indices (null while r_spans holds them)
 static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indices relative to its page,
+static const float* r_bbox;  // with r_spans: the batch's runs' box (DrawRec.bbox)
 static uint32_t r_nspans, r_bmin;  // r_verts the page's first vertex; its vertices from r_bmin are drawn
 static uint64_t s_spanBatches, s_spansDrawn, s_spanCopies;  // render side: resident batches, their spans, those copied
 static bool s_chunkCull = true;             // chunkCull, below
@@ -258,6 +265,7 @@ extern "C" void pica_render_scale(float* kx, float* ky);
 extern "C" void GX3DS_SetTinyDraws(float px) { s_tinyPx = px; }
 static double s_tinyN[3], s_tinyIdx[3];  // a perf window's draws left out: [0] all, [1] in a viewport under 64 pixels wide, [2] ortho
 static uint64_t s_ccIdx[2], s_ccBatches[2];
+static uint64_t s_ccWhole;  // batches chunkCull kept whole by their runs' box
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
 // its first vertex, as before they were stored (the GPU took ~8 ms more a frame drawing them in
 // place on Delfino Plaza; to compare).
@@ -730,14 +738,15 @@ static void perfFrameEnd() {
 		}
 		{
 			static uint32_t far0[2];
-			static uint64_t cc0[4];
+			static uint64_t cc0[4], whole0;
 			const uint64_t cc[4] = {s_ccIdx[0], s_ccIdx[1], s_ccBatches[0], s_ccBatches[1]};
 			fprintf(stderr, "[perf]   off-screen culling: %.1f display-list draws (%.0f verts) skipped per frame%s | farther than "
-			        "%.0f: %.1f (%.0f verts) | within batches%s: %.0f of %.0f indices left out, %.1f of %.1f batches whole\n",
+			        "%.0f: %.1f (%.0f verts) | within batches%s: %.0f of %.0f indices left out, %.1f of %.1f batches whole, %.1f kept whole by their box\n",
 			        (GXPC_CullRuns - s_perfCullRuns0) / frames, (GXPC_CullVerts - s_perfCullVerts0) / frames,
 			        GXPC_CullOff ? " (off: L held at launch)" : "", double(GXPC_CullFar), (GXPC_CullFarRuns - far0[0]) / frames,
 			        (GXPC_CullFarVerts - far0[1]) / frames, s_chunkCull ? "" : " (off: chunk_cull)", (cc[1] - cc0[1]) / frames,
-			        (cc[0] - cc0[0]) / frames, (cc[3] - cc0[3]) / frames, (cc[2] - cc0[2]) / frames);
+			        (cc[0] - cc0[0]) / frames, (cc[3] - cc0[3]) / frames, (cc[2] - cc0[2]) / frames, (s_ccWhole - whole0) / frames);
+			whole0 = s_ccWhole;
 			far0[0] = GXPC_CullFarRuns;
 			far0[1] = GXPC_CullFarVerts;
 			memcpy(cc0, cc, sizeof cc);
@@ -5234,9 +5243,46 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 	}
 	for (int e = 0; e < 5; e++)
 		for (int k = 0; k < 3; k++) A[e][k] = fabsf(E[e][k]);
+	const bool tiny = s_tinyPx > 0.f;
+	// The whole batch first: its runs' box inside every plane (by a margin, for rounding) keeps
+	// every chunk, as each chunk's box holds some of its vertices. Without tiny_draws that is the
+	// answer. With it, the chunks' box (ulo, uhi below) holds the runs' box: its nearest w no farther
+	// and its sides no shorter, so a runs' box clearly behind the eye or at least s_tinyPx (by a margin)
+	// gives the chunks' box the same answer: drawn. Anything else goes through the chunks.
+	if (r_bbox && r_bbox[0] <= r_bbox[3]) {
+		const float* b = r_bbox;
+		const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]), cz = 0.5f * (b[2] + b[5]);
+		const float ex = 0.5f * (b[3] - b[0]), ey = 0.5f * (b[4] - b[1]), ez = 0.5f * (b[5] - b[2]);
+		bool inside = true;
+		for (int e = 0; e < 5 && inside; e++) {
+			const float d = E[e][0] * cx + E[e][1] * cy + E[e][2] * cz + E[e][3];
+			const float r = A[e][0] * ex + A[e][1] * ey + A[e][2] * ez;
+			inside = d - r > 1e-4f * (fabsf(d) + r);  // (not finite: false)
+		}
+		bool keep = inside && !tiny;
+		if (inside && tiny) {
+			const float wNear = W[0] * cx + W[1] * cy + W[2] * cz + W[3] - (fabsf(W[0]) * ex + fabsf(W[1]) * ey + fabsf(W[2]) * ez);
+			const float hx = fabsf(X[0]) * ex + fabsf(X[1]) * ey + fabsf(X[2]) * ez;
+			const float hy = fabsf(Y[0]) * ex + fabsf(Y[1]) * ey + fabsf(Y[2]) * ez;
+			if (wNear < -1.0f) {
+				keep = true;
+			} else if (wNear > 0.f) {
+				float kx, ky;
+				pica_render_scale(&kx, &ky);
+				const float vw = fabsf(xff(XFR_VIEWPORT)), vh = fabsf(xff(XFR_VIEWPORT + 1)) / efbRowScale();
+				const float px = std::max(hx * vw * kx, hy * vh * ky) / wNear;
+				keep = px >= 1.01f * s_tinyPx;  // (not finite: false)
+			}
+		}
+		if (keep) {
+			s_ccIdx[0] += nidx;
+			s_ccBatches[0]++;
+			s_ccWhole++;
+			return nidx;
+		}
+	}
 	r_vis.clear();
 	uint32_t vis = 0;
-	const bool tiny = s_tinyPx > 0.f;
 	float ulo[3] = {INFINITY, INFINITY, INFINITY}, uhi[3] = {-INFINITY, -INFINITY, -INFINITY};  // the chunks left (tiny_draws)
 	for (uint32_t si = 0; si < r_nspans; si++) {
 		const IdxSpan& sp = r_spans[si];
@@ -5324,7 +5370,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	if (n == 0 || n > 0xFFFF) return gpuFail(FB_SIZE, n);
 	const bool hasMtx = (r_fmt & VF_MTX) != 0, hasNrm = (r_fmt & VF_NRM) != 0;
 	const uint32_t defPm = rs.xfReg[XFR_MATIDX_A] & 63;
+	PICA_RZONE(RZ_U_CULL);
 	nidx = chunkCull(nidx, defPm);
+	PICA_RZONE(RZ_UNIFORMS);
 	if (nidx == 0) return true;  // wholly off screen
 	const uint32_t matA = rs.xfReg[XFR_MATIDX_A], matB = rs.xfReg[XFR_MATIDX_B];
 	const uint8_t defTex[8] = {uint8_t((matA >> 6) & 63),  uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
@@ -5354,6 +5402,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	const bool lit = !debug && (litC || litA) && hasNrm && s_lightMode < 2;
 	if (s_verbose && ((cctrl >> 1) & 1)) logLighting(ch, cha, hasNrm, hasClr, L, defPm);
 
+	PICA_RZONE(RZ_U_TEXGEN);
 	PicaGxUniforms u;
 	memset(&u, 0, sizeof u);
 	PicaGxLayout lay;
@@ -5499,6 +5548,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	if (adj && adj->ind) lay.ind_off = 1;
 
 	// Colour: vertex * CS + CM, shaded when lit.
+	PICA_RZONE(RZ_U_LIGHT);
 	uint8_t dbg[3] = {0, 0, 0};
 	if (debug) debugColor(hasMtx ? r_verts[L.mtx] : defPm, r_verts, r_stride, nidx, dbg);
 	const float k255 = 1.0f / 255.0f;
@@ -5600,28 +5650,44 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	}
 
 	// View space -> EFB pixels and GameCube depth (homogeneous), as the CPU loop computes them.
-	const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3),
-	            p4 = xff(XFR_PROJ + 4), p5 = xff(XFR_PROJ + 5);
+	PICA_RZONE(RZ_U_PROJ);
+	// O depends only on these 13 XF words and the row scale: kept from the last draw while they hold
+	// the same bits (most draws of a frame share one projection), so the same O, bit for bit.
 	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
 	const float rowScale = efbRowScale();
-	const float vsx = xff(XFR_VIEWPORT), vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
-	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
-	            vcz = xff(XFR_VIEWPORT + 5);
-	float C[4][4];
-	if (!ortho) {
-		const float c[4][4] = {{p0, 0, p1, 0}, {0, p2, p3, 0}, {0, 0, p4, p5}, {0, 0, -1, 0}};
-		memcpy(C, c, sizeof C);
-	} else {
-		const float c[4][4] = {{p0, 0, 0, p1}, {0, p2, 0, p3}, {0, 0, p4, p5}, {0, 0, 0, 1}};
-		memcpy(C, c, sizeof C);
-	}
-	float O[4][4];
-	for (int k = 0; k < 4; k++) {
-		O[0][k] = vsx * C[0][k] + vcx * C[3][k];
-		O[1][k] = vsy * C[1][k] + vcy * C[3][k];
-		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
-		O[2][k] = float((double(vsz) * C[2][k] + double(vcz) * C[3][k]) / 16777215.0 - C[3][k]);
-		O[3][k] = C[3][k];
+	const float vsx = xff(XFR_VIEWPORT);
+	static uint32_t s_oKey[14];
+	static bool s_oValid;
+	static float O[4][4];
+	uint32_t key[14];
+	memcpy(key, &rs.xfReg[XFR_PROJ], 7 * 4);
+	memcpy(key + 7, &rs.xfReg[XFR_VIEWPORT], 6 * 4);
+	memcpy(key + 13, &rowScale, 4);
+	uint32_t d = !s_oValid;  // (word by word: newlib's memcmp goes a byte at a time)
+	for (int i = 0; i < 14; i++) d |= key[i] ^ s_oKey[i];
+	if (d) {
+		memcpy(s_oKey, key, sizeof key);
+		s_oValid = true;
+		const float p0 = xff(XFR_PROJ), p1 = xff(XFR_PROJ + 1), p2 = xff(XFR_PROJ + 2), p3 = xff(XFR_PROJ + 3),
+		            p4 = xff(XFR_PROJ + 4), p5 = xff(XFR_PROJ + 5);
+		const float vsy = xff(XFR_VIEWPORT + 1) / rowScale, vsz = xff(XFR_VIEWPORT + 2);
+		const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
+		            vcz = xff(XFR_VIEWPORT + 5);
+		float C[4][4];
+		if (!ortho) {
+			const float c[4][4] = {{p0, 0, p1, 0}, {0, p2, p3, 0}, {0, 0, p4, p5}, {0, 0, -1, 0}};
+			memcpy(C, c, sizeof C);
+		} else {
+			const float c[4][4] = {{p0, 0, 0, p1}, {0, p2, 0, p3}, {0, 0, p4, p5}, {0, 0, 0, 1}};
+			memcpy(C, c, sizeof C);
+		}
+		for (int k = 0; k < 4; k++) {
+			O[0][k] = vsx * C[0][k] + vcx * C[3][k];
+			O[1][k] = vsy * C[1][k] + vcy * C[3][k];
+			// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
+			O[2][k] = float((double(vsz) * C[2][k] + double(vcz) * C[3][k]) / 16777215.0 - C[3][k]);
+			O[3][k] = C[3][k];
+		}
 	}
 	// Stereo (#87): x + s (w - kEyeConverge), w = -z: no shift at kEyeConverge, s at infinity.
 	// Stereo (#87): perspective draws on the screen, x + s max(w - kEyeConverge, 0) (the shader):
@@ -5630,6 +5696,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	pica_gx_projection(O, &u);
 
 	// Matrix rows, refreshed where XF memory changed (renderState, renderXFWord).
+	PICA_RZONE(RZ_U_ROWS);
 	const uint32_t dirty = s_posDirty;
 	if (s_xfDirty) {
 		for (uint32_t m = s_posDirty; m; m &= m - 1) {
@@ -7972,6 +8039,7 @@ struct DrawRec {
 	uint8_t pnMax, texMtx[8];
 	uint32_t nspans;       // non-zero: a resident batch, its data nspans IdxSpans (arena at the page's start)
 	uint32_t bmin;         // its first vertex in the page
+	float bbox[6];         // with nspans: its runs' box (s_bBox)
 	uint8_t native;        // native J3D draws (kreg and texture images as the native ops leave them)
 };
 // Where a draw record's data starts (vertices, then indices; or nothing, with ext).
@@ -8437,6 +8505,7 @@ static void enqueueDraw() {
 	memcpy(d->texMtx, s_bTexMtx, sizeof d->texMtx);
 	d->nspans = nspans;
 	d->bmin = s_bArena ? s_bmin : 0;
+	memcpy(d->bbox, s_bBox, sizeof d->bbox);
 	d->native = s_bNative;
 	uint8_t* data = ext ? ext : p + head;
 	if (!s_bArena && !inPlace) {
@@ -8668,6 +8737,7 @@ static void renderDraw(const RecHdr* h) {
 	r_spans = d->nspans ? reinterpret_cast<const IdxSpan*>(data) : nullptr;
 	r_nspans = d->nspans;
 	r_bmin = d->bmin;
+	r_bbox = d->bbox;
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
 	PICA_RZONE(RZ_MAP_NOTE);
@@ -9343,6 +9413,7 @@ void flushBatch() {
 	s_vdata.clear();
 	s_idx.clear();
 	s_bSpans.clear();
+	bBoxReset();
 	s_bSpanIdx = 0;
 	s_bcount = 0;
 	s_bArena = nullptr;
@@ -9506,7 +9577,9 @@ uint32_t arenaGeneration() { return s_agen; }
 // [5]: the vertices stored (fewer than the run's when duplicates were merged), [6]: bit 0 when its
 // triangles were reordered, [7...]: its vertex reuse (runReuse, kRunStat words).
 // [7 + kRunStat]: its block's chunk boxes, [8 + kRunStat]: where in the block its indices start.
-static const uint32_t kRunInfo = 9 + kRunStat;
+// [9 + kRunStat...14 + kRunStat]: the box of its own vertices (floats: min x y z, max x y z), merged
+// into its batch's box (s_bBox, chunkCull's test of the whole batch).
+static const uint32_t kRunInfo = 15 + kRunStat;
 
 // Duplicate vertices (the same bytes) are stored once and their indices pointed at that one
 // (s_mergeDup; circle pad right at launch: off).
@@ -9887,18 +9960,21 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	pica_flush(ix, nstore * 2);
 	const IdxBlock& blk = s_ablocks[size_t(pg.iblock)];
 	const uint32_t at = uint32_t(ix - blk.base);
+	float rb[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};  // the run's own box
 	for (uint32_t i = 0; i < nstore; i++) {
 		float* b = blk.box + 6 * ((at + i) / kChunk);
 		float q[3];
 		memcpy(q, pg.base + size_t(ix[i]) * stride, 12);  // the position, three floats at the start
 		for (int k = 0; k < 3; k++) {
 			if (!(q[k] >= -FLT_MAX && q[k] <= FLT_MAX)) {  // not finite: the chunk is never left out
-				b[k] = -INFINITY;
-				b[3 + k] = INFINITY;
+				b[k] = rb[k] = -INFINITY;
+				b[3 + k] = rb[3 + k] = INFINITY;
 				continue;
 			}
 			if (q[k] < b[k]) b[k] = q[k];
 			if (q[k] > b[3 + k]) b[3 + k] = q[k];
+			if (q[k] < rb[k]) rb[k] = q[k];
+			if (q[k] > rb[3 + k]) rb[3 + k] = q[k];
 		}
 	}
 	pica_flush(dst, nstored * stride);
@@ -9912,6 +9988,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	s_aidx[io - kRunInfo + 6] = flags;
 	s_aidx[io - kRunInfo + 7 + kRunStat] = uint32_t(uintptr_t(blk.box));
 	s_aidx[io - kRunInfo + 8 + kRunStat] = at;
+	memcpy(&s_aidx[io - kRunInfo + 9 + kRunStat], rb, sizeof rb);
 	runReuse(verts, n, stride, idx, nidx, &s_aidx[io - kRunInfo + 7]);
 	{
 		// the vertices a 16-entry FIFO cache shades for the indices as stored (merged, reordered)
@@ -9978,6 +10055,9 @@ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& r
 		if (!orderFree()) s_reordUnsafe++;
 	}
 	const float* box = reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat]));
+	float rb[6];
+	memcpy(rb, &info[9 + kRunStat], sizeof rb);
+	for (int k = 0; k < 3; k++) s_bBox[k] = std::min(s_bBox[k], rb[k]), s_bBox[3 + k] = std::max(s_bBox[3 + k], rb[3 + k]);
 	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix && s_bSpans.back().box == box)
 		s_bSpans.back().n += ns;
 	else
@@ -10540,7 +10620,8 @@ static void streamPerf(uint64_t& gameWait, double perMs, bool print) {
 		static const char* const kRZone[RZ_COUNT] = {
 		    "loop", "idle", "state", "draw setup", "skin", "TEV", "textures", "projective", "density", "indirect",
 		    "uniforms", "xform", "submit", "CPU path", "map note", "J3D", "copy", "copy GPU", "readback", "peek",
-		    "screen", "present", "p.state", "p.uniforms", "p.buffer", "p.draw", "GPU wait"};
+		    "screen", "present", "p.state", "p.uniforms", "p.buffer", "p.draw", "GPU wait", "u.cull", "u.texgen",
+	    "u.lights", "u.proj", "u.rows"};
 		uint32_t rh[RZ_COUNT], rall = 0;
 		for (int z = 0; z < RZ_COUNT; z++) {
 			rh[z] = GX3DS_RZoneHist[z];
