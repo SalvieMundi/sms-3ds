@@ -81,7 +81,22 @@
  		if (!gpMarioOriginal->isUnderWater()) {
  			if (console->unk1CC[0] == 8) {
  				console->startDisappearLife(0);
-@@ -5216,20 +5252,47 @@
+@@ -4128,7 +4164,14 @@
+ 		if (console->unk84 > 0x78) {
+ 			if (console->unk1C4->update()) {
+ 				console->unk4C = 0;
++#if defined(__3DS__)
++				// health_meter = always (#127): the health meter drops back in at full health too.
++				// (Through case 0 it would not: unk1CC[0] still holds the air meter's amount, below
++				// 8, and the game's own branch there brings it in by Mario.)
++				if (gpMarioOriginal->mHealth == 8 && !SMS3DS_HealthAlways()) {
++#else
+ 				if (gpMarioOriginal->mHealth == 8) {
++#endif
+ 					console->unk18 = 0;
+ 				} else {
+ 					amount             = gpMarioOriginal->mHealth;
+@@ -5216,20 +5259,47 @@
  	return h;
  }
  
@@ -138,7 +153,7 @@
  }
  
  // What drawWater, drawWaterBack and drawJuice use besides the tree (the X prompt's blink is its
-@@ -5299,26 +5362,26 @@
+@@ -5299,26 +5369,26 @@
  	if (r.x2 > 640) r.x2 = 640;
  	if (r.y2 > 448) r.y2 = 448;
  }
@@ -174,7 +189,7 @@
  	int stat[4], statFrames; // frames redrawn whole, in part, only where sparkles were, not at all
  } s3dsHud;
  
-@@ -5331,15 +5394,24 @@
+@@ -5331,15 +5401,24 @@
  // the strip's rectangle when the strip is set up.
  static void SMS3DS_HudLayout(TGCConsole2* c)
  {
@@ -201,7 +216,7 @@
  	rest.x1 -= 24;
  	rest.y1 -= 24;
  	rest.x2 += 24;
-@@ -5350,21 +5422,28 @@
+@@ -5350,21 +5429,28 @@
  	s3dsHud.partOk    = anyPart;
  	s3dsHud.partSlot  = s3dsHud.nextSlot++ & 15;
  	s3dsHud.cacheSlot = s3dsHud.nextSlot++ & 15;
@@ -234,7 +249,7 @@
  		if (s3dsHiddenN < 256) {
  			p->mVisible               = false;
  			s3dsHidden[s3dsHiddenN++] = p;
-@@ -5372,7 +5451,19 @@
+@@ -5372,7 +5458,19 @@
  		return;
  	}
  	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
@@ -255,7 +270,7 @@
  }
  
  static void SMS3DS_DrawHud(TGCConsole2* c, JDrama::TGraphics* graphics)
-@@ -5387,10 +5478,12 @@
+@@ -5387,10 +5485,12 @@
  		s3dsPicVtbl  = *(void**)c->unk134[0]->getPane();
  		s3dsTextVtbl = *(void**)c->unk528;
  	}
@@ -272,7 +287,7 @@
  	const u8 stripSetUp = c->unk44 != 0; // (its rectangle is part of the layout)
  	rest                = SMS3DS_Fnv(rest, &stripSetUp, 1);
  	if (stripSetUp)
-@@ -5402,9 +5495,10 @@
+@@ -5402,9 +5502,10 @@
  	// Whole: the first time, after a gap (the picture cleared, or frames without the HUD: the game
  	// runs ahead of the render side, which says so only later), or a change outside the corner.
  	const u32 now = VIGetRetraceCount();
@@ -284,7 +299,7 @@
  	s3dsHud.retrace = now;
  	if (whole) {
  		SMS3DS_HudScreen(1);
-@@ -5418,31 +5512,24 @@
+@@ -5418,31 +5519,24 @@
  		++s3dsHud.stat[0];
  	} else {
  		const bool part = corner != s3dsHud.cornerHash || strip || s3dsHud.stripWas;
