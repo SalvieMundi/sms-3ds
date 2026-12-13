@@ -4020,6 +4020,9 @@ void pica_present_left(void)
 	} else {
 		C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	}
+	/* The right eye's CPU-path draws (particles, a copy's clearing rectangle) back on the EFB's
+	 * projection: left on the top screen's (rotated), they landed turned and out of place. */
+	set_cpu_proj(&s_projEfb);
 	s_last_valid = 0;
 	s_eyeR = 1;
 }

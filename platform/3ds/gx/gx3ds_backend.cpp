@@ -219,9 +219,16 @@ static State rs;
 // 1 the right) and its sideways shift at infinity (EFB pixels); kEyeConverge: the view distance
 // drawn at the screen's depth.
 static int s_eye = -1;
+// Stereo's eye shift: for the passes that reach the screen, their scissor most of its width. A pass
+// drawn for a texture (Mario's shadow: scissored to 256x256 in the EFB's corner, copied) is the same
+// for both eyes, or its picture moves between them and is left in the corner of the right eye's.
+static inline bool stereoView(float) {
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	return int((br >> 12) & 0x7FF) - int((tl >> 12) & 0x7FF) >= 480;
+}
 static uint32_t s_stereoScreenSkips;  // draws reading a copy of the screen left out in 3D (#87)
 static float s_eyeShift;
-static const float kEyeConverge = 1000.0f;
+static const float kEyeConverge = 600.0f;
 static const uint8_t* r_verts;     // r_count vertices of r_stride bytes, layout r_layout
 static const uint16_t* r_idx;      // r_nidx indices (null while r_spans holds them)
 static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indices relative to its page,
@@ -5596,7 +5603,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		O[3][k] = C[3][k];
 	}
 	// Stereo (#87): x + s (w - kEyeConverge), w = -z: no shift at kEyeConverge, s at infinity.
-	if (s_eye >= 0 && !ortho) {
+	if (s_eye >= 0 && !ortho && stereoView(vsx)) {
 		O[0][2] -= s_eyeShift;
 		O[0][3] -= s_eyeShift * kEyeConverge;
 	}
@@ -7610,6 +7617,7 @@ static void drawTriangles() {
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
 	const bool noClip = rs.xfReg[0x05] != 0;
+	const bool eyeOn = s_eye >= 0 && !ortho && stereoView(vsx);
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
 	// register or vertex colour, times GX's lighting where it is on (gxLighting).
@@ -7661,6 +7669,7 @@ static void drawTriangles() {
 		}
 		PicaVtx& o = out[i];
 		o.x = vcx * cw + vsx * cx;
+		if (eyeOn) o.x += s_eyeShift * (cw - kEyeConverge);  // as uniformPrep's (#87)
 		o.y = vcy * cw + vsy * cy;
 		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
 		o.z = float((double(vcz) * cw + double(vsz) * cz) / 16777215.0 - cw);
@@ -8805,6 +8814,10 @@ static void stereoRewind() {
 	s_eye = 1;
 	s_eyeShift = -s_eyeShift;
 	s_eyeSkipBot = false;
+	// The right eye repeats the left's copies in order: its map passes (renderCopy, the frame
+	// before's copies) counted from the frame's first again, or none matched and Mario's shadow pass
+	// was drawn into the picture's corner.
+	s_mapCurN = 0;
 }
 
 static uint32_t s_rpos;  // the next record to draw (render side; s_tail lags it during a left eye)
