@@ -228,7 +228,10 @@ static inline bool stereoView(float) {
 	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
 	return int((br >> 12) & 0x7FF) - int((tl >> 12) & 0x7FF) >= 480;
 }
-static uint32_t s_stereoScreenSkips;  // draws reading a copy of the screen left out in 3D (#87)
+static uint32_t s_stereoScreenSkips;
+static uint32_t s_stereoUncleared;  // frames drawn once: they began on the last frame's picture
+static bool s_frameCleared = true;  // the last display copy cleared the EFB, to these:
+static uint32_t s_frameClearRgba, s_frameClearZ = 0xFFFFFF;  // draws reading a copy of the screen left out in 3D (#87)
 static float s_eyeShift;
 static const float kEyeConverge = 600.0f;
 static const uint8_t* r_verts;     // r_count vertices of r_stride bytes, layout r_layout
@@ -7533,7 +7536,11 @@ static void drawTriangles() {
 	// water and Shadow Mario's warps) pastes a flat picture over the scene, and in the right eye
 	// that picture can be the left eye's: left out while the slider is up. Copies of a part of
 	// the screen (maps such as the goop's, small render targets) are drawn as usual.
-	if (s_eye >= 0 && !debug) {
+	// Only single-stage ones in the world: the haze's mesh (Bianco Hills: 6624 vertices, the
+	// distance blur on it). Draws mixing the copy with more (the goop enemies' bodies) are drawn,
+	// each eye from its own copy, or they vanished; so are 2D pastes of the screen (the title's
+	// fade into the file select, 8 vertices), which have no depth.
+	if (s_eye >= 0 && !debug && tev.numStages == 1 && !(rs.xfReg[XFR_PROJ + 6] & 1)) {
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			const EfbCopy* c = ucopy[u];
 			if (!c || c->fmt == 1 || (c->fmt >= 7 && c->fmt <= 10)) continue;
@@ -8792,6 +8799,12 @@ extern "C" void GX3DS_SetStereo(int on) {
 static void stereoFrameBegin(uint32_t t) {
 	s_eye = -1;
 	if (!s_stereoOn || !pica_stereo_ready()) return;
+	// A frame drawn over the last one's picture (no clear at its display copy: the save prompt over
+	// the stage) is drawn once: the right eye could not start from what the left eye did.
+	if (!s_frameCleared) {
+		s_stereoUncleared++;
+		return;
+	}
 	const float slider = pica_slider_3d();
 	if (slider < 0.02f) return;
 	if (!s_rsEye) s_rsEye = static_cast<State*>(malloc(sizeof(State)));
@@ -8801,8 +8814,9 @@ static void stereoFrameBegin(uint32_t t) {
 	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
 	static uint32_t s_logFrames;
 	if (++s_logFrames % 600 == 0)
-		fprintf(stderr, "[3ds] stereo: %u screen-copy draws left out, %u frames drawn once (last 600 3D frames)\n",
-		        (unsigned)s_stereoScreenSkips, (unsigned)s_stereoDropped), s_stereoScreenSkips = s_stereoDropped = 0;
+		fprintf(stderr, "[3ds] stereo: %u screen-copy draws left out, %u frames drawn once (%u too big, %u not cleared) (last 600 3D frames)\n",
+		        (unsigned)s_stereoScreenSkips, (unsigned)(s_stereoDropped + s_stereoUncleared), (unsigned)s_stereoDropped,
+		        (unsigned)s_stereoUncleared), s_stereoScreenSkips = s_stereoDropped = s_stereoUncleared = 0;
 	s_eyeStart = t;
 	s_eye = 0;
 	s_eyeShift = -kEyeMaxPx * slider;
@@ -10966,7 +10980,7 @@ static void renderCopy(const CopyRec* cr) {
 		uint32_t rgba = ((ar & 0xFF) << 24) | (((gb >> 8) & 0xFF) << 16) | ((gb & 0xFF) << 8) | ((ar >> 8) & 0xFF);
 		if (disp && s_eye == 0) {  // stereo: the left eye on the screen, the right eye drawn next
 			pica_present_left();
-			pica_clear(rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
+			pica_clear(s_frameClearRgba, s_frameClearZ);  // as the left eye's frame began
 			mapPassEnd(false);
 			s_eyeRewind = true;
 			return;
@@ -10981,6 +10995,10 @@ static void renderCopy(const CopyRec* cr) {
 			perfFrameEnd();
 		}
 		// The display copy's clear applies to the next frame.
+		if (disp) {  // what the next frame starts from (stereo: the right eye's start)
+			s_frameCleared = clear;
+			s_frameClearRgba = rgba, s_frameClearZ = rs.bp[BP_CLEAR_Z] & 0xFFFFFF;
+		}
 		if (clear && disp) {
 			pica_clear(rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
 		} else if (clear && !leftOut) {  // a texture copy clears its source rectangle only
