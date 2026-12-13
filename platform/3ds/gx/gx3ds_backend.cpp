@@ -7550,22 +7550,6 @@ static void drawTriangles() {
 			}
 		}
 	}
-	// The other world draws reading a copy of the whole screen (the goop enemies' see-through bodies)
-	// sample a plain grey in its place: their own colour and transparency kept, the scene seen
-	// through them lost, as that picture is one eye's.
-	if (s_eye >= 0 && !debug && !(rs.xfReg[XFR_PROJ + 6] & 1)) {
-		for (int u = 0; u < PICA_MAX_TEX; u++) {
-			const EfbCopy* c = ucopy[u];
-			if (!c || c->fmt == 1 || (c->fmt >= 7 && c->fmt <= 10) || c->w < 480.f || c->h < 336.f) continue;
-			static PicaTex* s_plain;
-			if (!s_plain && (s_plain = pica_tex_create(8, 8))) {
-				uint8_t px[8 * 8 * 4];
-				for (int i = 0; i < 64; i++) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = 0x80, px[i * 4 + 3] = 0xFF;
-				pica_tex_upload(s_plain, px);
-			}
-			if (s_plain) st.tex[u] = s_plain;
-		}
-	}
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
 	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
