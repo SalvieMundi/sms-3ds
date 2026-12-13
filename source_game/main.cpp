@@ -91,7 +91,7 @@ extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 
 // is done) and quit_after (seconds of free play before quitting; 0 off). Free play: the stage's
 // director in its play state, drawing a scene. It may also give perf_timers and draw_state_check,
 // as settings.txt does, gx_detail (on: the GX thread's commands timed, as in profile runs),
-// gx_zones (on: the GX thread's zones sampled, in a GX_ZONES=1 build), status_screen (off: the
+// gx_zones (on: the GX and render threads' zones sampled, in a GX_ZONES=1 build), status_screen (off: the
 // bottom screen not redrawn) and profile_steps (gpu: the profile run's windows are the GPU's
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
 // cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings).
@@ -1669,7 +1669,8 @@ static void* game_thread(void*)
 		}
 		if (setting_value(kAutoPath, "gx_detail", v, sizeof v) && strcmp(v, "on") == 0) GXPC_Detail = 1;
 		if (setting_value(kAutoPath, "status_screen", v, sizeof v) && strcmp(v, "off") == 0) s_statusDraw = false;
-		// gx_zones = on: the GX thread's zones sampled (a GX library built with GX_ZONES=1).
+		// gx_zones = on: the GX and render threads' zones sampled (a GX library built with GX_ZONES=1, and make
+		// ZONES=1 for the render thread's inside submit and present).
 		if (setting_value(kAutoPath, "gx_zones", v, sizeof v) && strcmp(v, "on") == 0) GX3DS_StartZoneSampler();
 		if (setting_value(kAutoPath, "profile_auto", v, sizeof v)) s_profAuto = atoi(v);
 		// profile_steps = gpu: the profile run's windows are the GPU's ceilings (prof_3ds.cpp, kGpuSteps);

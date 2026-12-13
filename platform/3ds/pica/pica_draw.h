@@ -443,6 +443,53 @@ void pica_set_gpu_check(int on);
 /* Quitting: no more GPU work is submitted from any thread after this. */
 void pica_request_stop(void);
 
+/* The render thread's zone (#147): what it is doing in one byte, which the zone sampler on core 2
+ * counts every 100 us (prof_3ds.cpp, autorun.txt gx_zones) beside the GX thread's GXPC_Zone. Its
+ * named [perf] phases covered only about half of its busy time on a console; the samples cover all
+ * of it, untimed parts included, without reading the tick counter thousands of times a frame.
+ * The writes exist only in profile builds: the GX library built with GX_ZONES=1 (the backend's
+ * zones) and the game with make ZONES=1 (pica_draw.c's, inside submit and present). */
+enum PicaRenderZone {
+	RZ_LOOP,        /* the ring's loop between records */
+	RZ_IDLE,        /* nothing queued: polling or asleep */
+	RZ_STATE,       /* a state record's registers taken in */
+	RZ_DRAW_SETUP,  /* a draw record unpacked, map pass checks, the draw's own checks before TEV */
+	RZ_SKIN,        /* skinned culling */
+	RZ_TEV,         /* TEV setup: the fast-state check, cache lookup, translation */
+	RZ_TEX,         /* textures for the draw's maps (textureForMap) */
+	RZ_PROJ,        /* projective texgen and stereo view checks */
+	RZ_DENSITY,     /* texture_reduce's density measuring */
+	RZ_INDIRECT,    /* indirect planning and the indirect GPU draws */
+	RZ_UNIFORMS,    /* drawGpu's checks and uniforms: texgen matrices, lights, colours, projection */
+	RZ_XFORM,       /* drawGpu's vertex and index copies into the ring */
+	RZ_SUBMIT,      /* pica_draw_gx, where not split below */
+	RZ_CPU_PATH,    /* a draw transformed on the CPU */
+	RZ_MAP_NOTE,    /* map pass bookkeeping after a draw (mpNoteDraw) */
+	RZ_J3D,         /* native J3D records: materials, XF words, verify signatures */
+	RZ_COPY,        /* an EFB copy record, besides its parts below */
+	RZ_COPY_GPU,    /* the copy's GPU work */
+	RZ_READBACK,    /* a copy read back to memory (the CPU converts it) */
+	RZ_PEEK,        /* the CPU's depth and colour peeks */
+	RZ_SCREEN,      /* bottom screen pass switches */
+	RZ_PRESENT,     /* the display copy: pica_present, besides the GPU waits */
+	RZ_P_STATE,     /* pica_draw_gx: apply_state (blend, depth, combiners, textures) */
+	RZ_P_UNIF,      /* pica_draw_gx: layout, matrix rows and uniforms */
+	RZ_P_BUFFER,    /* pica_draw_gx: the vertex buffer set (set_buffer2) */
+	RZ_P_DRAW,      /* pica_draw_gx: citro3d's draw call, the second pass, mid-frame splits */
+	RZ_GPU_WAIT,    /* waiting for the GPU: frame begin, overlapped frame end, drained parts */
+	RZ_COUNT
+};
+extern volatile uint8_t GX3DS_RZone;
+#if GX_ZONES
+#define PICA_RZONE(z) (GX3DS_RZone = (uint8_t)(z))
+#define PICA_RZONE_SAVE() const uint8_t rz_prev_ = GX3DS_RZone
+#define PICA_RZONE_RESTORE() (GX3DS_RZone = rz_prev_)
+#else
+#define PICA_RZONE(z) ((void)0)
+#define PICA_RZONE_SAVE() ((void)0)
+#define PICA_RZONE_RESTORE() ((void)0)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

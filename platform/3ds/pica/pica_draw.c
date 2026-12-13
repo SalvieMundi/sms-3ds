@@ -2222,6 +2222,8 @@ static void hang_report(const gxCmdQueue_s* q)
 static void ovl_wait_running(void)
 {
 	if (!s_ovRunning) return;
+	PICA_RZONE_SAVE();
+	PICA_RZONE(RZ_GPU_WAIT);
 	const u64 w0 = svcGetSystemTick();
 	u64 since = w0;
 	while (!gxCmdQueueWait(s_ovRunning, 0)) {
@@ -2236,6 +2238,7 @@ static void ovl_wait_running(void)
 		}
 	}
 	const u64 w = svcGetSystemTick() - w0;
+	PICA_RZONE_RESTORE();
 	s_waitTicks += w;
 	GX3DS_OursTicks += w;
 	gxCmdQueueStop(s_ovRunning);
@@ -2461,6 +2464,8 @@ static int frame_begin_ex(u8 flags)
 	{
 		/* Time spent waiting here is the GPU (or the screen) holding the game back: counted as
 		 * its own [perf] figure and left out of the front half's timers (GX3DS_OursTicks). */
+		PICA_RZONE_SAVE();
+		PICA_RZONE(RZ_GPU_WAIT);
 		const u64 w0 = svcGetSystemTick();
 		int ok;
 		if (flags & C3D_FRAME_NONBLOCK) {
@@ -2485,6 +2490,7 @@ static int frame_begin_ex(u8 flags)
 			}
 		}
 		const u64 w = svcGetSystemTick() - w0;
+		PICA_RZONE_RESTORE();
 		s_waitTicks += w;
 		GX3DS_OursTicks += w;
 		if (!ok) return 0;
@@ -2557,6 +2563,8 @@ static int queue_idle(void)
 static void drain_parts(void)
 {
 	if (!s_queue || s_splitAtWords == 0) return;
+	PICA_RZONE_SAVE();
+	PICA_RZONE(RZ_GPU_WAIT);
 	const u64 t0 = svcGetSystemTick();
 	while (!queue_idle()) {
 		park_if_stopping();
@@ -2564,6 +2572,7 @@ static void drain_parts(void)
 		if (svcGetSystemTick() - t0 > SYSCLOCK_ARM11 / 4) break; /* 250 ms: the stall report says why */
 	}
 	const u64 w = svcGetSystemTick() - t0;
+	PICA_RZONE_RESTORE();
 	s_waitTicks += w;
 	GX3DS_OursTicks += w;
 }
@@ -2939,14 +2948,23 @@ int pica_draw_gx(const void* verts, uint32_t nverts, const PicaGxLayout* L, cons
 	pica_draw_same = 0;
 	if (!s_in_frame || nidx == 0) return 1;
 	if (test_skips(SKIP_SETUP)) return 1;
-	if (!gx_setup(verts, L, u, matrices_dirty, pos_rows, nrm_rows, st, same)) return 0;
-	if (test_no_draws()) return 1;  /* the setup without the draw */
+	PICA_RZONE_SAVE();
+	if (!gx_setup(verts, L, u, matrices_dirty, pos_rows, nrm_rows, st, same)) {
+		PICA_RZONE_RESTORE();
+		return 0;
+	}
+	if (test_no_draws()) {  /* the setup without the draw */
+		PICA_RZONE_RESTORE();
+		return 1;
+	}
 	s_frameDraws++;
 	s_stat[ST_DRAW]++;
+	PICA_RZONE(RZ_P_DRAW);
 	C3D_DrawElements(GPU_TRIANGLES, (int)nidx, C3D_UNSIGNED_SHORT, idx);
 	second_pass(GPU_TRIANGLES, (int)nidx, idx, st);
 	gpu_check("GPU-transform draw", L, nidx, st);
 	maybe_split();
+	PICA_RZONE_RESTORE();
 	return 1;
 }
 
@@ -2961,6 +2979,7 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		L = &s_posOnly;
 	}
 	/* (same: the layout is as when gx_setup last took it, with the same number) */
+	PICA_RZONE(RZ_P_UNIF);
 	const int layoutSame = same && same == s_sameLayout;
 	s_sameLayout = same;
 	if (s_mode != MODE_GX || !s_gxLayoutValid || (!layoutSame && !gx_layout_same(L, &s_gxLayout))) {
@@ -2981,7 +3000,9 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		}
 		if (!s_gxMatricesLoaded) matrices_dirty = (1u << PICA_GX_MTX_ROWS) - 1;
 	}
+	PICA_RZONE(RZ_P_STATE);
 	apply_state(st, same);
+	PICA_RZONE(RZ_P_UNIF);
 	/* The uniforms below as the last GX draw sent them (5 or 6 draws in 7 a frame): none of them
 	 * compared again: a New 3DS's draw spent 5.2 us on its uniforms, 4.1 with this (and gx_unif_same,
 	 * words_same). Only while nothing else wrote these slots
@@ -3048,6 +3069,7 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 		s_uSentProj = proj;
 	}
 	if (L->ind_off && (!pica_gx_ind_off || s_gxOffAttr < 0)) return 0;
+	PICA_RZONE(RZ_P_BUFFER);
 	set_buffer2(verts, L->stride, s_gxEntries, s_gxPerm, L->ind_off ? pica_gx_ind_off : NULL, s_gxOffAttr);
 	pica_gx_ind_off = NULL;
 	return 1;

@@ -285,6 +285,21 @@ extern "C" volatile int GXPC_GxIdle;  // gx_fifo.cpp: the game thread hands over
 // (prof_3ds.cpp, autorun.txt gx_zones): the samples by zone, for the [perf] lines.
 extern "C" {
 volatile uint8_t GXPC_Zone;
+// The render thread's zone (pica_draw.h's PicaRenderZone), sampled with the GX thread's (#147).
+volatile uint8_t GX3DS_RZone;
+extern const int GX3DS_RZoneCount = RZ_COUNT;
+volatile uint32_t GX3DS_RZoneHist[RZ_COUNT];
+#if GX_ZONES
+// A zone for a scope: the one it was in comes back at the scope's end (the innermost counts).
+struct RZoneScope {
+	uint8_t prev;
+	explicit RZoneScope(uint8_t z) : prev(GX3DS_RZone) { GX3DS_RZone = z; }
+	~RZoneScope() { GX3DS_RZone = prev; }
+};
+#define RZONE(z) RZoneScope rzone_(z)
+#else
+#define RZONE(z) ((void)0)
+#endif
 volatile uint32_t GX3DS_ZoneHist[gx::GZ_COUNT];
 extern const int GX3DS_ZoneCount = gx::GZ_COUNT;
 int GX3DS_ZoneSampling;  // prof_3ds.cpp: the sampler runs
@@ -5303,6 +5318,7 @@ static void indVertexOffsets(const IndUnit& d, float lod, const VtxFmtLayout& L,
 static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevSetup& tev, bool debug,
                     PicaTex* const utex[PICA_MAX_TEX], const EfbCopy* const ucopy[PICA_MAX_TEX],
                     const int ucoord[PICA_MAX_TEX], PicaState& st, const GpuUnitAdjust* adj = nullptr) {
+	PICA_RZONE(RZ_UNIFORMS);
 	if (s_tracing) return gpuFail(FB_TRACE, n);
 	if (rs.xfReg[0x05] != 0) return gpuFail(FB_NOCLIP, n);
 	if (n == 0 || n > 0xFFFF) return gpuFail(FB_SIZE, n);
@@ -5633,6 +5649,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 	uint16_t* ib;
 	{
 		PerfScope ps(PERF_XFORM);
+		PICA_RZONE(RZ_XFORM);
 		const bool inPlace = r_arena != nullptr;  // decoded into the ring and claimed: drawn where it is
 		// A resident batch of one span draws its indices where they are stored; one of several
 		// (its page's runs not stored one after another) copies them into the ring, as every draw
@@ -5693,6 +5710,7 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		}
 	}
 	PerfScope ps(PERF_SUBMIT);
+	PICA_RZONE(RZ_SUBMIT);
 	pica_draw_same = adj && adj->ind ? 0 : s_stGen;  // (a layout of its own: compared afresh)
 	if (!pica_draw_gx(vb, n, &lay, ib, nidx, &u, dirty, s_posRows, s_nrmRows, &st)) {
 		if (dirty) {  // the rows' uniforms were not compared: again at the next draw
@@ -7197,7 +7215,9 @@ static void drawTriangles() {
 	if (r_arena && (r_fmt & VF_MTX) && r_class == PRIM_TRIS && r_nidx && !s_debugColors && !s_tracing && !s_mapOn &&
 	    !GXPC_CullOff && rs.xfReg[0x05] == 0 && !(rs.xfReg[XFR_PROJ + 6] & 1) && (s_chunkCull || s_tinySkinPx > 0.f)) {
 		const uint64_t t0 = perfTick();
+		PICA_RZONE(RZ_SKIN);
 		const int h = skinnedHidden();
+		PICA_RZONE(RZ_DRAW_SETUP);
 		s_skinTicks += perfTick() - t0;
 		if (h) {
 			s_skinOut[h - 1] += 1;
@@ -7219,6 +7239,7 @@ static void drawTriangles() {
 	// The textures the TEV stages sample, per (map, coordinate) pair, and the combiner stages,
 	// which give PICA texture units to the pairs they use (none in debug-colour mode).
 	const bool debug = s_debugColors;
+	PICA_RZONE(RZ_TEV);
 	uint64_t perfTev0 = perfTick(), tevT1 = perfTev0;
 	// A draw that comes with no change to anything worked out below (the BP, XF and konst registers,
 	// the TLUTs, the texture images and the EFB copies: s_rsGen; the vertex format; the frame, as
@@ -7276,6 +7297,7 @@ static void drawTriangles() {
 		for (int p = 0; p < kMaxPairs; p++) pwhite[p] = true;
 		if (!debug) {
 			PerfScope ps(PERF_TEX);
+			RZONE(RZ_TEX);
 			for (int p = 0; p < tev.nPairs; p++) {
 				ptex[p] = textureForMap(tev.pairMap[p], &pcopy[p]);
 				pwhite[p] = ptex[p] == nullptr;
@@ -7491,6 +7513,7 @@ static void drawTriangles() {
 		perfAdd(PERF_TEV, t3 - perfTev0);
 		s_tevPartTicks[3] += t3 - tevT1;
 	}
+	PICA_RZONE(RZ_PROJ);
 	if (s_skipTev && dumpId >= s_skipTev && dumpId <= s_skipTevTo) return;  // (GX3DS_SetSkipTev: a debugging aid)
 	// A projective texgen on a unit other than 0 (Bowser's hot tub: the water's lookup of the screen
 	// copy, ~14K vertices): that unit and unit 0 swap, as the PICA divides per pixel on unit 0 only
@@ -7556,9 +7579,11 @@ static void drawTriangles() {
 	if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densNth = 0;
 	if (s_texReduce == 3 && !debug && (s_densNth++ + s_rFrames) % kDensEvery == 0) {
 		const uint64_t t0 = perfTick();
+		RZONE(RZ_DENSITY);
 		densityNote(tev, utex, ucopy, ucoord);
 		if (s_perfTimers) s_densTicks += perfTick() - t0;
 	}
+	PICA_RZONE(RZ_INDIRECT);
 	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
 	s_lastFb = -1;
 	if (indirect && indKind == IND_HEAT_HAZE && s_hazeMode == 2 && s_gpuTransform &&
@@ -7568,6 +7593,7 @@ static void drawTriangles() {
 		return;
 	if (indirect) gpuFail(FB_INDIRECT, n);
 	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
+	PICA_RZONE(RZ_CPU_PATH);
 	s_cpuBatches++;
 	s_fp.valid = false;  // (the CPU path changes the state for its own draw)
 	if (r_spans) {
@@ -8284,6 +8310,7 @@ static void rcBatchRoom(size_t bytes) {
 static uint32_t s_xrSent[XF_REG_COUNT];  // render side: each XF register's last value sent
 static uint32_t s_xrNative[3];            // ... the registers native J3D changed since (bit r)
 static void renderState(const uint8_t* p) {
+	RZONE(RZ_STATE);
 	const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
 	const uint32_t flags = *w++;
 	if ((flags & 5) || w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) s_rsGen++;
@@ -8622,6 +8649,7 @@ static inline void drawRecDone(const RecHdr* h) {
 	if (s_eye != 0) free(reinterpret_cast<const DrawRec*>(h + 1)->ext);
 }
 static void renderDraw(const RecHdr* h) {
+	RZONE(RZ_DRAW_SETUP);
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	renderDrawState(h);
 	const uint8_t* data = d->ext ? d->ext : reinterpret_cast<const uint8_t*>(h) + kDrawHead;
@@ -8642,6 +8670,7 @@ static void renderDraw(const RecHdr* h) {
 	r_bmin = d->bmin;
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
+	PICA_RZONE(RZ_MAP_NOTE);
 	if (s_mapOn) mpNoteDraw(d, data, vbytes);
 	drawRecDone(h);
 }
@@ -8719,6 +8748,7 @@ static void renderXFWord(uint32_t a, uint32_t v) {
 	}
 }
 static void renderJ3DMat(const uint8_t* body) {
+	RZONE(RZ_J3D);
 	const J3DImage* img;
 	memcpy(&img, body, sizeof img);
 	s_rsGen++;
@@ -8745,6 +8775,7 @@ void j3dEmitSig(const uint32_t* w, uint32_t n) {
 // Verify mode: the render side's registers against what the GX thread says they should be (see
 // gx_fifo.cpp, natVerifySig); each difference counted (s_j3dSigBad), the first ones logged.
 static void renderJ3DSig(const uint8_t* body) {
+	RZONE(RZ_J3D);
 	const uint32_t* w = reinterpret_cast<const uint32_t*>(body);
 	const uint32_t* v = w + 2;
 	s_j3dSigs++;
@@ -8779,6 +8810,7 @@ static void renderJ3DSig(const uint8_t* body) {
 	}
 }
 static void renderJ3DXF(const uint8_t* body) {
+	RZONE(RZ_J3D);
 	const uint32_t* w = reinterpret_cast<const uint32_t*>(body);
 	const uint32_t n = w[0];
 	for (uint32_t i = 0; i < n; i++) renderXFWord(w[2 + 2 * i], w[3 + 2 * i]);
@@ -8883,7 +8915,10 @@ static void renderDrain() {
 			// as a switch one after the HUD's pass left the top screen's talk bubbles out.
 			if (!(body[0] & 0xC0) && body[0] != 3 && body[0] != 4) s_onBottom = body[0] != 0;
 			if (right) s_eyeSkipBot = s_onBottom;
-			else pica_bottom_pass(body[0]);
+			else {
+				RZONE(RZ_SCREEN);
+				pica_bottom_pass(body[0]);
+			}
 			break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
@@ -8922,6 +8957,7 @@ static void renderMain(void*) {
 		// thread that stays behind for seconds credited nothing in one profile window and all of it
 		// in the next (0.0 ms, then 112.8).
 		uint64_t t0 = svcGetSystemTick();
+		PICA_RZONE(RZ_LOOP);
 		while (s_head.load() != s_rpos) {
 			renderDrain();
 			const uint64_t t = svcGetSystemTick();
@@ -8929,6 +8965,7 @@ static void renderMain(void*) {
 			t0 = t;
 		}
 		const uint64_t t1 = t0;
+		PICA_RZONE(RZ_IDLE);
 		SMS3DS_TimelineEvent(3, 0);
 		// Alone on its core: poll for a while before sleeping, so the game thread rarely has to
 		// wake it (a kernel call per record otherwise).
@@ -10498,6 +10535,26 @@ static void streamPerf(uint64_t& gameWait, double perMs, bool print) {
 				if (h[z]) at += snprintf(line + at, sizeof line - at, "%s %s %.1f%%", at ? " |" : "", kZone[z], 100.0 * h[z] / all);
 			fprintf(stderr, "[perf]   GX thread by zone (%u samples):%s\n", all, line);
 		}
+		// The render thread's (#147): every zone in a fixed order, so runs line up for comparing; the
+		// ms are its share of the frame (samples come at a steady rate, idle included).
+		static const char* const kRZone[RZ_COUNT] = {
+		    "loop", "idle", "state", "draw setup", "skin", "TEV", "textures", "projective", "density", "indirect",
+		    "uniforms", "xform", "submit", "CPU path", "map note", "J3D", "copy", "copy GPU", "readback", "peek",
+		    "screen", "present", "p.state", "p.uniforms", "p.buffer", "p.draw", "GPU wait"};
+		uint32_t rh[RZ_COUNT], rall = 0;
+		for (int z = 0; z < RZ_COUNT; z++) {
+			rh[z] = GX3DS_RZoneHist[z];
+			GX3DS_RZoneHist[z] = 0;
+			rall += rh[z];
+		}
+		if (rall) {
+			const double frameMs = s_perfAvgMs[PERF_COUNT];
+			char line[1100];
+			int at = 0;
+			for (int z = 0; z < RZ_COUNT; z++)
+				at += snprintf(line + at, sizeof line - at, "%s %s %.2f", z ? " |" : "", kRZone[z], frameMs * rh[z] / rall);
+			fprintf(stderr, "[perf]   render thread by zone, ms/frame (%u samples):%s\n", rall, line);
+		}
 	}
 	{
 		// Its top-level commands by kind (patch 0020): count a frame and estimated ms a frame, from
@@ -10746,6 +10803,7 @@ void screenSwitch(uint8_t bottom) {
 // Render side: the window copied (depth as is, colour with its alpha in all four channels) and
 // read back into the slot.
 static void renderPeek(const uint8_t* body) {
+	RZONE(RZ_PEEK);
 	const PeekRec* r = reinterpret_cast<const PeekRec*>(body);
 	mapPassEnd(true);
 	static PicaTex* tex[kPeekKinds];
@@ -10781,6 +10839,7 @@ static void renderPeek(const uint8_t* body) {
 
 // Render side.
 static void renderCopy(const CopyRec* cr) {
+	RZONE(RZ_COPY);
 	const uint32_t ctrl = cr->ctrl;
 	rs.copyDest = cr->copyDest;
 	s_rsGen++;  // (the EFB copies, which textures can be found among, change below)
@@ -10970,11 +11029,14 @@ static void renderCopy(const CopyRec* cr) {
 			// depth buffer, read back to memory.
 			const bool zcopy = pix == 3 && cfmt == 6 && !leftOut;
 			if (zcopy) {
+				RZONE(RZ_COPY_GPU);
 				pica_efb_depth_copy_to(c->tex, c->win, rowScale);
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
+				PICA_RZONE(RZ_READBACK);
 				if (s_eye != 1) pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 3) / 4, 6, c->x, c->y, c->w, c->h);
 			} else if (!keep && !leftOut && !same) {
 				PerfScope ps(PERF_COPY);
+				RZONE(RZ_COPY_GPU);
 				// One-channel formats read back with that channel in all four (R8 and I8 as I8),
 				// RA4 / RA8 with red as the intensity.
 				const int rep = cfmt == 0 || cfmt == 1 || cfmt == 8 ? 0 : cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2
@@ -10986,6 +11048,7 @@ static void renderCopy(const CopyRec* cr) {
 			// Phantamanta shadow, 640x448 every frame, and the bath water) only feed the GPU, and
 			// converting the manta's took the render thread ~5 ms a frame on a console.
 			if (!keep && !zcopy && !same && readsBack && s_eye != 1) {
+				RZONE(RZ_READBACK);
 				const bool intensity = ((ctrl >> 15) & 3) == 3;
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				const int chan = cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2 : cfmt == 1 && intensity ? 4 : 0;
@@ -11006,6 +11069,7 @@ static void renderCopy(const CopyRec* cr) {
 		uint32_t ar = rs.bp[BP_CLEAR_AR], gb = rs.bp[BP_CLEAR_GB];
 		uint32_t rgba = ((ar & 0xFF) << 24) | (((gb >> 8) & 0xFF) << 16) | ((gb & 0xFF) << 8) | ((ar >> 8) & 0xFF);
 		if (disp && s_eye == 0) {  // stereo: the left eye on the screen, the right eye drawn next
+			PICA_RZONE(RZ_PRESENT);
 			pica_present_left();
 			pica_clear(s_frameClearRgba, s_frameClearZ);  // as the left eye's frame began
 			mapPassEnd(false);
@@ -11015,6 +11079,7 @@ static void renderCopy(const CopyRec* cr) {
 		if (disp) {
 			{
 				PerfScope ps(PERF_PRESENT);
+				RZONE(RZ_PRESENT);
 				const uint32_t fr = s_rFrames + 1, from = s_hideFrom.load(std::memory_order_acquire);
 				pica_present_hide(fr >= from && fr <= s_hideTo.load(std::memory_order_relaxed));
 				pica_present();
