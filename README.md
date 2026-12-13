@@ -77,6 +77,7 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 | D-pad, START | D-pad, START |
 | SELECT | Switches R between the hard press (Mario stops to aim) and the soft one (as ZR) |
 | Touch FLUDD's tank (bottom screen) | X: switch nozzles (`touch_fludd`) |
+| Touch "Skip" (bottom screen, during a movie) | A: skip the movie |
 | Gyroscope | Aims in first person and with R held (`gyro`) |
 | START + SELECT | Quit |
 

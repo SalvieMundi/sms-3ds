@@ -166,6 +166,10 @@ static bool s_debugInput;
 static bool s_touchFludd;
 // For the HUD (decomp patch 3ds-0054): FLUDD's X prompt is left out while tapping the tank is on.
 extern "C" int SMS3DS_TouchFludd(void) { return s_touchFludd; }
+// A movie's skip button on the bottom screen (#124, decomp patch 3ds-0056): its draws counted in
+// [0], its box in touch-screen pixels in [1..4]. A tap in it presses A, which skips.
+extern "C" volatile int SMS3DS_SkipBox[5];
+volatile int SMS3DS_SkipBox[5];
 extern "C" int SMS3DS_TimelineOn, SMS3DS_ProfOn;  // prof_3ds.cpp: the frame timeline (autorun.txt timeline)
 extern "C" void SMS3DS_TimelineReport(void);
 // autorun.txt game_thread_core (profiling in Azahar, whose debugger stub reads fresh registers only
@@ -2455,6 +2459,26 @@ int main()
 			if (tp.px >= 224 && tp.py >= 144 && sc.state == 5 && sc.mar_state == 4) {
 				__atomic_or_fetch(&pad3ds_touch_buttons, (uint32_t)P3DS_BUTTON_X, __ATOMIC_ACQ_REL);
 				fprintf(stderr, "[touch] FLUDD's tank at %d,%d: X\n", tp.px, tp.py);
+			}
+		}
+		// The movie's skip button (#124): A, while it is drawn (its count moved in the last 200 ms).
+		{
+			static int seen;
+			static u64 seenAt;
+			const int n = SMS3DS_SkipBox[0];
+			const u64 now = osGetTime();
+			if (n != seen) {
+				seen = n;
+				seenAt = now;
+			}
+			if ((pressed & KEY_TOUCH) && !s_debugInput && n && now - seenAt < 200) {
+				touchPosition tp;
+				hidTouchRead(&tp);
+				if (tp.px >= SMS3DS_SkipBox[1] && tp.px < SMS3DS_SkipBox[3] && tp.py >= SMS3DS_SkipBox[2] &&
+				    tp.py < SMS3DS_SkipBox[4]) {
+					__atomic_or_fetch(&pad3ds_touch_buttons, (uint32_t)P3DS_BUTTON_A, __ATOMIC_ACQ_REL);
+					fprintf(stderr, "[touch] the movie's skip button at %d,%d: A\n", tp.px, tp.py);
+				}
 			}
 		}
 		if ((pressed & KEY_TOUCH) && s_debugInput) {
