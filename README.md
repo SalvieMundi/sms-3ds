@@ -116,6 +116,8 @@ The ones a player may want:
   so it starts smoothly. The start of its opening fade or wipe is cut by as much.
 - `touch_fludd`: `on` (the default) or `off`: tapping FLUDD's tank on the bottom screen switches
   nozzles, as X does (with the HUD on the bottom screen).
+- `health_meter`: `always` (the default) or `hurt`: the health meter stays in its corner the whole
+  time, or shows only while Mario is hurt, as on the GameCube (with the HUD on the bottom screen).
 - `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,
   turning the console turns the aim.
 - `gyro_sensitivity_h`, `gyro_sensitivity_v`: how far the aim turns for each degree the console
