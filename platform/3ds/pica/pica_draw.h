@@ -412,6 +412,14 @@ void pica_tex_stats(uint32_t* vramKB, uint32_t* vramCount, uint32_t* linKB, uint
 void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB);
 /* For a hang report: what the renderer is doing on the game thread, and draws in this frame. */
 const char* pica_where(void);
+/* Stereoscopic 3D (#87): a right-eye top screen target (before pica_init), whether it exists, and
+ * the left eye's picture put on the top screen with the frame left open for the right eye's draws
+ * (pica_present then puts the right eye's on the right-eye target and ends the frame). */
+void pica_set_stereo(int on);
+int pica_stereo_ready(void);
+float pica_slider_3d(void); /* the 3D slider, 0 to 1 (osGet3DSliderState) */
+void pica_force_slider_3d(float v); /* (testing: the slider read as v) */
+void pica_present_left(void);
 uint32_t pica_frame_draws(void);
 /* Runs a frame's pieces one at a time and logs which, if any, the GPU never finishes ([gputest]
  * lines); returns 0 at the first that hangs. Call before the game thread starts. */

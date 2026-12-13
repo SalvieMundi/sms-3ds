@@ -93,6 +93,14 @@ static int16_t s_botRect[16][4];
 static int s_botClip, s_botClipU0, s_botClipV0, s_botClipU1, s_botClipV1;
 static volatile int s_botLost;
 void pica_set_hud_bottom(int on) { if (!s_ready) s_botWanted = on != 0; }
+static int s_stereoWanted;            /* pica_set_stereo */
+static C3D_RenderTarget* s_topR;      /* the right eye's top screen picture (stereo) */
+static int s_eyeR;                    /* pica_present_left done: this frame's present is the right eye's */
+void pica_set_stereo(int on) { if (!s_ready) s_stereoWanted = on != 0; }
+int pica_stereo_ready(void) { return s_topR != NULL; }
+static float s_sliderForced = -1.0f; /* pica_force_slider_3d (testing: autorun.txt stereo_slider) */
+void pica_force_slider_3d(float v) { s_sliderForced = v; }
+float pica_slider_3d(void) { return s_sliderForced >= 0.0f ? s_sliderForced : osGet3DSliderState(); }
 void pica_set_hud_cache(int on) { if (!s_ready) s_botCacheWanted = on != 0; }
 static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? s_bot : s_efb; }
 static C3D_Tex s_efbTex;
@@ -307,6 +315,15 @@ int pica_init(void)
 	s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1); /* no depth: the present pass needs none */
 	if (!s_top) goto fail;
 	C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+	if (s_stereoWanted) { /* (before the texture pool takes the rest of VRAM, as the bottom screen's) */
+		s_topR = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1);
+		if (s_topR) {
+			C3D_RenderTargetSetOutput(s_topR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+			gfxSet3D(true);
+		}
+		fprintf(stderr, s_topR ? "[pica] stereoscopic 3D: a right-eye top screen (240x400 RGB8, 281 KB of VRAM)\n"
+		                       : "[pica] stereoscopic 3D: no VRAM for the right eye's picture, 3D off\n");
+	}
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
 		s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
 		if (s_bot) C3D_RenderTargetSetOutput(s_bot, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
@@ -2123,8 +2140,9 @@ static void ovl_done(gxCmdQueue_s* q)
 	s_ovDoneT = svcGetSystemTick();
 	const int i = q == &s_ovq[1];
 	if (s_ovSwap[i]) {
+		const int stereo = s_ovSwap[i] == 2; /* (a right-eye picture went too: stereo) */
 		s_ovSwap[i] = 0;
-		gfxScreenSwapBuffers(GFX_TOP, false);
+		gfxScreenSwapBuffers(GFX_TOP, stereo);
 	}
 	if (s_ovSwapBot[i]) {
 		s_ovSwapBot[i] = 0;
@@ -2350,6 +2368,11 @@ static void ovl_frame_end(void)
 		s_top->used = false;
 		C3D_FrameBufTransfer(&s_top->frameBuf, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 		s_ovSwap[s_ovb] = 1;
+		if (s_topR && s_topR->used) { /* stereo: the right eye's picture too, swapped as a pair */
+			s_topR->used = false;
+			C3D_FrameBufTransfer(&s_topR->frameBuf, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+			s_ovSwap[s_ovb] = 2;
+		}
 	}
 	if (s_bot && s_bot->used) {
 		s_bot->used = false;
@@ -3961,13 +3984,9 @@ void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale)
 static int s_presentHide;
 void pica_present_hide(int on) { s_presentHide = on != 0; }
 
-void pica_present(void)
+/* The bottom screen at a frame's end. */
+static void present_bottom(void)
 {
-	if (!pica_init()) return;
-	if (!s_in_frame) frame_begin();
-
-	s_endTimed = 1;
-	s_endT = svcGetSystemTick();
 	if (s_botOn) pica_bottom_pass(0); /* (a HUD pass the frame ended in) */
 	/* A frame that drew nothing on the bottom screen after one that did: cleared, once (the movies,
 	 * the title: no HUD left behind). */
@@ -3978,10 +3997,47 @@ void pica_present(void)
 	}
 	s_botShown = s_botDrawn;
 	s_botDrawn = 0;
+}
+
+/* Stereo: the left eye's picture on the top screen; the frame stays open, the right eye drawn next
+ * into the same EFB (cleared by the caller) and put on the right-eye target by pica_present. */
+void pica_present_left(void)
+{
+	if (!pica_init() || !s_topR) return;
+	if (!s_in_frame) frame_begin();
+	present_bottom();
+	if (s_aspect43 && !s_presentHide) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0);
+	draw_on(s_top);
+	set_cpu_proj(&s_projTop);
+	if (!s_presentHide) draw_efb_quad(1, &s_efbTex);
+	/* The draws so far into the frame's queue now: the EFB's clear for the right eye (pica_clear,
+	 * next) is a GPU fill queued at once, and ran before them, blanking the left eye's picture. */
+	flush_rings(); /* (their vertices, before the GPU reads them) */
+	if (s_ovl) {
+		u32* buf;
+		u32 size;
+		if (C3Di_SplitFrame(&buf, &size)) GX_ProcessCommandList(buf, size * 4, GX_CMDLIST_FLUSH);
+	} else {
+		C3D_FrameSplit(GX_CMDLIST_FLUSH);
+	}
+	s_last_valid = 0;
+	s_eyeR = 1;
+}
+
+void pica_present(void)
+{
+	if (!pica_init()) return;
+	if (!s_in_frame) frame_begin();
+
+	s_endTimed = 1;
+	s_endT = svcGetSystemTick();
+	if (!s_eyeR) present_bottom(); /* (the right eye's draws leave the bottom screen out) */
 	/* The EFB texture as one quad over the whole top screen (4:3: its middle, the sides cleared). A
 	 * hidden frame (pica_present_hide: a stage's warm-up) leaves the top screen's picture as it was. */
-	if (s_aspect43 && !s_presentHide) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB8: 0x000000FF is blue) */
-	draw_on(s_top);
+	C3D_RenderTarget* const top = s_eyeR ? s_topR : s_top;
+	s_eyeR = 0;
+	if (s_aspect43 && !s_presentHide) C3D_RenderTargetClear(top, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB8: 0x000000FF is blue) */
+	draw_on(top);
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;
 	if (s_view > 0 && s_view <= s_nLastFrameCopies) show = &s_lastFrameCopies[s_view - 1]->tex;
