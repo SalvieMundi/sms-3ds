@@ -40,6 +40,8 @@
 ;   source is exactly attribute v(3+N), so the coordinate is (T[2N] . v, T[2N+1] . v)).
 
 .fvec F[4]
+.fvec EV
+.fvec EK
 .fvec P[30]
 .fvec N[30]
 .fvec T[6]
@@ -104,10 +106,16 @@
 		dp4 r1.y, P[a0.x+1], r0
 		dp4 r1.z, P[a0.x+2], r0
 		mov r1.w, k0.x
-		dp4 outpos.x, F[0], r1
-		dp4 outpos.y, F[1], r1
-		dp4 outpos.z, F[2], r1
-		dp4 outpos.w, F[3], r1
+		dp4 r12.x, F[0], r1
+		dp4 r12.y, F[1], r1
+		dp4 r12.z, F[2], r1
+		dp4 r12.w, F[3], r1
+		; stereo (#87): x + s max(w - K, 0) EFB pixels (EV: s times the EFB -> clip matrix's first
+		; column, EK.x: K), so nothing nearer than K comes out of the screen. One write to outpos.
+		add r13.x, -EK.x, r12.w
+		max r13.x, k0.y, r13.x
+		mad r12, r13.xxxx, EV, r12
+		mov outpos, r12
 
 		; colour
 		mul r5, k0.zzzz, v2

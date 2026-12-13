@@ -107,6 +107,7 @@ static C3D_Tex s_efbTex;
 static DVLB_s* s_dvlb;
 static shaderProgram_s s_prog;
 /* Vertex shader uniforms (shaders/gx_pass.v.pica) and the vertex mode they are set up for. */
+static int s_uEV = -1, s_uEK = -1;
 static int s_uF, s_uP, s_uN, s_uT, s_uTQ, s_uTQ1, s_uW, s_uCS, s_uCM, s_uAMB, s_uLP, s_uLC, s_uLF, s_uLA, s_uLK, s_uLD, s_bCpu;
 static int s_bLit, s_bL[2], s_bA[2], s_bS[2], s_bTu[3], s_bTd[3], s_bPj; /* the GX shader's per-draw shortcuts */
 static int s_projShader; /* gx_proj.v.pica is bound (pica_set_projective_shader) */
@@ -253,6 +254,8 @@ static void gx_shader_uniforms(void)
 {
 	shaderInstance_s* vs = s_prog.vertexShader;
 	s_uF = shaderInstanceGetUniformLocation(vs, "F");
+	s_uEV = shaderInstanceGetUniformLocation(vs, "EV");
+	s_uEK = shaderInstanceGetUniformLocation(vs, "EK");
 	s_uP = shaderInstanceGetUniformLocation(vs, "P");
 	s_uN = shaderInstanceGetUniformLocation(vs, "N");
 	s_uT = shaderInstanceGetUniformLocation(vs, "T");
@@ -3023,6 +3026,11 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 			}
 		else
 			for (int r = 0; r < 4; r++) vunif(s_uF + r, u->F[r][0], u->F[r][1], u->F[r][2], u->F[r][3]);
+		if (s_uEV >= 0) {
+			const int test = s_gpuTest == 2 || s_gpuTest == 4;
+			vunif(s_uEV, test ? 0.0f : u->EV[0], test ? 0.0f : u->EV[1], test ? 0.0f : u->EV[2], test ? 0.0f : u->EV[3]);
+			vunif(s_uEK, u->EK, 0.0f, 0.0f, 0.0f);
+		}
 		s_fIsCpu = 0;
 		for (int r = 0; r < 6; r++) {
 			vunif(s_uT + r, u->T[r][0], u->T[r][1], u->T[r][2], u->T[r][3]);
@@ -3045,8 +3053,12 @@ static int gx_setup(const void* verts, const PicaGxLayout* L, const PicaGxUnifor
 	return 1;
 }
 
+static float s_gxEyeShift, s_gxEyeK;
+void pica_gx_eye(float shift, float converge) { s_gxEyeShift = shift, s_gxEyeK = converge; }
 void pica_gx_projection(const float o[4][4], PicaGxUniforms* u)
 {
+	for (int i = 0; i < 4; i++) u->EV[i] = s_gxEyeShift * s_projEfb.r[i].x;  /* (x in EFB pixels: column 0) */
+	u->EK = s_gxEyeK;
 	/* F = PICA projection (EFB pixels -> clip) x O (view -> EFB pixels, homogeneous) */
 	const C3D_Mtx* m = &s_projEfb;
 	for (int i = 0; i < 4; i++) {
@@ -4875,6 +4887,7 @@ static void vb_uniforms(float pscale, int lit, int tex)
 	static const float ident[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
 	pica_gx_projection(ident, &u);
 	for (int r = 0; r < 4; r++) C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uF + r, u.F[r][0], u.F[r][1], u.F[r][2], u.F[r][3]);
+	if (s_uEV >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uEV, 0.0f, 0.0f, 0.0f, 0.0f);
 	for (int r = 0; r < PICA_GX_MTX_ROWS; r++) {
 		const int c = r % 3;
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uP + r, (c == 0) * pscale, (c == 1) * pscale, (c == 2) * pscale, 0.0f);

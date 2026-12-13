@@ -223,9 +223,6 @@ static int s_eye = -1;
 // drawn for a texture (Mario's shadow: scissored to 256x256 in the EFB's corner, copied) is the same
 // for both eyes, or its picture moves between them and is left in the corner of the right eye's.
 static bool s_onBottom;  // in a pass for the bottom screen (its HUD): never shifted
-// 2D (orthographic) draws on the top screen: as far forward as a view distance of kEyeConverge / 2,
-// in front of nearly everything ("Go!", talk bubbles, the file select's panels).
-static const float kOrthoPop = 1.0f;
 static inline bool stereoView(float) {
 	if (s_onBottom) return false;
 	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
@@ -5608,14 +5605,9 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		O[3][k] = C[3][k];
 	}
 	// Stereo (#87): x + s (w - kEyeConverge), w = -z: no shift at kEyeConverge, s at infinity.
-	if (s_eye >= 0 && stereoView(vsx)) {
-		if (!ortho) {
-			O[0][2] -= s_eyeShift;
-			O[0][3] -= s_eyeShift * kEyeConverge;
-		} else {
-			O[0][3] -= s_eyeShift * kOrthoPop;
-		}
-	}
+	// Stereo (#87): perspective draws on the screen, x + s max(w - kEyeConverge, 0) (the shader):
+	// the far away up to s, nothing nearer than kEyeConverge out of the screen, where the 2D is.
+	pica_gx_eye(s_eye >= 0 && !ortho && stereoView(vsx) ? s_eyeShift : 0.0f, kEyeConverge);
 	pica_gx_projection(O, &u);
 
 	// Matrix rows, refreshed where XF memory changed (renderState, renderXFWord).
@@ -7627,8 +7619,7 @@ static void drawTriangles() {
 	            vcz = xff(XFR_VIEWPORT + 5);
 	const bool noClip = rs.xfReg[0x05] != 0;
 	const bool eyeOn = s_eye >= 0 && stereoView(vsx);
-	const float eyeA = eyeOn && !ortho ? s_eyeShift : 0.f,  // as uniformPrep's: x + A w + B
-	            eyeB = !eyeOn ? 0.f : ortho ? -s_eyeShift * kOrthoPop : -s_eyeShift * kEyeConverge;
+	const float eyeS = eyeOn && !ortho ? s_eyeShift : 0.f;  // as the shader's: x + s max(w - K, 0)
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
 	// register or vertex colour, times GX's lighting where it is on (gxLighting).
@@ -7680,7 +7671,7 @@ static void drawTriangles() {
 		}
 		PicaVtx& o = out[i];
 		o.x = vcx * cw + vsx * cx;
-		o.x += eyeA * cw + eyeB;  // stereo (#87)
+		if (eyeS != 0.f && cw > kEyeConverge) o.x += eyeS * (cw - kEyeConverge);  // stereo (#87)
 		o.y = vcy * cw + vsy * cy;
 		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
 		o.z = float((double(vcz) * cw + double(vsz) * cz) / 16777215.0 - cw);

@@ -245,6 +245,7 @@ typedef struct {
 
 typedef struct {
 	float F[4][4];  /* view space -> clip: pica_gx_projection */
+	float EV[4], EK; /* stereo: the eye's shift in clip space, and the distance it starts at (pica_gx_eye) */
 	float T[6][4];  /* texture unit u: rows 2u, 2u+1 over its source vector */
 	float TQ[4];    /* unit 0's q row when its texgen is projective (PicaState.proj0), as texcoord0w */
 	float TQ1[4];   /* then units 1 and 2's, divided per vertex: their q row, or (0, 0, 0, 1) */
@@ -274,6 +275,9 @@ int pica_alloc_raw(uint32_t vbytes, uint32_t nidx, void** verts, uint16_t** idx)
 /* F for GX-mode draws: the PICA projection applied after o (view space -> EFB pixels and
  * GameCube depth, homogeneous; rows). */
 void pica_gx_projection(const float o[4][4], PicaGxUniforms* u);
+/* Stereo (#87): the next projections' eye shift (EFB pixels at infinity, 0: none) and the view
+ * distance it starts at; nearer is drawn at the screen's depth. */
+void pica_gx_eye(float shift, float converge);
 /* Draws GX-mode triangles. pos_rows/nrm_rows are XF matrix rows 0-29 (normal rows padded); the
  * position rows in matrices_dirty (bit r: row r changed since the last call) are uploaded again,
  * where they differ. Returns 0 when the layout cannot be expressed (draw it in CPU mode instead). */
