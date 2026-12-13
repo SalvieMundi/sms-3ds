@@ -480,6 +480,11 @@ enum PicaRenderZone {
 	RZ_P_BUFFER,    /* pica_draw_gx: the vertex buffer set (set_buffer2) */
 	RZ_P_DRAW,      /* pica_draw_gx: citro3d's draw call, the second pass, mid-frame splits */
 	RZ_GPU_WAIT,    /* waiting for the GPU: frame begin, overlapped frame end, drained parts */
+	RZ_U_CULL,      /* drawGpu: chunkCull, the batch's off-screen chunks left out */
+	RZ_U_TEXGEN,    /* drawGpu: texture units' texgen rows composed */
+	RZ_U_LIGHT,     /* drawGpu: colour channels and lights */
+	RZ_U_PROJ,      /* drawGpu: projection, stereo, pica_gx_projection */
+	RZ_U_ROWS,      /* drawGpu: matrix rows refreshed where XF memory changed */
 	RZ_COUNT
 };
 extern volatile uint8_t GX3DS_RZone;

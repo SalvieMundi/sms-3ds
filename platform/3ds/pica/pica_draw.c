@@ -3079,6 +3079,24 @@ static float s_gxEyeShift, s_gxEyeK;
 void pica_gx_eye(float shift, float converge) { s_gxEyeShift = shift, s_gxEyeK = converge; }
 void pica_gx_projection(const float o[4][4], PicaGxUniforms* u)
 {
+	/* F, EV and EK from the last call while o, s_projEfb and the eye hold the same bits (most draws
+	 * of a frame share them): the same values, bit for bit, without the 64 multiplies. */
+	static uint32_t s_key[34];
+	static float s_F[4][4], s_EV[4];
+	static int s_valid;
+	uint32_t key[34];  /* (o, s_projEfb, the eye's shift and distance) */
+	memcpy(key, o, 64);
+	memcpy(key + 16, &s_projEfb, 64);
+	memcpy(key + 32, &s_gxEyeShift, 4);
+	memcpy(key + 33, &s_gxEyeK, 4);
+	uint32_t d = !s_valid;
+	for (int i = 0; i < 34; i++) d |= key[i] ^ s_key[i];
+	if (!d) {
+		memcpy(u->F, s_F, sizeof s_F);
+		memcpy(u->EV, s_EV, sizeof s_EV);
+		u->EK = s_gxEyeK;
+		return;
+	}
 	for (int i = 0; i < 4; i++) u->EV[i] = s_gxEyeShift * s_projEfb.r[i].x;  /* (x in EFB pixels: column 0) */
 	u->EK = s_gxEyeK;
 	/* F = PICA projection (EFB pixels -> clip) x O (view -> EFB pixels, homogeneous) */
@@ -3088,6 +3106,10 @@ void pica_gx_projection(const float o[4][4], PicaGxUniforms* u)
 		for (int j = 0; j < 4; j++)
 			u->F[i][j] = mi[0] * o[0][j] + mi[1] * o[1][j] + mi[2] * o[2][j] + mi[3] * o[3][j];
 	}
+	memcpy(s_key, key, sizeof key);
+	memcpy(s_F, u->F, sizeof s_F);
+	memcpy(s_EV, u->EV, sizeof s_EV);
+	s_valid = 1;
 }
 
 /* Stages from `first` on pass the previous stage through, and the combiner buffer is not
