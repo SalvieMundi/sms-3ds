@@ -680,6 +680,7 @@ void pace()
 	for (int c = 0; c < kHwChans; c++) apply_chan(c, ch[c]);
 }
 
+extern "C" void SMS3DS_HookFirstRegister(void);  // (main.cpp: the HOME Menu trips' hook markers)
 void feed_frame(u32 n);
 void ndsp_frame(void*)
 {
@@ -1512,6 +1513,7 @@ int SMS3DS_AudioInit(int mode, int cycleSeconds)
 		return 1;
 	}
 	const Result rc = ndspInit();
+	SMS3DS_HookFirstRegister();  // (after ndsp's: called before it, main.cpp)
 	if (R_FAILED(rc)) {
 		fprintf(stderr, "[audio] ndspInit failed (%08lx; is there a sdmc:/3ds/dspfirm.cdc?): running without sound, as "
 		        "with audio = off\n", (unsigned long)rc);

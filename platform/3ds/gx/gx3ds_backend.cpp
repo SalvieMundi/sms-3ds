@@ -8783,6 +8783,7 @@ static void renderMain(void*) {
 				continue;
 			}
 		}
+		pica_idle_check();  // (the HOME Menu: stopped here, between frames)
 		s_rSleeping.store(1);
 		if (s_head.load() == s_tail.load(std::memory_order_relaxed)) pica_event_wait(0);
 		s_rSleeping.store(0);

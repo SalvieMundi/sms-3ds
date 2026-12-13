@@ -189,7 +189,15 @@ void pica_request_stop(void)
 }
 /* The HOME Menu (an APT suspend): the thread that draws stops between frames (below). */
 static volatile int s_suspendReq;
+/* Suspends so far (the hook), and those the drawing has caught up with: every setting is sent again
+ * at the first frame after one, whether the thread that draws stopped for it or not (when it did
+ * not stop in time it never reached suspend_pause, and drew on with the settings the HOME Menu had
+ * left in the GPU: the game hung on its return). */
+static volatile u32 s_homeEpoch, s_homeSeen;
+static void home_resend(void);
+static volatile int s_homeStopped; /* the thread that draws stopped for this trip (suspend_pause) */
 static void suspend_pause(void);
+void SMS3DS_HookStage(int s); /* (main.cpp: how far the suspend's hooks got) */
 static void pica_apt_hook(APT_HookType hook, void* param);
 static aptHookCookie s_aptCookie;
 static u32 s_initThread; /* the thread that made the context (the main thread): it never pauses */
@@ -2422,6 +2430,7 @@ static int frame_begin_ex(u8 flags)
 	 * game waited for it, so the main thread never slept and lower-priority threads (stage
 	 * setup, priority 17) were starved. citro3d still waits for the previous frame's GPU work. */
 	if (s_suspendReq) suspend_pause();
+	if (s_homeSeen != s_homeEpoch && !s_suspendReq) home_resend();
 	if (s_dead_due) { /* once per started frame, even when a non-blocking begin fails */
 		release_dead();
 		if (s_lendBackReq) copy_region_take_back();
@@ -5451,17 +5460,31 @@ static void pica_apt_hook(APT_HookType hook, void* param)
 {
 	(void)param;
 	if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) {
+		SMS3DS_HookStage(2);
 		static int s_evtReady;
 		if (!s_evtReady) LightEvent_Init(&s_resumed, RESET_STICKY), s_evtReady = 1;
 		LightEvent_Clear(&s_resumed);
 		s_paused = 0;
+		s_homeEpoch++;
 		__dmb();
 		s_suspendReq = 1;
+		/* the thread that draws, asleep between frames waiting for work that will not come (the
+		 * game waits too), woken to stop there (pica_idle_check) */
+		LightEvent_Signal(&s_evt[0]);
 		sms3ds_set_suspended(1); /* the game, the retrace timer and the status screen wait too */
-		/* up to 300 ms for it to stop (a frame start comes within one frame) */
-		for (int i = 0; i < 60 && !s_paused; i++) svcSleepThread(5000000LL);
-		fprintf(stderr, "[pica] suspended: the drawing %s\n", s_paused ? "stopped between frames" : "did not stop within 300 ms");
+		/* up to a second for it to stop (between draws within one frame; the GPU's last work first) */
+		int i = 0;
+		for (; i < 200 && !s_paused; i++) svcSleepThread(5000000LL);
+		if (s_paused)
+			fprintf(stderr, "[pica] suspended: the drawing stopped after %d ms (%s)\n", i * 5, s_in_frame ? "mid-frame" : "between frames");
+		else
+			fprintf(stderr, "[pica] suspended: the drawing did not stop within a second (%s)\n", s_where);
+		fflush(stderr); /* in the log now: a hang behind the HOME Menu leaves the game's own flushes undone */
+		SMS3DS_HookStage(3);
 	} else if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
+		if (hook == APTHOOK_ONRESTORE) SMS3DS_HookStage(6);
+		fprintf(stderr, "[pica] back from the HOME Menu\n");
+		fflush(stderr);
 		if (!s_suspendReq) return;
 		s_suspendReq = 0;
 		__dmb();
@@ -5480,19 +5503,43 @@ static void suspend_pause(void)
 		if (s_ovl ? !s_ovRunning || gxCmdQueueWait(s_ovRunning, 0) : !s_queue || gxCmdQueueWait(s_queue, 0)) break;
 		svcSleepThread(200000);
 	}
+	s_homeStopped = 1;
 	s_paused = 1;
 	while (s_suspendReq) {
 		LightEvent_WaitTimeout(&s_resumed, 100000000LL);
 		park_if_stopping(); /* closed from the HOME Menu */
 	}
+	/* Back: a quarter second before the GPU is given anything. Back quickly from the HOME Menu,
+	 * drawing again at once froze the whole console (sound, HOME button) a frame or two later,
+	 * the system seemingly not done taking the GPU back from the HOME Menu. */
+	svcSleepThread(250000000LL);
 	s_paused = 0;
-	/* the HOME Menu's settings in the GPU now: ours all sent again */
+}
+/* After a suspend: the HOME Menu's settings in the GPU now, ours all sent again. */
+static void home_resend(void)
+{
+	const int stopped = s_homeStopped;
+	s_homeStopped = 0;
+	s_homeSeen = s_homeEpoch;
 	s_last_valid = 0;
 	s_gxLayoutValid = 0;
 	s_bufValid = 0;
 	s_mode = MODE_NONE;
 	s_texGen++;
 	memset(s_boundValid, 0, sizeof s_boundValid);
-	fprintf(stderr, "[pica] resumed: drawing again, every setting sent again\n");
+	fprintf(stderr, "[pica] resumed: drawing again, every setting sent again%s\n",
+	        stopped ? "" : " (it had not stopped for the HOME Menu)");
+}
+/* The thread that draws, between frames with nothing to draw (renderMain, before it sleeps): a
+ * suspend asked for is met here. */
+void pica_idle_check(void)
+{
+	if (!s_suspendReq) return;
+	/* Mid-frame too: in a movie the game reads the pad partway through a frame (and waits there),
+	 * the rest of the frame not coming until it is back; stopped only between frames, this thread
+	 * drew on under the HOME Menu, and the game sometimes hung after it. What it has not submitted
+	 * waits in the command buffer; everything after the trip is sent again before more is drawn. */
+	suspend_pause();
+	if (s_in_frame && s_homeSeen != s_homeEpoch && !s_suspendReq) home_resend();
 }
 

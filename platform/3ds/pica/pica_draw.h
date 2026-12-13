@@ -343,6 +343,8 @@ int pica_thread_start(void (*fn)(void*), void* arg);
 /* Starts fn(arg) on core 1 for the GX thread (events 2 and 3); returns 1, or -1. */
 int pica_gx_thread_start(void (*fn)(void*), void* arg);
 void pica_event_wait(int i);
+/* The thread that draws, idle between frames: stops there for the HOME Menu when asked. */
+void pica_idle_check(void);
 void pica_event_signal(int i);
 void pica_poll_pause(void);  /* between a polling thread's checks (ends its slice in Azahar) */
 int pica_overlap(void);

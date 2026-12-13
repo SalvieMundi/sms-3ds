@@ -1788,6 +1788,76 @@ static void draw_status(const uint32_t* s) {
 	gfxFlushBuffers();
 }
 
+// HOME Menu trips: how far the suspend's APT hooks got. libctru calls the last hook registered
+// first: hook_first (registered after ndspInit) runs before every other, pica_draw.c's says when it
+// starts and ends (2, 3), hook_last (registered before gfxInitDefault) runs after GSP's. One that
+// never returns leaves the app frozen when the HOME Menu gives it back (the restore never comes).
+extern "C" uint32_t GX3DS_FramesRendered(void);
+static aptHookCookie s_hookFirstCookie, s_hookLastCookie;
+static const char* volatile s_mainWhere = "starting";  // the main loop's step (the watch's report)
+static volatile uint32_t s_mainBeat;                    // the main loop's turns
+static volatile int s_hookStage;
+static volatile uint64_t s_hookAt, s_backAt;
+static volatile int s_cpuAgain;  // back from the HOME Menu: core 1's share for the app asked for again (main loop)
+// Stages: 1-4 the suspend (before ndsp's hook, in ours, after ours, after all); 5-7 the restore
+// (before ndsp's, in ours, after all); 0 back.
+static void hook_first(APT_HookType h, void*)
+{
+	if (h == APTHOOK_ONSUSPEND) s_hookAt = svcGetSystemTick(), s_hookStage = 1;
+	else if (h == APTHOOK_ONRESTORE) s_hookAt = svcGetSystemTick(), s_hookStage = 5;
+}
+static void hook_last(APT_HookType h, void*)
+{
+	if (h == APTHOOK_ONSUSPEND) s_hookAt = svcGetSystemTick(), s_hookStage = 4;
+	else if (h == APTHOOK_ONRESTORE) s_hookAt = svcGetSystemTick(), s_hookStage = 0, s_backAt = s_hookAt, s_cpuAgain = 1;
+}
+extern "C" void SMS3DS_HookFirstRegister(void) { aptHook(&s_hookFirstCookie, hook_first, NULL); }
+extern "C" void SMS3DS_HookStage(int s) { s_hookStage = s; }
+// A thread of its own on core 2 (the renderer's, stopped then; core 1 is the HOME Menu's): once per
+// stage, whatever stage a trip has been in for 3 s, in the log at once.
+static void hook_watch_thread(void*)
+{
+	uint64_t said = 0;
+	int saidStage = -1;
+	uint64_t backSaid = 0;
+	for (;;) {
+		svcSleepThread(250000000LL);
+		const int st = s_hookStage;
+		// Back: for 20 s, a line a second of what moves (the main loop, the frames drawn, the GX
+		// stream's frames and batches), written to the card from here.
+		if (!st && s_backAt && backSaid != s_backAt) {
+			static uint64_t lastAt;
+			const uint64_t now = svcGetSystemTick();
+			const uint64_t since = (now - s_backAt) / SYSCLOCK_ARM11;
+			if (since >= 20) { backSaid = s_backAt; continue; }
+			if (now - lastAt < SYSCLOCK_ARM11) continue;
+			lastAt = now;
+			uint32_t gs[7];
+			GX3DS_GetStats(gs);
+			fprintf(stderr, "[3ds] back +%lus: main loop turns %lu (at %s), frames drawn %lu, GX frames %lu, batches %lu; the renderer: %s\n",
+			        (unsigned long)since, (unsigned long)s_mainBeat, s_mainWhere, (unsigned long)GX3DS_FramesRendered(),
+			        (unsigned long)gs[0], (unsigned long)gs[1], pica_where());
+			fflush(stderr);
+			log_drain();
+			continue;
+		}
+		if (!st) continue;
+		if (svcGetSystemTick() - s_hookAt < 3ull * SYSCLOCK_ARM11) continue;
+		if (said == s_hookAt && saidStage == st) continue;
+		said = s_hookAt, saidStage = st;
+		static const char* const kWhere[] = {"",
+		    "the suspend, in the sound driver's hook (ndsp)",
+		    "the suspend, in the renderer's hook",
+		    "the suspend, in citro3d's or the GPU service's hook",
+		    "the suspend's hooks all through (the HOME Menu up, or libctru's wait to come back)",
+		    "the restore, in the sound driver's hook (ndsp)",
+		    "the restore, in the renderer's, citro3d's or the GPU service's hook"};
+		fprintf(stderr, "[3ds] HOME Menu: 3 s in %s; the renderer: %s\n", kWhere[st], pica_where());
+		fflush(stderr);
+		log_drain();
+	}
+}
+
 static Thread s_statusThread;
 static volatile bool s_statusRun = true;
 static void status_thread(void*) {
@@ -1943,6 +2013,10 @@ int main()
 	s_launchMs = osGetTime();
 	svcGetThreadId(&s_mainThreadId, CUR_THREAD_HANDLE);  // (__appExit: who ended the process)
 	osSetSpeedupEnable(true);
+	aptHook(&s_hookLastCookie, hook_last, NULL);  // (before GSP's and citro3d's: called after them)
+	// (as high as the sound threads: one spinning on core 2 must not hold it; it sleeps all but a moment)
+	if (!threadCreate(hook_watch_thread, NULL, 8u << 10, 0x18, 2, true))  // (0x18: an app's highest)
+		fprintf(stderr, "[3ds] the HOME Menu watch thread could not be made\n");
 	gfxInitDefault();
 
 	// Everything the port prints goes to the SD card (sdmc:/sms/log.txt).
@@ -2285,7 +2359,21 @@ int main()
 		s_statusThread = threadCreate(status_thread, NULL, 32u << 10, 0x3F, 1, false);
 	fprintf(stderr, "[3ds] status screen %s\n", s_statusThread ? "redrawn on core 1" : "redrawn on the game's core");
 
-	while (aptMainLoop()) {
+	while ((s_mainWhere = "aptMainLoop", aptMainLoop())) {
+		s_mainBeat++;
+		s_mainWhere = "the loop's work";
+		// Back from the HOME Menu: core 1 (the GX thread, the status thread with the log's flushes)
+		// is lent by the system; after a quick trip the share it lends seemed not to come back.
+		if (s_cpuAgain) {
+			s_cpuAgain = 0;
+			u32 was = 0;
+			const Result rg = APT_GetAppCpuTimeLimit(&was);
+			const Result rs = APT_SetAppCpuTimeLimit(80);
+			fprintf(stderr, "[3ds] back from the HOME Menu: core 1's share for the app was %lu%%%s, asked for 80%% again (%s)\n",
+			        (unsigned long)was, R_SUCCEEDED(rg) ? "" : " (could not read)", R_SUCCEEDED(rs) ? "given" : "refused");
+			fflush(stderr);
+			log_drain();
+		}
 		// Edges are detected on the held state (the game's PADRead once scanned HID too, consuming
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
@@ -2510,6 +2598,7 @@ int main()
 		// frame on a New 3DS. Only the redraw is timed, for the [perf] "status screen" figure.
 		static unsigned statusTick;
 		if (s_statusThread || ++statusTick % 30 != 0) {
+			s_mainWhere = "gspWaitForVBlank";
 			gspWaitForVBlank();
 			continue;
 		}
