@@ -166,6 +166,10 @@ static bool s_debugInput;
 static bool s_touchFludd;
 // For the HUD (decomp patch 3ds-0054): FLUDD's X prompt is left out while tapping the tank is on.
 extern "C" int SMS3DS_TouchFludd(void) { return s_touchFludd; }
+// The health meter kept in its corner, never hidden (#127, decomp patch 3ds-0058; settings.txt
+// health_meter = always, the default, with the HUD on the bottom screen).
+static bool s_healthAlways;
+extern "C" int SMS3DS_HealthAlways(void) { return s_healthAlways; }
 // A movie's skip button on the bottom screen (#124, decomp patch 3ds-0056): its draws counted in
 // [0], its box in touch-screen pixels in [1..4]. A tap in it presses A, which skips.
 extern "C" volatile int SMS3DS_SkipBox[5];
@@ -908,6 +912,10 @@ static const char kDefaultSettings[] =
     "# Tapping FLUDD's tank on the bottom screen switches nozzles, as X does (on/off; with the HUD on\n"
     "# the bottom screen).\n"
     "touch_fludd = on\n"
+    "\n"
+    "# The health meter: always shown in its corner (always), or only while Mario is hurt, as on the\n"
+    "# GameCube (hurt). With the HUD on the bottom screen.\n"
+    "health_meter = always\n"
     "\n"
     "# Aiming with the gyroscope, in first person and with R held: turning the console turns the aim\n"
     "# (on/off), as far as the console turns times the sensitivity, side to side (_h) and up and down\n"
@@ -1978,6 +1986,8 @@ int main()
 		}
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
+		s_healthAlways = hudBottom && !(setting_value(s_settingsPath, "health_meter", v, sizeof v) && strcmp(v, "hurt") == 0);
+		fprintf(stderr, "[3ds] health meter: %s (health_meter)\n", s_healthAlways ? "always shown" : "shown while hurt");
 		s_warmupOn = !(setting_value(s_settingsPath, "stage_warmup", v, sizeof v) && strcmp(v, "off") == 0);
 		fprintf(stderr, "[3ds] stage warm-up: %s (stage_warmup)\n", s_warmupOn ? "on" : "off");
 		fprintf(stderr, "[3ds] tapping FLUDD's tank on the bottom screen switches nozzles: %s (touch_fludd)\n",
