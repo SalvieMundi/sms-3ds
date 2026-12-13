@@ -245,6 +245,7 @@ typedef struct {
 
 typedef struct {
 	float F[4][4];  /* view space -> clip: pica_gx_projection */
+	float EV[4], EK; /* stereo: the eye's shift in clip space, and the distance it starts at (pica_gx_eye) */
 	float T[6][4];  /* texture unit u: rows 2u, 2u+1 over its source vector */
 	float TQ[4];    /* unit 0's q row when its texgen is projective (PicaState.proj0), as texcoord0w */
 	float TQ1[4];   /* then units 1 and 2's, divided per vertex: their q row, or (0, 0, 0, 1) */
@@ -274,6 +275,9 @@ int pica_alloc_raw(uint32_t vbytes, uint32_t nidx, void** verts, uint16_t** idx)
 /* F for GX-mode draws: the PICA projection applied after o (view space -> EFB pixels and
  * GameCube depth, homogeneous; rows). */
 void pica_gx_projection(const float o[4][4], PicaGxUniforms* u);
+/* Stereo (#87): the next projections' eye shift (EFB pixels at infinity, 0: none) and the view
+ * distance it starts at; nearer is drawn at the screen's depth. */
+void pica_gx_eye(float shift, float converge);
 /* Draws GX-mode triangles. pos_rows/nrm_rows are XF matrix rows 0-29 (normal rows padded); the
  * position rows in matrices_dirty (bit r: row r changed since the last call) are uploaded again,
  * where they differ. Returns 0 when the layout cannot be expressed (draw it in CPU mode instead). */
@@ -412,6 +416,14 @@ void pica_tex_stats(uint32_t* vramKB, uint32_t* vramCount, uint32_t* linKB, uint
 void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB);
 /* For a hang report: what the renderer is doing on the game thread, and draws in this frame. */
 const char* pica_where(void);
+/* Stereoscopic 3D (#87): a right-eye top screen target (before pica_init), whether it exists, and
+ * the left eye's picture put on the top screen with the frame left open for the right eye's draws
+ * (pica_present then puts the right eye's on the right-eye target and ends the frame). */
+void pica_set_stereo(int on);
+int pica_stereo_ready(void);
+float pica_slider_3d(void); /* the 3D slider, 0 to 1 (osGet3DSliderState) */
+void pica_force_slider_3d(float v); /* (testing: the slider read as v) */
+void pica_present_left(void);
 uint32_t pica_frame_draws(void);
 /* Runs a frame's pieces one at a time and logs which, if any, the GPU never finishes ([gputest]
  * lines); returns 0 at the first that hangs. Call before the game thread starts. */

@@ -215,6 +215,25 @@ static uint8_t s_bTexMtx[8];       // each coordinate's texture matrix index, 0x
 // The render side: its copy of the register file (bp, kreg, xfReg, xfMem, texImage, copyDest and
 // tlutMem are kept; the rest is not used), and the batch being drawn.
 static State rs;
+// Stereoscopic 3D (#87; renderDrain): the eye this frame is drawn for (-1: drawn once, 0 the left,
+// 1 the right) and its sideways shift at infinity (EFB pixels); kEyeConverge: the view distance
+// drawn at the screen's depth.
+static int s_eye = -1;
+// Stereo's eye shift: for the passes that reach the screen, their scissor most of its width. A pass
+// drawn for a texture (Mario's shadow: scissored to 256x256 in the EFB's corner, copied) is the same
+// for both eyes, or its picture moves between them and is left in the corner of the right eye's.
+static bool s_onBottom;  // in a pass for the bottom screen (its HUD): never shifted
+static inline bool stereoView(float) {
+	if (s_onBottom) return false;
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	return int((br >> 12) & 0x7FF) - int((tl >> 12) & 0x7FF) >= 480;
+}
+static uint32_t s_stereoScreenSkips;
+static uint32_t s_stereoUncleared;  // frames drawn once: they began on the last frame's picture
+static bool s_frameCleared = true;  // the last display copy cleared the EFB, to these:
+static uint32_t s_frameClearRgba, s_frameClearZ = 0xFFFFFF;  // draws reading a copy of the screen left out in 3D (#87)
+static float s_eyeShift;
+static const float kEyeConverge = 600.0f;
 static const uint8_t* r_verts;     // r_count vertices of r_stride bytes, layout r_layout
 static const uint16_t* r_idx;      // r_nidx indices (null while r_spans holds them)
 static const IdxSpan* r_spans;     // a resident batch: r_nspans spans of indices relative to its page,
@@ -5588,6 +5607,10 @@ static bool drawGpu(const VtxFmtLayout& L, uint32_t n, uint32_t nidx, const TevS
 		O[2][k] = float((double(vsz) * C[2][k] + double(vcz) * C[3][k]) / 16777215.0 - C[3][k]);
 		O[3][k] = C[3][k];
 	}
+	// Stereo (#87): x + s (w - kEyeConverge), w = -z: no shift at kEyeConverge, s at infinity.
+	// Stereo (#87): perspective draws on the screen, x + s max(w - kEyeConverge, 0) (the shader):
+	// the far away up to s, nothing nearer than kEyeConverge out of the screen, where the 2D is.
+	pica_gx_eye(s_eye >= 0 && !ortho && stereoView(vsx) ? s_eyeShift : 0.0f, kEyeConverge);
 	pica_gx_projection(O, &u);
 
 	// Matrix rows, refreshed where XF memory changed (renderState, renderXFWord).
@@ -7509,6 +7532,24 @@ static void drawTriangles() {
 			if (++s_stGen == 0) s_stGen = 1;
 		}
 	}
+	// In 3D, a draw reading a copy of the screen (the heat haze, the distance blur on the same mesh,
+	// water and Shadow Mario's warps) pastes a flat picture over the scene, and in the right eye
+	// that picture can be the left eye's: left out while the slider is up. Copies of a part of
+	// the screen (maps such as the goop's, small render targets) are drawn as usual.
+	// Only single-stage ones in the world: the haze's mesh (Bianco Hills: 6624 vertices, the
+	// distance blur on it). Draws mixing the copy with more (the goop enemies' bodies) are drawn,
+	// each eye from its own copy, or they vanished; so are 2D pastes of the screen (the title's
+	// fade into the file select, 8 vertices), which have no depth.
+	if (s_eye >= 0 && !debug && tev.numStages == 1 && !(rs.xfReg[XFR_PROJ + 6] & 1)) {
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			const EfbCopy* c = ucopy[u];
+			if (!c || c->fmt == 1 || (c->fmt >= 7 && c->fmt <= 10)) continue;
+			if (c->w >= 480.f && c->h >= 336.f) {
+				s_stereoScreenSkips++;
+				return;
+			}
+		}
+	}
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
 	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
@@ -7584,6 +7625,8 @@ static void drawTriangles() {
 	const float vcx = xff(XFR_VIEWPORT + 3) - 342.0f, vcy = (xff(XFR_VIEWPORT + 4) - 342.0f) / rowScale,
 	            vcz = xff(XFR_VIEWPORT + 5);
 	const bool noClip = rs.xfReg[0x05] != 0;
+	const bool eyeOn = s_eye >= 0 && stereoView(vsx);
+	const float eyeS = eyeOn && !ortho ? s_eyeShift : 0.f;  // as the shader's: x + s max(w - K, 0)
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
 	// register or vertex colour, times GX's lighting where it is on (gxLighting).
@@ -7635,6 +7678,7 @@ static void drawTriangles() {
 		}
 		PicaVtx& o = out[i];
 		o.x = vcx * cw + vsx * cx;
+		if (eyeS != 0.f && cw > kEyeConverge) o.x += eyeS * (cw - kEyeConverge);  // stereo (#87)
 		o.y = vcy * cw + vsy * cy;
 		// (GameCube depth - 1) w (pica_draw.c's depth), in double: the - 1 cancels most of it.
 		o.z = float((double(vcz) * cw + double(vsz) * cz) / 16777215.0 - cw);
@@ -8558,7 +8602,10 @@ static bool mapSame(const void* dest, const EfbCopy* c, uint32_t ctrl, float row
 // Profile runs (prof_3ds.cpp, part 4; GX3DS_SetDropDraws): the render thread applies every record
 // but draws nothing, so its draw work and the GPU's are gone while the GX thread works as ever.
 static std::atomic<bool> s_dropDraws{false};
-static void renderDraw(const RecHdr* h) {
+// A draw's record carries the registers written before it: taken in even where the draw is left out
+// (the right eye's bottom screen pass), or the next frame started from other state (the save prompt's
+// menu drawn with no blending, #87).
+static void renderDrawState(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
 	mapPassDraw();
@@ -8569,6 +8616,14 @@ static void renderDraw(const RecHdr* h) {
 		rs.copyDest = d->copyDest;
 		s_rsGen++;
 	}
+}
+// A draw's own vertices (too big for the queue) freed once no eye reads them again.
+static inline void drawRecDone(const RecHdr* h) {
+	if (s_eye != 0) free(reinterpret_cast<const DrawRec*>(h + 1)->ext);
+}
+static void renderDraw(const RecHdr* h) {
+	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
+	renderDrawState(h);
 	const uint8_t* data = d->ext ? d->ext : reinterpret_cast<const uint8_t*>(h) + kDrawHead;
 	const size_t vbytes = d->arena ? 0 : (size_t(d->count) * d->stride + 3) & ~size_t(3);
 	r_class = PrimClass(d->cls);
@@ -8588,7 +8643,7 @@ static void renderDraw(const RecHdr* h) {
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
 	if (s_mapOn) mpNoteDraw(d, data, vbytes);
-	free(d->ext);
+	drawRecDone(h);
 }
 
 static void renderCopy(const CopyRec* c);
@@ -8730,25 +8785,132 @@ static void renderJ3DXF(const uint8_t* body) {
 }
 
 // Draws every record queued so far.
+// Stereoscopic 3D (#87). While the 3D slider is up, a frame's records are drawn twice: once for
+// the left eye, then again from the frame's first record, the register file as it was there, for
+// the right eye, each eye's perspective projections shifted sideways (uniformPrep). The right eye's
+// pass leaves out what only needs doing once: the CPU's depth peeks and copies read back to memory,
+// and the bottom screen's HUD. The ring keeps the frame's records until the right eye is done
+// (s_tail held at the frame's start), so the GX thread cannot write over them.
+static bool s_stereoOn;               // settings.txt stereo
+static bool s_frameStart = true;      // the next record starts a frame
+static bool s_eyeRewind;              // the left eye's display copy done: the right eye from the start
+static bool s_eyeSkipBot;             // the right eye, in a bottom screen pass: its draws left out
+static uint32_t s_eyeStart;           // the frame's first record (ring position)
+static State* s_rsEye;                // the register file at the frame's start
+static uint32_t s_xrSentEye[XF_REG_COUNT], s_xrNativeEye[3];
+static uint32_t s_stereoDropped;      // frames drawn once for their size
+static const float kEyeMaxPx = 12.0f;     // the shift at infinity with the slider all the way up
+extern "C" void GX3DS_SetStereo(int on) {
+	s_stereoOn = on != 0;
+	pica_set_stereo(s_stereoOn);
+	// The right eye needs the whole frame kept in the ring: Bianco Hills' frames are ~490 KB, so with
+	// 1 MB one in five passed half of it and was drawn once (flat frames among 3D ones: jitter).
+	if (s_stereoOn && s_ringWant < (2u << 20)) s_ringWant = 2u << 20;
+}
+// The game's question (Shimmer.cpp): will frames be drawn for both eyes (stereoFrameBegin's test).
+extern "C" int SMS3DS_StereoActive(void) {
+	return s_stereoOn && pica_stereo_ready() && pica_slider_3d() >= 0.02f;
+}
+static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};  // frames not shown (a stage's warm-up)
+static void stereoFrameBegin(uint32_t t) {
+	s_eye = -1;
+	if (!s_stereoOn || !pica_stereo_ready()) return;
+	// A hidden frame leaves the screen's picture as it was: drawn once, or the left eye's would show
+	// (white in one eye, black in the other as a stage's warm-up starts).
+	const uint32_t fr = s_rFrames + 1;
+	if (fr >= s_hideFrom.load(std::memory_order_acquire) && fr <= s_hideTo.load(std::memory_order_relaxed)) return;
+	// A frame drawn over the last one's picture (no clear at its display copy: the save prompt over
+	// the stage) is drawn once: the right eye could not start from what the left eye did.
+	if (!s_frameCleared) {
+		s_stereoUncleared++;
+		return;
+	}
+	const float slider = pica_slider_3d();
+	if (slider < 0.02f) return;
+	if (!s_rsEye) s_rsEye = static_cast<State*>(malloc(sizeof(State)));
+	if (!s_rsEye) return;
+	memcpy(s_rsEye, &rs, sizeof(State));
+	memcpy(s_xrSentEye, s_xrSent, sizeof s_xrSent);
+	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
+	static uint32_t s_logFrames;
+	if (++s_logFrames % 600 == 0)
+		fprintf(stderr, "[3ds] stereo: %u screen-copy draws left out, %u frames drawn once (%u too big, %u not cleared) (last 600 3D frames)\n",
+		        (unsigned)s_stereoScreenSkips, (unsigned)(s_stereoDropped + s_stereoUncleared), (unsigned)s_stereoDropped,
+		        (unsigned)s_stereoUncleared), s_stereoScreenSkips = s_stereoDropped = s_stereoUncleared = 0;
+	s_eyeStart = t;
+	s_eye = 0;
+	s_eyeShift = -kEyeMaxPx * slider;
+}
+static void stereoRewind() {
+	memcpy(&rs, s_rsEye, sizeof(State));
+	memcpy(s_xrSent, s_xrSentEye, sizeof s_xrSent);
+	memcpy(s_xrNative, s_xrNativeEye, sizeof s_xrNative);
+	xfMemChanged(0, XF_MEM_WORDS - 1);
+	s_rsGen++;
+	s_eye = 1;
+	s_eyeShift = -s_eyeShift;
+	s_eyeSkipBot = false;
+	s_onBottom = false;
+	// The right eye repeats the left's copies in order: its map passes (renderCopy, the frame
+	// before's copies) counted from the frame's first again, or none matched and Mario's shadow pass
+	// was drawn into the picture's corner.
+	s_mapCurN = 0;
+}
+
+static uint32_t s_rpos;  // the next record to draw (render side; s_tail lags it during a left eye)
 static void renderDrain() {
-	uint32_t t = s_tail.load(std::memory_order_relaxed);
+	uint32_t t = s_rpos;
 	const uint32_t hd = s_head.load();
 	while (t != hd) {
+		if (s_frameStart) {
+			s_frameStart = false;
+			stereoFrameBegin(t);
+		}
 		const RecHdr* h = reinterpret_cast<const RecHdr*>(s_ring + (t & s_ringMask));
 		const uint8_t* body = reinterpret_cast<const uint8_t*>(h + 1);
+		const bool right = s_eye == 1;
 		switch (h->type) {
 		case RC_STATE: renderState(body); break;
-		case RC_DRAW: renderDraw(h); break;
-		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;
-		case RC_PEEK: renderPeek(body); break;
-		case RC_SCREEN: pica_bottom_pass(body[0]); break;
+		case RC_DRAW:
+			if (!(right && s_eyeSkipBot)) renderDraw(h);
+			else renderDrawState(h), drawRecDone(h);
+			break;
+		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
+		case RC_PEEK: if (!right) renderPeek(body); break;
+		case RC_SCREEN:
+			// The right eye: only a switch of screens (pica_bottom_pass's 0, 1, 2) changes it; its
+			// clips, tile copies (0x40/0x80/0xC0) and marks (3, 4) leave the screen as it was, and
+			// as a switch one after the HUD's pass left the top screen's talk bubbles out.
+			if (!(body[0] & 0xC0) && body[0] != 3 && body[0] != 4) s_onBottom = body[0] != 0;
+			if (right) s_eyeSkipBot = s_onBottom;
+			else pica_bottom_pass(body[0]);
+			break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
 		default: break;
 		}
+		if (s_eyeRewind) {
+			s_eyeRewind = false;
+			stereoRewind();
+			t = s_rpos = s_eyeStart;
+			continue;
+		}
 		t += h->size;
-		s_tail.store(t);
+		s_rpos = t;
+		// A frame too big to keep (a stage's first: its vertices all copied in): drawn once, as
+		// the GX thread would otherwise wait for room the kept records hold.
+		if (s_eye == 0 && t - s_eyeStart > s_ringCap / 2) {
+			for (uint32_t r = s_eyeStart; r != t;) {  // the left eye's draws kept their own vertices
+				const RecHdr* k = reinterpret_cast<const RecHdr*>(s_ring + (r & s_ringMask));
+				if (k->type == RC_DRAW) free(reinterpret_cast<const DrawRec*>(k + 1)->ext);
+				r += k->size;
+			}
+			s_eye = -1;
+			s_eyeShift = 0.0f;
+			s_stereoDropped++;
+		}
+		if (s_eye != 0) s_tail.store(t);  // (a left eye's records kept for the right eye)
 		if (s_gSleeping.load()) pica_event_signal(1);
 	}
 }
@@ -8760,7 +8922,7 @@ static void renderMain(void*) {
 		// thread that stays behind for seconds credited nothing in one profile window and all of it
 		// in the next (0.0 ms, then 112.8).
 		uint64_t t0 = svcGetSystemTick();
-		while (s_head.load() != s_tail.load(std::memory_order_relaxed)) {
+		while (s_head.load() != s_rpos) {
 			renderDrain();
 			const uint64_t t = svcGetSystemTick();
 			s_rBusy += t - t0;
@@ -8774,7 +8936,7 @@ static void renderMain(void*) {
 			const uint64_t until = t1 + uint64_t(0.3 * kTicksPerMs);
 			bool more = false;
 			for (int i = 0; !more; i++) {
-				more = s_head.load() != s_tail.load(std::memory_order_relaxed);
+				more = s_head.load() != s_rpos;
 				if ((i & 255) == 255 && svcGetSystemTick() > until) break;
 			}
 			if (more) {
@@ -8784,7 +8946,7 @@ static void renderMain(void*) {
 			}
 		}
 		s_rSleeping.store(1);
-		if (s_head.load() == s_tail.load(std::memory_order_relaxed)) pica_event_wait(0);
+		if (s_head.load() == s_rpos) pica_event_wait(0);
 		s_rSleeping.store(0);
 		s_rIdle += svcGetSystemTick() - t1;
 		SMS3DS_TimelineEvent(4, 0);
@@ -10287,7 +10449,6 @@ extern "C" uint32_t GX3DS_GameFrameRecording(void) { return gameFrameRecording()
 // Frames kept off the top screen, by the numbers gameFrameRecording gives (main.cpp: a stage's
 // warm-up, #111): the render side presents them without drawing them there, so the screen keeps
 // the picture before them (the transition's cover). from > to: none.
-static std::atomic<uint32_t> s_hideFrom{1}, s_hideTo{0};
 extern "C" void GX3DS_HideFrames(uint32_t from, uint32_t to)
 {
 	s_hideTo.store(to, std::memory_order_relaxed);
@@ -10659,6 +10820,12 @@ static void renderCopy(const CopyRec* cr) {
 	}
 	s_stats.copies++;
 	bool disp = (ctrl >> 14) & 1;  // copy to the external frame buffer: the frame is done
+	// Stereo's right eye in a bottom screen pass: its copies left out, but not the display copy (a
+	// HUD pass can end at the frame's end, without a switch back).
+	if (s_eye == 1 && s_eyeSkipBot) {
+		if (!disp) return;
+		s_eyeSkipBot = false;
+	}
 	bool clear = (ctrl >> 11) & 1;
 	bool leftOut = false;  // a colour copy, and its clear, left out (GX3DS_SetSkipColourCopies)
 	bool skipMap = false;  // a map's copy left out, its clear kept (see s_mapSkipped)
@@ -10805,7 +10972,7 @@ static void renderCopy(const CopyRec* cr) {
 			if (zcopy) {
 				pica_efb_depth_copy_to(c->tex, c->win, rowScale);
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
-				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 3) / 4, 6, c->x, c->y, c->w, c->h);
+				if (s_eye != 1) pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 3) / 4, 6, c->x, c->y, c->w, c->h);
 			} else if (!keep && !leftOut && !same) {
 				PerfScope ps(PERF_COPY);
 				// One-channel formats read back with that channel in all four (R8 and I8 as I8),
@@ -10818,7 +10985,7 @@ static void renderCopy(const CopyRec* cr) {
 			// map, TPollutionLayer::isPolluted). Not A8: the game's two A8 copies (Sirena Beach's
 			// Phantamanta shadow, 640x448 every frame, and the bath water) only feed the GPU, and
 			// converting the manta's took the render thread ~5 ms a frame on a console.
-			if (!keep && !zcopy && !same && readsBack) {
+			if (!keep && !zcopy && !same && readsBack && s_eye != 1) {
 				const bool intensity = ((ctrl >> 15) & 3) == 3;
 				const int dw = half ? int(c->w) / 2 : int(c->w), dh = half ? int(c->h) / 2 : int(c->h);
 				const int chan = cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2 : cfmt == 1 && intensity ? 4 : 0;
@@ -10838,6 +11005,13 @@ static void renderCopy(const CopyRec* cr) {
 		// BP 0x4F: A<<8|R, 0x50: G<<8|B, 0x51: 24-bit Z.
 		uint32_t ar = rs.bp[BP_CLEAR_AR], gb = rs.bp[BP_CLEAR_GB];
 		uint32_t rgba = ((ar & 0xFF) << 24) | (((gb >> 8) & 0xFF) << 16) | ((gb & 0xFF) << 8) | ((ar >> 8) & 0xFF);
+		if (disp && s_eye == 0) {  // stereo: the left eye on the screen, the right eye drawn next
+			pica_present_left();
+			pica_clear(s_frameClearRgba, s_frameClearZ);  // as the left eye's frame began
+			mapPassEnd(false);
+			s_eyeRewind = true;
+			return;
+		}
 		if (disp) {
 			{
 				PerfScope ps(PERF_PRESENT);
@@ -10848,6 +11022,10 @@ static void renderCopy(const CopyRec* cr) {
 			perfFrameEnd();
 		}
 		// The display copy's clear applies to the next frame.
+		if (disp) {  // what the next frame starts from (stereo: the right eye's start)
+			s_frameCleared = clear;
+			s_frameClearRgba = rgba, s_frameClearZ = rs.bp[BP_CLEAR_Z] & 0xFFFFFF;
+		}
 		if (clear && disp) {
 			pica_clear(rgba, rs.bp[BP_CLEAR_Z] & 0xFFFFFF);
 		} else if (clear && !leftOut) {  // a texture copy clears its source rectangle only
@@ -10865,6 +11043,9 @@ static void renderCopy(const CopyRec* cr) {
 		s_mapCurN = 0;
 	}
 	if (disp) {
+		s_frameStart = true;
+		s_eye = -1;
+		s_onBottom = false;
 		s_rFrames++;
 		s_rDone.store(s_rFrames);
 		const uint32_t sf = s_stageFrame.load(std::memory_order_acquire);

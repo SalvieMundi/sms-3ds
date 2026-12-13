@@ -122,6 +122,9 @@ The ones a player may want:
   turning the console turns the aim.
 - `gyro_sensitivity_h`, `gyro_sensitivity_v`: how far the aim turns for each degree the console
   turns, side to side (0.7 by default) and up and down (0.67); 1.0 is one to one.
+- `stereo`: `on` (the default) or `off`: stereoscopic 3D with the 3D slider (experimental). Each
+  frame is drawn twice, so 3D runs slower, and effects that paste a copy of the screen (the heat
+  haze, the distance blur) are left out while the slider is up.
 - `debug_input = on`: the port's debug and test controls (the touch screen, L + SELECT, buttons
   held at launch). Off by default.
 

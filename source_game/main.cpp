@@ -32,6 +32,7 @@ void GX3DS_GetCopyStats(uint32_t out[3]);
 void GX3DS_GetPerf(float out[11]);
 void GX3DS_SetGpuTransform(int on);
 const char* pica_where(void);
+extern "C" void pica_force_slider_3d(float v);
 const char* pica_queue_state(void);
 uint32_t pica_frame_draws(void);
 int pica_selftest(void);
@@ -945,6 +946,7 @@ extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
+extern "C" void GX3DS_SetStereo(int on);          // gx3ds_backend.cpp: settings.txt stereo
 extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
@@ -1983,6 +1985,17 @@ int main()
 			GX3DS_SetHudRedraw(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "always") == 0);
 		} else {
 			consoleInit(GFX_BOTTOM, NULL);
+		}
+		// Stereoscopic 3D (#87): while the 3D slider is up, each frame is drawn a second time for the
+		// right eye. stereo = off: the slider does nothing.
+		{
+			const bool stereo = !(setting_value(s_settingsPath, "stereo", v, sizeof v) && strcmp(v, "off") == 0);
+			GX3DS_SetStereo(stereo);
+			if (setting_value(SMS_DIR "/autorun.txt", "stereo_slider", v, sizeof v)) {  // (testing: Azahar's slider stays down)
+				pica_force_slider_3d((float)atof(v));
+				fprintf(stderr, "[3ds] autorun: the 3D slider read as %s (stereo_slider)\n", v);
+			}
+			fprintf(stderr, "[3ds] stereoscopic 3D: %s (stereo)\n", stereo ? "on while the 3D slider is up" : "off");
 		}
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
