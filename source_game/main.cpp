@@ -5,6 +5,7 @@
 // Everything the port logs (port_log -> stderr) goes to sdmc:/sms/log.txt.
 #include <3ds.h>
 #include "pad_3ds.h"
+#include "../platform/3ds/texprep/texprep.h"
 #include <malloc.h>
 #include <new>
 #include <pthread.h>
@@ -111,6 +112,8 @@ struct ScriptPress {
 static ScriptPress s_press[64];
 static int s_nPress;
 static float s_shotAt[64];
+// autorun.txt play_shots: shots at those game frames of free play (shot-<9000 + frame>.ppm).
+static int s_playShot[64], s_nPlayShot, s_playShotNext;
 static int s_nShot, s_shotNext;
 static float s_newStageAt[16];  // autorun.txt new_stage_at = <seconds>,...: the renderer told a new stage loads (testing)
 static int s_nNewStage, s_newStageNext;
@@ -724,6 +727,15 @@ static const char kDefaultSettings[] =
     "# differently), or sent vertex by vertex every frame as the GameCube does (off).\n"
     "grass_matrices = on\n"
     "\n"
+    "# [lossy] The game's compressed textures kept compressed as ETC1 (on: a quarter of the video\n"
+    "# memory and of what the GPU reads for them, read from sms/etc1/etc1.pak, made from the disc\n"
+    "# ahead), or decoded to 16 bits a texel (off).\n"
+    "etc1_textures = on\n"
+    "# Textures ETC1 holds badly can stay decoded: those whose encode is under this many dB against\n"
+    "# the disc's colours (0: none, all ETC1; 28 keeps 9 of Pianta Village's 64 decoded, about 600 KB\n"
+    "# more video memory).\n"
+    "etc1_min_quality = 0\n"
+    "\n"
     "# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:\n"
     "# the GPU reads them faster while the processor uses memory, as it always does in play), or\n"
     "# read from main memory only (off). The same picture either way.\n"
@@ -946,6 +958,9 @@ extern "C" void GX3DS_SetMips(int mode);
 // gx3ds_backend.cpp.
 extern "C" void GX3DS_SetTextureReduce(int mode);
 extern "C" void GX3DS_SetTinyDraws(float px);
+extern "C" void GX3DS_SetEtc1(int on);  // gx3ds_backend.cpp: settings.txt etc1_textures
+extern "C" void GX3DS_SetEtc1MinQuality(int db);  // and etc1_min_quality
+extern "C" void GX3DS_SetEtc1Now(int on);  // gx3ds_backend.cpp: autorun.txt etc1_now
 extern "C" void GX3DS_SetTinySkinned(float px);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
@@ -1398,6 +1413,16 @@ static void* game_thread(void*)
 		SMS3DS_GrassLists = !setting_value(kSettingsPath, "grass_matrices", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (docs/LOSSY.md)
 		fprintf(stderr, SMS3DS_GrassLists ? "[3ds] grass blades kept as lists, moved by matrices (grass_matrices, lossy)\n"
 		                                  : "[3ds] grass blades sent vertex by vertex (grass_matrices = off)\n");
+		const bool etc1 = !setting_value(kSettingsPath, "etc1_textures", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (docs/LOSSY.md)
+		GX3DS_SetEtc1(etc1);
+		const int etc1Floor = setting_value(kSettingsPath, "etc1_min_quality", v, sizeof v) ? atoi(v) : 0;
+		GX3DS_SetEtc1MinQuality(etc1Floor);
+		// autorun.txt etc1_now = on: the encodes made at upload, on the render thread, and kept on the SD
+		// card (slow frames: to fill the card in one run, as in Azahar).
+		GX3DS_SetEtc1Now(setting_value(SMS_DIR "/autorun.txt", "etc1_now", v, sizeof v) && strcmp(v, "on") == 0);
+		if (etc1 && etc1Floor > 0) fprintf(stderr, "[3ds] compressed textures kept as ETC1 (etc1_textures, lossy), unless under %d dB (etc1_min_quality)\n", etc1Floor);
+		else if (etc1) fprintf(stderr, "[3ds] compressed textures kept as ETC1 (etc1_textures, lossy), all of them (etc1_min_quality = 0)\n");
+		else fprintf(stderr, "[3ds] compressed textures decoded to 16 bits (etc1_textures = off)\n");
 		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
 		pica_set_vertex_vram(vertexVram);
 		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
@@ -1638,6 +1663,8 @@ static void* game_thread(void*)
 					if (h) *h = 0;
 					s_press[s_nPress++] = ScriptPress{float(atof(p)), h ? float(atof(h + 1)) : 0.25f, script_keys(c + 1)};
 				}
+			if (setting_value(kAutoPath, "play_shots", list, sizeof list))
+				for (char* p = strtok(list, ","); p && s_nPlayShot < 64; p = strtok(nullptr, ",")) s_playShot[s_nPlayShot++] = atoi(p);
 			if (setting_value(kAutoPath, "shots", list, sizeof list))
 				for (char* p = strtok(list, ","); p && s_nShot < 64; p = strtok(nullptr, ",")) s_shotAt[s_nShot++] = float(atof(p));
 			if (setting_value(kAutoPath, "trace_at", list, sizeof list)) s_traceAt = float(atof(list));
@@ -1957,6 +1984,186 @@ extern "C" void SMS3DS_MemReserveRestore(void)
 	if (s_memReserve) s_memReserveSpent = 0;
 }
 
+// ---- Before the game: the disc image, and the one-time texture pass ----
+// Both use libctru's text console on both screens; the streams it takes over (stdout, stderr and
+// their buffering) are put back afterwards, so the log and the HUD's bottom screen are as before.
+struct StartupScreens {
+	PrintConsole top, bottom;
+	const devoptab_t* out;
+	const devoptab_t* err;
+	StartupScreens() {
+		out = devoptab_list[STD_OUT];
+		err = devoptab_list[STD_ERR];
+		fflush(stderr);
+		consoleInit(GFX_TOP, &top);
+		consoleInit(GFX_BOTTOM, &bottom);
+	}
+	void restore(char* logBuf, size_t logBufSize) {
+		consoleClear();
+		consoleSelect(&top);
+		consoleClear();
+		gfxFlushBuffers();
+		gfxSwapBuffers();
+		gspWaitForVBlank();
+		devoptab_list[STD_OUT] = out;
+		devoptab_list[STD_ERR] = err;
+		setvbuf(stderr, logBuf, _IOFBF, logBufSize);
+		// As gfxInitDefault left them; the renderer and the HUD set their own from here.
+		gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+		gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
+		gfxSetDoubleBuffering(GFX_TOP, true);
+		gfxSetDoubleBuffering(GFX_BOTTOM, true);
+	}
+};
+
+static void startup_present() {
+	gfxFlushBuffers();
+	gfxSwapBuffers();
+	gspWaitForVBlank();
+}
+
+// The disc image is missing or another game's: say so on both screens until START, then quit.
+static void startup_disc_error(const char* found) {
+	StartupScreens sc;
+	consoleSelect(&sc.top);
+	printf("\n  SMS-3DS cannot start: no disc image\n\n");
+	if (found)
+		printf("  The file at sd:/sms/GMSE01.iso is not the\n"
+		       "  North American release of the game:\n"
+		       "  its game ID is %s, GMSE01 is needed.\n\n", found);
+	else
+		printf("  No disc image was found at\n\n"
+		       "      sd:/sms/GMSE01.iso\n\n");
+	printf("  SMS-3DS plays from a disc image of your own\n"
+	       "  copy of the game (North American release,\n"
+	       "  game ID GMSE01), kept on the SD card.\n\n"
+	       "  Put it in the sms folder on the SD card,\n"
+	       "  named GMSE01.iso, then start SMS-3DS again.\n"
+	       "  README.md has the details.\n");
+	consoleSelect(&sc.bottom);
+	printf("\n\n\n\n\n\n\n\n\n\n\n\n\n          Press START to exit.\n");
+	fprintf(stderr, "[3ds] no usable disc image at " DISC_PATH " (%s): the player told, quitting\n", found ? found : "missing");
+	flush_log();
+	while (aptMainLoop()) {
+		hidScanInput();
+		if (hidKeysDown() & KEY_START) break;
+		startup_present();
+	}
+	flush_log();
+	gfxExit();
+	_exit(0);
+}
+
+// texprep's threads, one on each core (core 0's below the main thread's priority), while the main
+// thread redraws the progress every 250 ms.
+static PrintConsole* s_startupBottom;
+static u64 s_startupT0;
+static void startup_draw() {
+	TexprepStats s{};
+	char file[64] = "";
+	texprepLive(&s, file, sizeof file);
+	consoleSelect(s_startupBottom);
+	const unsigned pct = s.files ? unsigned(s.filesDone * 100u / s.files) : 0;
+	char bar[33];
+	for (int i = 0; i < 32; i++) bar[i] = i < int(pct * 32 / 100) ? '#' : '.';
+	bar[32] = 0;
+	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
+	printf("\x1b[8;1H  Preparing textures: %3u%%\x1b[K\n\n   [%s]\x1b[K\n\n", pct, bar);
+	printf("  Disc files: %u of %u\x1b[K\n", unsigned(s.filesDone), unsigned(s.files));
+	printf("  Textures prepared: %u\x1b[K\n", unsigned(s.written));
+	printf("  Time so far: %u:%02u\x1b[K\n\n", secs / 60, secs % 60);
+	const char* base = strrchr(file, '/');
+	printf("  %.36s\x1b[K\n", base ? base + 1 : file);
+	startup_present();
+}
+
+static void startup_parallel(void (*fn)(void*), void* arg, int n) {
+	Thread t[3] = {nullptr, nullptr, nullptr};
+	const int cores[3] = {0, 2, 1};
+	for (int i = 0; i < n && i < 3; i++) t[i] = threadCreate(fn, arg, 64u << 10, i == 0 ? 0x31 : 0x30, cores[i], false);
+	if (!t[0]) fn(arg);  // (no thread on core 0: the main thread works instead)
+	for (Thread& x : t) {
+		if (!x) continue;
+		// (A timeout's result, 0x09401BFE, is not R_FAILED: wait on while that is what came back.)
+		while (R_DESCRIPTION(threadJoin(x, 250000000ULL)) == RD_TIMEOUT) {
+			startup_draw();
+			if (!aptMainLoop()) texprepStop();  // (the player closed the software from the HOME Menu)
+		}
+		threadFree(x);
+	}
+}
+
+// etc1_textures (on) reads the game's compressed textures from sdmc:/sms/etc1/etc1.pak, made from
+// the player's disc image: by the CIA tool on the PC, or here the first time the game starts
+// without one, before anything else runs, on all three cores. Shown on both screens meanwhile.
+static void startup_texture_pass(char* logBuf, size_t logBufSize) {
+	char v[8];
+	if (setting_value(s_settingsPath, "etc1_textures", v, sizeof v) && strcmp(v, "off") == 0) return;
+	// autorun.txt texprep_force = on (testing): the pack made again.
+	const bool force = setting_value(SMS_DIR "/autorun.txt", "texprep_force", v, sizeof v) && strcmp(v, "on") == 0;
+	if (FILE* f = force ? nullptr : fopen("sdmc:/sms/etc1/" TEXPREP_PACK_NAME, "rb")) {
+		TexprepPackHeader hd;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION;
+		fclose(f);
+		if (ok) return;
+		fprintf(stderr, "[3ds] ETC1 pack from another version: made again\n");
+	}
+	StartupScreens sc;
+	consoleSelect(&sc.top);
+	printf("\n  SMS-3DS: one-time texture preparation\n\n"
+	       "  The game's textures are being converted from\n"
+	       "  your disc image into a form the 3DS draws\n"
+	       "  faster, and saved on the SD card\n"
+	       "  (sms/etc1/etc1.pak).\n\n"
+	       "  This only happens once: you won't see this\n"
+	       "  screen again. The game starts by itself\n"
+	       "  when it's done.\n\n"
+	       "  Please don't turn off the console or take\n"
+	       "  out the SD card until then.\n");
+	consoleSelect(&sc.bottom);
+	printf("\n\n  Reading the disc image...\n");
+	startup_present();
+	const bool limit = R_SUCCEEDED(APT_SetAppCpuTimeLimit(80));  // (core 1: the system's, 80% ours)
+	s_startupBottom = &sc.bottom;
+	s_startupT0 = osGetTime();
+	TexprepStats st{};
+	fprintf(stderr, "[3ds] first run: making the ETC1 pack from " DISC_PATH " on %d cores\n", limit ? 3 : 2);
+	flush_log();
+	const char* fail = texprepRun(DISC_PATH, "sdmc:/sms/etc1", limit ? 3 : 2, startup_parallel, &st);
+	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
+	fprintf(stderr, "[3ds] first run: %s: %u textures, %u encoded (%u KB, %u with the thorough encoder), in %u s (summed over the threads: read %u ms, "
+	        "unpack %u, encode %u, write %u)\n", fail ? fail : "pack made", unsigned(st.found), unsigned(st.written), unsigned(st.bytesWritten >> 10),
+	        unsigned(st.thorough), secs, unsigned(st.msRead), unsigned(st.msUnpack), unsigned(st.msEncode), unsigned(st.msWrite));
+	flush_log();
+	if (fail) {
+		consoleSelect(&sc.bottom);
+		consoleClear();
+		printf("\n  The textures could not be prepared:\n  %s.\n\n"
+		       "  The game starts anyway, with its\n  textures as they are (slower).\n"
+		       "  It tries again next time.\n\n  Press A to continue.\n", fail);
+		while (aptMainLoop()) {
+			hidScanInput();
+			if (hidKeysDown() & KEY_A) break;
+			startup_present();
+		}
+	}
+	sc.restore(logBuf, logBufSize);
+}
+
+// The disc image: there, and this game (its first 6 bytes, the game ID).
+static void startup_check_disc() {
+	FILE* f = fopen(DISC_PATH, "rb");
+	if (!f) startup_disc_error(nullptr);
+	char id[7] = {0};
+	const bool read = fread(id, 1, 6, f) == 6;
+	fclose(f);
+	if (!read || memcmp(id, "GMSE01", 6) != 0) {
+		for (char& c : id)
+			if (c && (c < 32 || c > 126)) c = '?';
+		startup_disc_error(read ? id : "unreadable");
+	}
+}
+
 int main()
 {
 	std::set_new_handler(out_of_memory);
@@ -1977,6 +2184,8 @@ int main()
 	static char logBuf[64 << 10];
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
 	settings_for_run();
+	startup_check_disc();
+	startup_texture_pass(logBuf, sizeof logBuf);
 	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread). The
 	// bottom one shows the HUD (settings.txt hud_screen, bottom by default: the renderer
 	// draws it there, double-buffered in RGB565), or with hud_screen = top this status text.
@@ -2145,11 +2354,12 @@ int main()
 			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
 		}
 	}
-	// Holding ZR at launch checks VRAM texture copies against their originals ([vram] lines).
-	if (testHeld & KEY_ZR) {
+	// Holding ZR at launch (or autorun.txt vram_check = on) checks VRAM texture copies against their
+	// originals ([vram] lines).
+	char vck[8];
+	if ((testHeld & KEY_ZR) || (setting_value(SMS_DIR "/autorun.txt", "vram_check", vck, sizeof vck) && !strcmp(vck, "on"))) {
 		pica_set_vram_check(1);
-		printf("ZR held: VRAM copy self-check\n");
-		fprintf(stderr, "[3ds] ZR held at launch: VRAM texture copies checked against their originals\n");
+		fprintf(stderr, "[3ds] VRAM texture copies checked against their originals (ZR at launch or vram_check)\n");
 	}
 	// Holding START at launch sends every GPU setting again whenever a draw's state differs at
 	// all, as before unchanged settings were skipped piece by piece (to compare).
@@ -2324,7 +2534,7 @@ int main()
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
 		hidScanInput();
-		if (s_nPress || s_nShot || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
+		if (s_nPress || s_nShot || s_nPlayShot || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
 		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
 			// A teleport once it is time and a stage is in play (the stage's director playing).
@@ -2376,6 +2586,17 @@ int main()
 				if (t >= s_press[i].at && t < s_press[i].at + s_press[i].hold) keys |= s_press[i].keys;
 			pad3ds_script = keys;
 			while (s_shotNext < s_nShot && t >= s_shotAt[s_shotNext]) pica_request_shot(int(s_shotAt[s_shotNext++] * 10.0f + 0.5f));
+			if (s_playShotNext < s_nPlayShot) {
+				static uint32_t playFrame0;
+				uint32_t st[7];
+				GX3DS_GetStats(st);
+				if (!playFrame0) {
+					const SceneState sc = read_scene();
+					if (sc.state == 5 && sc.mar_state == 4) playFrame0 = st[0] ? st[0] : 1;
+				}
+				while (playFrame0 && s_playShotNext < s_nPlayShot && st[0] - playFrame0 >= (uint32_t)s_playShot[s_playShotNext])
+					pica_request_shot(9000 + s_playShot[s_playShotNext++]);
+			}
 		}
 		pad3ds_poll();  // the game's PADRead takes this reading (pad_3ds.c)
 		static u32 prevHeld = launchHeld;  // buttons held through launch are not presses

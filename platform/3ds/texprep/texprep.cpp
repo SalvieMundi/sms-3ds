@@ -1,0 +1,533 @@
+// texprep (texprep.h): the disc image's CMPR textures as ETC1 encodes, ahead of the game.
+#include "texprep.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <math.h>
+#include <mutex>
+#include <set>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <thread>
+#include <sys/stat.h>
+#include <vector>
+
+// gx3ds_texdecode.cpp's decoder (the game's own), and pica/etc1_enc.c's encoder.
+namespace gx {
+void decodeTexture(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* tlut, uint32_t tlutFmt,
+                   uint8_t* out);
+uint32_t texLevelBytes(uint32_t fmt, uint32_t w, uint32_t h);
+}  // namespace gx
+using gx::decodeTexture;
+using gx::texLevelBytes;
+#include "../pica/etc1_enc.h"
+
+static const uint32_t kMaxSide = 1024;  // gx3ds_backend.cpp's kMaxTexSide
+
+uint32_t texprepSide(uint32_t v) {
+	uint32_t p = 8;
+	while (p < v && p < kMaxSide) p <<= 1;
+	return p;
+}
+
+int texprepLevels(uint32_t pw, uint32_t ph) {
+	int mr = 0;
+	while (mr < 2 && (pw >> (mr + 1)) >= 8 && (ph >> (mr + 1)) >= 8) mr++;
+	return 1 + mr;
+}
+
+uint32_t texprepLevelBytes(uint32_t pw, uint32_t ph, int l, bool alpha) { return (pw >> l) * (ph >> l) / (alpha ? 1 : 2); }
+
+void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t pw, uint32_t ph, bool alpha) {
+	snprintf(out, n, "%s/%016llx-%ux%u-%c.etc", dir, (unsigned long long)hash, unsigned(pw), unsigned(ph), alpha ? 'a' : 'n');
+}
+
+// The 3DS build's hashBytes (seed 0), from patches/sms-port/0019-3ds-hash-32bit.patch, not the PC
+// port's 64-bit one: the game looks its encodes up by this, so the PC tool must make the same.
+static inline uint32_t hashRotl(uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
+static inline uint32_t hashMix(uint32_t h) {
+	h ^= h >> 15;
+	h *= 0x85EBCA77u;
+	h ^= h >> 13;
+	h *= 0xC2B2AE3Du;
+	h ^= h >> 16;
+	return h;
+}
+
+uint64_t texprepHash(const void* data, size_t n) {
+	const uint32_t P1 = 0x9E3779B1u, P2 = 0x85EBCA77u, P3 = 0xC2B2AE3Du, P4 = 0x27D4EB2Fu;
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	const uint32_t s0 = uint32_t(n), s1 = 0x165667B1u;
+	uint32_t a = s0 + P1 + P2, b = s0 + P2, c = s1, d = s1 - P1;
+	size_t left = n;
+	while (left >= 16) {
+		uint32_t w[4];
+		memcpy(w, p, 16);
+		a = hashRotl(a + w[0] * P2, 13) * P1;
+		b = hashRotl(b + w[1] * P2, 13) * P1;
+		c = hashRotl(c + w[2] * P2, 13) * P1;
+		d = hashRotl(d + w[3] * P2, 13) * P1;
+		p += 16;
+		left -= 16;
+	}
+	while (left >= 4) {
+		uint32_t w;
+		memcpy(&w, p, 4);
+		a = hashRotl(a + w * P3, 17) * P4;
+		b ^= a;
+		p += 4;
+		left -= 4;
+	}
+	uint32_t w = 0;
+	memcpy(&w, p, left);
+	a = hashRotl(a + (w + uint32_t(left)) * P3, 17) * P4;
+	const uint32_t hi = hashMix(hashRotl(a, 1) + hashRotl(b, 7) + hashRotl(c, 12) + hashRotl(d, 18) + uint32_t(n));
+	const uint32_t lo = hashMix((a ^ hashRotl(c, 16)) * P2 + (b ^ hashRotl(d, 16)) * P3 + s1);
+	return (uint64_t(hi) << 32) | lo;
+}
+
+bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, uint32_t* bytes, bool* alpha, uint32_t* pwOut,
+                   uint32_t* phOut, uint64_t* err, const Etc1Effort* effort) {
+	// As textureForMap: decoded (RGBA8), alpha when any texel is not opaque (smallTexFormat's choice
+	// for CMPR comes to that), resampled to the power-of-2 size by nearest texel.
+	std::vector<uint8_t> rgba(size_t(w) * h * 4), scaled;
+	decodeTexture(data, 14, w, h, nullptr, 0, rgba.data());
+	bool a = false;
+	for (size_t i = 3; i < rgba.size() && !a; i += 4) a = rgba[i] != 255;
+	const uint32_t pw = texprepSide(w), ph = texprepSide(h);
+	const uint8_t* src = rgba.data();
+	if (pw != w || ph != h) {
+		scaled.resize(size_t(pw) * ph * 4);
+		for (uint32_t y = 0; y < ph; y++) {
+			const uint8_t* row = rgba.data() + size_t(y * h / ph) * w * 4;
+			uint8_t* o = scaled.data() + size_t(y) * pw * 4;
+			for (uint32_t x = 0; x < pw; x++) memcpy(o + x * 4, row + (x * w / pw) * 4, 4);
+		}
+		src = scaled.data();
+	}
+	const int levels = texprepLevels(pw, ph);
+	uint32_t total = 0;
+	for (int l = 0; l < levels; l++) total += texprepLevelBytes(pw, ph, l, a);
+	uint8_t* o = static_cast<uint8_t*>(malloc(total));
+	if (!o) return false;
+	std::vector<uint8_t> chain[2];
+	const uint8_t* lv = src;
+	uint8_t* d = o;
+	for (int l = 0; l < levels; l++) {
+		const uint32_t lw = pw >> l, lh = ph >> l;
+		if (l) {  // the 2x2 averages of the level before (gx3ds_backend.cpp's etcEncode, textureForMap)
+			const uint32_t sw = pw >> (l - 1);
+			std::vector<uint8_t>& c = chain[(l - 1) & 1];
+			c.resize(size_t(lw) * lh * 4);
+			for (uint32_t y = 0; y < lh; y++) {
+				const uint8_t* r0 = lv + size_t(2 * y) * sw * 4;
+				const uint8_t* r1 = r0 + size_t(sw) * 4;
+				uint8_t* q = c.data() + size_t(y) * lw * 4;
+				for (uint32_t x = 0; x < lw; x++, r0 += 8, r1 += 8, q += 4)
+					for (int k = 0; k < 4; k++) q[k] = uint8_t((r0[k] + r0[4 + k] + r1[k] + r1[4 + k] + 2) >> 2);
+			}
+			lv = c.data();
+		}
+		const uint64_t e = etc1_encode_tex(d, lw, lh, lv, a, effort);
+		if (l == 0 && err) *err = e;
+		d += texprepLevelBytes(pw, ph, l, a);
+	}
+	*out = o;
+	*bytes = total;
+	*alpha = a;
+	*pwOut = pw;
+	*phOut = ph;
+	return true;
+}
+
+// ---- The disc image: its file system, Yaz0, RARC, J3D models' TEX1 and BTI files ----
+
+static inline uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+static inline uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+
+struct DiscFile {
+	std::string path;
+	uint32_t off, size;
+};
+
+static bool readAt(FILE* f, uint64_t off, void* out, size_t n) {
+	return fseek(f, long(off), SEEK_SET) == 0 && fread(out, 1, n, f) == n;
+}
+
+static bool discFiles(FILE* f, std::vector<DiscFile>& out) {
+	uint8_t head[0x440];
+	if (!readAt(f, 0, head, sizeof head)) return false;
+	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
+	if (!fstSize || fstSize > (64u << 20)) return false;
+	std::vector<uint8_t> fst(fstSize);
+	if (!readAt(f, fstOff, fst.data(), fstSize)) return false;
+	const uint32_t n = be32(&fst[8]);
+	if (size_t(n) * 12 > fstSize) return false;
+	const size_t strtab = size_t(n) * 12;
+	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
+	for (uint32_t i = 1; i < n; i++) {
+		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
+		const size_t no = strtab + (be32(&fst[i * 12]) & 0xFFFFFF);
+		if (no >= fstSize) return false;
+		const std::string path = stack.back().second + "/" + reinterpret_cast<const char*>(&fst[no]);
+		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
+		if (fst[i * 12]) stack.push_back({b, path});
+		else out.push_back(DiscFile{path, a, b});
+	}
+	return true;
+}
+
+static bool yaz0(const uint8_t* d, size_t n, std::vector<uint8_t>& out) {
+	if (n < 16 || memcmp(d, "Yaz0", 4) != 0) return false;
+	const uint32_t size = be32(d + 4);
+	out.assign(size, 0);
+	size_t src = 16, dst = 0;
+	while (dst < size && src < n) {
+		const uint8_t code = d[src++];
+		for (int bit = 7; bit >= 0 && dst < size && src < n; bit--) {
+			if (code & (1 << bit)) {
+				out[dst++] = d[src++];
+			} else {
+				if (src + 1 >= n) return false;
+				const uint8_t b1 = d[src], b2 = d[src + 1];
+				src += 2;
+				const size_t back = ((b1 & 0xF) << 8 | b2) + 1;
+				uint32_t len = b1 >> 4;
+				if (len == 0) {
+					if (src >= n) return false;
+					len = d[src++] + 0x12;
+				} else {
+					len += 2;
+				}
+				if (back > dst) return false;
+				for (uint32_t k = 0; k < len && dst < size; k++, dst++) out[dst] = out[dst - back];
+			}
+		}
+	}
+	return dst == size;
+}
+
+struct Found {
+	const uint8_t* data;  // level 0
+	uint32_t w, h;
+	uint64_t hash;
+};
+
+// A BTI header (0x20 bytes) at hdr, its image at base + its offset: a CMPR one into found.
+static void btiHeader(const uint8_t* buf, size_t n, size_t hdr, size_t base, std::vector<Found>& found) {
+	if (hdr + 0x20 > n) return;
+	const uint8_t* p = buf + hdr;
+	const uint32_t fmt = p[0], w = be16(p + 2), h = be16(p + 4), img = be32(p + 0x1C);
+	if (fmt != 14 || w < 8 || h < 8 || w > 1024 || h > 1024) return;
+	const uint32_t bytes = texLevelBytes(14, w, h);
+	if (base + img + bytes > n) return;
+	const uint8_t* data = buf + base + img;
+	found.push_back(Found{data, w, h, texprepHash(data, bytes)});
+}
+
+// A J3D file (bmd, bdl, bmt...): its TEX1 section's textures.
+static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return;
+	const uint32_t sections = be32(buf + 0x0C);
+	size_t at = 0x20;
+	for (uint32_t s = 0; s < sections && at + 8 <= n; s++) {
+		const uint32_t size = be32(buf + at + 4);
+		if (memcmp(buf + at, "TEX1", 4) == 0 && at + 0x14 <= n) {
+			const uint32_t count = be16(buf + at + 8), hdrs = be32(buf + at + 0x0C);
+			for (uint32_t i = 0; i < count; i++) {
+				const size_t h = at + hdrs + size_t(i) * 0x20;
+				btiHeader(buf, n, h, h, found);  // (a TEX1 entry's image offset counts from the entry)
+			}
+		}
+		if (size < 8) break;
+		at += size;
+	}
+}
+
+static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vector<Found>& found,
+                 std::vector<std::vector<uint8_t>>& keep, int depth);
+
+// A RARC archive's files, each scanned.
+static void rarc(const uint8_t* d, size_t n, std::vector<Found>& found, std::vector<std::vector<uint8_t>>& keep, int depth) {
+	if (n < 0x40 || memcmp(d, "RARC", 4) != 0) return;
+	const size_t dataOff = size_t(be32(d + 0x0C)) + 0x20, info = 0x20;
+	const uint32_t numEnt = be32(d + info + 8);
+	const size_t entOff = be32(d + info + 0x0C) + info, strOff = be32(d + info + 0x14) + info;
+	for (uint32_t e = 0; e < numEnt; e++) {
+		const size_t q = entOff + size_t(e) * 0x14;
+		if (q + 0x10 > n) break;
+		const uint16_t flags = be16(d + q + 4), noff = be16(d + q + 6);
+		const uint32_t a = be32(d + q + 8), b = be32(d + q + 12);
+		if ((flags >> 8) & 0x02) continue;  // (a folder: its files are entries too)
+		const char* nm = strOff + noff < n ? reinterpret_cast<const char*>(d + strOff + noff) : "";
+		if (dataOff + a + b > n) continue;
+		scan(d + dataOff + a, b, nm, found, keep, depth + 1);
+	}
+}
+
+static bool endsWith(const std::string& s, const char* e) {
+	const size_t k = strlen(e);
+	if (s.size() < k) return false;
+	for (size_t i = 0; i < k; i++)
+		if (tolower(s[s.size() - k + i]) != e[i]) return false;
+	return true;
+}
+
+static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vector<Found>& found,
+                 std::vector<std::vector<uint8_t>>& keep, int depth) {
+	if (depth > 12 || n < 0x20) return;
+	if (memcmp(buf, "Yaz0", 4) == 0) {
+		keep.emplace_back();
+		if (yaz0(buf, n, keep.back())) scan(keep.back().data(), keep.back().size(), name, found, keep, depth + 1);
+		return;
+	}
+	if (memcmp(buf, "RARC", 4) == 0) return rarc(buf, n, found, keep, depth);
+	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found);
+	if (endsWith(name, ".bti")) btiHeader(buf, n, 0, 0, found);
+}
+
+// ---- The run ----
+// A pipeline: each thread encodes while there is a texture to take, and otherwise reads and
+// unpacks the next disc file (one thread at a time, at most kLive files' data in memory), so the
+// disc reads and the unpacking, one file at a time, overlap the encoding instead of leaving the
+// other threads waiting. The pack takes the encodes as they finish, through a 1 MB buffer.
+
+static uint32_t msSince(std::chrono::steady_clock::time_point t0) {
+	return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+
+namespace {
+
+const uint32_t kLive = 2;
+// The exceptions: textures the fast encoder visibly spoils, given the thorough one
+// (the data hash names them, as the pack does). Add one when a player notices a texture.
+const uint64_t kThoroughList[] = {
+    0x8930340a1ebd89a6ull,  // Pianta Village (monte0.szs): the grass Mario stands on, 256x256, plain green
+};
+bool onThoroughList(uint64_t h) {
+	for (uint64_t x : kThoroughList)
+		if (x == h) return true;
+	return false;
+}
+
+struct Batch {  // one disc file's textures, and the data they point into
+	std::vector<uint8_t> raw;
+	std::vector<std::vector<uint8_t>> keep;
+	std::vector<Found> found;
+	uint32_t next = 0, done = 0;
+};
+
+struct Run {
+	FILE* iso;
+	FILE* pack;
+	std::vector<DiscFile> files;
+	std::mutex lock;          // everything below but the pack's
+	std::set<uint64_t> seen;  // textures handled (hash, size)
+	std::vector<Batch*> live;
+	uint32_t nextFile = 0;
+	bool producing = false;
+	const char* fail = nullptr;
+	std::string current;  // the disc file last read
+	TexprepStats st{};
+	std::mutex packLock;  // the pack file, its index and offset
+	std::vector<TexprepPackEntry> index;
+	uint32_t at = sizeof(TexprepPackHeader);
+	bool writeFailed = false;
+};
+
+std::mutex s_liveLock;  // s_run while it runs (texprepLive)
+Run* s_run;
+std::atomic<bool> s_stop{false};
+
+bool wanted(const std::string& p) {
+	// Only what can hold models or textures (stage and object archives, BTI files).
+	return endsWith(p, ".szs") || endsWith(p, ".arc") || endsWith(p, ".bmd") || endsWith(p, ".bdl") || endsWith(p, ".bti") ||
+	       endsWith(p, ".bmt");
+}
+
+void encodeOne(Run& r, const Found& t) {
+	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
+	uint8_t* out = nullptr;
+	uint32_t bytes = 0, w2, h2;
+	bool alpha = false;
+	uint64_t err = 0;
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool thorough = onThoroughList(t.hash);
+	const bool ok = texprepEncode(t.data, t.w, t.h, &out, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast);
+	const uint32_t msEnc = msSince(t0);
+	if (ok) {
+		std::lock_guard<std::mutex> g(r.packLock);
+		const auto t1 = std::chrono::steady_clock::now();
+		if (fwrite(out, 1, bytes, r.pack) != bytes) r.writeFailed = true;
+		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
+		                                   texprepQuality(err, w2, h2), r.at, bytes});
+		r.at += bytes;
+		const uint32_t msW = msSince(t1);
+		std::lock_guard<std::mutex> g2(r.lock);
+		r.st.msWrite += msW;
+		r.st.written++, r.st.bytesWritten += bytes;
+		r.st.thorough += thorough;
+	}
+	free(out);
+	std::lock_guard<std::mutex> g(r.lock);
+	r.st.msEncode += msEnc;
+}
+
+// The next disc file read and unpacked into a batch (the caller holds the producing turn).
+void produce(Run& r, uint32_t f) {
+	const DiscFile& df = r.files[f];
+	Batch* b = nullptr;
+	uint32_t msR = 0, msU = 0;
+	const char* fail = nullptr;
+	if (wanted(df.path)) {
+		b = new Batch;
+		b->raw.resize(df.size);
+		const auto t0 = std::chrono::steady_clock::now();
+		if (!readAt(r.iso, df.off, b->raw.data(), df.size)) fail = "the disc image is shorter than its file table says";
+		msR = msSince(t0);
+		if (!fail) {
+			const auto t1 = std::chrono::steady_clock::now();
+			std::vector<Found> found;
+			scan(b->raw.data(), b->raw.size(), df.path, found, b->keep, 0);
+			msU = msSince(t1);
+			std::lock_guard<std::mutex> g(r.lock);
+			for (const Found& t : found) {
+				const uint64_t k = t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36);
+				if (r.seen.insert(k).second) b->found.push_back(t);
+			}
+		}
+	}
+	std::lock_guard<std::mutex> g(r.lock);
+	r.st.msRead += msR, r.st.msUnpack += msU;
+	r.st.filesDone++;
+	r.current = df.path;
+	if (fail && !r.fail) r.fail = fail;
+	if (b && !fail && !b->found.empty()) {
+		r.st.found += uint32_t(b->found.size());
+		r.live.push_back(b);
+	} else {
+		delete b;
+	}
+	r.producing = false;
+}
+
+void work(void* arg) {
+	Run& r = *static_cast<Run*>(arg);
+	for (;;) {
+		if (s_stop) return;
+		Batch* b = nullptr;
+		uint32_t i = 0, f = 0;
+		bool prod = false;
+		{
+			std::lock_guard<std::mutex> g(r.lock);
+			if (r.fail) return;
+			for (Batch* x : r.live)
+				if (x->next < x->found.size()) {
+					b = x;
+					i = x->next++;
+					break;
+				}
+			if (!b) {
+				if (!r.producing && r.nextFile < r.files.size() && r.live.size() < kLive) {
+					r.producing = prod = true;
+					f = r.nextFile++;
+				} else if (!r.producing && r.nextFile >= r.files.size() && r.live.empty()) {
+					return;  // all done
+				}
+			}
+		}
+		if (b) {
+			encodeOne(r, b->found[i]);
+			std::lock_guard<std::mutex> g(r.lock);
+			if (++b->done == b->found.size()) {
+				r.live.erase(std::find(r.live.begin(), r.live.end(), b));
+				delete b;
+			}
+		} else if (prod) {
+			produce(r, f);
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));  // (the others' encodes or the next file)
+		}
+	}
+}
+
+}  // namespace
+
+uint16_t texprepQuality(uint64_t err, uint32_t pw, uint32_t ph) {
+	if (!err) return 65535;
+	const double db = 10.0 * log10(65025.0 * 3.0 * pw * ph / double(err));
+	return db <= 0 ? 0 : db >= 655.0 ? 65535 : uint16_t(db * 100.0 + 0.5);
+}
+
+bool texprepEntryLess(const TexprepPackEntry& a, const TexprepPackEntry& b) {
+	if (a.hash != b.hash) return a.hash < b.hash;
+	if (a.pw != b.pw) return a.pw < b.pw;
+	if (a.ph != b.ph) return a.ph < b.ph;
+	return a.alpha < b.alpha;
+}
+
+void texprepLive(TexprepStats* s, char* file, size_t n) {
+	std::lock_guard<std::mutex> g(s_liveLock);
+	if (!s_run) return;
+	std::lock_guard<std::mutex> g2(s_run->lock);
+	*s = s_run->st;
+	if (file && n) snprintf(file, n, "%s", s_run->current.c_str());
+}
+
+void texprepStop() { s_stop = true; }
+
+const char* texprepRun(const char* iso, const char* dir, int threads, TexprepParallel parallel, TexprepStats* stats) {
+	Run r;
+	s_stop = false;
+	r.iso = fopen(iso, "rb");
+	if (!r.iso) return "the disc image could not be opened";
+	if (!discFiles(r.iso, r.files)) {
+		fclose(r.iso);
+		return "the disc image's file table could not be read";
+	}
+	mkdir(dir, 0777);
+	std::string path = std::string(dir) + "/" TEXPREP_PACK_NAME, tmp = path + ".tmp";
+	r.pack = fopen(tmp.c_str(), "wb");
+	if (!r.pack) {
+		fclose(r.iso);
+		return "the pack could not be made on the output folder";
+	}
+	setvbuf(r.pack, nullptr, _IOFBF, 1u << 20);  // (the SD card: few large writes, not one per texture)
+	TexprepPackHeader hd{{'E', 'T', 'C', 'P'}, TEXPREP_PACK_VERSION, 0, 0};
+	fwrite(&hd, sizeof hd, 1, r.pack);  // (filled in at the end)
+	r.st.files = uint32_t(r.files.size());
+	{
+		std::lock_guard<std::mutex> g(s_liveLock);
+		s_run = &r;
+	}
+	parallel(work, &r, threads < 1 ? 1 : threads);
+	{
+		std::lock_guard<std::mutex> g(s_liveLock);
+		s_run = nullptr;
+	}
+	for (Batch* b : r.live) delete b;  // (left by a stop or a failure)
+	fclose(r.iso);
+	const char* fail = r.fail;
+	const bool stopped = s_stop;
+	if (!fail && !stopped) {
+		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
+		hd.count = uint32_t(r.index.size());
+		hd.indexOffset = r.at;
+		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() || fseek(r.pack, 0, SEEK_SET) != 0 ||
+		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
+			r.writeFailed = true;
+	}
+	if (fclose(r.pack) != 0) r.writeFailed = true;
+	if (!fail && r.writeFailed) fail = "the pack could not be written (is the card or disk full?)";
+	// (FAT's rename does not replace a file: the old pack goes first, after the new one is whole.)
+	if (!fail && !stopped) remove(path.c_str());
+	if (fail || stopped || rename(tmp.c_str(), path.c_str()) != 0) {
+		remove(tmp.c_str());
+		if (!fail && !stopped) fail = "the pack could not be put in place";
+	}
+	if (stats) *stats = r.st;
+	return fail ? fail : stopped ? "stopped" : nullptr;
+}

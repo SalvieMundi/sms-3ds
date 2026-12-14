@@ -106,6 +106,19 @@ void pica_tex_free(PicaTex* t);
  * the GPU. */
 PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, int fmt);  /* fmt: PICA_TF_* */
 void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba);
+/* etc1_textures: a level's texels already in t's layout (an ETC1 or ETC1A4 encode) copied in. */
+void pica_tex_upload_level_raw(PicaTex* t, int level, const void* data);
+/* The encodes made (the GX back end's worker): counted, and the worst ones logged; and their count,
+ * milliseconds and colour error as PSNR (dB) so far. */
+void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks);
+void pica_etc1_stats(uint32_t* encodes, float* ms, float* db);
+/* t drawn from FCRAM, never given a VRAM copy (a texture about to be replaced: its ETC1 version). */
+/* A worker thread for the GX back end (its ETC1 encodes), on core 2 at the lowest priority: 0 when
+ * none could start. pica_worker_wait: its wait for work (signalled, or 100 ms), parking it once the
+ * app quits and holding it while the app is suspended. */
+int pica_worker_start(void (*fn)(void*));
+void pica_worker_signal(void);
+void pica_worker_wait(void);
 int pica_tex_where(const PicaTex* t);  /* 1 its VRAM copy is drawn, 2 kept in FCRAM (rewritten often), 0 FCRAM */
 /* Textures written directly (as PICA_TF_I8 by the GX back end): pica_tex_data is the texture's
  * memory in the PICA's tiled layout (8x8 tiles, Morton order, rows from the image's bottom);

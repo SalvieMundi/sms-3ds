@@ -130,3 +130,46 @@ the render thread 41.0 to 38.2 ms (its vertex copy 6.0 to 3.6 ms), the GPU 37.5 
 
 **Off:** `grass_matrices = off` in `settings.txt` sends the blades vertex by vertex as the GameCube
 does.
+
+## `etc1_textures = on`
+
+**What changes:** most of the game's textures are stored on the disc compressed (CMPR, 4 bits a
+texel). The 3DS's GPU cannot read that format, so they used to be decoded to 16 bits a texel at
+load: four times the memory, and four times what the GPU reads to draw them. With this on, they are
+re-encoded once, ahead of play, to ETC1 (or ETC1A4 where they have transparency), a compressed
+format the GPU reads directly, and kept in `sms/etc1/etc1.pak` on the SD card. The game reads each
+texture's encode from there instead of decoding it. It is a second lossy step on top of the disc's
+own: ETC1 picks its colours per 4x2 block differently from CMPR, so soft gradients and sharp colour
+edges can come out a little differently.
+
+The pack is made on the first start with this on (the screen says so; about a minute on a New 3DS,
+reading the disc image with all three cores, and never again), or ahead on a PC with
+`tools/texprep`. Both make the same file, byte for byte. Each encode holds the texture's
+`texture_reduce` half and quarter sizes too, made by the same 2x2 averaging.
+
+The encoder is the fast kind (each half-block's average colour as its base). The few textures where
+that visibly spoils the look are on an exception list (`kThoroughList` in
+`platform/3ds/texprep/texprep.cpp`, by the texture's data hash) and get a thorough search instead:
+so far one, the grass Mario stands on in Pianta Village. Add one there when a texture is noticed.
+Textures the game makes or changes while it runs are not on the disc and keep the 16-bit path.
+
+**Why it should not show:** across the disc's 754 compressed textures the encodes average 33.6 dB
+against the decoded disc colours; at the screen's size and through the game's own filtering the
+difference was not seen, except for the Pianta grass, which the exception list fixed.
+
+**Checked:** Azahar, the same Pianta Village moment with this on and off: the ground's average
+difference 5.8 of 255, mostly Mario's pose (separate runs), nothing seen in a crop at three times
+the size. A nine-stage tour found 511 of the 514 compressed textures it drew in the pack (the other
+three are changed by the game after loading). On the New 3DS: Ricco Harbor played with no difference
+seen, Pianta Village's grass looked at up close after the exception list, and the first-start pass
+made a pack identical to the PC tool's (all 754 encodes).
+
+**What it gains:** New 3DS, Ricco Harbor, the same 90 seconds with this off and on (the last 12
+windows each): frame 45.1 to 41.1 ms, the GPU 44.5 to 40.2 ms. Textures in the GPU's own memory
+3,062 to 1,887 KB, with every texture now fitting there; what the GPU reads from main memory 695 to
+23 KB a frame.
+
+**Off:** `etc1_textures = off` in `settings.txt` decodes them to 16 bits as before (the pack is
+then not read or made). `etc1_min_quality = <dB>` keeps textures whose encode scores under that
+decoded, without remaking the pack (each encode's score is stored in it); 0 (the default) keeps
+none decoded.
