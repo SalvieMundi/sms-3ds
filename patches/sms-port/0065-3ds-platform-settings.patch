@@ -1,0 +1,22 @@
+--- a/platform/port_runtime.cpp
++++ b/platform/port_runtime.cpp
+@@ -770,6 +770,8 @@
+ // for the environment variables beside them (on/off become 1/0); any SMS_*
+ // variable can be given by its own name too. Found in the working directory,
+ // or two levels up when started from build/<os>-<arch>/, or at SMS_SETTINGS.
++// 3DS port: the platform's own settings (it reads them from the same file); absent elsewhere.
++extern "C" int port_platform_setting(const char* name) __attribute__((weak));
+ static const struct {
+ 	const char* name;
+ 	const char* env;
+@@ -876,7 +878,9 @@
+ 			if (strcmp(p, kSettings[i].name) == 0)
+ 				env = kSettings[i].env;
+ 		if (!env) {
+-			port_log("[port] %s: unknown setting \"%s\"\n", path, p);
++			// 3DS port: settings the platform reads itself are not unknown (#157).
++			if (!(port_platform_setting && port_platform_setting(p)))
++				port_log("[port] %s: unknown setting \"%s\"\n", path, p);
+ 			continue;
+ 		}
+ 		const char* val = v;

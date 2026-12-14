@@ -1133,6 +1133,30 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 	return true;
 }
 
+// The settings.txt keys this port reads itself (here, in the GX backend, pica, pad and audio): the PC
+// port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
+// doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
+static const char* const k3dsSettings[] = {
+	"audio_cycle", "audio_thread", "audio_update_interval", "debug_input", "draw_state_check",
+	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
+	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
+	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
+	"hud_redraw", "hud_screen", "hud_texture_format", "hud_textures", "indirect_heat_haze",
+	"indirect_heat_haze_piece", "indirect_heat_haze_sharp", "indirect_heat_haze_vertices",
+	"indirect_shadow_mario", "indirect_water", "indirect_water_piece", "indirect_water_vertices",
+	"input_record", "list_refill", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
+	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
+	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
+	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
+	"stick_deadzone", "tev_compiler", "texture_16bit", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
+};
+extern "C" int port_platform_setting(const char* name) {
+	for (const char* k : k3dsSettings)
+		if (!strcmp(k, name)) return 1;
+	return 0;
+}
+
 static bool setting_value(const char* path, const char* name, char* out, size_t outSize)
 {
 	const size_t n = strlen(name);
