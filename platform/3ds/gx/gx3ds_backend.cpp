@@ -337,6 +337,9 @@ extern "C" uint64_t GXPC_CmdTicks;
 extern "C" double port_idle_seconds(void);
 extern "C" volatile uint64_t GX3DS_MainBusyTicks;
 volatile uint64_t GX3DS_MainBusyTicks;
+// Every thread's time in fopen, fread, fwrite and fclose, and the bytes (main.cpp's --wrap, for
+// long_frame_ms).
+extern "C" volatile uint64_t SMS3DS_IoTicks, SMS3DS_IoBytes;
 static uint64_t s_perfCmd0, s_perfMain0;
 static double s_perfIdle0;
 // PERF_BATCH: flushBatch's own work (the draw-time setup the phases above do not cover); PERF_APPEND:
@@ -505,8 +508,10 @@ static void streamPerf(uint64_t& gameWait, double perMs, bool print);
 
 static void texInventory(double frames);  // [perf]: textures drawn from outside VRAM (below)
 static void perfHostMemory();  // [perf]: the host side's caches on the heap (below)
+static void longFrameCheck(uint64_t now);  // settings.txt long_frame_ms (#83), below
 static void perfFrameEnd() {
 	const uint64_t now = svcGetSystemTick();
+	longFrameCheck(now);
 	if (!s_perfWindowStart) {
 		s_perfWindowStart = now;
 		pica_end_ticks(s_perfEnd0);
@@ -10387,6 +10392,9 @@ static uint32_t s_sFramesSent;                         // ... and the game threa
 static bool s_gxWanted = true, s_streamOn;
 static std::atomic<uint64_t> s_sWait[4];  // game thread waiting: a free chunk, the frame's end, a drain, a list rewrite
 static std::atomic<uint64_t> s_sBusy{0}, s_sIdle{0};  // GX thread: parsing, waiting for chunks
+// When the GX thread went idle, 0 while it works: its idle up to any moment, for long_frame_ms
+// (s_sIdle is only credited on waking, s_sBusy only on going idle).
+static std::atomic<uint64_t> s_sIdleSince{0};
 // 3DS port: each thread signals the other's event only while that one waits on it (GXPC_GxIdle for the
 // GX thread, s_gameWaits for the game thread): a signal is a kernel call, which costs a lot in Azahar,
 // and there were two a chunk. Each sets its flag, then (a full fence between) tests its condition
@@ -10731,6 +10739,7 @@ static void gxMain(void*) {
 		if (s_sTail.load(std::memory_order_relaxed) == s_sHead.load(std::memory_order_acquire)) {
 			const uint64_t t0 = svcGetSystemTick();
 			s_sBusy += t0 - woke;
+			s_sIdleSince.store(t0, std::memory_order_relaxed);
 			SMS3DS_TimelineEvent(1, 0);
 			GXPC_GxIdle = 1;  // (the game thread hands over what it has, and signals: streamOp, streamSwap)
 			GX_ZONE_SET(GZ_IDLE);
@@ -10746,6 +10755,7 @@ static void gxMain(void*) {
 			SMS3DS_TimelineEvent(2, 0);
 			woke = svcGetSystemTick();
 			s_sIdle += woke - t0;
+			s_sIdleSince.store(0, std::memory_order_relaxed);
 			GX3DS_GxWaitTicks += woke - t0;
 		}
 		const uint32_t t = s_sTail.load(std::memory_order_relaxed);
@@ -11494,6 +11504,57 @@ uint32_t pixMetricRead() {
 bool rendererReady() { return s_ready; }
 float efbScale() { return 1.0f; }
 
+// settings.txt long_frame_ms (#83): a [long] line for each presented frame that took longer, with
+// that frame's own share of what the [perf] lines average over 60, so single hitches show and what
+// they spent their time on. 0 (the default) is off. At most kLongPerWindow lines each 60 frames, so
+// a stage load does not flood the log.
+static uint32_t s_longFrameMs;
+static void longFrameCheck(uint64_t now) {
+	// The threads' busy time as the frame less their idle time: credited busy time comes in lumps (the
+	// render thread's per pass over its queue, the GX thread's when it next goes idle), idle time
+	// does not. This runs on the render thread, whose idle up to now is all credited; the GX
+	// thread's counts an idle stretch still going up to now.
+	static uint64_t last, s0, r0, w0, m0, io0, iob0;
+	static double gpu0;
+	static uint32_t up0, cp0, rb0, frame, printed, unprinted, windowEnd;
+	frame++;
+	if (!s_longFrameMs) {
+		last = 0;
+		return;
+	}
+	const uint64_t since = s_sIdleSince.load(std::memory_order_relaxed);
+	const uint64_t s = s_sIdle.load(std::memory_order_relaxed) + (since && now > since ? now - since : 0);
+	const uint64_t r = s_rIdle;
+	const uint64_t w = pica_wait_ticks();
+	const uint64_t m = GX3DS_MainBusyTicks, io = SMS3DS_IoTicks, iob = SMS3DS_IoBytes;
+	const double gpu = pica_gpu_ms_sum();
+	const uint32_t up = s_texUploads, cp = pica_copies(), rb = pica_readbacks();
+	if (last) {
+		const double ms = double(now - last) / kTicksPerMs;
+		if (frame >= windowEnd) {
+			if (unprinted)
+				fprintf(stderr, "[long] %u more frames over %u ms in the last 60 not logged\n", unprinted, s_longFrameMs);
+			windowEnd = frame + 60;
+			printed = unprinted = 0;
+		}
+		static const uint32_t kLongPerWindow = 10;
+		if (ms > s_longFrameMs && printed++ < kLongPerWindow) {
+			auto tm = [](uint64_t t) { return double(t) / kTicksPerMs; };
+			auto busy = [&](uint64_t idle) { return idle >= now - last ? 0.0 : tm(now - last - idle); };
+			fprintf(stderr,
+			        "[long] presented frame %u: %.1f ms | busy: GX thread %.1f, render thread %.1f (of it waiting "
+			        "for the GPU %.1f), main thread %.1f | GPU %.1f | files %.1f ms, %llu KB read and written | "
+			        "%u texture uploads, %u VRAM copies, %u readbacks\n",
+			        frame, ms, busy(s - s0), busy(r - r0), tm(w - w0), tm(m - m0), gpu - gpu0,
+			        tm(io - io0), (unsigned long long)((iob - iob0) >> 10), up - up0, cp - cp0, rb - rb0);
+		} else if (ms > s_longFrameMs) {
+			unprinted++;
+		}
+	}
+	last = now, s0 = s, r0 = r, w0 = w, m0 = m, io0 = io, iob0 = iob, gpu0 = gpu;
+	up0 = up, cp0 = cp, rb0 = rb;
+}
+
 }  // namespace gx
 
 // ---- C interface -------------------------------------------------------------------------------
@@ -11617,6 +11678,7 @@ void GX3DS_ThreadTicks(uint64_t out[2]) {
 	out[1] = gx::s_rBusy;
 }
 void GX3DS_SetVerboseLog(int on) { gx::s_verbose = on != 0; }
+void GX3DS_SetLongFrameMs(int ms) { gx::s_longFrameMs = ms > 0 ? uint32_t(ms) : 0; }
 int GX3DS_GetGpuTransform(void) { return gx::s_gpuTransform ? 1 : 0; }
 // Batches drawn on the GPU and the CPU path so far.
 void GX3DS_GetPathStats(uint32_t out[2]) {

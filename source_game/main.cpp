@@ -192,6 +192,44 @@ void GX3DS_SetSkipTev(unsigned id, unsigned to);  // gx3ds_backend.cpp: autorun.
 void GX3DS_SetFourTexDrop(int which);  // gx3ds_backend.cpp: autorun.txt tev4_drop (testing)
 void GX3DS_NewStage(void);  // gx3ds_backend.cpp: a new stage loads (the renderer's caches of the last go)
 extern volatile uint64_t GX3DS_MainBusyTicks;  // gx3ds_backend.cpp: the [perf] "status screen" share
+
+// Every thread's time in fopen, fread, fwrite and fclose, and the bytes moved (the Makefile's
+// --wrap): the disc image, the memory card, the packs. fclose writes what is still buffered and
+// opening on the SD card is slow, so a save's whole time shows. Read by the renderer's
+// long_frame_ms lines (#83).
+extern "C" {
+volatile uint64_t SMS3DS_IoTicks, SMS3DS_IoBytes;
+size_t __real_fread(void* p, size_t size, size_t n, FILE* f);
+size_t __real_fwrite(const void* p, size_t size, size_t n, FILE* f);
+size_t __wrap_fread(void* p, size_t size, size_t n, FILE* f) {
+	const uint64_t t0 = svcGetSystemTick();
+	const size_t got = __real_fread(p, size, n, f);
+	__atomic_add_fetch(&SMS3DS_IoTicks, svcGetSystemTick() - t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&SMS3DS_IoBytes, uint64_t(got) * size, __ATOMIC_RELAXED);
+	return got;
+}
+FILE* __real_fopen(const char* path, const char* mode);
+int __real_fclose(FILE* f);
+FILE* __wrap_fopen(const char* path, const char* mode) {
+	const uint64_t t0 = svcGetSystemTick();
+	FILE* f = __real_fopen(path, mode);
+	__atomic_add_fetch(&SMS3DS_IoTicks, svcGetSystemTick() - t0, __ATOMIC_RELAXED);
+	return f;
+}
+int __wrap_fclose(FILE* f) {
+	const uint64_t t0 = svcGetSystemTick();
+	const int r = __real_fclose(f);
+	__atomic_add_fetch(&SMS3DS_IoTicks, svcGetSystemTick() - t0, __ATOMIC_RELAXED);
+	return r;
+}
+size_t __wrap_fwrite(const void* p, size_t size, size_t n, FILE* f) {
+	const uint64_t t0 = svcGetSystemTick();
+	const size_t put = __real_fwrite(p, size, n, f);
+	__atomic_add_fetch(&SMS3DS_IoTicks, svcGetSystemTick() - t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&SMS3DS_IoBytes, uint64_t(put) * size, __ATOMIC_RELAXED);
+	return put;
+}
+}
 int GX3DS_GetGpuTransform(void);
 void GX3DS_GetPathStats(uint32_t out[2]);
 void GX3DS_GetTexStats(uint32_t out[3]);
@@ -884,6 +922,11 @@ static const char kDefaultSettings[] =
     "# timed.\n"
     "# perf_timers = off\n"
     "\n"
+    "# A [long] line in the log for each frame that takes longer than this many ms, with what that\n"
+    "# frame spent its time on (the threads, the GPU, file reads and writes, texture uploads), to find\n"
+    "# single hitches the [perf] averages hide. 0 is off.\n"
+    "# long_frame_ms = 0\n"
+    "\n"
     "# The queue of GX commands from the game thread to the GX thread, in KB (256 to 2048). A bigger\n"
     "# one lets the game run further ahead while the GX thread catches up, using more main memory.\n"
     "# gx_queue_kb = 1024\n"
@@ -1041,6 +1084,7 @@ extern "C" void GX3DS_SetMovieDecode(int half);  // gx3ds_backend.cpp: settings.
 extern "C" void GX3DS_SetQueueKB(int kb);       // gx3ds_backend.cpp: settings.txt gx_queue_kb
 extern "C" void GX3DS_SetRenderQueueKB(int kb); // gx3ds_backend.cpp: settings.txt render_queue_kb
 extern "C" void GX3DS_SetPerfTimers(int on);  // gx3ds_backend.cpp: the [perf] breakdown by phase timed
+extern "C" void GX3DS_SetLongFrameMs(int ms);  // gx3ds_backend.cpp: [long] lines for frames over ms (#83)
 extern "C" void GX3DS_SetDrawStateCheck(int on);  // ... draws taking the last draw's setup checked
 extern "C" int GXPC_Detail;  // patch 0027: the GX thread's command timing, as in profile runs
 extern "C" void GXPC_SetStateBlockCompiled(int on);  // patch 0039 (gx_state_block_compiled)
@@ -1154,7 +1198,7 @@ static const char* const k3dsSettings[] = {
 	"hud_redraw", "hud_screen", "hud_texture_format", "hud_textures", "indirect_heat_haze",
 	"indirect_heat_haze_piece", "indirect_heat_haze_sharp", "indirect_heat_haze_vertices",
 	"indirect_shadow_mario", "indirect_water", "indirect_water_piece", "indirect_water_vertices",
-	"input_record", "list_refill", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
+	"input_record", "list_refill", "long_frame_ms", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
@@ -1516,6 +1560,7 @@ static void* game_thread(void*)
 		if (setting_value(kSettingsPath, "name_cache", v, sizeof v))
 			SMS3DS_NameCache = strcmp(v, "off") == 0 ? 0 : strcmp(v, "verify") == 0 ? 2 : 1;
 		if (setting_value(kSettingsPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
+		if (setting_value(kSettingsPath, "long_frame_ms", v, sizeof v)) GX3DS_SetLongFrameMs(atoi(v));
 		if (setting_value(kSettingsPath, "gx_poll", v, sizeof v)) GX3DS_SetGxPoll(strcmp(v, "off") != 0);
 		if (setting_value(kSettingsPath, "gx_queue_kb", v, sizeof v)) GX3DS_SetQueueKB(atoi(v));
 		if (setting_value(kSettingsPath, "render_queue_kb", v, sizeof v)) GX3DS_SetRenderQueueKB(atoi(v));
@@ -1734,6 +1779,7 @@ static void* game_thread(void*)
 		}
 		if (setting_value(kAutoPath, "timeline", v, sizeof v)) s_timelineAt = atoi(v);
 		if (setting_value(kAutoPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
+		if (setting_value(kAutoPath, "long_frame_ms", v, sizeof v)) GX3DS_SetLongFrameMs(atoi(v));
 		if (setting_value(kAutoPath, "draw_state_check", v, sizeof v)) {
 			GX3DS_SetDrawStateCheck(strcmp(v, "on") == 0);
 			SMS3DS_RankCheck = strcmp(v, "on") == 0;
