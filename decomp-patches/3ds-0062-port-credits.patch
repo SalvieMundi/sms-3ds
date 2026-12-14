@@ -1,0 +1,54 @@
+--- a/src/System/GCLogoDir.cpp
++++ b/src/System/GCLogoDir.cpp
+@@ -24,6 +24,40 @@
+ #include <System/DummyMactorString.hpp>
+ #include <System/DummyStrings.hpp>
+ 
++#ifdef __3DS__
++#include <JSystem/J2D/J2DOrthoGraph.hpp>
++#include <JSystem/J2D/J2DPrint.hpp>
++#include <JSystem/JUtility/JUTResFont.hpp>
++// 3DS port (#144, decomp patch 3ds-0062): with the HUD on the bottom screen (hud_screen = bottom),
++// the port's credits there while the intro logos play, in the game's font as the movies' skip
++// button (3ds-0056). The bottom screen clears itself the first frame nothing is drawn there.
++extern "C" int SMS3DS_HudAlways(void);
++extern "C" void SMS3DS_HudScreen(int mode);
++static void drawPortCredits()
++{
++	static const char* const kLines[] = {"Nintendo 3DS port", "by SalvieMundi and ikevik"};
++	const int size = 32, gap = 16;
++	// The bottom screen shows the 640x448 frame at half width and 240/448 height (as the skip button)
++	J2DOrthoGraph graph(0, 0, 640, 448);
++	graph.setPort();
++	SMS3DS_HudScreen(1);
++	const JUtility::TColor grey(200, 200, 200, 255);
++	J2DPrint text(gpSystemFont, 0, -0x80000000, grey, grey);
++	text.setFontSize(size, size);
++	// getWidth measures at unk34/unk38, which only print sets (from the font size)
++	text.unk34 = text.unk38 = size;
++	// J2DPrint sets the font's vertex format when made, not when it prints: set up first
++	graph.setup2D();
++	text.initiate();
++	const int n = sizeof kLines / sizeof kLines[0];
++	const int ascent = size * gpSystemFont->getAscent() / gpSystemFont->getHeight();
++	int y = (448 - (n * size + (n - 1) * gap)) / 2 + ascent;  // print's y is the baseline
++	for (int i = 0; i < n; i++, y += size + gap)
++		text.print((640 - (int)text.getWidth(kLines[i])) / 2, y, kLines[i]);
++	SMS3DS_HudScreen(0);
++}
++#endif
++
+ void TNintendo2D::perform(u32 cue, JDrama::TGraphics*)
+ {
+ 
+@@ -63,6 +97,10 @@
+ 		GXColor1u32(unk24);
+ 		GXTexCoord2s8(0, 1);
+ 		GXEnd();
++#ifdef __3DS__
++		if (SMS3DS_HudAlways())
++			drawPortCredits();
++#endif
+ 	}
+ }
+ 
