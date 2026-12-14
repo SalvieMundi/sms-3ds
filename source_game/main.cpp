@@ -375,10 +375,14 @@ static bool mario_where(float* p, int* deg)
 // are kept off the top screen, which keeps the transition's cover, from the stage's first frame
 // until two frames in a row come in under 80 ms (a New 3DS plays at 30 to 50), or 5 s at most. The
 // game runs as ever: a frame is a tick or two however long it takes, so the opening loses a few.
+// Its first two frames also draw the whole stage (#170: SMS3DS_DrawAll, decomp patch 3ds-0063), so
+// what the camera turns to later (Bianco Hills' flyover, say) has been met already and does not hitch.
 static bool s_warmupOn = true;
+extern "C" volatile int SMS3DS_DrawAll;
+volatile int SMS3DS_DrawAll;
 static int s_warm;  // 0 off, 1 the stage's first frame, 2 timing
 static u64 s_warmStart, s_warmLast;
-static int s_warmFrames, s_warmCalm;
+static int s_warmFrames, s_warmCalm, s_warmCullWas;
 static uint32_t s_warmFrom;
 extern "C" uint32_t GX3DS_GameFrameRecording(void);
 extern "C" void GX3DS_HideFrames(uint32_t from, uint32_t to);
@@ -392,9 +396,15 @@ extern "C" void SMS3DS_StageReady(void)
 	SMS3DS_AudioHold(1);
 	s_warmStart = svcGetSystemTick();
 	s_warmFrames = s_warmCalm = 0;
+	SMS3DS_DrawAll = 2;  // this frame and the next
+	// The port's own off-screen culling too, until the warm-up ends (the GX and render threads draw a
+	// frame or two behind this one): a run is first uploaded to the vertex arena when first drawn.
+	s_warmCullWas = GXPC_CullOff;
+	GXPC_CullOff = 1;
 }
 extern "C" void SMS3DS_StageFrame(void)
 {
+	if (SMS3DS_DrawAll && s_warm == 2) SMS3DS_DrawAll--;
 	if (!s_warm) return;
 	const u64 now = svcGetSystemTick();
 	if (s_warm == 1) {  // (the frame the stage was set up in: its clock starts at the next)
@@ -409,6 +419,7 @@ extern "C" void SMS3DS_StageFrame(void)
 	if (s_warmCalm < 2 && total < 5000.0) return;
 	GX3DS_HideFrames(s_warmFrom, GX3DS_GameFrameRecording() - 1);  // (this frame on, shown)
 	SMS3DS_AudioHold(0);
+	GXPC_CullOff = s_warmCullWas;
 	fprintf(stderr, "[3ds] stage warm-up: %d frames hidden, %.0f ms (%s)\n", s_warmFrames + 1, total,
 	        s_warmCalm >= 2 ? "settled" : "the most allowed");
 	s_warm = 0;

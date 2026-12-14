@@ -1,0 +1,21 @@
+--- a/src/MarioUtil/DrawUtil.cpp
++++ b/src/MarioUtil/DrawUtil.cpp
+@@ -723,8 +723,18 @@
+ 	}
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (#170): set for the first frames of a stage's warm-up (main.cpp, stage_warmup), which are
++// kept off the screen: everything counts as in view, so those frames draw the whole stage once and
++// the port meets every model, material and texture then, not when the camera first turns to it.
++extern "C" volatile int SMS3DS_DrawAll;
++#endif
+ BOOL ViewFrustumClipCheck(JDrama::TGraphics* gfx, Vec* position, f32 radius)
+ {
++#if defined(__3DS__)
++	if (SMS3DS_DrawAll)
++		return true;
++#endif
+ 	Vec local_18;
+ 	MTXMultVec(gfx->mViewMtx, position, &local_18);
+ 

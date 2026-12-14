@@ -137,7 +137,9 @@ The ones a player may want:
   itself inverts the camera across and the aiming up and down.
 - `stage_warmup`: `on` (the default) or `off`: a stage's first frames, slow while everything in view
   is seen for the first time, are not shown (the screen keeps the loading cover) and its sound waits,
-  so it starts smoothly. The start of its opening fade or wipe is cut by as much.
+  so it starts smoothly. The start of its opening fade or wipe is cut by as much. Its first two frames
+  draw the whole stage, not only what is in view, so what the camera turns to later (an opening
+  flyover, say) has been seen already and hitches less.
 - `touch_fludd`: `on` (the default) or `off`: tapping FLUDD's tank on the bottom screen switches
   nozzles, as X does (with the HUD on the bottom screen).
 - `health_meter`: `always` (the default) or `hurt`: the health meter stays in its corner the whole
