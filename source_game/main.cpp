@@ -990,7 +990,7 @@ static const char kDefaultSettings[] =
     "# full one, so Mario runs at once); lower, more travel before Mario runs (0: only a full push\n"
     "# counts). 70 is how the port answered before this setting.\n"
     "stick_sensitivity = 50\n"
-    "cstick_sensitivity = 50\n"
+    "cstick_sensitivity = 70\n"
     "\n"
     "# The camera (C-stick) and aiming (Circle Pad with R and the spray nozzle, first person, the coaster): off, horizontal, vertical or both\n"
     "# inverted. Off: pushing right turns right and pushing up looks up.\n"
