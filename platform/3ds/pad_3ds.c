@@ -10,13 +10,23 @@
  * it reads centred; past it the rest of the travel is spread over the whole range, so all the way
  * still reads all the way. Measured as a radius, so that diagonals keep their direction. */
 volatile int pad3ds_stick_deadzone = 15;
-static void scale_stick(int dx, int dy, int8_t* ox, int8_t* oy)
+volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 50;
+
+/* sensitivity: settings.txt stick_sensitivity / cstick_sensitivity, 0 to 100 (#122). The push past
+ * the dead zone, 0 to 1, is raised to (100 - s) / s * 7/3: 100 reads any push as a full one (Mario
+ * runs at once), 0 only a stick pushed all the way, 70 is linear (the port's response before this
+ * setting, too sensitive on hardware), and 50, the default, needs more travel before Mario runs. */
+static void scale_stick(int dx, int dy, int8_t* ox, int8_t* oy, int sensitivity)
 {
 	const float full = 156.0f, dz = (float)pad3ds_stick_deadzone;
 	const float r = sqrtf((float)(dx * dx + dy * dy));
 	*ox = *oy = 0;
 	if (r <= dz || r <= 0.0f) return;
-	const float k = (r >= full ? 1.0f : (r - dz) / (full - dz)) * 72.0f / r;
+	float t = r >= full ? 1.0f : (r - dz) / (full - dz);
+	if (sensitivity >= 100) t = 1.0f;
+	else if (sensitivity <= 0) t = t >= 1.0f ? 1.0f : 0.0f;
+	else if (sensitivity != 70) t = powf(t, (100.0f - (float)sensitivity) / (float)sensitivity * (7.0f / 3.0f));
+	const float k = t * 72.0f / r;
 	int x = (int)lroundf((float)dx * k), y = (int)lroundf((float)dy * k);
 	*ox = (int8_t)(x > 72 ? 72 : x < -72 ? -72 : x);
 	*oy = (int8_t)(y > 72 ? 72 : y < -72 ? -72 : y);
@@ -55,12 +65,12 @@ static void read_now(Pad3DSStatus* out)
 
 	circlePosition cp;
 	hidCircleRead(&cp);
-	scale_stick(cp.dx, cp.dy, &out->stickX, &out->stickY);
+	scale_stick(cp.dx, cp.dy, &out->stickX, &out->stickY, pad3ds_stick_sensitivity);
 
 	circlePosition cs;
 	irrstScanInput();
 	irrstCstickRead(&cs);   // New 3DS C-stick (needs irrstInit)
-	scale_stick(cs.dx, cs.dy, &out->substickX, &out->substickY);
+	scale_stick(cs.dx, cs.dy, &out->substickX, &out->substickY, pad3ds_cstick_sensitivity);
 
 	/* autorun.txt buttons: the Circle Pad and C-stick pushed all the way (main.cpp) */
 	u32 sc = pad3ds_script;
