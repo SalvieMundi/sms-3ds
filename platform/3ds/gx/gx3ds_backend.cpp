@@ -1562,7 +1562,9 @@ static void movieRegister(const void* plane, PicaTex* t, uint32_t w, uint32_t h,
 	m->tex = t, m->w = w, m->h = h, m->pw = pw, m->ph = ph;
 	m->data[0] = static_cast<uint8_t*>(pica_tex_data(t));
 	m->data[1] = static_cast<uint8_t*>(pica_tex_data(m->alt));
-	memcpy(m->data[1], m->data[0], pica_tex_bytes(t));
+	// Level 0 only: t may carry texture_reduce's smaller levels after it, which alt has no room for
+	// (a warp gate's movie: 31% more, written past alt over the textures after it: #158).
+	memcpy(m->data[1], m->data[0], pica_tex_bytes(m->alt));
 	pica_tex_written(m->alt);
 	m->gen = m->seen = 0;
 	m->cur = 0;
