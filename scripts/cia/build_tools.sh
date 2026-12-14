@@ -1,6 +1,7 @@
 #!/bin/bash
 # The CIA builder's tools, from source, into build/tools/dist/<macos|windows>/: makerom (3DSGuy's
-# Project_CTR) and bannertool (diasurgical's fork; Steveice10's original is gone). macOS binaries are
+# Project_CTR), bannertool (diasurgical's fork; Steveice10's original is gone) and texprep (this
+# repository's tools/texprep: the texture pack, the same as the game's first-start pass makes). macOS binaries are
 # universal (arm64 and x86_64, macOS 11 and later); Windows ones are cross-compiled with mingw-w64
 # (brew install mingw-w64). Linux users build them from the same sources.
 set -euo pipefail
@@ -50,8 +51,20 @@ for a in arm64 x86_64; do
 done
 lipo -create "$O/bannertool_arm64" "$O/bannertool_x86_64" -output "$T/dist/macos/bannertool"
 strip "$T/dist/macos/bannertool"
+# texprep: the console's own encoder and texture decoder, built for the PC (tools/texprep/main.cpp).
+TP="tools/texprep/main.cpp platform/3ds/texprep/texprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp"
+TPI="-I ext/sms-pc-port/platform/gx/src"
+x86_64-w64-mingw32-gcc -O2 -c platform/3ds/pica/etc1_enc.c -o "$O/etc1_enc_win.o"
+x86_64-w64-mingw32-g++ -O2 -std=c++17 $TPI $TP "$O/etc1_enc_win.o" -static -s -o "$T/dist/windows/texprep.exe"
+for a in arm64 x86_64; do
+	F="-arch $a -mmacosx-version-min=11.0 -O2"
+	cc $F -c platform/3ds/pica/etc1_enc.c -o "$O/etc1_enc_$a.o"
+	c++ $F -std=c++17 $TPI $TP "$O/etc1_enc_$a.o" -o "$O/texprep_$a"
+done
+lipo -create "$O/texprep_arm64" "$O/texprep_x86_64" -output "$T/dist/macos/texprep"
+strip "$T/dist/macos/texprep"
 # strip leaves the arm64 slice unsigned, and macOS will not run an unsigned arm64 binary.
-codesign -s - -f "$T/dist/macos/makerom" "$T/dist/macos/bannertool"
+codesign -s - -f "$T/dist/macos/makerom" "$T/dist/macos/bannertool" "$T/dist/macos/texprep"
 
 mkdir -p "$T/dist/LICENSES"
 cp "$T/Project_CTR/makerom/LICENSE" "$T/dist/LICENSES/makerom.txt"

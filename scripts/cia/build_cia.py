@@ -3,12 +3,16 @@
 
 The icon (the HUD's Shine Sprite), the banner (the title logo) and the banner's sound (the title
 theme's first seconds) are made from GMSE01.iso, so the release carries no Nintendo art or music.
-The .3dsx next to this script gets the same icon, for the Homebrew Launcher.
+The .3dsx next to this script gets the same icon, for the Homebrew Launcher. The texture pack the
+game would otherwise make at its first start (sms/etc1/etc1.pak: the disc's compressed textures as
+ETC1) is made here too, in seconds instead of a minute on the console.
 
     python3 build_cia.py [GMSE01.iso] [--out DIR]
 
-Needs Python 3.8 or newer (no packages) and makerom and bannertool: tools/<windows|macos|linux>/
-next to this script, else on the PATH.
+Needs Python 3.8 or newer (no packages). With the release's sms3ds-template.cia next to this script
+(the game built with placeholder art: package.sh makes it) nothing else is needed; without it,
+makerom and bannertool: tools/<windows|macos|linux>/ next to this script, else on the PATH. texprep (the texture pack) is looked for the same way; without
+it the pack is left to the game.
 """
 import argparse
 import math
@@ -131,7 +135,7 @@ def platform_dir():
     return 'macos' if sys.platform == 'darwin' else 'linux'
 
 
-def find_tool(name, tools_dir):
+def find_tool(name, tools_dir, needed=True):
     exe = name + ('.exe' if os.name == 'nt' else '')
     p = os.path.join(tools_dir, platform_dir(), exe)
     if os.path.isfile(p):
@@ -143,6 +147,8 @@ def find_tool(name, tools_dir):
     p = shutil.which(name)
     if p:
         return p
+    if not needed:
+        return None
     sys.exit('error: %s not found (put it in %s or on the PATH)' % (name, os.path.join(tools_dir, platform_dir())))
 
 
@@ -186,6 +192,126 @@ def patch_3dsx_icon(src, dst, smdh_path):
     open(dst, 'wb').write(data)
 
 
+def _tiles565(rows, size):
+    """A size x size image as the 3DS's tiled RGB565 (8x8 tiles, Morton order inside each)."""
+    out = [0] * (size * size)
+    for y in range(size):
+        for x in range(size):
+            i = (((y >> 3) * (size >> 3) + (x >> 3)) << 6) + ((x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+                                                             ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3))
+            r, g, b, a = rows[y][x]
+            k = a / 255
+            out[i] = ((int(r * k) & ~7) << 8) | ((int(g * k) & ~3) << 3) | (int(b * k) >> 3)
+    return struct.pack('<%dH' % len(out), *out)
+
+
+def make_smdh(icon48, title, description, publisher, out):
+    """The SMDH (titles and icon) of a 3DS app, without bannertool: the same bytes as its makesmdh with
+    -f visible,allow3d,recordusage,new3ds (all regions, no ratings)."""
+    def text(t, n):
+        return t.encode('utf-16-le')[:2 * (n - 1)].ljust(2 * n, b'\0')
+
+    titles = (text(title, 0x40) + text(description, 0x80) + text(publisher, 0x40)) * 16
+    flags = 0x0001 | 0x0004 | 0x0100 | 0x1000  # visible, allow3d, recordusage, new3ds
+    settings = bytes(16) + struct.pack('<IIQIHHII', 0x7FFFFFFF, 0, 0, flags, 0, 0, 0, 0)
+    small = [[tuple(sum(icon48[2 * y + dy][2 * x + dx][c] for dy in (0, 1) for dx in (0, 1)) // 4
+                    for c in range(4)) for x in range(24)] for y in range(24)]
+    data = b'SMDH' + bytes(4) + titles + settings + bytes(8) + _tiles565(small, 24) + _tiles565(icon48, 48)
+    with open(out, 'wb') as f:
+        f.write(data)
+
+
+def title_version(version=None):
+    """(major, minor, micro) from a version as 0.1.0-beta (default: version.txt next to this script)."""
+    vfile = os.path.join(HERE, 'version.txt')
+    if version is None and os.path.isfile(vfile):
+        version = open(vfile).read().strip()
+    return tuple(([int(''.join(ch for ch in p if ch.isdigit()) or 0)
+                   for p in (version or '0.0.0').split('-')[0].split('.')] + [0, 0, 0])[:3])
+
+
+def make_art(disc, work, bannertool, tdsx, cia=True):
+    """The HOME Menu icon (icon.icn) and, for a CIA, the banner with its sound (banner.bnr), in work.
+    The icon needs no bannertool (Windows' Smart App Control may block it); the banner does."""
+    os.makedirs(work, exist_ok=True)
+    icon = make_icon(disc)
+    gcdisc.write_png(os.path.join(work, 'icon.png'), icon)
+    title, description, publisher = TITLE, DESCRIPTION, PUBLISHER
+    if os.path.isfile(tdsx):
+        title, description, publisher = smdh_titles(tdsx)
+    icn, bnr = os.path.join(work, 'icon.icn'), os.path.join(work, 'banner.bnr')
+    make_smdh(icon, title, description, publisher, icn)
+    if cia:
+        gcdisc.write_png(os.path.join(work, 'banner.png'), make_banner(disc))
+        gcdisc.write_wav(os.path.join(work, 'jingle.wav'), *make_jingle(disc))
+        run([bannertool, 'makebanner', '-i', os.path.join(work, 'banner.png'),
+             '-a', os.path.join(work, 'jingle.wav'), '-o', bnr])
+    return icn, bnr
+
+
+def make_cia(makerom, elf, rsf, icn, bnr, version, cia):
+    major, minor, micro = version
+    run([makerom, '-f', 'cia', '-o', cia, '-rsf', rsf, '-target', 't', '-elf', elf,
+         '-icon', icn, '-banner', bnr, '-exefslogo',
+         '-major', str(major), '-minor', str(minor), '-micro', str(micro)])
+
+
+# The template CIA (package.sh): the game with plain placeholder art, the banner's sound as long and
+# at the rate the disc's will be (make_jingle: the title theme's 32 kHz, 2.95 s), so ciaart can put
+# the player's own in without makerom or bannertool.
+JINGLE_RATE, JINGLE_SECONDS = 32000, 2.95
+
+
+def make_template(makerom, bannertool, elf, rsf, tdsx, version, cia, work):
+    os.makedirs(work, exist_ok=True)
+    icon = [[mix((235, 240, 248, 255), (120, 150, 190, 255), y / 47)] * 48 for y in range(48)]
+    picture = [[mix((235, 240, 248, 255), (120, 150, 190, 255), y / 127)] * 256 for y in range(128)]
+    gcdisc.write_png(os.path.join(work, 'banner.png'), picture)
+    n = int(JINGLE_RATE * JINGLE_SECONDS)
+    gcdisc.write_wav(os.path.join(work, 'jingle.wav'), JINGLE_RATE, [0] * n, [0] * n)
+    title, description, publisher = smdh_titles(tdsx) if os.path.isfile(tdsx) else (TITLE, DESCRIPTION, PUBLISHER)
+    icn, bnr = os.path.join(work, 'icon.icn'), os.path.join(work, 'banner.bnr')
+    make_smdh(icon, title, description, publisher, icn)
+    run([bannertool, 'makebanner', '-i', os.path.join(work, 'banner.png'),
+         '-a', os.path.join(work, 'jingle.wav'), '-o', bnr])
+    make_cia(makerom, elf, rsf, icn, bnr, version, cia)
+
+
+def cia_from_template(template, disc, tdsx, out, work):
+    """The CIA with the player's disc art, from the template, in Python only (ciaart)."""
+    import ciaart
+    os.makedirs(work, exist_ok=True)
+    icon = make_icon(disc)
+    title, description, publisher = smdh_titles(tdsx) if os.path.isfile(tdsx) else (TITLE, DESCRIPTION, PUBLISHER)
+    icn = os.path.join(work, 'icon.icn')
+    make_smdh(icon, title, description, publisher, icn)
+    with open(template, 'rb') as f:
+        cia = f.read()
+    t_bnr = template_banner(cia)
+    banner = ciaart.make_banner(t_bnr, make_banner(disc), *make_jingle(disc))
+    with open(icn, 'rb') as f:
+        smdh = f.read()
+    data = ciaart.put_art(cia, smdh, banner)
+    bad = ciaart.check(data)
+    if bad:
+        raise ValueError('the CIA came out wrong: ' + ', '.join(bad))
+    with open(out, 'wb') as f:
+        f.write(data)
+
+
+def template_banner(cia):
+    import ciaart
+    hdr_size, _, _, cert, tik, tmd, meta, content = struct.unpack_from('<IHHIIIIQ', cia, 0)
+    o = ciaart.align(ciaart.align(ciaart.align(ciaart.align(hdr_size, 64) + cert, 64) + tik, 64) + tmd, 64)
+    ncch = cia[o:o + content]
+    e_off = struct.unpack_from('<I', ncch, 0x1A0)[0] * 0x200
+    for i in range(10):
+        name, off, size = struct.unpack_from('<8sII', ncch, e_off + 16 * i)
+        if name.rstrip(b'\0') == b'banner':
+            return ncch[e_off + 0x200 + off:e_off + 0x200 + off + size]
+    raise ValueError('the template CIA has no banner')
+
+
 def ask_iso():
     found = [f for f in os.listdir(HERE) if f.lower().endswith('.iso')]
     if len(found) == 1:
@@ -214,48 +340,45 @@ def main():
     ap.add_argument('--rsf', default=os.path.join(HERE, APP + '.rsf'))
     ap.add_argument('--tools', default=os.path.join(HERE, 'tools'))
     ap.add_argument('--version', default=None, help='title version, as 0.1.0 (default: version.txt)')
+    ap.add_argument('--template', default=os.path.join(HERE, APP + '-template.cia'),
+                    help='the release\'s template CIA: with it, no makerom or bannertool is needed')
+    ap.add_argument('--make-template', metavar='CIA',
+                    help='(for the release) make the template CIA, with placeholder art, and stop')
+    ap.add_argument('--no-texture-pack', action='store_true',
+                    help='leave the texture pack to the game (it makes it at its first start)')
     args = ap.parse_args()
+
+    version = title_version(args.version)
+    if args.make_template:
+        make_template(find_tool('makerom', args.tools), find_tool('bannertool', args.tools), args.elf, args.rsf,
+                      args.tdsx, version, args.make_template, os.path.join(os.path.dirname(args.make_template) or '.',
+                                                                           'template-art'))
+        print('Made ' + args.make_template)
+        return
 
     iso = args.iso or ask_iso()
     if not os.path.isfile(iso):
         sys.exit('error: no disc image at %s' % iso)
-    if not os.path.isfile(args.elf):
+    use_template = os.path.isfile(args.template)
+    if not use_template and not os.path.isfile(args.elf):
         sys.exit('error: %s is missing' % args.elf)
-    version = args.version
-    vfile = os.path.join(HERE, 'version.txt')
-    if version is None and os.path.isfile(vfile):
-        version = open(vfile).read().strip()
-    major, minor, micro = ([int(''.join(ch for ch in p if ch.isdigit()) or 0)
-                            for p in (version or '0.0.0').split('-')[0].split('.')] + [0, 0, 0])[:3]
-
-    makerom = find_tool('makerom', args.tools)
-    bannertool = find_tool('bannertool', args.tools)
+    makerom = None if use_template else find_tool('makerom', args.tools)
+    bannertool = None if use_template else find_tool('bannertool', args.tools)
+    texprep = None if args.no_texture_pack else find_tool('texprep', args.tools, needed=False)
 
     disc = gcdisc.Disc(iso)
     if disc.game_id != 'GMSE01':
         sys.exit('error: %s is %s, not Super Mario Sunshine (USA, GMSE01)' % (iso, disc.game_id or '?'))
 
-    work = os.path.join(args.out, 'art')
-    os.makedirs(work, exist_ok=True)
-    print('Making the icon, banner and banner sound from your disc...')
-    gcdisc.write_png(os.path.join(work, 'icon.png'), make_icon(disc))
-    gcdisc.write_png(os.path.join(work, 'banner.png'), make_banner(disc))
-    gcdisc.write_wav(os.path.join(work, 'jingle.wav'), *make_jingle(disc))
-
-    title, description, publisher = TITLE, DESCRIPTION, PUBLISHER
-    if os.path.isfile(args.tdsx):
-        title, description, publisher = smdh_titles(args.tdsx)
-    icn, bnr = os.path.join(work, 'icon.icn'), os.path.join(work, 'banner.bnr')
-    run([bannertool, 'makesmdh', '-s', title, '-l', description, '-p', publisher,
-         '-i', os.path.join(work, 'icon.png'), '-f', 'visible,allow3d,recordusage,new3ds', '-o', icn])
-    run([bannertool, 'makebanner', '-i', os.path.join(work, 'banner.png'),
-         '-a', os.path.join(work, 'jingle.wav'), '-o', bnr])
-
     cia = os.path.join(args.out, APP + '.cia')
-    print('Building the CIA...')
-    run([makerom, '-f', 'cia', '-o', cia, '-rsf', args.rsf, '-target', 't', '-elf', args.elf,
-         '-icon', icn, '-banner', bnr, '-exefslogo',
-         '-major', str(major), '-minor', str(minor), '-micro', str(micro)])
+    work = os.path.join(args.out, 'art')
+    print('Making the icon, banner and banner sound from your disc, and the CIA...')
+    if use_template:
+        cia_from_template(args.template, disc, args.tdsx, cia, work)
+        icn = os.path.join(work, 'icon.icn')
+    else:
+        icn, bnr = make_art(disc, work, bannertool, args.tdsx)
+        make_cia(makerom, args.elf, args.rsf, icn, bnr, version, cia)
 
     sd = os.path.join(args.out, 'sd-card')
     if os.path.isfile(args.tdsx):
@@ -264,12 +387,26 @@ def main():
     if os.path.isfile(settings):
         os.makedirs(os.path.join(sd, 'sms'), exist_ok=True)
         shutil.copyfile(settings, os.path.join(sd, 'sms', 'settings.txt'))
+    pack = os.path.join(sd, 'sms', 'etc1')
+    if texprep:
+        # The same pack, encode for encode, as the game's first-start pass makes from this disc.
+        print('Making the texture pack from your disc...')
+        os.makedirs(pack, exist_ok=True)
+        r = subprocess.run([texprep, iso, pack], capture_output=True, text=True)
+        if r.returncode == 0:
+            print('  ' + r.stdout.strip().splitlines()[0])
+        else:  # the CIA is made all the same: the game can make the pack itself
+            sys.stderr.write(r.stderr)
+            print('(the texture pack could not be made: the game will make it at its first start)')
+    elif not args.no_texture_pack:
+        print('(texprep not found: the game will make the texture pack at its first start, in about a minute)')
 
     print()
     print('Done:')
     print('  ' + cia)
     if os.path.isdir(sd):
-        print('  ' + sd + '  (for the SD card: the .3dsx with the same icon, and the settings)')
+        print('  ' + sd + '  (for the SD card: the .3dsx with the same icon, the settings%s)'
+              % (' and the texture pack' if os.path.isfile(os.path.join(pack, 'etc1.pak')) else ''))
     print()
     print('Next: install %s.cia with FBI, copy the sd-card folder\'s contents to your SD card, and put' % APP)
     print('your disc image there as /sms/GMSE01.iso (the game reads it from there; the CIA holds none of it).')

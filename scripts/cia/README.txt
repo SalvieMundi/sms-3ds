@@ -12,12 +12,21 @@ What you need
 
 Setting up the SD card
 ----------------------
+The easy way: the setup app in the builder zip ("SMS-3DS Setup.bat" on Windows, "SMS-3DS
+Setup.command" on macOS, python3 sms3ds_setup.py on Linux; Python 3.8 or newer). It asks for your
+disc image once, then for your SD card (in a card reader, or the 3DS itself over Wi-Fi with an FTP
+app running on it), and puts on it whatever is missing: the disc image, the texture pack, the
+settings and the game, as a CIA or a 3DSX (your choice). By hand:
 1. Put your disc image at SD:/sms/GMSE01.iso.
 2. Copy sms/settings.txt to SD:/sms/settings.txt. It holds the settings tested on a New 3DS (sound on its
    own core). Without it, the game writes its own defaults there.
 3. Then either:
    - Homebrew Launcher: copy 3ds/sms3ds/sms3ds.3dsx to SD:/3ds/sms3ds/sms3ds.3dsx.
    - HOME Menu: build the .cia (below) and install it with FBI.
+
+At its first start the game makes a texture pack from your disc image (SD:/sms/etc1/etc1.pak, about
+21 MB): a screen explains it, and it takes about a minute. It is made once; later starts go straight
+to the game. The builder below makes the same pack on your computer in seconds, so you can skip that.
 
 Building the .cia (SMS-3DS-CIA-Builder)
 ---------------------------------------
@@ -31,8 +40,11 @@ half a minute and needs Python 3.8 or newer (https://www.python.org/downloads/).
 - Linux: python3 build_cia.py /path/to/GMSE01.iso, with makerom and bannertool on your PATH
   (build them from https://github.com/3DSGuy/Project_CTR and https://github.com/diasurgical/bannertool).
 
-It writes output/sms3ds.cia and output/sd-card/, the same SD files as above with the .3dsx given
-the same icon. Install sms3ds.cia with FBI. Please don't share the built .cia: it carries art
+It writes output/sms3ds.cia and output/sd-card/: the same SD files as above, the .3dsx given the
+same icon, and the texture pack (sms/etc1/etc1.pak). The builder is worth running for the pack alone
+if you use the .3dsx: copy output/sd-card/sms/etc1/ to SD:/sms/etc1/. On Linux, the pack needs
+texprep, built from this port's source (tools/texprep/main.cpp says how); without it the game makes
+the pack itself. Install sms3ds.cia with FBI. Please don't share the built .cia: it carries art
 and music from your disc.
 
 Playing
