@@ -219,6 +219,20 @@ struct Found {
 	const uint8_t* data;  // level 0
 	uint32_t w, h;
 	uint64_t hash;
+	uint32_t fmt = 14;      // CMPR, or a picture on kShrinkList ...
+	uint32_t tw = 0, th = 0;  // ... and the size it is made at
+};
+
+// 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
+// larger: stretched to a power of 2 (nearest) and shrunk again on the screen, they look rough. By
+// format, size and data hash, and the size on the 400x240 top screen (render_size's default).
+struct Shrink {
+	uint32_t fmt, w, h;
+	uint64_t hash;
+	uint32_t tw, th;
+};
+static const Shrink kShrinkList[] = {
+    {5, 460, 304, 0x7580065394cb5ed3ull, 356, 189},  // the title screen's logo (#137): 570x353 of 640x448
 };
 
 // A BTI header (0x20 bytes) at hdr, its image at base + its offset: a CMPR one into found.
@@ -226,6 +240,12 @@ static void btiHeader(const uint8_t* buf, size_t n, size_t hdr, size_t base, std
 	if (hdr + 0x20 > n) return;
 	const uint8_t* p = buf + hdr;
 	const uint32_t fmt = p[0], w = be16(p + 2), h = be16(p + 4), img = be32(p + 0x1C);
+	for (const Shrink& s : kShrinkList)
+		if (fmt == s.fmt && w == s.w && h == s.h && base + img + texLevelBytes(fmt, w, h) <= n) {
+			const uint8_t* data = buf + base + img;
+			const uint64_t hash = texprepHash(data, texLevelBytes(fmt, w, h));
+			if (hash == s.hash) found.push_back(Found{data, w, h, hash, fmt, s.tw, s.th});
+		}
 	if (fmt != 14 || w < 8 || h < 8 || w > 1024 || h > 1024) return;
 	const uint32_t bytes = texLevelBytes(14, w, h);
 	if (base + img + bytes > n) return;
@@ -353,7 +373,22 @@ bool wanted(const std::string& p) {
 	       endsWith(p, ".bmt");
 }
 
+// A picture on kShrinkList: decoded as the game decodes it, shrunk, into the pack.
+void shrinkOne(Run& r, const Found& t) {
+	std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4), out(size_t(t.tw) * t.th * 4);
+	decodeTexture(t.data, t.fmt, t.w, t.h, nullptr, 0, rgba.data());
+	texprepShrink(rgba.data(), t.w, t.h, out.data(), t.tw, t.th);
+	std::lock_guard<std::mutex> g(r.packLock);
+	const uint32_t bytes = uint32_t(out.size());
+	if (fwrite(out.data(), 1, bytes, r.pack) != bytes) r.writeFailed = true;
+	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.tw), uint16_t(t.th), TEXPREP_PICTURE, 1, 65535, r.at, bytes});
+	r.at += bytes;
+	std::lock_guard<std::mutex> g2(r.lock);
+	r.st.written++, r.st.bytesWritten += bytes;
+}
+
 void encodeOne(Run& r, const Found& t) {
+	if (t.fmt != 14) return shrinkOne(r, t);
 	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
 	uint8_t* out = nullptr;
 	uint32_t bytes = 0, w2, h2;
@@ -460,6 +495,30 @@ void work(void* arg) {
 }
 
 }  // namespace
+
+void texprepShrink(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* out, uint32_t tw, uint32_t th) {
+	// Output texel (x, y) covers source [x*w, (x+1)*w) across in units of 1/tw of a source texel,
+	// and source texel i covers [i*tw, (i+1)*tw): the overlaps are whole numbers.
+	for (uint32_t y = 0; y < th; y++) {
+		const uint32_t y0 = y * h, y1 = y0 + h;
+		for (uint32_t x = 0; x < tw; x++) {
+			const uint32_t x0 = x * w, x1 = x0 + w;
+			uint64_t sa = 0, sc[3] = {0, 0, 0}, sw = 0;
+			for (uint32_t j = y0 / th; j * th < y1 && j < h; j++) {
+				const uint32_t wy = std::min(y1, (j + 1) * th) - std::max(y0, j * th);
+				for (uint32_t i = x0 / tw; i * tw < x1 && i < w; i++) {
+					const uint32_t wt = wy * (std::min(x1, (i + 1) * tw) - std::max(x0, i * tw));
+					const uint8_t* p = rgba + (size_t(j) * w + i) * 4;
+					sw += wt, sa += uint64_t(p[3]) * wt;
+					for (int c = 0; c < 3; c++) sc[c] += uint64_t(p[c]) * p[3] * wt;
+				}
+			}
+			uint8_t* o = out + (size_t(y) * tw + x) * 4;
+			for (int c = 0; c < 3; c++) o[c] = sa ? uint8_t((sc[c] + sa / 2) / sa) : 0;
+			o[3] = uint8_t((sa + sw / 2) / sw);
+		}
+	}
+}
 
 uint16_t texprepQuality(uint64_t err, uint32_t pw, uint32_t ph) {
 	if (!err) return 65535;
