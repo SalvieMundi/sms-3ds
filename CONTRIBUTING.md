@@ -47,6 +47,7 @@ which script to run again after a change to which folder. Two rules:
 | `teleport = 27:1200,900,-3400,90;40:0,500,0` | Put Mario at x,y,z (and facing that many degrees) at the first moment of play from that many seconds on, in order, with no spaces. The bottom screen shows where Mario is and which way he faces, and so do the log's `[mar]` lines |
 | `debug_input = on` | The debug controls (also in `settings.txt`) |
 | `texprep_force = on` | Make the ETC1 pack (`sdmc:/sms/etc1/etc1.pak`) again at start, as on a first start, even if it is there: to time or check the first-start pass |
+| `pack_textures = check` (settings.txt) | Every texture the pack holds is also converted as the game runs and compared byte for byte; the `[perf]` lines count the same and different ones (#169) |
 | `etc1_now = on` | Textures the pack lacks are encoded to ETC1 at upload, on the render thread, and saved beside the pack (slow frames: to fill the card in one run) |
 | `vram_check = on` | VRAM texture copies read back and compared with their originals, a few each frame (`[vram] self-check` lines; ZR held at launch does the same) |
 | `play_shots = 30,300` | Shots at those game frames of free play, counted from its first frame (saved as `shot-<9000 + frame>`) |

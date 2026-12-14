@@ -53,8 +53,9 @@ SD:/3ds/sms3ds/sms3ds.3dsx    for the Homebrew Launcher
 ```
 
 On the first start the game prepares its textures from your disc image, once: a screen says so and
-shows its progress (about a minute on a New 3DS). It writes `SD:/sms/etc1/etc1.pak` (about 21 MB)
-and never shows that screen again unless the file is deleted. The CIA builder below makes the same
+shows its progress (about 70 seconds on a New 3DS). It writes `SD:/sms/etc1/etc1.pak` (about 42 MB:
+every texture on the disc, already in the form the 3DS draws it in) and never shows that screen
+again unless the file is deleted, or a new version of the port needs a newer pack. The CIA builder below makes the same
 file on your computer in seconds, so you can copy it over instead. If the disc image is missing or
 isn't the USA release, the game says so and exits instead.
 
@@ -105,6 +106,9 @@ The ones a player may want:
   (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
   (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
   less memory, banding in smooth colours).
+- `texture_rgb5a3`: `rgba4` (the default) stores RGB5A3 textures that mix opaque and see-through
+  texels in 16 bits instead of 32: half their memory, the see-through texels exact, the opaque ones
+  with 16 shades a channel instead of 32. `exact` keeps them in 32 bits.
 - `texture_4bit`: `on` (the default) stores grey textures in 4-bit steps (the game's I4 data and
   the like) in 4 bits a texel in main memory, exact, half the memory; a copy in the GPU's own memory
   is 8 bits a texel, as a New 3DS's GPU breaks down reading 4-bit ones there. `off` stores them in 8
@@ -122,6 +126,10 @@ The ones a player may want:
 - `etc1_textures`: `on` (the default) or `off`: the game's compressed textures stay compressed on
   the 3DS (a quarter of the memory, faster drawing), read from `SD:/sms/etc1/etc1.pak`, which the
   first start makes from your disc. A lossy default: docs/LOSSY.md says what it changes.
+- `pack_textures`: `on` (the default), `off` or `check`: textures are taken ready-made from the
+  texture pack, each disc file's read while it loads, instead of converted when first drawn: shorter
+  stage starts, and less work for the renderer. The texels are the same either way; `off` converts
+  them as the game runs, and `check` does both and logs any texture that differs (for testing).
 - `render_size`: the pixels the game draws, `400x240` by default (1:1 with the screen), at most
   `512x256`; fewer is less GPU work but less detail.
 - `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).

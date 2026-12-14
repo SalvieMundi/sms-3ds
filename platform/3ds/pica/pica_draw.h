@@ -108,6 +108,8 @@ PicaTex* pica_tex_create_mip(uint32_t w, uint32_t h, int levels, float lodBias, 
 void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba);
 /* etc1_textures: a level's texels already in t's layout (an ETC1 or ETC1A4 encode) copied in. */
 void pica_tex_upload_level_raw(PicaTex* t, int level, const void* data);
+/* One level's texels as t holds them, and their size (null past its levels). */
+const void* pica_tex_level_data(PicaTex* t, int level, uint32_t* size);
 /* The encodes made (the GX back end's worker): counted, and the worst ones logged; and their count,
  * milliseconds and colour error as PSNR (dB) so far. */
 void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks);

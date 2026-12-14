@@ -4,7 +4,8 @@
 // Usage: texprep <disc image> <output folder> [threads].
 // Build (from the repository's root; the encoder and the texture decoder are the console's own):
 //   g++ -O2 -std=c++17 -pthread -I ext/sms-pc-port/platform/gx/src -o texprep tools/texprep/main.cpp \
-//       platform/3ds/texprep/texprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp -x c platform/3ds/pica/etc1_enc.c
+//       platform/3ds/texprep/texprep.cpp platform/3ds/texprep/texconv.cpp platform/3ds/gx/gx3ds_texdecode.cpp \
+//       -x c platform/3ds/pica/etc1_enc.c
 #include "../../platform/3ds/texprep/texprep.h"
 
 #include <atomic>

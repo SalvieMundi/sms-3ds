@@ -824,6 +824,15 @@ static const char kDefaultSettings[] =
     "# where 16 do not hold it: ~2.4 MB more there).\n"
     "texture_16bit = cmpr\n"
     "\n"
+    "# RGB5A3 textures that mix opaque and see-through texels in 16 bits a texel (rgba4, the default:\n"
+    "# half the memory; the see-through texels exact, the opaque ones with 16 shades a channel instead\n"
+    "# of 32), or exactly in 32 bits (exact).\n"
+    "texture_rgb5a3 = rgba4\n"
+    "\n"
+    "# Textures taken ready-made from the texture pack (sms/etc1/etc1.pak) instead of converted while\n"
+    "# the game runs (on, the default; the same texels), or converted here (off).\n"
+    "pack_textures = on\n"
+    "\n"
     "# Grey textures in 4-bit steps (the game's I4 data and the like) in 4 bits a texel in main memory\n"
     "# (on, the default: every texel exact, half the memory of 8 bits; a copy in GPU memory is 8 bits,\n"
     "# as the GPU breaks down reading 4-bit ones there), or in 8 bits everywhere (off: as fast, more\n"
@@ -1029,7 +1038,20 @@ extern "C" void GX3DS_SetTinySkinned(float px);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
-extern "C" void GX3DS_SetHudScreen(int bottom);  // gx3ds_backend.cpp: settings.txt hud_screen
+extern "C" void GX3DS_SetHudScreen(int bottom);
+// #169: the disc files the game opens, so the texture pack can read their textures ahead
+// (gx3ds_backend.cpp's GX3DS_PackPrefetch). Linked with --wrap (Makefile).
+extern "C" void GX3DS_PackPrefetch(const char* path);
+extern "C" int __real_DVDConvertPathToEntrynum(char* path);
+extern "C" int __wrap_DVDConvertPathToEntrynum(char* path) {
+	GX3DS_PackPrefetch(path);
+	return __real_DVDConvertPathToEntrynum(path);
+}
+extern "C" int __real_DVDOpen(char* name, void* fi);
+extern "C" int __wrap_DVDOpen(char* name, void* fi) {
+	GX3DS_PackPrefetch(name);
+	return __real_DVDOpen(name, fi);
+}  // gx3ds_backend.cpp: settings.txt hud_screen
 extern "C" void GX3DS_SetStereo(int on);          // gx3ds_backend.cpp: settings.txt stereo
 extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
 extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
@@ -1038,6 +1060,9 @@ extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt c
 extern "C" void GX3DS_SetMapSame(int on);  // gx3ds_backend.cpp: autorun.txt map_same
 extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
+extern "C" void GX3DS_SetRgb5a3(int rgba4);  // gx3ds_backend.cpp: settings.txt texture_rgb5a3
+extern "C" void GX3DS_SetPackTextures(int mode);  // settings.txt pack_textures
+extern "C" int GX3DS_PackSettingsMatch(void);
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
 // indirect_water_piece, indirect_water_vertices
@@ -1213,7 +1238,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "tev_compiler", "texture_16bit", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -1538,6 +1563,18 @@ static void* game_thread(void*)
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
 		GX3DS_SetTex16(tex16);
+		bool rgb5a3 = true;
+		if (setting_value(kSettingsPath, "texture_rgb5a3", v, sizeof v)) rgb5a3 = strcmp(v, "exact") != 0;
+		GX3DS_SetRgb5a3(rgb5a3);
+		fprintf(stderr, "[3ds] RGB5A3 textures with opaque and translucent texels: %s (texture_rgb5a3)\n",
+		        rgb5a3 ? "in RGBA4, 16 bits" : "exact, in RGBA8");
+		int packTex = 1;  // pack_textures (#169): on, off, or check (made here and compared with the pack's)
+		if (setting_value(kSettingsPath, "pack_textures", v, sizeof v)) packTex = strcmp(v, "off") == 0 ? 0 : strcmp(v, "check") == 0 ? 2 : 1;
+		GX3DS_SetPackTextures(packTex);
+		const bool packMatch = GX3DS_PackSettingsMatch();
+		fprintf(stderr, "[3ds] textures from the pack: %s (pack_textures)\n",
+		        !packTex ? "off" : !packMatch ? "not used: texture settings differ from the ones the pack is made with"
+		                 : packTex == 2 ? "check (made here and compared with the pack's)" : "on");
 		bool tex4 = true;
 		if (setting_value(kSettingsPath, "texture_4bit", v, sizeof v)) tex4 = strcmp(v, "off") != 0;
 		GX3DS_SetTex4(tex4);

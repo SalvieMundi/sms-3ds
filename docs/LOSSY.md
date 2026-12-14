@@ -173,3 +173,23 @@ windows each): frame 45.1 to 41.1 ms, the GPU 44.5 to 40.2 ms. Textures in the G
 then not read or made). `etc1_min_quality = <dB>` keeps textures whose encode scores under that
 decoded, without remaking the pack (each encode's score is stored in it); 0 (the default) keeps
 none decoded.
+
+## `texture_rgb5a3 = rgba4`
+
+**What changes:** RGB5A3 textures that mix opaque and see-through texels are stored in RGBA4 (16 bits
+a texel) instead of RGBA8 (32). In RGB5A3 a see-through texel has 4 bits a colour channel and 3 of
+alpha, which RGBA4 holds exactly; an opaque one has 5 bits a channel, of which RGBA4 keeps 4. So only
+the opaque texels change, each channel by at most one step of 32. The HUD's textures have been stored
+this way since `hud_texture_format`.
+
+**Why it should not show:** the loss is a step of 1/32 in the opaque texels' colours, under what the
+GameCube's own RGB5A3 already rounds to; it could show only as faint banding in a very smooth
+gradient.
+
+**What it gains:** in a count over nine stages (Azahar, 2026-12-14) these were the only textures still
+kept in 32 or 24 bits: 2-443 KB a stage (Bianco Hills the most), about 23 textures in all. Half of
+that is saved, in memory and in the bytes the GPU reads.
+
+**Checked:** in Azahar, screenshots of the same moments with `exact` and `rgba4` (see the PR).
+
+**Turn it off:** `texture_rgb5a3 = exact`.

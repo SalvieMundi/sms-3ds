@@ -1,10 +1,13 @@
 // texprep (texprep.h): the disc image's CMPR textures as ETC1 encodes, ahead of the game.
 #include "texprep.h"
+#include "texconv.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctype.h>
 #include <math.h>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdio.h>
@@ -221,6 +224,8 @@ struct Found {
 	uint64_t hash;
 	uint32_t fmt = 14;      // CMPR, or a picture on kShrinkList ...
 	uint32_t tw = 0, th = 0;  // ... and the size it is made at
+	int mips = 1;             // the levels a draw uses (texconvMipLevels), all of them in the data
+	bool bti = false;         // a BTI file's (drawn as a 2D picture or on a model), else a model's
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -246,11 +251,21 @@ static void btiHeader(const uint8_t* buf, size_t n, size_t hdr, size_t base, std
 			const uint64_t hash = texprepHash(data, texLevelBytes(fmt, w, h));
 			if (hash == s.hash) found.push_back(Found{data, w, h, hash, fmt, s.tw, s.th});
 		}
-	if (fmt != 14 || w < 8 || h < 8 || w > 1024 || h > 1024) return;
-	const uint32_t bytes = texLevelBytes(14, w, h);
+	// Every format but the palette ones (their palette is hashed as TMEM holds it, which the file
+	// does not say all of: left to the game). CMPR ones as ETC1 (texprepEncode) when 8 a side or more.
+	if (w < 1 || h < 1 || w > 1024 || h > 1024 || fmt > 14 || fmt == 7 || (fmt >= 8 && fmt <= 13)) return;
+	if (fmt == 14 && (w < 8 || h < 8)) return;
+	const uint32_t bytes = texLevelBytes(fmt, w, h);
 	if (base + img + bytes > n) return;
 	const uint8_t* data = buf + base + img;
-	found.push_back(Found{data, w, h, texprepHash(data, bytes)});
+	Found t{data, w, h, texprepHash(data, bytes), fmt};
+	t.bti = hdr == 0 && base == 0;
+	t.mips = texconvMipLevels(fmt, w, h, p[0x14], int8_t(p[0x17]));
+	if (t.mips > p[0x18]) t.mips = p[0x18] ? p[0x18] : 1;
+	size_t need = 0;
+	for (int l = 0; l < t.mips; l++) need += texLevelBytes(fmt, w >> l, h >> l);
+	if (base + img + need > n) t.mips = 1;
+	found.push_back(t);
 }
 
 // A J3D file (bmd, bdl, bmt...): its TEX1 section's textures.
@@ -269,6 +284,16 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found) {
 		}
 		if (size < 8) break;
 		at += size;
+	}
+}
+
+// A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
+// header, its image offset counting from that header. Particles are drawn on 3D quads.
+static void jpa(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+	for (size_t at = 0x20; at + 0x40 <= n; at += 4) {  // (blocks are 4-aligned)
+		if (memcmp(buf + at, "TEX1", 4) != 0) continue;
+		const size_t size = be32(buf + at + 4);
+		if (size >= 0x40 && at + size <= n) btiHeader(buf, at + size, at + 0x20, at + 0x20, found);
 	}
 }
 
@@ -311,6 +336,7 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 	}
 	if (memcmp(buf, "RARC", 4) == 0) return rarc(buf, n, found, keep, depth);
 	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found);
+	if (memcmp(buf, "JEFFjpa1", 8) == 0) return jpa(buf, n, found);
 	if (endsWith(name, ".bti")) btiHeader(buf, n, 0, 0, found);
 }
 
@@ -359,6 +385,7 @@ struct Run {
 	TexprepStats st{};
 	std::mutex packLock;  // the pack file, its index and offset
 	std::vector<TexprepPackEntry> index;
+	std::map<uint64_t, std::set<uint64_t>> groups;  // disc file (texprepNameHash): its textures' hashes (r.lock)
 	uint32_t at = sizeof(TexprepPackHeader);
 	bool writeFailed = false;
 };
@@ -370,7 +397,7 @@ std::atomic<bool> s_stop{false};
 bool wanted(const std::string& p) {
 	// Only what can hold models or textures (stage and object archives, BTI files).
 	return endsWith(p, ".szs") || endsWith(p, ".arc") || endsWith(p, ".bmd") || endsWith(p, ".bdl") || endsWith(p, ".bti") ||
-	       endsWith(p, ".bmt");
+	       endsWith(p, ".bmt") || endsWith(p, ".jpa");
 }
 
 // A picture on kShrinkList: decoded as the game decodes it, shrunk, into the pack.
@@ -387,8 +414,33 @@ void shrinkOne(Run& r, const Found& t) {
 	r.st.written++, r.st.bytesWritten += bytes;
 }
 
+// A texture in its final PICA form (TEXPREP_PLAIN or _2D), as textureForMap makes it for that use.
+void plainOne(Run& r, const Found& t, TexconvUse use) {
+	const auto t0 = std::chrono::steady_clock::now();
+	TexconvResult res;
+	const TexconvOptions o;
+	if (!texconvMake(t.data, t.fmt, t.w, t.h, nullptr, 0, t.mips, use, o, &res)) return;  // (I8 the game uploads as it is)
+	const uint32_t msEnc = msSince(t0);
+	const TexprepPlainHead hd{res.avg, res.minA, {0, 0, 0}};
+	const uint32_t bytes = uint32_t(sizeof hd + res.data.size());
+	{
+		std::lock_guard<std::mutex> g(r.packLock);
+		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(res.data.data(), 1, res.data.size(), r.pack) != res.data.size())
+			r.writeFailed = true;
+		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
+		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN), uint8_t(res.levels),
+		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
+		r.at += bytes;
+	}
+	std::lock_guard<std::mutex> g(r.lock);
+	r.st.msEncode += msEnc;
+	r.st.written++, r.st.bytesWritten += bytes;
+}
+
 void encodeOne(Run& r, const Found& t) {
-	if (t.fmt != 14) return shrinkOne(r, t);
+	if (t.tw) return shrinkOne(r, t);
+	if (t.bti) plainOne(r, t, TEXCONV_2D);  // (a BTI file may be drawn either way: both)
+	if (t.fmt != 14) return plainOne(r, t, TEXCONV_3D);
 	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
 	uint8_t* out = nullptr;
 	uint32_t bytes = 0, w2, h2;
@@ -434,8 +486,11 @@ void produce(Run& r, uint32_t f) {
 			scan(b->raw.data(), b->raw.size(), df.path, found, b->keep, 0);
 			msU = msSince(t1);
 			std::lock_guard<std::mutex> g(r.lock);
+			std::set<uint64_t>& grp = r.groups[texprepNameHash(df.path.c_str())];
+			for (const Found& t : found) grp.insert(t.hash);
 			for (const Found& t : found) {
-				const uint64_t k = t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36);
+				const uint64_t k = t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36) ^ (uint64_t(t.fmt) << 30) ^
+				                   (uint64_t(t.bti) << 29) ^ (uint64_t(t.mips) << 25) ^ (uint64_t(t.tw) << 12);
 				if (r.seen.insert(k).second) b->found.push_back(t);
 			}
 		}
@@ -495,6 +550,15 @@ void work(void* arg) {
 }
 
 }  // namespace
+
+uint64_t texprepNameHash(const char* path) {
+	const char* b = path;
+	for (const char* p = path; *p; p++)
+		if (*p == '/' || *p == '\\') b = p + 1;
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (; *b; b++) h = (h ^ uint8_t(tolower(uint8_t(*b)))) * 0x100000001b3ull;
+	return h;
+}
 
 void texprepShrink(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* out, uint32_t tw, uint32_t th) {
 	// Output texel (x, y) covers source [x*w, (x+1)*w) across in units of 1/tw of a source texel,
@@ -580,7 +644,17 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
 		hd.count = uint32_t(r.index.size());
 		hd.indexOffset = r.at;
-		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() || fseek(r.pack, 0, SEEK_SET) != 0 ||
+		std::vector<TexprepPackGroup> groups;
+		std::vector<uint64_t> hashes;
+		for (const auto& g : r.groups) {
+			if (g.second.empty()) continue;
+			groups.push_back(TexprepPackGroup{g.first, uint32_t(hashes.size()), uint32_t(g.second.size())});
+			hashes.insert(hashes.end(), g.second.begin(), g.second.end());
+		}
+		const uint32_t ng = uint32_t(groups.size());
+		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() ||
+		    fwrite(&ng, sizeof ng, 1, r.pack) != 1 || fwrite(groups.data(), sizeof(TexprepPackGroup), ng, r.pack) != ng ||
+		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() || fseek(r.pack, 0, SEEK_SET) != 0 ||
 		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
 			r.writeFailed = true;
 	}

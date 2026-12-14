@@ -19,11 +19,23 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 3
+#define TEXPREP_PACK_VERSION 5
 // An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
 // ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
 // the top, pw x ph its own size, not powers of 2; one level).
 #define TEXPREP_PICTURE 2
+// Or a texture in its final PICA form (texconv.h, #169), as textureForMap makes it for a draw on a
+// model (TEXPREP_PLAIN) or as a 2D picture (TEXPREP_PLAIN_2D): pw x ph its level 0, levels the
+// levels held (the game's, or texture_reduce's), quality its PICA format (PICA_TF_*) | extra << 8
+// (of the levels, texture_reduce's) | half << 12 (a picture kept at half size). Its bytes: a
+// TexprepPlainHead, then every level tiled as the PICA reads it. Made with the default settings
+// (TexconvOptions): the game uses them only under those.
+#define TEXPREP_PLAIN 3
+#define TEXPREP_PLAIN_2D 4
+struct TexprepPlainHead {
+	uint32_t avg;  // level 0's average colour, 0xRRGGBBAA
+	uint8_t minA, pad[3];
+};
 struct TexprepPackHeader {
 	char magic[4];  // "ETCP"
 	uint32_t version, count, indexOffset;
@@ -36,6 +48,17 @@ struct TexprepPackEntry {
 	uint32_t offset, bytes;
 };
 static_assert(sizeof(TexprepPackHeader) == 16 && sizeof(TexprepPackEntry) == 24, "the pack's layout");
+// After the index, the disc files' groups (#169), so the game can read a stage's textures while it
+// loads instead of one at a time at their first draws: a uint32 count, that many TexprepPackGroup,
+// then the hashes they list (uint64 each). A group: the textures one disc file holds (every entry
+// with those hashes), named by texprepNameHash of the file's name.
+struct TexprepPackGroup {
+	uint64_t name;
+	uint32_t first, count;  // its hashes, counted from the first after the groups
+};
+static_assert(sizeof(TexprepPackGroup) == 16, "the pack's layout");
+// FNV-1a of a path's last part, lower case ("/data/scene/dolpic0.szs": "dolpic0.szs").
+uint64_t texprepNameHash(const char* path);
 // An encode's quality from texprepEncode's err (a pw x ph level 0): PSNR over red, green and blue,
 // in hundredths of a dB (65535: exact). The game keeps those under etc1_min_quality decoded.
 uint16_t texprepQuality(uint64_t err, uint32_t pw, uint32_t ph);
@@ -61,7 +84,7 @@ bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, u
 
 struct TexprepStats {
 	uint32_t files, filesDone;     // disc files to look through, and looked through
-	uint32_t found, written;        // CMPR textures found (each once), encodes written to the pack
+	uint32_t found, written;        // textures found (each once), entries written to the pack
 	uint32_t thorough;              // encoded with the thorough encoder
 	uint64_t bytesWritten;
 	// Where the time went, in ms, summed over the threads: reading the disc image, unpacking (Yaz0,
@@ -81,3 +104,4 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 void texprepLive(TexprepStats* s, char* file, size_t n);
 // Asks a running texprepRun to stop (its threads end after their current texture).
 void texprepStop();
+static_assert(sizeof(TexprepPlainHead) == 8, "the pack's layout");
