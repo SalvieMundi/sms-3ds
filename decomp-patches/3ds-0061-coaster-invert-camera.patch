@@ -1,0 +1,24 @@
+--- a/src/Player/MarioMove.cpp
++++ b/src/Player/MarioMove.cpp
+@@ -2617,6 +2617,7 @@
+ 
+ #ifdef __3DS__
+ extern "C" float sms3ds_gyro_yaw; // this frame's gyroscope turn (pad_sdk.cpp)
++extern "C" volatile int pad3ds_coaster; // Mario rides the coaster (pad_3ds.c, invert_camera)
+ #endif
+ void TMario::thinkTorocco()
+ {
+@@ -2624,8 +2625,12 @@
+ #ifdef __3DS__
+ 	// Gyroscope aiming (#132): on Pinna Park's coaster the stick turns the cart's aim; turning the
+ 	// console turns it as far.
+-	if (this == gpMarioAddress)
++	if (this == gpMarioAddress) {
+ 		mToroccoAngle -= (s16)(sms3ds_gyro_yaw * (65536.0f / 360.0f));
++		// invert_camera (#121): on the coaster the Circle Pad aims without R, so the pad layer flips
++		// it while this is set (two frames: PADRead counts it down once a frame).
++		pad3ds_coaster = 2;
++	}
+ #endif
+ }
+ 
