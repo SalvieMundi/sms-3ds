@@ -10,6 +10,8 @@
  * it reads centred; past it the rest of the travel is spread over the whole range, so all the way
  * still reads all the way. Measured as a radius, so that diagonals keep their direction. */
 volatile int pad3ds_stick_deadzone = 15;
+volatile int pad3ds_invert_camera = 1;
+volatile int pad3ds_aiming;
 volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 50;
 
 /* sensitivity: settings.txt stick_sensitivity / cstick_sensitivity, 0 to 100 (#122). The push past
@@ -71,6 +73,18 @@ static void read_now(Pad3DSStatus* out)
 	irrstScanInput();
 	irrstCstickRead(&cs);   // New 3DS C-stick (needs irrstInit)
 	scale_stick(cs.dx, cs.dy, &out->substickX, &out->substickY, pad3ds_cstick_sensitivity);
+
+	/* settings.txt invert_camera (#121): the C-stick turns the camera, which the game turns the
+	 * other way across, so its bits flip across (1) and up and down (2) as they are. While the
+	 * Circle Pad aims (R held with the spray nozzle, the first-person view, Pinna Park's coaster:
+	 * the game sets pad3ds_aiming), the game's own directions there are up and down reversed and
+	 * across not, so the same choice needs the opposite flips. */
+	const int inv = pad3ds_invert_camera;
+	if (inv & 1) out->substickX = (int8_t)-out->substickX;
+	if (inv & 2) out->substickY = (int8_t)-out->substickY;
+	const int aim = pad3ds_aiming > 0 ? inv ^ 3 : 0;
+	if (aim & 1) out->stickX = (int8_t)-out->stickX;
+	if (aim & 2) out->stickY = (int8_t)-out->stickY;
 
 	/* autorun.txt buttons: the Circle Pad and C-stick pushed all the way (main.cpp) */
 	u32 sc = pad3ds_script;

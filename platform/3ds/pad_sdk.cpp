@@ -52,6 +52,9 @@ extern "C" u32 PADRead(PADStatus* status)
 	// This frame's gyroscope turn, for the game's aim code (decomp patch 3ds-0053): taken every frame,
 	// used or not, so a turn made outside the aiming modes never lands on entering one.
 	pad3ds_gyro_take(&sms3ds_gyro_yaw, &sms3ds_gyro_pitch);
+	// invert_camera while the Circle Pad aims (pad_3ds.c): set each frame the game aims with it, so
+	// it runs out within two frames of the aim ending.
+	if (pad3ds_aiming > 0) pad3ds_aiming = pad3ds_aiming - 1;
 
 	for (int i = 0; i < 4; i++) {
 		memset(&status[i], 0, sizeof status[i]);
