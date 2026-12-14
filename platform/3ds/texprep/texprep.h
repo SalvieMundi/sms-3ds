@@ -19,7 +19,11 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 2
+#define TEXPREP_PACK_VERSION 3
+// An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
+// ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
+// the top, pw x ph its own size, not powers of 2; one level).
+#define TEXPREP_PICTURE 2
 struct TexprepPackHeader {
 	char magic[4];  // "ETCP"
 	uint32_t version, count, indexOffset;
@@ -37,6 +41,10 @@ static_assert(sizeof(TexprepPackHeader) == 16 && sizeof(TexprepPackEntry) == 24,
 uint16_t texprepQuality(uint64_t err, uint32_t pw, uint32_t ph);
 // Orders entries as the index does.
 bool texprepEntryLess(const TexprepPackEntry& a, const TexprepPackEntry& b);
+
+// A w x h RGBA8 picture shrunk to tw x th (each output texel the area-weighted average of what it
+// covers, colours weighted by alpha), in integers so every machine makes the same bytes.
+void texprepShrink(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* out, uint32_t tw, uint32_t th);
 
 // The levels an encode of a w x h texture holds (texture_reduce's halvings while 8 texels a side or more, at most 2).
 int texprepLevels(uint32_t pw, uint32_t ph);
@@ -62,7 +70,8 @@ struct TexprepStats {
 };
 // Runs fn(arg) on n threads and returns when all are done.
 typedef void (*TexprepParallel)(void (*fn)(void*), void* arg, int n);
-// Every CMPR texture on the disc image at iso into the pack dir/etc1.pak (dir made if missing; the
+// Every CMPR texture on the disc image at iso, and the few 2D pictures on texprep.cpp's kShrinkList,
+// into the pack dir/etc1.pak (dir made if missing; the
 // pack written whole or not at all), on `threads` threads through parallel: the fast encoder, and
 // the thorough one for the few on texprep.cpp's kThoroughList. The PC tool and the console's pass
 // make the same encodes (integer arithmetic throughout), so every player sees the same textures.

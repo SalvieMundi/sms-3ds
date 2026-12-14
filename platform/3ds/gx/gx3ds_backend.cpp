@@ -67,6 +67,7 @@ static int s_etcWorker;
 static uint32_t s_etcSwaps, s_etcSwapKB[2];
 static bool s_etc1Now;  // autorun.txt etc1_now: encodes made at upload, on the render thread (to fill the SD card's)
 extern "C" void GX3DS_SetEtc1Now(int on) { s_etc1Now = on != 0; }
+static uint32_t s_pictures;  // 2D pictures drawn from the pack at their drawn size (#137)
 static uint32_t s_etcLoads, s_etcMisses;  // encodes read from the SD card, and uploads that found none
 static uint64_t s_etcLoadTicks;
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
@@ -1410,6 +1411,23 @@ static uint8_t* etcLoad(const EtcJob& j, bool* low) {
 	fclose(f);
 	return b;
 }
+// A 2D picture the pack holds at the size it is drawn at (TEXPREP_PICTURE, #137): its RGBA8, rows
+// from the top, malloc'd, and its size; null if none.
+static uint8_t* pictureLoad(uint64_t hash, uint32_t* w, uint32_t* h) {
+	if (!s_etcPackTried) etcPackOpen();
+	if (!s_etcPack) return nullptr;
+	const TexprepPackEntry key{hash, 0, 0, 0, 0, 0, 0, 0};
+	for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
+	     it != s_etcPackIndex.end() && it->hash == hash; ++it) {
+		if (it->alpha != TEXPREP_PICTURE || it->bytes != uint32_t(it->pw) * it->ph * 4) continue;
+		uint8_t* b = static_cast<uint8_t*>(malloc(it->bytes));
+		if (b && (fseek(s_etcPack, long(it->offset), SEEK_SET) != 0 || fread(b, 1, it->bytes, s_etcPack) != it->bytes))
+			free(b), b = nullptr;
+		*w = it->pw, *h = it->ph;
+		return b;
+	}
+	return nullptr;
+}
 static void etcSave(const EtcJob& j, uint32_t bytes) {
 	static bool made;
 	if (!made) mkdir(kEtcDir, 0777), made = true;
@@ -2202,6 +2220,44 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.gw = w, e.gh = h;
 	// texture_reduce = auto: a large one without levels gets e.maxReduce of them (2x2 averages, made
 	// here once), drawn whole with level 0 alone, the rest for its smaller VRAM copies.
+	// #137: a 2D picture larger than 256 a side (the title's logo) that the pack holds at the size it
+	// is drawn at on the 400x240 top screen: that picture in the corner of a power-of-two texture,
+	// its coordinates scaled to it, one texel to a pixel. The game's own would be stretched to a
+	// power of 2 (nearest) and shrunk again on the screen, roughly. Only at the render size it was
+	// made for.
+	if (!rewritten && !persp3d && mipLevels == 1 && fmt != 14 && (w > 256 || h > 256) && movie < 0 && !tlut) {
+		float kx, ky;
+		pica_render_scale(&kx, &ky);
+		uint32_t sw = 0, sh = 0;
+		uint8_t* pic = fabsf(kx - 400.f / 640.f) < 0.01f && fabsf(ky - 240.f / 448.f) < 0.01f ? pictureLoad(dh, &sw, &sh) : nullptr;
+		if (pic) {
+			const uint32_t tw = pow2Side(sw), th2 = pow2Side(sh);
+			std::vector<uint8_t> buf(size_t(tw) * th2 * 4);
+			for (uint32_t y = 0; y < th2; y++)  // the picture, its last row and column repeated round it (bilinear edges)
+				for (uint32_t x = 0; x < tw; x++)
+					memcpy(&buf[(size_t(y) * tw + x) * 4], pic + (size_t(std::min(y, sh - 1)) * sw + std::min(x, sw - 1)) * 4, 4);
+			free(pic);
+			if (e.tex) {
+				s_texBytes -= pica_tex_bytes(e.tex);
+				pica_tex_free(e.tex);
+			}
+			e.tex = pica_tex_create_fmt(tw, th2, PICA_TF_RGBA8);
+			if (!e.tex) {
+				s_texCache.erase(key);
+				return nullptr;
+			}
+			pica_tex_upload(e.tex, buf.data());
+			pica_tex_set_uv_scale(e.tex, float(sw) / tw, float(sh) / th2);
+			e.levels = 1, e.half = false, e.top = 0, e.extra = 0, e.movie = -1, e.reduce = 0, e.reducible = false;
+			e.dataHash = dh, e.tlutHash = th, e.uploadFrame = s_rFrames, e.serial = ++s_texSerial;
+			s_texBytes += pica_tex_bytes(e.tex);
+			s_texUploads++;
+			s_pictures++;
+			fprintf(stderr, "[gx3ds] a %ux%u 2D picture drawn from the pack at its drawn size, %ux%u (#137)\n", w, h, sw, sh);
+			evictTextures();
+			return e.tex;
+		}
+	}
 	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
