@@ -1,0 +1,17 @@
+--- a/src/Camera/cameralib.cpp
++++ b/src/Camera/cameralib.cpp
+@@ -169,6 +169,14 @@
+ 	s16 hAngle;
+ 
+ 	CLBCrossToPolar(origin, *inOut, &radius, &vAngle, &hAngle);
++#if defined(__3DS__)
++	// 3DS port (#161): the round trip through 16-bit angles and the 4096-entry sine table rounds
++	// the aim to 0.088 degree steps every frame, even when no limit is hit, so a camera settling
++	// slowly holds still and then jumps a whole step: at 400x240 that visibly shifts the floor's
++	// texture (the Plaza's first frames of free play). Change the aim only when the limit applies.
++	if (MsClamp(vAngle, vAngleMin, vAngleMax) == vAngle)
++		return;
++#endif
+ 	vAngle = MsClamp(vAngle, vAngleMin, vAngleMax);
+ 	CLBPolarToCross(origin, inOut, radius, vAngle, hAngle);
+ }
