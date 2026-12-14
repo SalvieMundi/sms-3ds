@@ -119,6 +119,12 @@ zr_press = soft
 # reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.
 stick_deadzone = 15
 
+# How sensitive the sticks are, 0 to 100: higher, a small push counts for more (100: any push is a
+# full one, so Mario runs at once); lower, more travel before Mario runs (0: only a full push
+# counts). 70 is how the port answered before this setting.
+stick_sensitivity = 50
+cstick_sensitivity = 50
+
 # What touching the bottom right of the bottom screen low down runs (debug_input = on): the game
 # thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole
 # profile run.

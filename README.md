@@ -128,6 +128,9 @@ The ones a player may want:
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
+- `stick_sensitivity`, `cstick_sensitivity`: how sensitive the Circle Pad and the C-stick are, 0 to
+  100 (default 50). Higher: a small push counts for more (100: any push is a full one). Lower: more
+  travel before Mario runs (0: only a full push counts). 70 is how the port answered before.
 - `stage_warmup`: `on` (the default) or `off`: a stage's first frames, slow while everything in view
   is seen for the first time, are not shown (the screen keeps the loading cover) and its sound waits,
   so it starts smoothly. The start of its opening fade or wipe is cut by as much.

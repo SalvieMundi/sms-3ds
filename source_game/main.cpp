@@ -923,6 +923,12 @@ static const char kDefaultSettings[] =
     "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
     "stick_deadzone = 15\n"
     "\n"
+    "# How sensitive the sticks are, 0 to 100: higher, a small push counts for more (100: any push is a\n"
+    "# full one, so Mario runs at once); lower, more travel before Mario runs (0: only a full push\n"
+    "# counts). 70 is how the port answered before this setting.\n"
+    "stick_sensitivity = 50\n"
+    "cstick_sensitivity = 50\n"
+    "\n"
     "# A stage's first frames, slow while everything in view is seen for the first time, spent with the\n"
     "# stage frozen before its opening starts (on/off).\n"
     "stage_warmup = on\n"
@@ -1148,7 +1154,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "tev_compiler", "texture_16bit", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "tev_compiler", "texture_16bit", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -2284,6 +2290,13 @@ int main()
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
+		const char* key[2] = {"stick_sensitivity", "cstick_sensitivity"};
+		volatile int* to[2] = {&pad3ds_stick_sensitivity, &pad3ds_cstick_sensitivity};
+		for (int i = 0; i < 2; i++)
+			if (setting_value(s_settingsPath, key[i], v, sizeof v)) {
+				const int k = atoi(v);
+				*to[i] = k < 0 ? 0 : k > 100 ? 100 : k;
+			}
 	}
 	{
 		char v[12];
@@ -2298,8 +2311,10 @@ int main()
 		fprintf(stderr, "[3ds] gyroscope aiming: %s, sensitivity %.2f across, %.2f up and down (gyro, gyro_sensitivity_h/_v)\n",
 		        pad3ds_gyro ? "on" : "off", pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v);
 	}
-	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone)\n",
-	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone);
+	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone); sensitivity %d "
+	        "Circle Pad, %d C-stick (stick_sensitivity, cstick_sensitivity)\n",
+	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone,
+	        pad3ds_stick_sensitivity, pad3ds_cstick_sensitivity);
 	printf("log: %s\nSELECT: R soft/hard, START+SELECT: exit\n", LOG_PATH);
 	if (s_debugInput) printf("L+SELECT = colours\ntouch: top=view  bottom: L=trace M=GPU R=profile\n");
 
