@@ -51,13 +51,13 @@ extern volatile int pad3ds_zr_opposite;
 // The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
 // 15 unless it says otherwise): within it a stick reads centred.
 extern volatile int pad3ds_stick_deadzone;
-// The flips settings.txt invert_camera asks for (#121), applied to the C-stick and to the Circle Pad
-// while R is a hard press (aiming): bit 1 across, bit 2 up and down. The game itself turns the camera
-// and aims the opposite way across, so "off" (the default) is bit 1: no inversion as players expect.
+// The flips settings.txt invert_camera asks for (#121), as the C-stick needs them: bit 1 across,
+// bit 2 up and down. The game turns the camera the opposite way across, so "off" (the default) is
+// bit 1: no inversion as players expect. While the Circle Pad aims it gets the opposite flips.
 extern volatile int pad3ds_invert_camera;
-// Mario rides Pinna Park's coaster: the game sets it to 2 each frame there (TMario::thinkTorocco,
-// decomp patch 3ds-0061) and PADRead counts it down, so the Circle Pad is flipped there too.
-extern volatile int pad3ds_coaster;
+// The Circle Pad aims (R held with the spray nozzle, the first-person view, Pinna Park's coaster):
+// the game sets it to 2 each frame there (decomp patch 3ds-0061) and PADRead counts it down.
+extern volatile int pad3ds_aiming;
 // The Circle Pad's and the C-stick's sensitivity (settings.txt stick_sensitivity, cstick_sensitivity;
 // 0 to 100, 50 by default; #122): 100 reads any push as a full one, 0 only a full push (pad_3ds.c).
 extern volatile int pad3ds_stick_sensitivity, pad3ds_cstick_sensitivity;

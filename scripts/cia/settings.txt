@@ -125,7 +125,7 @@ stick_deadzone = 15
 stick_sensitivity = 50
 cstick_sensitivity = 50
 
-# The camera (C-stick) and aiming FLUDD (Circle Pad with R held): off, horizontal, vertical or both
+# The camera (C-stick) and aiming (Circle Pad with R and the spray nozzle, first person, the coaster): off, horizontal, vertical or both
 # inverted. Off: pushing right turns right and pushing up looks up.
 invert_camera = off
 

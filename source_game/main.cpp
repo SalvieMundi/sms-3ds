@@ -929,7 +929,7 @@ static const char kDefaultSettings[] =
     "stick_sensitivity = 50\n"
     "cstick_sensitivity = 50\n"
     "\n"
-    "# The camera (C-stick) and aiming FLUDD (Circle Pad with R held): off, horizontal, vertical or both\n"
+    "# The camera (C-stick) and aiming (Circle Pad with R and the spray nozzle, first person, the coaster): off, horizontal, vertical or both\n"
     "# inverted. Off: pushing right turns right and pushing up looks up.\n"
     "invert_camera = off\n"
     "\n"
