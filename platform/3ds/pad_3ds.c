@@ -12,7 +12,7 @@
 volatile int pad3ds_stick_deadzone = 15;
 volatile int pad3ds_invert_camera = 1;
 volatile int pad3ds_aiming;
-volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 50;
+volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 70;
 
 /* sensitivity: settings.txt stick_sensitivity / cstick_sensitivity, 0 to 100 (#122). The push past
  * the dead zone, 0 to 1, is raised to (100 - s) / s * 7/3: 100 reads any push as a full one (Mario

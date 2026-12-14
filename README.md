@@ -137,8 +137,9 @@ The ones a player may want:
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
 - `stick_sensitivity`, `cstick_sensitivity`: how sensitive the Circle Pad and the C-stick are, 0 to
-  100 (default 50). Higher: a small push counts for more (100: any push is a full one). Lower: more
-  travel before Mario runs (0: only a full push counts). 70 is how the port answered before.
+  100 (default 50 for the Circle Pad, 70 for the C-stick). Higher: a small push counts for more
+  (100: any push is a full one). Lower: more travel before Mario runs (0: only a full push counts).
+  70 is how the port answered before.
 - `invert_camera`: `off` (the default), `horizontal`, `vertical` or `both`: inverts the camera
   (C-stick) and aiming (the Circle Pad with R held and the spray nozzle on, in first person and on
   Pinna Park's coaster). `off` is right turns right and up looks up, everywhere; the GameCube game
