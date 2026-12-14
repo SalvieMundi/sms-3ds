@@ -1136,6 +1136,7 @@ void pica_l4_vram_stats(uint32_t* count, uint32_t* kb, uint32_t* expandedKB)
 	*expandedKB = s_stageBytes >> 10;
 }
 /* Queues the copy into VRAM if this frame's queue has room, else for the next frame start. */
+static int s_vfyOn; /* off unless asked for (pica_set_vram_check) */
 static void vram_copy(PicaTex* t)
 {
 	/* Rewritten again within a few frames (animated: water, movies): such a texture stays in
@@ -1655,8 +1656,7 @@ void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, ui
 #define VFY_BYTES (1024u << 10)
 static uint8_t* s_vfyBuf;
 static PicaTex* s_vfyTex;
-static uint32_t s_vfyFrame, s_vfyBytes, s_vfyNext, s_vfyOk, s_vfyBad, s_vfyLog;
-static int s_vfyOn; /* off unless asked for (pica_set_vram_check) */
+static uint32_t s_vfyFrame, s_vfyBytes, s_vfyOff, s_vfyNext, s_vfyOk, s_vfyBad, s_vfyLog;
 void pica_set_vram_check(int on) { s_vfyOn = on; }
 static void vram_verify(void)
 {
@@ -1675,7 +1675,7 @@ static void vram_verify(void)
 		/* Gone, or copied again since (its original may have changed): no verdict. */
 		if (!live || t->dead || t->vpending || (int32_t)(t->vcopyFrame - s_vfyFrame) >= 0) return;
 		GSPGPU_InvalidateDataCache(s_vfyBuf, s_vfyBytes);
-		const uint8_t* a = (const uint8_t*)t->tex.data;
+		const uint8_t* a = (const uint8_t*)t->tex.data + s_vfyOff; /* (a partial copy: its levels) */
 		uint32_t first = s_vfyBytes, diff = 0;
 		for (uint32_t i = 0; i < s_vfyBytes; i++)
 			if (a[i] != s_vfyBuf[i]) {
@@ -1688,9 +1688,9 @@ static void vram_verify(void)
 			s_vfyBad++;
 			if (s_vfyLog++ < 40)
 				fprintf(stderr,
-				        "[vram] copy differs: %ux%u fmt %d levels %d, %lu bytes, %lu differ from offset %lu | vram %p "
+				        "[vram] copy differs: %ux%u fmt %d levels %d skip %d%s, %lu bytes, %lu differ from offset %lu | vram %p "
 				        "fcram %p, copied frame %lu, now %lu\n",
-				        t->tex.width, t->tex.height, t->fmt, t->tex.maxLevel + 1, (unsigned long)s_vfyBytes,
+				        t->tex.width, t->tex.height, t->fmt, t->tex.maxLevel + 1, t->vskipNow, t->level0Only ? " level0" : "", (unsigned long)s_vfyBytes,
 				        (unsigned long)diff, (unsigned long)first, t->vram, t->tex.data, (unsigned long)t->vcopyFrame,
 				        (unsigned long)s_frameNo);
 		}
@@ -1702,12 +1702,13 @@ static void vram_verify(void)
 	if (!s_nvlist || !ovl_queue_room()) return;
 	for (int n = 0; n < s_nvlist; n++) {
 		PicaTex* t = s_vlist[(s_vfyNext + n) % s_nvlist];
-		if (!t->vready || t->vskipNow || t->v8 || t->bytes > VFY_BYTES || s_frameNo - t->vcopyFrame <= 2) continue;
+		if (!t->vready || t->v8 || t->vbytes > VFY_BYTES || s_frameNo - t->vcopyFrame <= 2) continue;
 		s_vfyNext = (s_vfyNext + n + 1) % s_nvlist;
-		GX_TextureCopy((u32*)t->vram, 0, (u32*)s_vfyBuf, 0, t->bytes, 8);
+		GX_TextureCopy((u32*)t->vram, 0, (u32*)s_vfyBuf, 0, t->vbytes, 8);
 		s_vfyTex = t;
 		s_vfyFrame = s_frameNo;
-		s_vfyBytes = t->bytes;
+		s_vfyBytes = t->vbytes;
+		s_vfyOff = t->voff;
 		return;
 	}
 }
@@ -1893,6 +1894,59 @@ void pica_tex_upload_level(PicaTex* t, int level, const uint8_t* rgba)
 	else
 		tex_swizzle_small(dst, t->tex.width >> level, t->tex.height >> level, rgba, t->fmt);
 	if (level == t->tex.maxLevel) tex_flush(t);
+}
+
+/* Texels already in t's layout (an ETC1 or ETC1A4 encode of the level) copied into one level. */
+void pica_tex_upload_level_raw(PicaTex* t, int level, const void* data)
+{
+	if (!t || level > t->tex.maxLevel) return;
+	uint32_t size = 0;
+	void* dst = C3D_Tex2DGetImagePtr(&t->tex, level, &size);
+	memcpy(dst, data, size);
+	if (level == t->tex.maxLevel) tex_flush(t);
+}
+
+/* etc1_textures: the encodes the GX back end's worker made, counted for [perf] and the
+ * log's worst ones. */
+static uint32_t s_etcEncodes;
+static uint64_t s_etcTicks, s_etcErr, s_etcTexels;
+void pica_etc1_note(uint32_t w, uint32_t h, int alpha, uint64_t err, uint64_t ticks)
+{
+	s_etcTicks += ticks;
+	s_etcEncodes++;
+	s_etcErr += err;
+	s_etcTexels += (uint64_t)w * h;
+	/* the worst ones, for the log: under 32 dB (mean squared error over 3 channels above ~41) */
+	const double mse = (double)err / (3.0 * w * h);
+	if (mse > 41.0) {
+		static int s_said;
+		if (s_said++ < 40)
+			fprintf(stderr, "[pica] ETC1%s %lux%lu texture at %.1f dB\n", alpha ? "A4" : "", (unsigned long)w, (unsigned long)h,
+			        10.0 * log10(255.0 * 255.0 / mse));
+	}
+}
+void pica_etc1_stats(uint32_t* encodes, float* ms, float* db)
+{
+	*db = s_etcTexels && s_etcErr ? (float)(10.0 * log10(255.0 * 255.0 * 3.0 * (double)s_etcTexels / (double)s_etcErr)) : 0.f;
+	*encodes = s_etcEncodes;
+	*ms = (float)((double)s_etcTicks * 1000.0 / SYSCLOCK_ARM11);
+}
+
+/* The GX back end's worker (its ETC1 encodes): on core 2 at the lowest priority, in the time the
+ * render thread and the audio leave there. */
+static LightEvent s_workEvent;
+int pica_worker_start(void (*fn)(void*))
+{
+	LightEvent_Init(&s_workEvent, RESET_ONESHOT);
+	return threadCreate(fn, NULL, 32u << 10, 0x3F, 2, true) != NULL;
+}
+void pica_worker_signal(void) { LightEvent_Signal(&s_workEvent); }
+void pica_worker_wait(void)
+{
+	if (sms3ds_ending) sms3ds_park();
+	sms3ds_wait_resumed();
+	LightEvent_WaitTimeout(&s_workEvent, 100000000LL);
+	if (sms3ds_ending) sms3ds_park();
 }
 
 void pica_tex_free(PicaTex* t)

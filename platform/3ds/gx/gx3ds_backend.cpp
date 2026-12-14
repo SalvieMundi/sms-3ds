@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include <sys/stat.h>  // mkdir (etc1_textures' SD card cache)
+#include "../texprep/texprep.h"  // etc1_textures: the encodes' names, and the encoder
 
 namespace gx {
 
@@ -53,6 +55,20 @@ static bool s_ready;
 // settings.txt mipmaps).
 static int s_mips = 2;  // 0 level 0 only, 1 small ones (3+ levels, at most 256x256), 2 all
 extern "C" void GX3DS_SetMips(int mode) { s_mips = mode; }
+static bool s_etc1On;  // settings.txt etc1_textures (textureForMap, etcWorker below)
+extern "C" void GX3DS_SetEtc1(int on) { s_etc1On = on != 0; }
+// etc1_min_quality: encodes under this (hundredths of a dB against the disc's colours) stay decoded.
+static uint32_t s_etcFloor = 0, s_etcKept;
+extern "C" void GX3DS_SetEtc1MinQuality(int db) { s_etcFloor = db < 0 ? 0 : uint32_t(db) * 100; }
+// The ETC1 worker's queues (etcWorker: s_etcIn, then s_etcOut) and whether it runs: 1, or -1 when
+// none could start (no encodes then); 0 not asked yet. Encodes swapped in, and the KB before and after.
+static std::atomic<uint32_t> s_etcInHead{0}, s_etcInTail{0}, s_etcOutHead{0}, s_etcOutTail{0};
+static int s_etcWorker;
+static uint32_t s_etcSwaps, s_etcSwapKB[2];
+static bool s_etc1Now;  // autorun.txt etc1_now: encodes made at upload, on the render thread (to fill the SD card's)
+extern "C" void GX3DS_SetEtc1Now(int on) { s_etc1Now = on != 0; }
+static uint32_t s_etcLoads, s_etcMisses;  // encodes read from the SD card, and uploads that found none
+static uint64_t s_etcLoadTicks;
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
 static bool s_tex4 = true;  // settings.txt texture_4bit (smallTexFormat): L4 for 4-bit grey (I4 too)
@@ -851,6 +867,17 @@ static void perfFrameEnd() {
 				fprintf(stderr, "[perf]   map passes texel for texel: %lu so far, %lu ended before their copy, %lu unforeseen "
 				        "map copies left out, %lu copies left out as the same as the last (%u maps)\n", (unsigned long)mapN,
 				        (unsigned long)mapMiss, (unsigned long)mapSkip, (unsigned long)s_mapSameSkips, unsigned(s_mapSameN));
+			if (s_etc1On) {
+				uint32_t eEnc;
+				float eMs, eDb;
+				pica_etc1_stats(&eEnc, &eMs, &eDb);
+				fprintf(stderr, "[perf]   ETC1 textures (etc1_textures, lossy): %u swapped in so far (%u KB as uploaded, %u KB as ETC1) | "
+				        "%u read from the SD card in %.0f ms, %u kept decoded (under etc1_min_quality %u dB), %u not there | %u encoded in %.0f ms%s, %.1f dB against the decoded texels | %u waiting%s\n",
+				        unsigned(s_etcSwaps), unsigned(s_etcSwapKB[0]), unsigned(s_etcSwapKB[1]), unsigned(s_etcLoads),
+				        double(s_etcLoadTicks) / kTicksPerMs, unsigned(s_etcKept), unsigned(s_etcFloor / 100), unsigned(s_etcMisses), unsigned(eEnc), double(eMs),
+				        s_etc1Now ? " at upload (etc1_now)" : " on the worker", double(eDb),
+				        unsigned(s_etcInHead.load() - s_etcInTail.load()), s_etcWorker < 0 ? " (no worker: none encoded)" : "");
+			}
 			texInventory(frames);
 		}
 		renderThreadPerf(frames);
@@ -1217,6 +1244,7 @@ struct TexEntry {
 	int levels = 1;                              // mip levels uploaded
 	uint32_t draws = 0, draws0 = 0;              // draws that sampled it, so far and at the last report
 	uint32_t uploadFrame = 0;                    // when it was last uploaded
+	uint32_t serial = 0;                         // which upload it holds (s_texSerial), for etcApply
 	bool half = false;                           // at half size (s_hudHalf, or s_texReduce 2)
 	uint8_t top = 0;                             // levels left out at the top (s_texReduce)
 	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
@@ -1291,10 +1319,197 @@ static bool fontSheet(const void* p) {
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
 static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
-static uint32_t s_texUploads, s_copyTexDraws;
+static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
+
+// settings.txt etc1_textures (lossy, docs/LOSSY.md): the game's compressed textures (CMPR, 4 bits a
+// texel, decoded to RGB565 or RGBA5551 here: 16) kept as ETC1, 4 bits a texel, or ETC1A4 with alpha,
+// 8: a quarter or half of the memory, and of the bytes the GPU reads, at a second lossy step. In the
+// 2026-12-13 census they held 1.2-2.4 MB of each stage's 1.7-3.5 MB of texture VRAM. An encode takes
+// ~20 ms of a New 3DS (once on the render thread: every stage began with seconds of 60-100 ms
+// frames, issue #1), so it runs on a worker (core 2, lowest priority: the render thread's idle time)
+// from the upload's level 0, with texture_reduce's smaller levels made there by the same 2x2
+// averages; the texture is drawn as uploaded (from FCRAM) until etcApply swaps the encode in.
+// Only textures without the game's own levels (theirs go below ETC1's 8x8 tiles) and not
+// rewritten lately (each upload would be an encode).
+struct EtcJob {
+	TexKey key;
+	uint32_t pw, ph, serial;
+	uint64_t dataHash;  // the upload's: its result counts only while the entry holds that upload
+	uint8_t levels;     // the levels the texture takes (level 0 and texture_reduce's below it)
+	bool alpha;         // ETC1A4
+	uint8_t* cmpr;      // its CMPR data, level 0 (malloc'd by the render thread, freed by the worker)
+	uint8_t* out;       // the encode, every level texprep makes, one after another (null: none)
+	uint64_t err, ticks;
+};
+static const uint32_t kEtcJobs = 128;
+static EtcJob s_etcIn[kEtcJobs], s_etcOut[kEtcJobs];  // render thread -> worker -> render thread
+
+static inline uint32_t etcLevelBytes(uint32_t w, uint32_t h, bool alpha) { return w * h / (alpha ? 1 : 2); }
+static uint32_t etcJobBytes(const EtcJob& j) {
+	uint32_t total = 0;
+	for (int l = 0; l < j.levels; l++) total += etcLevelBytes(j.pw >> l, j.ph >> l, j.alpha);
+	return total;
+}
+// The encodes kept on the SD card (sdmc:/sms/etc1/), made ahead from the disc image (texprep: the
+// first-run pass, or the PC tool) or by the worker: read back at any later upload of the same data.
+// Named by the data hash, size and alpha; each holds every level texprep makes, the first j.levels read.
+#define kEtcDir "sdmc:/sms/etc1"
+// The pack (texprep.h): its index read once, the file kept open, so a texture's encode is one seek
+// and read instead of an SD card open (25-35 ms each). Render thread only.
+static FILE* s_etcPack;
+static std::vector<TexprepPackEntry> s_etcPackIndex;
+static bool s_etcPackTried;
+static void etcPackOpen() {
+	s_etcPackTried = true;
+	FILE* f = fopen(kEtcDir "/" TEXPREP_PACK_NAME, "rb");
+	if (!f) return;
+	TexprepPackHeader hd;
+	if (fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION &&
+	    hd.count < 65536 && fseek(f, long(hd.indexOffset), SEEK_SET) == 0) {
+		s_etcPackIndex.resize(hd.count);
+		if (fread(s_etcPackIndex.data(), sizeof(TexprepPackEntry), hd.count, f) == hd.count) {
+			s_etcPack = f;
+			fprintf(stderr, "[3ds] ETC1 pack: %u encodes\n", unsigned(hd.count));
+			return;
+		}
+	}
+	s_etcPackIndex.clear();
+	fclose(f);
+	fprintf(stderr, "[3ds] ETC1 pack " kEtcDir "/" TEXPREP_PACK_NAME " unreadable: not used\n");
+}
+// The encode of j, or null; *low: the pack has it, but under etc1_min_quality (keep it decoded).
+static uint8_t* etcLoad(const EtcJob& j, bool* low) {
+	*low = false;
+	if (!s_etcPackTried) etcPackOpen();
+	const uint32_t n = etcJobBytes(j);
+	if (s_etcPack) {
+		const TexprepPackEntry key{j.dataHash, uint16_t(j.pw), uint16_t(j.ph), uint8_t(j.alpha), 0, 0, 0, 0};
+		auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
+		if (it != s_etcPackIndex.end() && !texprepEntryLess(key, *it) && n <= it->bytes) {
+			if (it->quality < s_etcFloor) {
+				*low = true;
+				return nullptr;
+			}
+			uint8_t* b = static_cast<uint8_t*>(malloc(n));
+			if (b && (fseek(s_etcPack, long(it->offset), SEEK_SET) != 0 || fread(b, 1, n, s_etcPack) != n)) free(b), b = nullptr;
+			return b;
+		}
+	}
+	// Else one the game encoded itself (etcSave), its own file.
+	char path[96];
+	texprepPath(path, sizeof path, kEtcDir, j.dataHash, j.pw, j.ph, j.alpha);
+	FILE* f = fopen(path, "rb");
+	if (!f) return nullptr;
+	uint8_t* b = static_cast<uint8_t*>(malloc(n));
+	if (b && fread(b, 1, n, f) != n) free(b), b = nullptr;
+	fclose(f);
+	return b;
+}
+static void etcSave(const EtcJob& j, uint32_t bytes) {
+	static bool made;
+	if (!made) mkdir(kEtcDir, 0777), made = true;
+	char path[96], tmp[100];
+	texprepPath(path, sizeof path, kEtcDir, j.dataHash, j.pw, j.ph, j.alpha);
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
+	FILE* f = fopen(tmp, "wb");
+	if (!f) return;
+	bool ok = fwrite(j.out, 1, bytes, f) == bytes;
+	ok = fclose(f) == 0 && ok;
+	if (ok) rename(tmp, path);  // (whole or not at all: a quit mid-write leaves only the .tmp)
+	else remove(tmp);
+}
+// The encode of j's CMPR data (texprepEncode, as the disc's are made): j.out, null: no memory; j.cmpr
+// freed. j.alpha follows the encode's own look at the texels.
+static void etcEncode(EtcJob& j) {
+	uint32_t bytes = 0, pw, ph;
+	bool alpha = j.alpha;
+	const uint64_t t0 = svcGetSystemTick();
+	j.out = nullptr;
+	j.err = 0;
+	static const Etc1Effort kFast = ETC1_EFFORT_FAST;  // (in play, on the worker: the cheap one)
+	if (texprepEncode(j.cmpr, j.key.w, j.key.h, &j.out, &bytes, &alpha, &pw, &ph, &j.err, &kFast)) {
+		j.alpha = alpha;
+		// (One under etc1_min_quality is dropped, not kept: such misses are few, and a later run
+		// with a lower floor makes it again.)
+		if (pw == j.pw && ph == j.ph && texprepQuality(j.err, pw, ph) >= s_etcFloor) etcSave(j, bytes);
+		else free(j.out), j.out = nullptr;
+	}
+	j.ticks = svcGetSystemTick() - t0;
+	free(j.cmpr);
+	j.cmpr = nullptr;
+}
+
+static void etcWorker(void*) {
+	for (;;) {
+		const uint32_t t = s_etcInTail.load(std::memory_order_relaxed);
+		if (t == s_etcInHead.load(std::memory_order_acquire)) {
+			pica_worker_wait();
+			continue;
+		}
+		EtcJob j = s_etcIn[t % kEtcJobs];
+		s_etcInTail.store(t + 1, std::memory_order_release);
+		etcEncode(j);
+		const uint32_t o = s_etcOutHead.load(std::memory_order_relaxed);
+		if (o - s_etcOutTail.load(std::memory_order_acquire) < kEtcJobs) {
+			s_etcOut[o % kEtcJobs] = j;
+			s_etcOutHead.store(o + 1, std::memory_order_release);
+		} else {
+			free(j.out);
+		}
+	}
+}
+// Whether an encode can be queued (the worker started the first time it is asked).
+static bool etcRoom() {
+	if (!s_etcWorker) s_etcWorker = pica_worker_start(etcWorker) ? 1 : -1;
+	return s_etcWorker > 0 && s_etcInHead.load(std::memory_order_relaxed) - s_etcInTail.load(std::memory_order_acquire) < kEtcJobs;
+}
 
 static SlabMap<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
 static SlabMap<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
+
+// The worker's encodes into the texture cache (before a draw looks its textures up): each entry
+// still holding the upload it was made from gets its ETC1 texture, with the same levels and the
+// same VRAM size wanted (texture_reduce), the uploaded one freed.
+static void etcSwapIn(TexEntry& e, const EtcJob& j) {
+	{
+		{
+			const int fmt = j.alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
+			PicaTex* t = j.levels > 1 ? pica_tex_create_mip(j.pw, j.ph, j.levels, 0.f, fmt) : pica_tex_create_fmt(j.pw, j.ph, fmt);
+			if (t) {
+				const uint8_t* src = j.out;
+				for (int l = 0; l < j.levels; l++) {
+					pica_tex_upload_level_raw(t, l, src);
+					src += etcLevelBytes(j.pw >> l, j.ph >> l, j.alpha);
+				}
+				if (e.extra) pica_tex_level0_only(t);
+				if (s_texReduce == 3) pica_tex_set_vram_skip(t, e.reduce);
+				if (j.ticks) pica_etc1_note(j.pw, j.ph, j.alpha, j.err, j.ticks);  // (encodes only, not card reads)
+				auto a = s_texAvg.find(e.tex);
+				if (a != s_texAvg.end()) s_texAvg[t] = a->second;
+				auto m = s_texMinA.find(e.tex);
+				if (m != s_texMinA.end()) s_texMinA[t] = m->second;
+				s_etcSwaps++;
+				s_etcSwapKB[0] += pica_tex_bytes(e.tex) >> 10;
+				s_etcSwapKB[1] += pica_tex_bytes(t) >> 10;
+				s_texBytes -= pica_tex_bytes(e.tex);
+				pica_tex_free(e.tex);
+				e.tex = t;
+				s_texBytes += pica_tex_bytes(t);
+			}
+		}
+	}
+}
+static void etcApply() {
+	const uint32_t head = s_etcOutHead.load(std::memory_order_acquire);
+	for (uint32_t i = s_etcOutTail.load(std::memory_order_relaxed); i != head; i++) {
+		EtcJob& j = s_etcOut[i % kEtcJobs];
+		auto it = s_texCache.find(j.key);
+		if (j.out && it != s_texCache.end() && it->second.tex && it->second.serial == j.serial && it->second.dataHash == j.dataHash)
+			etcSwapIn(it->second, j);
+		free(j.out);
+		s_etcOutTail.store(i + 1, std::memory_order_release);
+	}
+}
 
 // EFB copies: each destination address the game copies the EFB to gets a texture holding a
 // window of the EFB around the source rectangle of its latest copy (platform/3ds/pica,
@@ -2126,7 +2341,43 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.dataHash = dh;
 	e.tlutHash = th;
 	e.uploadFrame = s_rFrames;
+	e.serial = ++s_texSerial;
 	s_texUploads++;
+	// etc1_textures: a CMPR texture without the game's levels, not a 2D picture nor rewritten lately,
+	// to the worker (its level 0 as uploaded, and how many levels below it).
+	// Its encode from the SD card when one was kept, swapped in at once; else made on the worker
+	// (or here with etc1_now, to fill the card: slow frames), the texture drawn as uploaded meanwhile.
+	if (s_etc1On && fmt == 14 && levels == 1 && !half && !picture2d && !recentUpload && !s_mapOn && pw >= 8 && ph >= 8) {
+		const bool alpha = !(tf == PICA_TF_RGB565 || tf == PICA_TF_RGB8 || tf == PICA_TF_L8 || tf == PICA_TF_L4);
+		EtcJob j{key, pw, ph, e.serial, dh, uint8_t(1 + extra), alpha, nullptr, nullptr, 0, 0};
+		const uint32_t cbytes = texLevelBytes(14, w, h);
+		const uint64_t t0 = svcGetSystemTick();
+		bool low;
+		j.out = etcLoad(j, &low);
+		if (low) {
+			s_etcKept++;
+		} else if (j.out) {
+			s_etcLoads++;
+			s_etcLoadTicks += svcGetSystemTick() - t0;
+			etcSwapIn(e, j);
+			free(j.out);
+		} else if (s_etc1Now || etcRoom()) {
+			s_etcMisses++;
+			if ((j.cmpr = static_cast<uint8_t*>(malloc(cbytes)))) {
+				memcpy(j.cmpr, ptr, cbytes);
+				if (s_etc1Now) {
+					etcEncode(j);
+					if (j.out) etcSwapIn(e, j);
+					free(j.out);
+				} else {
+					const uint32_t q = s_etcInHead.load(std::memory_order_relaxed);
+					s_etcIn[q % kEtcJobs] = j;
+					s_etcInHead.store(q + 1, std::memory_order_release);
+					pica_worker_signal();
+				}
+			}
+		}
+	}
 	evictTextures();
 	return e.tex;
 }
@@ -7277,6 +7528,7 @@ static int skinnedHidden() {
 }
 
 static void drawTriangles() {
+	if (s_etcOutHead.load(std::memory_order_relaxed) != s_etcOutTail.load(std::memory_order_relaxed)) etcApply();
 	if (((rs.bp[BP_GENMODE] >> 14) & 3) == 3) return;  // every face culled
 	// A skinned resident mesh off screen or too small to see (skinnedHidden), before any of its work;
 	// under chunkCull's own conditions (clipping on, not the CPU path's tracing or debug colours, not

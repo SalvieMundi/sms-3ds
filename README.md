@@ -47,6 +47,11 @@ SD:/sms/settings.txt          from the zip (without it the game writes slower de
 SD:/3ds/sms3ds/sms3ds.3dsx    for the Homebrew Launcher
 ```
 
+On the first start the game prepares its textures from your disc image, once: a screen says so and
+shows its progress (about a minute on a New 3DS). It writes `SD:/sms/etc1/etc1.pak` (about 21 MB)
+and never shows that screen again unless the file is deleted. If the disc image is missing or isn't
+the USA release, the game says so and exits instead.
+
 ### The HOME Menu (.cia)
 
 No `.cia` is published: its icon (the Shine Sprite), its banner (the title logo) and the banner's
@@ -105,6 +110,9 @@ The ones a player may want:
 - `movie_aspect`: the movies' shape: `stretch` (the default) fills the whole screen, cropping the
   bars baked into a 4:3 movie, `wide` shows every movie at the widescreen movies' 1.87:1, `4:3`
   every movie at 4:3, and `original` shows each at its own file's shape (some are 4:3, most 1.87:1).
+- `etc1_textures`: `on` (the default) or `off`: the game's compressed textures stay compressed on
+  the 3DS (a quarter of the memory, faster drawing), read from `SD:/sms/etc1/etc1.pak`, which the
+  first start makes from your disc. A lossy default: docs/LOSSY.md says what it changes.
 - `render_size`: the pixels the game draws, `400x240` by default (1:1 with the screen), at most
   `512x256`; fewer is less GPU work but less detail.
 - `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).
