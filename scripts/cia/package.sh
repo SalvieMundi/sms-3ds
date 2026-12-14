@@ -1,7 +1,9 @@
 #!/bin/bash
 # The release's files in build/release/<version>/: the Homebrew Launcher package (sms3ds-<version>.zip:
 # the .3dsx, settings.txt, README.txt) and the CIA builder (SMS-3DS-CIA-Builder-<version>.zip: the
-# stripped ELF, the .3dsx, build_cia.py and the makerom and bannertool binaries).
+# stripped ELF, the .3dsx, the template CIA (the game with placeholder art: the player's own is put in
+# by Python, so Windows' Smart App Control has nothing to block), the setup app, build_cia.py and the
+# makerom, bannertool and texprep binaries).
 #   scripts/cia/package.sh 0.1.0-beta
 # Needs the game, platform and GX libraries built (scripts/build_*_lib.sh) and the tools in
 # build/tools/dist (scripts/cia/build_tools.sh). The .3dsx is linked again here with the default
@@ -9,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 VER=${1:?usage: scripts/cia/package.sh <version, as 0.1.0-beta>}
-for t in macos/makerom macos/bannertool windows/makerom.exe windows/bannertool.exe LICENSES; do
+for t in macos/makerom macos/bannertool macos/texprep windows/makerom.exe windows/bannertool.exe windows/texprep.exe LICENSES; do
 	[ -e "build/tools/dist/$t" ] || { echo "build/tools/dist/$t is missing: run scripts/cia/build_tools.sh" >&2; exit 1; }
 done
 
@@ -33,10 +35,15 @@ cp LICENSE "$H/LICENSES/sms3ds.txt"  # the port's own (MIT)
 
 K="$R/SMS-3DS-CIA-Builder"
 mkdir -p "$K/tools"
-cp scripts/cia/build_cia.py scripts/cia/gcdisc.py scripts/cia/sms3ds.rsf scripts/cia/settings.txt \
-	scripts/cia/README.txt "scripts/cia/Build SMS CIA.command" "scripts/cia/Build SMS CIA.bat" "$K/"
+cp scripts/cia/build_cia.py scripts/cia/gcdisc.py scripts/cia/sms3ds_setup.py scripts/cia/sms3ds.rsf \
+	scripts/cia/settings.txt scripts/cia/README.txt "scripts/cia/Build SMS CIA.command" "scripts/cia/Build SMS CIA.bat" \
+	"scripts/cia/SMS-3DS Setup.command" "scripts/cia/SMS-3DS Setup.bat" "$K/"
 "$DEVKITARM/bin/arm-none-eabi-strip" -o "$K/sms3ds.elf" sms3ds.elf
 cp sms3ds.3dsx "$K/"
+# The template CIA, made here with this machine's makerom and bannertool (build/tools/dist/<os>).
+python3 -I scripts/cia/build_cia.py --elf sms3ds.elf --3dsx sms3ds.3dsx --tools build/tools/dist --version "$VER" \
+	--make-template "$K/sms3ds-template.cia"
+rm -rf "$K/template-art"
 echo "$VER" > "$K/version.txt"
 cp -R build/tools/dist/macos build/tools/dist/windows "$K/tools/"
 mkdir -p "$K/LICENSES"

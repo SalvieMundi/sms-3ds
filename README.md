@@ -37,9 +37,14 @@ Each release has two zips:
 | File | What it is |
 |---|---|
 | `sms3ds-<version>.zip` | The game for the Homebrew Launcher (`3ds/sms3ds/sms3ds.3dsx`), the tested `sms/settings.txt`, the README and the licences. |
-| `SMS-3DS-CIA-Builder-<version>.zip` | Makes the `.cia` for the HOME Menu from your disc image (below). |
+| `SMS-3DS-CIA-Builder-<version>.zip` | Makes the `.cia` for the HOME Menu, and the texture pack, from your disc image (below). |
 
-Copy these to the SD card:
+The easiest way is the setup app in the CIA builder zip (`SMS-3DS Setup.bat` on Windows,
+`SMS-3DS Setup.command` on macOS, `python3 sms3ds_setup.py` on Linux; Python 3.8 or newer). It asks
+for your disc image once, then for your SD card (in a card reader, or the 3DS over Wi-Fi with an FTP
+app such as ftpd running on it), and puts there whatever is missing: the disc image, the texture
+pack, the settings and the game, as a CIA (installed with FBI, started from the HOME Menu) or a
+3DSX (started from the Homebrew Launcher). By hand, copy these to the SD card:
 
 ```
 SD:/sms/GMSE01.iso            your disc image
@@ -49,24 +54,28 @@ SD:/3ds/sms3ds/sms3ds.3dsx    for the Homebrew Launcher
 
 On the first start the game prepares its textures from your disc image, once: a screen says so and
 shows its progress (about a minute on a New 3DS). It writes `SD:/sms/etc1/etc1.pak` (about 21 MB)
-and never shows that screen again unless the file is deleted. If the disc image is missing or isn't
-the USA release, the game says so and exits instead.
+and never shows that screen again unless the file is deleted. The CIA builder below makes the same
+file on your computer in seconds, so you can copy it over instead. If the disc image is missing or
+isn't the USA release, the game says so and exits instead.
 
 ### The HOME Menu (.cia)
 
 No `.cia` is published: its icon (the Shine Sprite), its banner (the title logo) and the banner's
 sound (the first seconds of the title theme) are made from your own disc, so the release carries
-none of Nintendo's art or music. The builder takes about half a minute and needs Python 3.8 or
-newer (no packages).
+none of Nintendo's art or music. The builder (or the setup app above) puts your disc's art into
+a CIA the release carries with plain placeholder art, in Python only: it needs Python 3.8 or newer
+and nothing else, so Windows' Smart App Control has nothing to block.
 
 - Windows: unzip the builder and double-click `Build SMS CIA.bat`, then choose your disc image.
 - macOS: double-click `Build SMS CIA.command` and drag your disc image into its window. The first
   time, macOS refuses it as from an unidentified developer: right-click it and choose Open.
 - Linux: `python3 build_cia.py /path/to/GMSE01.iso`, with `makerom` and `bannertool` on your
-  `PATH` (built from the sources in the credits below).
+  `PATH` (built from the sources in the credits below), and `texprep` for the texture pack (built
+  from this repository: `tools/texprep/main.cpp` says how; without it the game makes the pack).
 
 It writes `output/sms3ds.cia` and `output/sd-card/` (the same SD files as above, the `.3dsx` with
-the same icon). Copy `sms3ds.cia` to `SD:/cias/`, then in FBI choose SD → cias → sms3ds.cia →
+the same icon, and the texture pack `sms/etc1/etc1.pak`). With the Homebrew Launcher only, the
+builder is still worth running for the pack: copy `output/sd-card/sms/etc1/` to `SD:/sms/etc1/`. Copy `sms3ds.cia` to `SD:/cias/`, then in FBI choose SD → cias → sms3ds.cia →
 Install CIA. Please don't share the built `.cia`: it carries art and music from your disc.
 
 ## Controls

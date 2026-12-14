@@ -13,6 +13,11 @@
 #include <string>
 #include <thread>
 #include <sys/stat.h>
+#ifdef _WIN32  // the PC tool built for Windows (tools/texprep)
+#include <direct.h>
+#define mkdir(dir, mode) _mkdir(dir)
+#define fseek _fseeki64  // long is 32 bits there
+#endif
 #include <vector>
 
 // gx3ds_texdecode.cpp's decoder (the game's own), and pica/etc1_enc.c's encoder.
@@ -154,7 +159,7 @@ struct DiscFile {
 };
 
 static bool readAt(FILE* f, uint64_t off, void* out, size_t n) {
-	return fseek(f, long(off), SEEK_SET) == 0 && fread(out, 1, n, f) == n;
+	return fseek(f, off, SEEK_SET) == 0 && fread(out, 1, n, f) == n;
 }
 
 static bool discFiles(FILE* f, std::vector<DiscFile>& out) {
