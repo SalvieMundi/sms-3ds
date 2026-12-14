@@ -1906,6 +1906,14 @@ void pica_tex_upload_level_raw(PicaTex* t, int level, const void* data)
 	if (level == t->tex.maxLevel) tex_flush(t);
 }
 
+/* One level's texels as t holds them (its own layout), and their size: the pack's check (#169). */
+const void* pica_tex_level_data(PicaTex* t, int level, uint32_t* size)
+{
+	*size = 0;
+	if (!t || !t->tex.data || level > t->tex.maxLevel) return NULL;
+	return C3D_Tex2DGetImagePtr(&t->tex, level, size);
+}
+
 /* etc1_textures: the encodes the GX back end's worker made, counted for [perf] and the
  * log's worst ones. */
 static uint32_t s_etcEncodes;

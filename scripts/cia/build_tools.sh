@@ -52,7 +52,7 @@ done
 lipo -create "$O/bannertool_arm64" "$O/bannertool_x86_64" -output "$T/dist/macos/bannertool"
 strip "$T/dist/macos/bannertool"
 # texprep: the console's own encoder and texture decoder, built for the PC (tools/texprep/main.cpp).
-TP="tools/texprep/main.cpp platform/3ds/texprep/texprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp"
+TP="tools/texprep/main.cpp platform/3ds/texprep/texprep.cpp platform/3ds/texprep/texconv.cpp platform/3ds/gx/gx3ds_texdecode.cpp"
 TPI="-I ext/sms-pc-port/platform/gx/src"
 x86_64-w64-mingw32-gcc -O2 -c platform/3ds/pica/etc1_enc.c -o "$O/etc1_enc_win.o"
 x86_64-w64-mingw32-g++ -O2 -std=c++17 $TPI $TP "$O/etc1_enc_win.o" -static -s -o "$T/dist/windows/texprep.exe"

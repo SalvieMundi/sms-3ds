@@ -88,6 +88,8 @@ SMSLIBS  += -Wl,--wrap=THPVideoDecode
 # Files opened, read, written and closed timed on every thread, for settings.txt long_frame_ms
 # (source_game/main.cpp).
 SMSLIBS  += -Wl,--wrap=fread -Wl,--wrap=fwrite -Wl,--wrap=fopen -Wl,--wrap=fclose
+# #169: the disc files the game opens, so the texture pack can read their textures ahead.
+SMSLIBS  += -Wl,--wrap=DVDConvertPathToEntrynum -Wl,--wrap=DVDOpen
 # Before the game rewrites a display list in place, wait while the GX thread has yet to read it
 # (platform/3ds/gx/gx3ds_backend.cpp).
 SMSLIBS  += -Wl,--wrap=GDInitGDLObj

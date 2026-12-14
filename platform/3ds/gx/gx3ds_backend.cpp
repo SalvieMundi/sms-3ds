@@ -30,7 +30,11 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <sys/stat.h>  // mkdir (etc1_textures' SD card cache)
+#include "../texprep/texconv.h"
 #include "../texprep/texprep.h"  // etc1_textures: the encodes' names, and the encoder
 
 namespace gx {
@@ -72,8 +76,25 @@ static uint32_t s_etcLoads, s_etcMisses;  // encodes read from the SD card, and 
 static uint64_t s_etcLoadTicks;
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
+// settings.txt texture_rgb5a3 (lossy, docs/LOSSY.md): RGB5A3 textures that mix opaque and
+// translucent texels in RGBA4 (16 bits) instead of RGBA8 (32). Their translucent texels are 4 bits
+// a channel in RGB5A3, exact in RGBA4; only the opaque ones lose their lowest bit (5 -> 4). The
+// HUD's have been so since hud_texture_format. In the 2026-12-14 count (Azahar, nine stages) they
+// were the only textures kept in 32 or 24 bits: 2-443 KB a stage.
+static bool s_rgb5a3Rgba4 = true;
+extern "C" void GX3DS_SetRgb5a3(int rgba4) { s_rgb5a3Rgba4 = rgba4 != 0; }
 static bool s_tex4 = true;  // settings.txt texture_4bit (smallTexFormat): L4 for 4-bit grey (I4 too)
 extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
+// settings.txt pack_textures (#169; plainLoad): 0 off, 1 on, 2 check; counted for [perf].
+static int s_plainMode = 1;
+static bool s_plainSettings = true;
+static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
+static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
+static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
+static uint64_t s_pfBytes, s_pfTicks;
+static void pfAgeLocked();
+static size_t pfHeldLocked();
+static uint64_t s_plainTicks;
 static bool s_tevSymOn = true;  // settings.txt tev_compiler (tevSymImprove)
 extern "C" void GX3DS_SetTevCompiler(int on) { s_tevSymOn = on != 0; }
 static uint64_t s_arenaDrawVerts, s_arenaUploadBytes; // resident vertices drawn, stored (display-list arena)
@@ -884,6 +905,19 @@ static void perfFrameEnd() {
 				        s_etc1Now ? " at upload (etc1_now)" : " on the worker", double(eDb),
 				        unsigned(s_etcInHead.load() - s_etcInTail.load()), s_etcWorker < 0 ? " (no worker: none encoded)" : "");
 			}
+			if (s_plainMode)
+				fprintf(stderr, "[perf]   textures from the pack (pack_textures %s): %u so far in %.0f ms, %u not there | checked: %u the same, %u different\n",
+				        !s_plainSettings ? "on, but settings differ: none" : s_plainMode == 2 ? "check" : "on", unsigned(s_plainLoads),
+				        double(s_plainTicks) / kTicksPerMs, unsigned(s_plainMissing), unsigned(s_plainSame), unsigned(s_plainDiffer));
+			{
+				std::lock_guard<std::mutex> l(s_pfLock);
+				pfAgeLocked();
+				const size_t held = pfHeldLocked();
+				if (s_pfFiles || s_pfHits || s_pfMisses)
+					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now\n",
+					        unsigned(s_pfFiles), unsigned(s_pfBytes >> 10), unsigned(s_pfReads), double(s_pfTicks) / kTicksPerMs,
+					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10));
+			}
 			texInventory(frames);
 		}
 		renderThreadPerf(frames);
@@ -1365,23 +1399,263 @@ static uint32_t etcJobBytes(const EtcJob& j) {
 static FILE* s_etcPack;
 static std::vector<TexprepPackEntry> s_etcPackIndex;
 static bool s_etcPackTried;
+static std::vector<TexprepPackGroup> s_packGroups;  // the disc files' textures (texprep.h), by name
+static std::vector<uint64_t> s_packGroupHashes;
+static std::mutex s_packOpenLock;  // (the game thread's prefetch requests open it too)
+static void etcPackOpenLocked();
 static void etcPackOpen() {
+	std::lock_guard<std::mutex> g(s_packOpenLock);
+	if (!s_etcPackTried) etcPackOpenLocked();
+}
+static void etcPackOpenLocked() {
 	s_etcPackTried = true;
 	FILE* f = fopen(kEtcDir "/" TEXPREP_PACK_NAME, "rb");
 	if (!f) return;
+	// Unbuffered: each read is one seek and one read straight into the caller's buffer. Buffered,
+	// a seek cost 3-11 ms on a New 3DS (2026-12-14: 17.5 ms a texture against 11.4, the reads
+	// themselves the same; about 4-6 ms a read and 2.5-2.8 MB/s either way).
+	setvbuf(f, nullptr, _IONBF, 0);
 	TexprepPackHeader hd;
 	if (fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION &&
 	    hd.count < 65536 && fseek(f, long(hd.indexOffset), SEEK_SET) == 0) {
 		s_etcPackIndex.resize(hd.count);
 		if (fread(s_etcPackIndex.data(), sizeof(TexprepPackEntry), hd.count, f) == hd.count) {
 			s_etcPack = f;
-			fprintf(stderr, "[3ds] ETC1 pack: %u encodes\n", unsigned(hd.count));
+			uint32_t ng = 0;
+			if (fread(&ng, sizeof ng, 1, f) == 1 && ng < 65536) {
+				s_packGroups.resize(ng);
+				if (fread(s_packGroups.data(), sizeof(TexprepPackGroup), ng, f) != ng) ng = 0;
+				uint32_t nh = 0;
+				for (uint32_t i = 0; i < ng; i++) nh = std::max(nh, s_packGroups[i].first + s_packGroups[i].count);
+				s_packGroupHashes.resize(nh);
+				if (ng && fread(s_packGroupHashes.data(), sizeof(uint64_t), nh, f) != nh) ng = 0;
+				if (!ng) s_packGroups.clear(), s_packGroupHashes.clear();
+			}
+			fprintf(stderr, "[3ds] texture pack: %u entries, %u disc files' groups\n", unsigned(hd.count), unsigned(s_packGroups.size()));
 			return;
 		}
 	}
 	s_etcPackIndex.clear();
 	fclose(f);
 	fprintf(stderr, "[3ds] ETC1 pack " kEtcDir "/" TEXPREP_PACK_NAME " unreadable: not used\n");
+}
+// #169: a disc file's textures read from the pack while the game loads it (GX3DS_PackPrefetch, as
+// the game opens the file), in a few large reads on a thread of their own, instead of one read each
+// at their first draws (about 11 ms each on a New 3DS, most in a stage's first second of play).
+// Each texture's bytes held apart in linear memory, and kept once taken (the same texture is often
+// asked for again: data shared by several of the game's textures, or one made again; freed as
+// taken, Bianco Hills read 64 a second time from the SD card), but those taken are the first freed
+// when the sets pass kPrefetchBudget or linear memory falls under kPrefetchLow. Not in the game's heap (8 MB of blocks there filled
+// and split it: out of memory loading Pianta Village after six stages); never below
+// kPrefetchFloor of linear memory left free; a set's remaining textures kept until the sets read
+// after it pass kPrefetchBudget, until kPrefetchIdle frames after the last taken from it (a
+// stage's are taken in its first seconds of play), or kPrefetchOld frames old.
+struct PrefetchItem {
+	uint32_t off, bytes;
+	uint8_t* data;  // null once freed
+	bool taken;
+};
+struct PrefetchSet {
+	uint64_t name;
+	size_t bytes, taken;              // held now, and of them taken already
+	std::vector<PrefetchItem> items;  // by offset
+	uint32_t madeFrame, usedFrame;    // (s_rFrames)
+	uint32_t hits;
+	bool shared;  // kPfShared's: drawn from all through a stage (the HUD's, late)
+};
+static const size_t kPrefetchBudget = 6u << 20, kPrefetchFloor = 8u << 20, kPrefetchLow = 4u << 20;
+static const uint32_t kPrefetchOld = 900, kPrefetchIdle = 150;
+static const uint32_t kPrefetchGap = 16u << 10;   // (a gap this small read through: cheaper than another read)
+static const uint32_t kPrefetchRange = 512u << 10;  // (the most read at once, into one reused buffer)
+// A texture taken this small is kept while its set is: one many models share (each model's copy is
+// a texture of its own to the game) is asked for again and again, and each read costs ~11 ms.
+static const uint32_t kPrefetchSmall = 4u << 10;
+// The archives every stage loads (re-queued before each other archive, so they stay held).
+static const char* const kPfShared[] = {"game_6.szs", "mario.szs", "common.szs"};
+static std::condition_variable s_pfWake;
+static std::vector<PrefetchSet*> s_pfSets;  // oldest first
+static std::vector<std::pair<uint64_t, std::string>> s_pfQueue;
+static bool s_pfStarted;
+static bool pfHas(uint64_t name) {
+	for (PrefetchSet* s : s_pfSets)
+		if (s->name == name) return true;
+	for (auto& q : s_pfQueue)
+		if (q.first == name) return true;
+	return false;
+}
+static void pfFreeSet(PrefetchSet* s) {
+	for (PrefetchItem& it : s->items)
+		if (it.data) pica_linear_free_block(it.data);
+	delete s;
+}
+// The taken textures' bytes freed, oldest sets first, until held is at most keep (s_pfLock held).
+static size_t pfFreeTakenLocked(size_t held, size_t keep) {
+	for (PrefetchSet* s : s_pfSets) {
+		if (held <= keep) break;
+		for (PrefetchItem& it : s->items)
+			if (it.taken && it.data && it.bytes > kPrefetchSmall) {
+				pica_linear_free_block(it.data);
+				it.data = nullptr;
+				s->bytes -= it.bytes, s->taken -= it.bytes, held -= it.bytes;
+			}
+	}
+	return held;
+}
+static size_t pfHeldLocked() {
+	size_t n = 0;
+	for (PrefetchSet* s : s_pfSets) n += s->bytes;
+	return n;
+}
+static void pfLoad(uint64_t name, const std::string& path, FILE* f, std::vector<uint8_t>& buf) {
+	const TexprepPackGroup* g = nullptr;
+	for (const TexprepPackGroup& x : s_packGroups)
+		if (x.name == name) g = &x;
+	if (!g) return;
+	const uint64_t t0 = svcGetSystemTick();
+	std::vector<std::pair<uint32_t, uint32_t>> want;  // (offset, bytes) of every entry with its hashes
+	for (uint32_t i = 0; i < g->count; i++) {
+		const uint64_t h = s_packGroupHashes[g->first + i];
+		const TexprepPackEntry key{h, 0, 0, 0, 0, 0, 0, 0};
+		for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
+		     it != s_etcPackIndex.end() && it->hash == h; ++it)
+			want.emplace_back(it->offset, it->bytes);
+	}
+	std::sort(want.begin(), want.end());
+	want.erase(std::unique(want.begin(), want.end()), want.end());
+	bool shared = false;
+	for (const char* sh : kPfShared) shared |= texprepNameHash(sh) == name;
+	PrefetchSet* set = new PrefetchSet{name, 0, 0, {}, s_rFrames, s_rFrames, 0, shared};
+	uint32_t reads = 0;
+	size_t got = 0;
+	const char* cut = "";
+	for (size_t i = 0; i < want.size() && !*cut;) {
+		const uint32_t from = want[i].first;
+		uint32_t to = from + want[i].second;
+		size_t j = i + 1;
+		while (j < want.size() && want[j].first <= to + kPrefetchGap && want[j].first + want[j].second - from <= kPrefetchRange)
+			to = std::max(to, want[j].first + want[j].second), j++;
+		buf.resize(std::max<size_t>(buf.size(), to - from));
+		if (fseek(f, long(from), SEEK_SET) != 0 || fread(buf.data(), 1, to - from, f) != to - from) break;
+		reads++;
+		for (size_t k = i; k < j; k++) {
+			if (pica_linear_free() < kPrefetchFloor + want[k].second) {  // (left to the textures)
+				cut = " (cut short: linear memory)";
+				break;
+			}
+			uint8_t* d = static_cast<uint8_t*>(pica_linear_alloc(want[k].second));
+			if (!d) {
+				cut = " (cut short: linear memory)";
+				break;
+			}
+			memcpy(d, buf.data() + (want[k].first - from), want[k].second);
+			set->items.push_back(PrefetchItem{want[k].first, want[k].second, d, false});
+			set->bytes += want[k].second;
+			got++;
+		}
+		i = j;
+	}
+	const uint64_t ticks = svcGetSystemTick() - t0;
+	std::lock_guard<std::mutex> l(s_pfLock);
+	s_pfSets.push_back(set);
+	size_t total = pfFreeTakenLocked(pfHeldLocked(), kPrefetchBudget);
+	while (total > kPrefetchBudget) {  // the oldest out, the shared archives' last (the HUD draws from them late)
+		size_t i = 0;
+		while (i + 1 < s_pfSets.size() && s_pfSets[i]->shared) i++;
+		if (i + 1 >= s_pfSets.size()) i = 0;
+		if (s_pfSets[i] == set || s_pfSets.size() < 2) break;
+		total -= s_pfSets[i]->bytes;
+		pfFreeSet(s_pfSets[i]);
+		s_pfSets.erase(s_pfSets.begin() + i);
+	}
+	s_pfFiles++, s_pfReads += reads, s_pfBytes += set->bytes, s_pfTicks += ticks;
+	fprintf(stderr, "[pack] %s: %u of %u textures' entries read ahead, %u KB in %u reads, %.0f ms%s\n", path.c_str(), unsigned(got),
+	        unsigned(want.size()), unsigned(set->bytes >> 10), unsigned(reads), double(ticks) / kTicksPerMs, cut);
+}
+static void pfThread() {
+	FILE* f = fopen(kEtcDir "/" TEXPREP_PACK_NAME, "rb");
+	if (!f) return;
+	setvbuf(f, nullptr, _IONBF, 0);
+	std::vector<uint8_t> buf;
+	buf.reserve(kPrefetchRange);
+	for (;;) {
+		std::pair<uint64_t, std::string> job;
+		{
+			std::unique_lock<std::mutex> l(s_pfLock);
+			s_pfWake.wait(l, [] { return !s_pfQueue.empty(); });
+			job = s_pfQueue.front();
+		}
+		pfLoad(job.first, job.second, f, buf);
+		std::lock_guard<std::mutex> l(s_pfLock);
+		s_pfQueue.erase(s_pfQueue.begin());
+	}
+}
+// Archives the game opens once, at boot, whose textures are made again after every stage change
+// (the textures go with the stage): read ahead again with each archive opened after them. In
+// Delfino Plaza 45 of 57 textures still read singly were theirs (game_6: the HUD and menus).
+static void pfQueueLocked(uint64_t name, const char* path) {
+	bool known = false;
+	for (const TexprepPackGroup& x : s_packGroups) known |= x.name == name;
+	if (known && !pfHas(name)) s_pfQueue.emplace_back(name, path);
+}
+// The game opens a disc file (main.cpp's DVD wraps): its textures read ahead, if the pack has them.
+extern "C" void GX3DS_PackPrefetch(const char* path) {
+	if (!path || (!s_plainMode && !s_etc1On)) return;
+	etcPackOpen();
+	if (!s_etcPack || s_packGroups.empty()) return;
+	const uint64_t name = texprepNameHash(path);
+	bool known = false;
+	for (const TexprepPackGroup& x : s_packGroups) known |= x.name == name;
+	if (!known) return;
+	std::lock_guard<std::mutex> l(s_pfLock);
+	if (pfHas(name)) return;
+	const size_t before = s_pfQueue.size();
+	bool shared = false;
+	for (const char* sh : kPfShared) shared |= texprepNameHash(sh) == name;
+	if (!shared)  // (first, so the archive opened is the newest set, the last the budget frees)
+		for (const char* sh : kPfShared) pfQueueLocked(texprepNameHash(sh), sh);
+	s_pfQueue.emplace_back(name, path);
+	if (s_pfQueue.size() == before) return;
+	if (!s_pfStarted) {
+		s_pfStarted = true;
+		std::thread(pfThread).detach();
+	}
+	s_pfWake.notify_one();
+}
+// Sets no longer wanted freed (s_pfLock held; render thread), and taken textures' bytes when
+// linear memory runs low.
+static void pfAgeLocked() {
+	if (!s_pfSets.empty() && pica_linear_free() < kPrefetchLow) pfFreeTakenLocked(pfHeldLocked(), 0);
+	for (size_t i = 0; i < s_pfSets.size();) {
+		PrefetchSet* s = s_pfSets[i];
+		if (s->bytes == 0 ||
+		    (!s->shared && (s_rFrames - s->madeFrame > kPrefetchOld || (s->hits && s_rFrames - s->usedFrame > kPrefetchIdle)))) {
+			pfFreeSet(s);
+			s_pfSets.erase(s_pfSets.begin() + i);
+		} else {
+			i++;
+		}
+	}
+}
+// n bytes of the pack at e's offset into dst: from what was read ahead (and freed there), else
+// from the SD card.
+static bool packRead(const TexprepPackEntry& e, void* dst, uint32_t n) {
+	{
+		std::lock_guard<std::mutex> l(s_pfLock);
+		pfAgeLocked();
+		for (PrefetchSet* s : s_pfSets) {
+			auto it = std::lower_bound(s->items.begin(), s->items.end(), e.offset,
+			                           [](const PrefetchItem& x, uint32_t o) { return x.off < o; });
+			if (it == s->items.end() || it->off != e.offset || !it->data || n > it->bytes) continue;
+			memcpy(dst, it->data, n);
+			if (!it->taken) it->taken = true, s->taken += it->bytes;
+			s->usedFrame = s_rFrames;
+			s->hits++;
+			s_pfHits++;
+			return true;
+		}
+		if (!s_pfSets.empty() || !s_pfQueue.empty()) s_pfMisses++;
+	}
+	return fseek(s_etcPack, long(e.offset), SEEK_SET) == 0 && fread(dst, 1, n, s_etcPack) == n;
 }
 // The encode of j, or null; *low: the pack has it, but under etc1_min_quality (keep it decoded).
 static uint8_t* etcLoad(const EtcJob& j, bool* low) {
@@ -1397,7 +1671,7 @@ static uint8_t* etcLoad(const EtcJob& j, bool* low) {
 				return nullptr;
 			}
 			uint8_t* b = static_cast<uint8_t*>(malloc(n));
-			if (b && (fseek(s_etcPack, long(it->offset), SEEK_SET) != 0 || fread(b, 1, n, s_etcPack) != n)) free(b), b = nullptr;
+			if (b && !packRead(*it, b, n)) free(b), b = nullptr;
 			return b;
 		}
 	}
@@ -1421,9 +1695,44 @@ static uint8_t* pictureLoad(uint64_t hash, uint32_t* w, uint32_t* h) {
 	     it != s_etcPackIndex.end() && it->hash == hash; ++it) {
 		if (it->alpha != TEXPREP_PICTURE || it->bytes != uint32_t(it->pw) * it->ph * 4) continue;
 		uint8_t* b = static_cast<uint8_t*>(malloc(it->bytes));
-		if (b && (fseek(s_etcPack, long(it->offset), SEEK_SET) != 0 || fread(b, 1, it->bytes, s_etcPack) != it->bytes))
-			free(b), b = nullptr;
+		if (b && !packRead(*it, b, it->bytes)) free(b), b = nullptr;
 		*w = it->pw, *h = it->ph;
+		return b;
+	}
+	return nullptr;
+}
+// settings.txt pack_textures (#169): a texture the pack holds in its final form (TEXPREP_PLAIN,
+// texconv.h: the same bytes textureForMap would make, made ahead by the texture pass) taken from it
+// instead of decoded and converted here: on (1), off (0), or check (2): made here as always, and
+// compared byte for byte with the pack's, for testing. Only under the settings the pack is made
+// with (TexconvOptions' defaults; main.cpp says when they differ).
+extern "C" void GX3DS_SetPackTextures(int mode) { s_plainMode = mode; }
+// Whether the texture settings are the ones the pack is made with (main.cpp, after setting them all).
+extern "C" int GX3DS_PackSettingsMatch() {
+	const TexconvOptions o;
+	s_plainSettings = s_tex16 == o.tex16 && s_tex4 == o.tex4 && s_rgb5a3Rgba4 == o.rgb5a3Rgba4 && s_hudHalf == o.hudHalf &&
+	                  s_hudRgba4 == o.hudRgba4 && s_mips == o.mips && s_texReduce == o.reduce;
+	return s_plainSettings;
+}
+struct PlainWant {
+	uint64_t hash;
+	uint8_t kind, levels, extra;
+	bool half;
+	uint32_t pw, ph;
+};
+// The pack's entry for want: its head and texels (malloc'd, *bytes long), or null.
+static uint8_t* plainLoad(const PlainWant& want, const TexprepPackEntry** entry) {
+	if (!s_etcPackTried) etcPackOpen();
+	if (!s_etcPack) return nullptr;
+	const TexprepPackEntry key{want.hash, 0, 0, 0, 0, 0, 0, 0};
+	for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
+	     it != s_etcPackIndex.end() && it->hash == want.hash; ++it) {
+		if (it->alpha != want.kind || it->pw != want.pw || it->ph != want.ph || it->levels != want.levels ||
+		    ((it->quality >> 8) & 15) != want.extra || bool((it->quality >> 12) & 1) != want.half || it->bytes < sizeof(TexprepPlainHead))
+			continue;
+		uint8_t* b = static_cast<uint8_t*>(malloc(it->bytes));
+		if (b && !packRead(*it, b, it->bytes)) free(b), b = nullptr;
+		*entry = &*it;
 		return b;
 	}
 	return nullptr;
@@ -1996,6 +2305,7 @@ static int smallTexFormat(const uint8_t* px, size_t n, uint32_t fmt, uint32_t tl
 	if (opaque) return fit565 ? PICA_TF_RGB565 : fit5551 ? PICA_TF_RGBA5551 : fit4 ? PICA_TF_RGBA4 : PICA_TF_RGB8;
 	if (alpha1 && fit5551) return PICA_TF_RGBA5551;
 	if (fit4) return PICA_TF_RGBA4;
+	if (s_rgb5a3Rgba4 && (fmt == 5 || ((fmt == 8 || fmt == 9 || fmt == 10) && tlutFmt == 2))) return PICA_TF_RGBA4;  // (texture_rgb5a3)
 	return PICA_TF_RGBA8;
 }
 
@@ -2259,6 +2569,59 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 	}
 	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
+	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
+	PlainWant plain{};
+	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && !i8Direct && top == 0 && !s_mapOn &&
+	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
+	if (plainCan) {
+		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
+		plain = PlainWant{dh, uint8_t(persp3d ? TEXPREP_PLAIN : TEXPREP_PLAIN_2D), uint8_t(levels > 1 ? levels : 1 + extra),
+		                  uint8_t(levels > 1 ? 0 : extra), wantHalf, wantHalf ? pw >> 1 : pw, wantHalf ? ph >> 1 : ph};
+	}
+	if (plainCan && s_plainMode == 1) {
+		const uint64_t t0 = svcGetSystemTick();
+		const TexprepPackEntry* pe = nullptr;
+		uint8_t* blob = plainLoad(plain, &pe);
+		if (!blob) {
+			s_plainMissing++;
+		} else {
+			const int ptf = pe->quality & 0xFF;
+			TexprepPlainHead hd;
+			memcpy(&hd, blob, sizeof hd);
+			if (e.tex) {
+				s_texBytes -= pica_tex_bytes(e.tex);
+				pica_tex_free(e.tex);
+			}
+			e.tex = plain.levels > 1 ? pica_tex_create_mip(plain.pw, plain.ph, plain.levels, 0.f, ptf) : pica_tex_create_fmt(plain.pw, plain.ph, ptf);
+			if (!e.tex) {
+				free(blob);
+				s_texCache.erase(key);
+				return nullptr;
+			}
+			const uint8_t* q = blob + sizeof hd;
+			const uint8_t* const end = blob + pe->bytes;
+			for (int l = 0; l < plain.levels; l++) {
+				uint32_t n = 0;
+				pica_tex_level_data(e.tex, l, &n);
+				if (q + n > end) break;
+				pica_tex_upload_level_raw(e.tex, l, q);
+				q += n;
+			}
+			free(blob);
+			if (extra) pica_tex_level0_only(e.tex);
+			pica_tex_set_vram_skip(e.tex, e.reduce);
+			s_texAvg[e.tex] = hd.avg;
+			s_texMinA[e.tex] = hd.minA;
+			e.levels = levels, e.half = plain.half, e.top = 0, e.extra = uint8_t(extra), e.movie = -1;
+			e.dataHash = dh, e.tlutHash = th, e.uploadFrame = s_rFrames, e.serial = ++s_texSerial;
+			s_texBytes += pica_tex_bytes(e.tex);
+			s_texUploads++;
+			s_plainLoads++;
+			s_plainTicks += svcGetSystemTick() - t0;
+			evictTextures();
+			return e.tex;
+		}
+	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
@@ -2404,6 +2767,39 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.uploadFrame = s_rFrames;
 	e.serial = ++s_texSerial;
 	s_texUploads++;
+	if (plainCan && s_plainMode == 2) {  // pack_textures = check: the pack's against this upload, byte for byte
+		const TexprepPackEntry* pe = nullptr;
+		uint8_t* blob = plainLoad(plain, &pe);
+		if (!blob) {
+			s_plainMissing++;
+		} else {
+			TexprepPlainHead hd;
+			memcpy(&hd, blob, sizeof hd);
+			bool same = (pe->quality & 0xFF) == pica_tex_format(e.tex) && hd.avg == s_texAvg[e.tex] && hd.minA == s_texMinA[e.tex];
+			const uint8_t* q = blob + sizeof hd;
+			uint32_t at = 0, n = 0;
+			for (int l = 0; l < plain.levels && same; l++) {
+				const void* d = pica_tex_level_data(e.tex, l, &n);
+				if (!d || q + n > blob + pe->bytes || memcmp(d, q, n) != 0) {
+					same = false;
+					for (uint32_t i = 0; d && i < n && q + i < blob + pe->bytes; i++)
+						if (static_cast<const uint8_t*>(d)[i] != q[i]) {
+							at = i;
+							break;
+						}
+				}
+				q += n;
+			}
+			if (same) {
+				s_plainSame++;
+			} else if (s_plainDiffer++ < 40) {
+				fprintf(stderr, "[pack] %ux%u GX%u %s texture %016llx differs from the pack's: format %d/%d, avg %08lx/%08lx, levels %d, first byte %lu\n",
+				        unsigned(w), unsigned(h), unsigned(fmt), persp3d ? "3D" : "2D", (unsigned long long)dh, pica_tex_format(e.tex),
+				        int(pe->quality & 0xFF), (unsigned long)s_texAvg[e.tex], (unsigned long)hd.avg, int(plain.levels), (unsigned long)at);
+			}
+			free(blob);
+		}
+	}
 	// etc1_textures: a CMPR texture without the game's levels, not a 2D picture nor rewritten lately,
 	// to the worker (its level 0 as uploaded, and how many levels below it).
 	// Its encode from the SD card when one was kept, swapped in at once; else made on the worker
