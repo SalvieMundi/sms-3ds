@@ -2001,6 +2001,7 @@ static void stageSweep(uint32_t from, const char* when) {
 			++it;
 		}
 	}
+	pica_readback_stage_sweep();
 	fprintf(stderr, "[gx] new stage, %s: %u copy textures (%u KB) and %u cached textures (%u KB) of the stages before freed, "
 	        "%u and %u kept\n", when, nc, kc, nt, kt, unsigned(s_efbCopies.size()), unsigned(s_texCache.size()));
 }
@@ -11865,6 +11866,24 @@ static void renderCopy(const CopyRec* cr) {
 				// front half, not the hardware's 32-byte tile units).
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
 				pica_efb_readback_tag(d, s_rFrames);
+				// readback_tiles (#79): converted only where the map changed, unless the game wrote its
+				// memory since the last readback (a new stage sets the map up again; readbacks write it
+				// unstamped). Unknown, or no stamps to go by: whole.
+				{
+					struct RbClock { const void* dest; uint32_t clock; };
+					static RbClock s_rbClock[16];
+					static uint32_t s_rbClockNext;
+					const size_t bytes = size_t((dh + 3) / 4) * size_t((dw + 7) / 8) * 32;
+					RbClock* k = nullptr;
+					for (RbClock& e : s_rbClock)
+						if (e.dest == d) k = &e;
+					if (!k || !unwrittenSince(d, bytes, k->clock)) pica_efb_readback_full(d);
+					if (!k) {
+						k = &s_rbClock[s_rbClockNext++ % 16];
+						k->dest = d;
+					}
+					k->clock = writeClock();
+				}
 			}
 			logCopyKind(c, ctrl, pix);
 		}

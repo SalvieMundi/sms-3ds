@@ -47,6 +47,7 @@ void pica_set_vram_check(int on);
 void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
 void pica_set_readback_dumps(int on);
+void pica_set_readback_tiles(int on);
 void pica_set_overlap(int on);
 void pica_set_big_ring(int on);
 void pica_set_copy_arena_kb(uint32_t kb);
@@ -1748,6 +1749,12 @@ static void* game_thread(void*)
 		if (setting_value(kAutoPath, "map_same", v, sizeof v) && strcmp(v, "off") == 0) {
 			GX3DS_SetMapSame(0);
 			fprintf(stderr, "[3ds] autorun.txt: goop map copies made every frame (map_same)\n");
+		}
+		// autorun.txt readback_tiles = off: goop maps' readbacks converted whole every time, as before
+		// they were converted by the tiles that changed (#79; testing, A/B runs).
+		if (setting_value(kAutoPath, "readback_tiles", v, sizeof v) && strcmp(v, "off") == 0) {
+			pica_set_readback_tiles(0);
+			fprintf(stderr, "[3ds] autorun.txt: goop readbacks converted whole (readback_tiles)\n");
 		}
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
