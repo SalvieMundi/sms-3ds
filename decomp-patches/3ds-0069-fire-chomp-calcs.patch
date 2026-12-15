@@ -1,0 +1,227 @@
+--- a/include/Enemy/FireWanwan.hpp
++++ b/include/Enemy/FireWanwan.hpp
+@@ -294,6 +294,14 @@
+ 	/* 0x1FC */ Mtx unk1FC;
+ 	/* 0x22C */ JGeometry::TVec3<f32> mRipplePos;
+ 	/* 0x238 */ TLerpControl* unk238;
++#if defined(__3DS__)
++	// 3DS port (#191, decomp patch 3ds-0069): perform's own skeleton calcs.
++	void calc3ds(u32 cue);
++	bool calcInputs3ds(f32* inputs);
++	u32 m3dsJoints;     // the joints the movement ticks read: the tail's and centre's paths
++	bool m3dsCalcKnown; // the skeleton is m3dsCalcInputs' full calc
++	f32 m3dsCalcInputs[18];
++#endif
+ };
+ 
+ DECLARE_NERVE(TNerveFireWanwanGraphWander, TLiveActor);
+--- a/libs/JSystem/include/JSystem/J3D/J3DGraphAnimator/J3DModel.hpp
++++ b/libs/JSystem/include/JSystem/J3D/J3DGraphAnimator/J3DModel.hpp
+@@ -309,6 +309,16 @@
+ 	MtxPtr getBaseTRMtx() { return unk20; }
+ 	void setBaseTRMtx(Mtx m) { MTXCopy(m, unk20); }
+ 	void setBaseScale(const Vec& scale) { unk14 = scale; }
++#if defined(__3DS__)
++	// 3DS port (#191, decomp patch 3ds-0069): the base scale, for callers that compare a calc's
++	// inputs with the last one's.
++	const Vec& getBaseScale3ds() const { return unk14; }
++	// Calcs only the joints whose bit is set in `mask` (each joint's parent set too), with the
++	// same steps calc() takes for them, for callers that read only those joints until the next
++	// full calc. Returns false, having done nothing, if the model has steps calc() takes besides
++	// its joints and weighted matrices (deformers, a calc callback).
++	bool calcJoints3ds(u32 mask);
++#endif
+ 
+ 	virtual ~J3DModel();
+ 
+--- a/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
+@@ -1092,6 +1092,55 @@
+ 		unkC(this, 0);
+ }
+ 
++#if defined(__3DS__)
++// recursiveCalc's walk (J3DJoint.cpp), entering only the joints in the mask: each joint is
++// calculated from its parent's state alone, so the joints it reaches come out as a full walk
++// leaves them.
++static void J3DCalcJoints3ds(J3DNode* node, u32 mask)
++{
++	for (; node; node = node->getYounger()) {
++		if (!((mask >> ((J3DJoint*)node)->getJntNo()) & 1))
++			continue;
++		Mtx mtx;
++		MTXCopy(J3DSys::mCurrentMtx, mtx);
++		const Vec s       = J3DSys::mCurrentS;
++		const Vec parentS = J3DSys::mParentS;
++		node->calcIn();
++		if (node->getCallBack())
++			node->getCallBack()(node, 0);
++		J3DCalcJoints3ds(node->getChild(), mask);
++		MTXCopy(mtx, J3DSys::mCurrentMtx);
++		J3DSys::mCurrentS = s;
++		J3DSys::mParentS  = parentS;
++		node->calcOut();
++		if (node->getCallBack())
++			node->getCallBack()(node, 1);
++	}
++}
++
++bool J3DModel::calcJoints3ds(u32 mask)
++{
++	if (unk9C || mDeformData || unk90 || unk94 || mSkinDeform || unkC)
++		return false;
++
++	j3dSys.setModel(this);
++	if (checkFlag(4))
++		j3dSys.onFlag(0x4);
++	else
++		j3dSys.offFlag(0x4);
++	if (checkFlag(0x8))
++		j3dSys.onFlag(0x8);
++	else
++		j3dSys.offFlag(0x8);
++	mVertexBuffer->frameInit();
++	j3dSys.setCurrentMtxCalc(mModelData->getMtxCalc());
++	mModelData->getMtxCalc()->init(unk14, unk20);
++	j3dSys.setTexture(mModelData->getTexture());
++	J3DCalcJoints3ds(mModelData->getRootNode(), mask);
++	return true;
++}
++#endif
++
+ void J3DModel::entry()
+ {
+ 	SMS3DS_MODEL_ENTRY_TIMER();
+--- a/src/Enemy/fireWanwan.cpp
++++ b/src/Enemy/fireWanwan.cpp
+@@ -844,6 +844,10 @@
+     , mApproachRumbleTimer(0)
+     , mHungTailRumbleTimer(0)
+     , unk1B8(nullptr)
++#if defined(__3DS__)
++    , m3dsJoints(0)
++    , m3dsCalcKnown(false)
++#endif
+ {
+ }
+ 
+@@ -1258,8 +1262,16 @@
+ 	TSmallEnemy::perform(cue, graphics);
+ 	if (!(cue & CUE_CALC_ANIM)) {
+ 		calcRootMatrix();
++#if defined(__3DS__)
++		calc3ds(cue);
++#else
+ 		mMActor->calc();
++#endif
+ 	}
++#if defined(__3DS__)
++	else
++		m3dsCalcKnown = false; // the animation's frame moved, or it was calculated elsewhere
++#endif
+ 
+ 	if (cue & CUE_CALC_ANIM) {
+ 		emitEffects();
+@@ -1270,6 +1282,102 @@
+ 		unk194->perform(cue, graphics);
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (#191, decomp patch 3ds-0069). perform calculates the whole skeleton on every cue but
++// the animation's (four movement ticks, the view's and the draw's), which costs a Chomp's
++// keeper the most of any culled actor. Two exact savings:
++// - a calc whose inputs are those of the last full calc is left out: the skeleton already holds
++//   its result (the draw's calc after the view's);
++// - a movement tick calculates only the joints that the movement reads before the next full
++//   calc: the tail's (getTailMtx: the tail's hit and particles) and the centre's (effects,
++//   ripples), and their parents. The rest (and the weighted matrices) wait for the view's calc.
++// Both only with a plain animation (one BCK, no blend, no sub-animations or BLK), whose
++// updateIn sets state and changes none. Readers checked: a frame runs the view's cue, the
++// draw's, the four movement ticks, then the animation's, whose full calc (TLiveActor::perform,
++// on screen) comes before the next viewCalc and draw; the enemy manager's copied matrices come
++// from its own table. Checked in Azahar against a full calc each time: no matrix different.
++#include <string.h>
++
++static u32 FireWanwanJointPath3ds(J3DNode* node, int target)
++{
++	for (; node; node = node->getYounger()) {
++		const int no = ((J3DJoint*)node)->getJntNo();
++		if (no >= 32 || node->getCallBack())
++			return 0;
++		if (no == target)
++			return 1u << no;
++		if (u32 below = FireWanwanJointPath3ds(node->getChild(), target))
++			return below | (1u << no);
++	}
++	return 0;
++}
++
++static bool FireWanwanNoCallBacks3ds(J3DNode* node)
++{
++	for (; node; node = node->getYounger())
++		if (node->getCallBack() || !FireWanwanNoCallBacks3ds(node->getChild()))
++			return false;
++	return true;
++}
++
++bool TFireWanwan::calcInputs3ds(f32* inputs)
++{
++	MActor* actor = mMActor;
++	if (actor->unk10)
++		return false;
++	MActorAnmBase** anm = actor->mAnmByType;
++	MActorAnmBck* bck   = anm ? (MActorAnmBck*)anm[ANM_TYPE_BCK] : nullptr;
++	if (anm && anm[ANM_TYPE_BLK] && anm[ANM_TYPE_BLK]->getCurIdx() >= 0)
++		return false;
++	if (bck && bck->getCurIdx() >= 0 && bck->getMtxCalcType() != MACTOR_MTX_CALC_BASIC
++	    && bck->getMtxCalcType() != MACTOR_MTX_CALC_SOFTIMAGE)
++		return false;
++	J3DModel* model = getModel();
++	memcpy(inputs, model->getBaseTRMtx(), sizeof(Mtx));
++	memcpy(inputs + 12, &model->getBaseScale3ds(), sizeof(Vec));
++	const bool on = bck && bck->getCurIdx() >= 0;
++	inputs[15]    = on ? (f32)bck->getCurIdx() : -1.0f;
++	inputs[16]    = on ? bck->getFrameCtrl()->getFrame() : 0.0f;
++	inputs[17]    = on ? (f32)bck->getMtxCalcType() : 0.0f;
++	return true;
++}
++
++void TFireWanwan::calc3ds(u32 cue)
++{
++	J3DModel* model = getModel();
++	if (!m3dsJoints) {
++		J3DNode* root    = model->getModelData()->getRootNode();
++		const u32 tail   = FireWanwanJointPath3ds(root, mTailJntIndex);
++		const u32 centre = FireWanwanJointPath3ds(root, mCenterJointIdx);
++		m3dsJoints = tail && centre && FireWanwanNoCallBacks3ds(root) ? tail | centre : ~0u;
++	}
++
++	f32 inputs[18];
++	const bool plain = mMActor->unk39 && calcInputs3ds(inputs);
++	if (plain && m3dsCalcKnown && memcmp(inputs, m3dsCalcInputs, sizeof inputs) == 0)
++		return;
++
++	// Three of the four movement ticks' cues carry gate bits.
++	if (plain && (cue & ~(CUE_MOVEMENT_GATE_A | CUE_MOVEMENT_GATE_B)) == CUE_MOVE
++	    && m3dsJoints != ~0u) {
++		mMActor->updateIn();
++		const bool part = model->calcJoints3ds(m3dsJoints);
++		if (!part)
++			model->calc();
++		mMActor->updateOut();
++		m3dsCalcKnown = !part;
++		if (!part)
++			memcpy(m3dsCalcInputs, inputs, sizeof inputs);
++		return;
++	}
++
++	mMActor->calc();
++	m3dsCalcKnown = plain;
++	if (plain)
++		memcpy(m3dsCalcInputs, inputs, sizeof inputs);
++}
++#endif
++
+ static inline MtxPtr FireWanwanBaseTRMtx(const TFireWanwan* p)
+ {
+ 	J3DModel* model = p->getModel();
