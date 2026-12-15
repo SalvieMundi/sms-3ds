@@ -458,6 +458,14 @@ void pica_set_gpu_check(int on);
 /* Readbacks of one-channel maps packed four texels to a pixel on the GPU before they are fetched
  * (on by default; off: fetched as RGBA8, as before: for A/B runs). */
 void pica_set_readback_pack(int on);
+/* Packed readbacks compared with the map's last on the GPU and converted only in the tiles that
+ * changed (#79; on by default; off: converted whole, for A/B runs). */
+void pica_set_readback_tiles(int on);
+/* The destination of this frame's readback was written by the CPU since its last readback (the
+ * stage set it up again): it is converted whole, not only where the map changed. */
+void pica_efb_readback_full(const void* dest);
+/* A new stage: the readbacks' pack, mask and scratch targets not used in this frame freed. */
+void pica_readback_stage_sweep(void);
 /* Quitting: no more GPU work is submitted from any thread after this. */
 void pica_request_stop(void);
 
