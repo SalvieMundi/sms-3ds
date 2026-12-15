@@ -1,0 +1,117 @@
+--- a/include/Strategic/ObjHitCheck.hpp
++++ b/include/Strategic/ObjHitCheck.hpp
+@@ -50,6 +50,14 @@
+ 	/* 0x0 */ TObjCheckList unk0[256];
+ 	/* 0x800 */ TObjCheckList* unk800;
+ 	/* 0x804 */ u32 unk804;
++#if defined(__3DS__)
++	// 3DS port: each bucket's actors that start in it (their first bucket), in
++	// the same order as in the full list. See checkAndEntryGroup.
++	TObjCheckList* m3dsFirst[256];
++	TObjCheckList* m3dsFirstPool;
++	u32 m3dsFirstNum;
++	void entryFirst3ds(u32 bucket, u32 entered);
++#endif
+ };
+ 
+ #endif
+--- a/src/Strategic/ObjHitCheck.cpp
++++ b/src/Strategic/ObjHitCheck.cpp
+@@ -167,6 +167,28 @@
+ 	return i & 0xff;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port: an actor spans several buckets (about 8), and two actors that
++// share a run of buckets met again in each one of them: 67-92% of the pairs
++// walked on a tour were such repeats. A repeat cannot change anything, as
++// positions, radii and flags stay put during the check and
++// suffererIsInAttackArea refuses a sufferer it already holds (or any, when
++// full). Two actors first meet where one of them starts: in the walker's
++// first bucket, which still walks the whole list, or in the other's, which
++// the walker finds in the bucket's list of actors starting there. So in its
++// other buckets the walker walks only that list: every pair is checked where
++// the game first checked it, in the same order, and only repeats go.
++void TObjHitCheck::entryFirst3ds(u32 bucket, u32 entered)
++{
++	if (unk804 == entered)
++		return;  // entryActor left it out
++	TObjCheckList* node = &m3dsFirstPool[m3dsFirstNum++];
++	node->unk4          = unk800[entered].unk4;
++	node->unk0          = m3dsFirst[bucket];
++	m3dsFirst[bucket]   = node;
++}
++#endif
++
+ // TODO: the iterator temporaries sit 0x14 high and two checkDistance
+ // argument registers swap. Inert: a named children reference (frame -8),
+ // getEntryRadius() (+8), raw/accessor positions in checkActorsInList.
+@@ -183,10 +205,21 @@
+ 		u32 e;
+ 		u32 i = getTableIndex((*it)->mPosition, (*it)->mEntryRadius, &e);
+ 
++#if defined(__3DS__)
++		const u32 first = i;
++		while (i != e) {
++			checkActorsInList(*it, i == first ? unk0[i].unk0 : m3dsFirst[i]);
++
++			const u32 entered = unk804;
++			entryActor(*it, &unk0[i]);
++			if (i == first)
++				entryFirst3ds(i, entered);
++#else
+ 		while (i != e) {
+ 			checkActorsInList(*it, unk0[i].unk0);
+ 
+ 			entryActor(*it, &unk0[i]);
++#endif
+ 
+ 			if (i == 0xff)
+ 				i = 0;
+@@ -215,8 +248,18 @@
+ 		u32 e;
+ 		u32 i = getTableIndex((*it)->getPosition(), (*it)->getEntryRadius(), &e);
+ 
++#if defined(__3DS__)
++		const u32 first = i;
++#endif
+ 		while (i != e) {
++#if defined(__3DS__)
++			const u32 entered = unk804;
++			entryActor(*it, &unk0[i]);
++			if (i == first)
++				entryFirst3ds(i, entered);
++#else
+ 			entryActor(*it, &unk0[i]);
++#endif
+ 
+ 			if (i == 0xff)
+ 				i = 0;
+@@ -336,6 +379,11 @@
+ 		unk0[i].unk0 = nullptr;
+ 
+ 	unk804 = 0;
++#if defined(__3DS__)
++	for (int i = 0; i < 256; ++i)
++		m3dsFirst[i] = nullptr;
++	m3dsFirstNum = 0;
++#endif
+ }
+ 
+ TObjHitCheck::TObjHitCheck()
+@@ -350,9 +398,15 @@
+ 		if (sms_mod_word(0x8021B354, &w) && (w & 0xFFFF0000) == 0x38E00000)
+ 			count = (u32)(s32)(s16)(w & 0xFFFF);
+ 		unk800 = new TObjCheckList[count];
++#if defined(__3DS__)
++		m3dsFirstPool = new TObjCheckList[count];  // one per actor at most, so no more than unk800
++#endif
+ 	}
+ #else
+ 	unk800 = new TObjCheckList[7000];
++#if defined(__3DS__)
++	m3dsFirstPool = new TObjCheckList[7000];
++#endif
+ #endif
+ 	unk804 = 0;
+ 	initTable();
