@@ -5702,6 +5702,15 @@ struct TevCacheEntry {
 	uint32_t usedFrame;  // the render frame it was last found in (s_rFrames)
 };
 static SlabMap<uint64_t, TevCacheEntry> s_tevCache;
+// The entries last found, in front of s_tevCache (its lookup cost 0.4-0.7 ms a frame on a console).
+// An entry stays where it is until erased; erasing makes every slot stale (s_tevFrontGen).
+struct TevFront {
+	uint64_t key;
+	TevCacheEntry* e;
+	uint32_t gen;
+};
+static TevFront s_tevFront[256];
+static uint32_t s_tevFrontGen = 1;
 
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
@@ -5717,33 +5726,29 @@ static void perfHostMemory() {
 static const size_t kTevCacheMax = 1024;
 
 
-static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, const PicaState& pre, bool debug,
-                            PicaTex* const ptex[kMaxPairs]) {
-	uint64_t h = 1469598103934665603ull;
-	auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; };
-	mix(rs.bp[BP_GENMODE]);
-	for (int i = 0; i < 32; i++) mix(rs.bp[BP_TEV_COLOR_ENV + i]);
-	for (int i = 0; i < 8; i++) mix(rs.bp[BP_TREF + i]);
-	for (int i = 0; i < 8; i++) mix(rs.bp[BP_TEV_KSEL + i]);
-	for (int i = 0; i < 8; i++) mix(rs.bp[BP_TEV_REG + i]);
-	for (int i = 0; i < 8; i++) mix(rs.kreg[i]);
-	for (int c = 0; c < 2; c++) {
-		mix(rs.xfReg[XFR_COLOR0CTRL + c]);
-		mix(rs.xfReg[XFR_ALPHA0CTRL + c]);
-		mix(rs.xfReg[XFR_MAT0 + c]);
-	}
-	mix(r_fmt);
+static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug, PicaTex* const ptex[kMaxPairs]) {
+	// The TEV registers (BP 0xC0-0xE7: colour and alpha stages, then the TEV registers), konst
+	// selections, orders and konst colours, hashed as blocks with the 32-bit hash; then the few
+	// registers the draw's PICA state is worked out from (currentPicaState, alphaTest), raw, so a hit
+	// takes the entry's state without working it out. (The key once hashed that state bytewise with a
+	// 64-bit FNV step per word, about 115 dependent 64-bit multiplies: ~1 ms a frame on a console.)
+	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 40 * sizeof rs.bp[0]);
+	h = hashBytes(&rs.bp[BP_TEV_KSEL], 8 * sizeof rs.bp[0], h);
+	h = hashBytes(&rs.bp[BP_TREF], 8 * sizeof rs.bp[0], h);
+	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
 	uint32_t white = 0;
 	for (int p = 0; p < nPairs; p++) white |= uint32_t(pwhite[p]) << p;
-	mix(white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24);
+	const float rows = efbRowScale();
+	uint32_t rowBits;
+	memcpy(&rowBits, &rows, 4);
+	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
+	                      rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
+	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
+	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
+	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24 | uint32_t(s_mapOn) << 25};
+	h = hashBytes(m, sizeof m, h);
 	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
-		for (int p = 0; p < nPairs; p++) mix(uint64_t(uintptr_t(ptex[p])));
-	const uint8_t* b = reinterpret_cast<const uint8_t*>(&pre);
-	for (size_t i = 0; i < sizeof pre; i += 8) {
-		uint64_t w = 0;
-		memcpy(&w, b + i, sizeof pre - i < 8 ? sizeof pre - i : 8);
-		mix(w);
-	}
+		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
 	return h;
 }
 
@@ -8210,10 +8215,7 @@ static void drawTriangles() {
 		}
 		perfTev0 = perfTick();
 
-		memset(&st, 0, sizeof st);  // the PICA side compares states bytewise
-		currentPicaState(st);
-		alphaTest(st);
-		const uint64_t tevKey = tevCacheKey(pwhite, tev.nPairs, st, debug, ptex);
+		const uint64_t tevKey = tevCacheKey(pwhite, tev.nPairs, debug, ptex);
 		// The last batch's entry when the key repeats (the map's elements stay where they are until it
 		// is cleared), else a lookup.
 		static uint64_t s_lastTevKey;
@@ -8222,8 +8224,16 @@ static void drawTriangles() {
 		if (s_lastTevEntry && tevKey == s_lastTevKey) {
 			hitEntry = s_lastTevEntry;
 		} else {
-			auto tevHit = s_tevCache.find(tevKey);
-			if (tevHit != s_tevCache.end()) hitEntry = &tevHit->second;
+			TevFront& f = s_tevFront[(tevKey ^ tevKey >> 32) & 255];
+			if (f.gen == s_tevFrontGen && f.key == tevKey) {
+				hitEntry = f.e;
+			} else {
+				auto tevHit = s_tevCache.find(tevKey);
+				if (tevHit != s_tevCache.end()) {
+					hitEntry = &tevHit->second;
+					f = TevFront{tevKey, &tevHit->second, s_tevFrontGen};
+				}
+			}
 		}
 		const bool cached = hitEntry != nullptr;
 		if (cached) {
@@ -8239,6 +8249,11 @@ static void drawTriangles() {
 		s_tevPartTicks[1] += tevT1 - perfTev0;
 		if (cached) s_tevHits++;
 		else s_tevMisses++;
+		if (!cached) {  // the state the setup is translated with (a hit's is the entry's)
+			memset(&st, 0, sizeof st);  // the PICA side compares states bytewise
+			currentPicaState(st);
+			alphaTest(st);
+		}
 		if (cached) {
 		} else if (debug) {
 			tev.nUnits = 0;
@@ -8287,6 +8302,7 @@ static void drawTriangles() {
 					it = it->second.usedFrame + 2 < s_rFrames ? s_tevCache.erase(it) : std::next(it);
 				if (s_tevCache.size() >= kTevCacheMax) s_tevCache.clear();
 				s_lastTevEntry = nullptr;
+				s_tevFrontGen++;
 				s_tevClears++;
 			}
 			TevCacheEntry& e = s_tevCache[tevKey];
