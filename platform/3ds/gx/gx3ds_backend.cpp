@@ -8100,6 +8100,7 @@ static void drawTriangles() {
 		int opaque;
 		uint32_t gen, fmt, frame;
 		TevSetup tev;
+		const TevSetup* tp;  // the setup drawn with: a TEV cache entry's (in place), or tev
 		PicaTex* ptex[kMaxPairs];
 		const EfbCopy* pcopy[kMaxPairs];
 		bool pwhite[kMaxPairs];
@@ -8126,7 +8127,11 @@ static void drawTriangles() {
 	if (same && !s_fpCheck) {
 		s_drawsFast++;
 	} else {
-		if (same) s_fpOld = s_fp;
+		if (same) {
+			s_fpOld = s_fp;
+			s_fpOld.tev = *s_fp.tp;  // its contents: an entry may be gone by the comparison
+			s_fpOld.tp = &s_fpOld.tev;
+		}
 		else if (++s_stGen == 0) s_stGen = 1;
 		memset(ptex, 0, sizeof ptex);
 		memset(pcopy, 0, sizeof pcopy);
@@ -8236,9 +8241,11 @@ static void drawTriangles() {
 			}
 		}
 		const bool cached = hitEntry != nullptr;
+		s_fp.tp = cached ? &hitEntry->tev : &tev;
 		if (cached) {
 			const_cast<TevCacheEntry*>(hitEntry)->usedFrame = s_rFrames;
-			tev = hitEntry->tev;
+			// (Its setup is read where it is, s_fp.tp: copying it was ~4 us a hit on a console, its
+			// cache lines missed.)
 			st = hitEntry->st;
 			translated = hitEntry->translated;
 			dumpId = hitEntry->dumpId;
@@ -8315,14 +8322,15 @@ static void drawTriangles() {
 			e.translated = translated;
 			e.dumpId = 0;
 		}
+		const TevSetup* tu = s_fp.tp;
 		static const uint8_t kWrap[4] = {0, 2, 3, 2};  // clamp, repeat, mirror -> GPU_TEXTURE_WRAP_PARAM
-		for (int u = 0; u < tev.nUnits; u++) {
-			const int pr = tev.unitPair[u];
+		for (int u = 0; u < tu->nUnits; u++) {
+			const int pr = tu->unitPair[u];
 			utex[u] = ptex[pr];
 			ucopy[u] = pcopy[pr];
-			ucoord[u] = tev.pairCoord[pr];
+			ucoord[u] = tu->pairCoord[pr];
 			if (!utex[u]) continue;
-			const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, tev.pairMap[pr])];
+			const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, tu->pairMap[pr])];
 			st.tex[u] = utex[u];
 			st.wrap_s[u] = kWrap[mode0 & 3];
 			st.wrap_t[u] = kWrap[(mode0 >> 2) & 3];
@@ -8335,7 +8343,7 @@ static void drawTriangles() {
 			st.linear[u] = uint8_t(((mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
 			// movie_decode = half: the player samples its planes nearest (THPDraw.c, GX_NEAR), which at
 			// half the size, drawn at about its own size, doubled or dropped a row every few: linear.
-			if (s_movieHalf && moviePlane(rs.texImage[tev.pairMap[pr]])) st.linear[u] = 1 | 2;
+			if (s_movieHalf && moviePlane(rs.texImage[tu->pairMap[pr]])) st.linear[u] = 1 | 2;
 			st.lod_bias[u] = int16_t(int8_t((mode0 >> 9) & 0xFF) * 8);  // s2.5 -> 1/256
 			// A perspective draw reading a one-byte map copy is the goop layer on the ground.
 			if (ucopy[u] && (ucopy[u]->fmt == 1 || (ucopy[u]->fmt >= 7 && ucopy[u]->fmt <= 10)) &&
@@ -8358,7 +8366,7 @@ static void drawTriangles() {
 			         rs.xfReg[XFR_COLOR0CTRL + 1] & 0x7FFF, rs.xfReg[XFR_ALPHA0CTRL + 1] & 0x7FFF, rs.xfReg[XFR_MAT0],
 			         rs.xfReg[XFR_MAT0 + 1], rs.xfReg[XFR_AMB0], rs.xfReg[XFR_AMB0 + 1], __builtin_bswap32(c0),
 			         __builtin_bswap32(c1), r_fmt);
-			dumpId = tevDump(tev, st, translated, ptex, pcopy, extra);
+			dumpId = tevDump(*tu, st, translated, ptex, pcopy, extra);
 			if (!cached || !s_tevCache[tevKey].dumpId) s_tevCache[tevKey].dumpId = dumpId;
 		}
 		if (s_opaque) {
@@ -8370,7 +8378,7 @@ static void drawTriangles() {
 		// setup works it out, and each part is compared with what it would have taken.
 		if (same) {
 			s_fpChecked++;
-			const bool differs = memcmp(&tev, &s_fpOld.tev, sizeof tev) != 0 || memcmp(ptex, s_fpOld.ptex, sizeof ptex) != 0 ||
+			const bool differs = memcmp(s_fp.tp, &s_fpOld.tev, sizeof tev) != 0 || memcmp(ptex, s_fpOld.ptex, sizeof ptex) != 0 ||
 			                     memcmp(pcopy, s_fpOld.pcopy, sizeof pcopy) != 0 ||
 			                     memcmp(pwhite, s_fpOld.pwhite, sizeof pwhite) != 0 || memcmp(&st, &s_fpOld.st, sizeof st) != 0 ||
 			                     translated != s_fpOld.translated || memcmp(utex, s_fpOld.utex, sizeof utex) != 0 ||
@@ -8396,19 +8404,24 @@ static void drawTriangles() {
 	// copy, ~14K vertices): that unit and unit 0 swap, as the PICA divides per pixel on unit 0 only
 	// (otherwise the draw takes the CPU path). Once swapped, unit 0 is the projective one, so draws
 	// taking this setup again leave it as it is.
-	if (!debug && tev.nUnits > 1 && pica_gx_projective()) {
+	const TevSetup* tu = s_fp.tp;  // the setup drawn with (a cache entry's, or tev)
+	if (!debug && tu->nUnits > 1 && pica_gx_projective()) {
 		auto projective = [&](int un) {
 			if (!utex[un]) return false;
 			const uint32_t tg = rs.xfReg[XFR_TEXGEN + ucoord[un]];
 			return ((tg >> 1) & 1) && ((tg >> 4) & 7) == 0;
 		};
 		int pu = -1;
-		for (int un = 1; un < tev.nUnits && pu < 0; un++)
+		for (int un = 1; un < tu->nUnits && pu < 0; un++)
 			if (projective(un)) pu = un;
 		if (pu > 0 && !projective(0)) {
 			std::swap(utex[0], utex[pu]);
 			std::swap(ucopy[0], ucopy[pu]);
 			std::swap(ucoord[0], ucoord[pu]);
+			if (tu != &tev) {  // the entry's setup is shared: this draw's own copy, swapped
+				tev = *tu;
+				tu = s_fp.tp = &tev;
+			}
 			std::swap(tev.unitPair[0], tev.unitPair[pu]);
 			std::swap(st.tex[0], st.tex[pu]);
 			std::swap(st.wrap_s[0], st.wrap_s[pu]);
@@ -8440,7 +8453,7 @@ static void drawTriangles() {
 	// distance blur on it). Draws mixing the copy with more (the goop enemies' bodies) are drawn,
 	// each eye from its own copy, or they vanished; so are 2D pastes of the screen (the title's
 	// fade into the file select, 8 vertices), which have no depth.
-	if (s_eye >= 0 && !debug && tev.numStages == 1 && !(rs.xfReg[XFR_PROJ + 6] & 1)) {
+	if (s_eye >= 0 && !debug && tu->numStages == 1 && !(rs.xfReg[XFR_PROJ + 6] & 1)) {
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			const EfbCopy* c = ucopy[u];
 			if (!c || c->fmt == 1 || (c->fmt >= 7 && c->fmt <= 10)) continue;
@@ -8457,19 +8470,19 @@ static void drawTriangles() {
 	if (s_texReduce == 3 && !debug && (s_densNth++ + s_rFrames) % kDensEvery == 0) {
 		const uint64_t t0 = perfTick();
 		RZONE(RZ_DENSITY);
-		densityNote(tev, utex, ucopy, ucoord);
+		densityNote(*tu, utex, ucopy, ucoord);
 		if (s_perfTimers) s_densTicks += perfTick() - t0;
 	}
 	PICA_RZONE(RZ_INDIRECT);
-	const bool indirect = !debug && planIndirect(tev, utex, ucopy, ind, indKind);
+	const bool indirect = !debug && planIndirect(*tu, utex, ucopy, ind, indKind);
 	s_lastFb = -1;
 	if (indirect && indKind == IND_HEAT_HAZE && s_hazeMode == 2 && s_gpuTransform &&
-	    drawHazeGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+	    drawHazeGpu(L, n, nidx, *tu, utex, ucopy, ucoord, st, ind))
 		return;
-	if (indirect && indKind == IND_SHADOW_MARIO && s_smGpu && s_gpuTransform && drawIndGpu(L, n, nidx, tev, utex, ucopy, ucoord, st, ind))
+	if (indirect && indKind == IND_SHADOW_MARIO && s_smGpu && s_gpuTransform && drawIndGpu(L, n, nidx, *tu, utex, ucopy, ucoord, st, ind))
 		return;
 	if (indirect) gpuFail(FB_INDIRECT, n);
-	else if (s_gpuTransform && drawGpu(L, n, nidx, tev, debug, utex, ucopy, ucoord, st)) return;
+	else if (s_gpuTransform && drawGpu(L, n, nidx, *tu, debug, utex, ucopy, ucoord, st)) return;
 	PICA_RZONE(RZ_CPU_PATH);
 	s_cpuBatches++;
 	s_fp.valid = false;  // (the CPU path changes the state for its own draw)
@@ -8533,7 +8546,7 @@ static void drawTriangles() {
 
 	// The colour channels the TEV stages read (0 or 1) for the rgb and the alpha: material
 	// register or vertex colour, times GX's lighting where it is on (gxLighting).
-	const int ch = debug ? 0 : tev.rasRgbChan, cha = debug ? 0 : tev.rasAChan;
+	const int ch = debug ? 0 : tu->rasRgbChan, cha = debug ? 0 : tu->rasAChan;
 	const uint32_t cctrl = rs.xfReg[XFR_COLOR0CTRL + ch], actrl = rs.xfReg[XFR_ALPHA0CTRL + cha], mat = rs.xfReg[XFR_MAT0 + ch],
 	               amat = rs.xfReg[XFR_MAT0 + cha];
 	const bool hasClr = (r_fmt & (VF_CLR0 << ch)) != 0, hasAClr = (r_fmt & (VF_CLR0 << cha)) != 0,
@@ -8676,13 +8689,13 @@ static void drawTriangles() {
 		        s_traceDraw++, dumpId, n, x0, x1, y0, y1, z0, z1, st.blend, st.blend_eq, st.blend_aeq, st.blend_src, st.blend_dst,
 		        st.blend_asrc, st.blend_adst, (unsigned long)st.blend_color, st.write_mask, st.depth_test, st.depth_func,
 		        st.depth_write, st.scissor, st.sc_x0, st.sc_y0, st.sc_x1, st.sc_y1, st.alpha_test, st.alpha_func, st.alpha_ref,
-		        st.alpha_test2 ? " +2nd" : "", st.nstages, translated, tev.nUnits, ucopy[0] != nullptr, st.proj0, n ? out[0].rgba[0] : 0, n ? out[0].rgba[1] : 0,
+		        st.alpha_test2 ? " +2nd" : "", st.nstages, translated, tu->nUnits, ucopy[0] != nullptr, st.proj0, n ? out[0].rgba[0] : 0, n ? out[0].rgba[1] : 0,
 		        n ? out[0].rgba[2] : 0, n ? out[0].rgba[3] : 0);
 		const float* m0 = xfMtx((hasMtx ? r_verts[L.mtx] : defPm) * 4);
 		float p0f[3] = {0, 0, 0};
 		if (n) memcpy(p0f, r_verts, 12);
-		for (int u = 0; u < tev.nUnits; u++) {
-			const int map = tev.pairMap[tev.unitPair[u]];
+		for (int u = 0; u < tu->nUnits; u++) {
+			const int map = tu->pairMap[tu->unitPair[u]];
 			const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tl = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 			char bytes[40] = "";
 			if (const uint8_t* tp = rs.texImage[map])
@@ -8726,11 +8739,11 @@ static void drawTriangles() {
 				        (unsigned long)nz, (unsigned long)sz);
 			}
 		}
-		for (int p = 0; p < tev.nPairs; p++) {  // textures the draw leaves without a unit (read as a constant)
+		for (int p = 0; p < tu->nPairs; p++) {  // textures the draw leaves without a unit (read as a constant)
 			bool has = false;
-			for (int u = 0; u < tev.nUnits; u++) has |= tev.unitPair[u] == p;
-			if (has || tev.pairMap[p] < 0) continue;
-			const int map = tev.pairMap[p];
+			for (int u = 0; u < tu->nUnits; u++) has |= tu->unitPair[u] == p;
+			if (has || tu->pairMap[p] < 0) continue;
+			const int map = tu->pairMap[p];
 			const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)];
 			const uint32_t avg = traceTexAvg(map);
 			fprintf(tf(), "[trace]   pair %d (no unit): map %d fmt %u %ux%u avg rgba %08lx (min a %u, max %08lx)\n", p, map,
@@ -8782,7 +8795,7 @@ static void drawTriangles() {
 		}
 		// Unit 0's texture as the game's data decodes, for the draws with triangles there (a few).
 		if (said && utex[0] && !ucopy[0] && s_traceTexDumps < 16) {
-			const int map = tev.pairMap[tev.unitPair[0]];
+			const int map = tu->pairMap[tu->unitPair[0]];
 			const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)];
 			const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 			if (rs.texImage[map] && fmt != 8 && fmt != 9 && fmt != 10) {
