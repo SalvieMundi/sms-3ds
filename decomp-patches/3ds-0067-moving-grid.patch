@@ -1,0 +1,122 @@
+--- a/include/Map/MapCollisionData.hpp
++++ b/include/Map/MapCollisionData.hpp
+@@ -238,6 +238,11 @@
+ 	/* 0x42 */ u16 unk42[256];
+ 	/* 0x242 */ u16 unk242;
+ 	/* 0x244 */ TMapCheckGroundPlane* mGroundPlane;
++#if defined(__3DS__)
++	// 3DS port (#191): the grid cells that moving triangles went into since initMoveCollision
++	// last emptied the moving grid, so that it empties only those (-1: all of it).
++	int m3dsDirtyN;
++#endif
+ };
+ 
+ #endif
+--- a/src/Map/MapCollisionData.cpp
++++ b/src/Map/MapCollisionData.cpp
+@@ -38,9 +38,26 @@
+ 	}
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (#191): the moving grid is emptied before each of the frame's four movement ticks,
++// all of it (2100-3600 cells, about 0.15 ms a tick in Azahar), while the moving triangles fill a
++// few dozen to a few hundred cells. Those are noted as they are first filled (addCheckDataToList)
++// and only they are emptied: the grid is left the same, every other cell being empty already.
++int g3dsMoveDirty[8192];
++#endif
++
+ void TMapCollisionData::initMoveCollision()
+ {
+ 	unk3C = unk20 - 1;
++#if defined(__3DS__)
++	if (m3dsDirtyN >= 0) {
++		for (int i = 0; i < m3dsDirtyN; ++i)
++			memset(&unk18[g3dsMoveDirty[i]], 0, sizeof(*unk18));
++		m3dsDirtyN = 0;
++		return;
++	}
++	m3dsDirtyN = 0;
++#endif
+ 	memset(unk18, 0, unk10 * sizeof(*unk18));
+ }
+ 
+@@ -72,6 +89,9 @@
+ 	unk30 = new TBGCheckListWarp[unk24];
+ 
+ 	initGrid(unk14);
++#if defined(__3DS__)
++	m3dsDirtyN = -1;  // the first emptying is of the whole grid
++#endif
+ 
+ 	unk34 = 0;
+ 	unk38 = 0;
+--- a/src/Map/MapMakeList.cpp
++++ b/src/Map/MapMakeList.cpp
+@@ -120,10 +120,55 @@
+ 	return param_1;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (#191): the last triangle put in each moving-grid list this tick (addCheckDataToList).
++static TBGCheckList* s3dsFinger[8192][3];
++#endif
++
+ void TMapCollisionData::addCheckDataToList(int i, int j, int param_3,
+                                            int param_4, TBGCheckData* param_5)
+ {
+ 	TBGCheckList* list = getListRoot(i, j, param_3, param_4);
++#if defined(__3DS__)
++	// #191: a moving-grid cell filled for the first time since it was emptied, noted
++	// (initMoveCollision); more than the list holds and the whole grid is emptied next time.
++	if (param_3 == TMapCollisionBase::KIND_MOVE && m3dsDirtyN >= 0) {
++		const TBGCheckListRoot& cell = unk18[j + i * unk8];
++		if (!cell.unk0[0].mNext && !cell.unk0[1].mNext && !cell.unk0[2].mNext) {
++			extern int g3dsMoveDirty[8192];
++			if (m3dsDirtyN < 8192) {
++				g3dsMoveDirty[m3dsDirtyN++] = j + i * unk8;
++				s3dsFinger[j + i * unk8][0] = s3dsFinger[j + i * unk8][1] = s3dsFinger[j + i * unk8][2] = nullptr;
++			} else
++				m3dsDirtyN = -1;
++		}
++	}
++	// #191: each list is kept in order (the walkers below put a triangle before the first one it
++	// goes before), so one that does not go before the last put in this list goes after it and
++	// after all before it: the walk starts there, with the same outcome. Bowser's tub put 312
++	// triangles a tick into lists ~18 long, walked from the start each time.
++	TBGCheckList* finger = nullptr;
++	if (param_3 == TMapCollisionBase::KIND_MOVE && m3dsDirtyN >= 0) {
++		finger = s3dsFinger[j + i * unk8][param_4];
++		if (finger) {
++			const TBGCheckData* f = finger->unk8;
++			bool before;
++			switch (param_4) {
++			case 0:
++				before = param_5->mMinY > f->mMinY || (param_5->mMinY == f->mMinY && param_5->mMaxY > f->mMaxY);
++				break;
++			case 1:
++				before = param_5->mMaxY < f->mMaxY || (param_5->mMaxY == f->mMaxY && param_5->mMinY < f->mMinY);
++				break;
++			default:
++				before = param_5->mMaxY > f->mMaxY || (param_5->mMaxY == f->mMaxY && param_5->mMinY > f->mMinY);
++				break;
++			}
++			if (!before)
++				list = finger;
++		}
++	}
++#endif
+ 	TBGCheckList* list2;
+ 	switch (param_4) {
+ 	case 0:
+@@ -139,6 +184,10 @@
+ 	TBGCheckList* list3 = allocCheckList(param_3, 1);
+ 	list3->unk8         = param_5;
+ 	addAfterPreNode(j, i, list2, list3, param_3);
++#if defined(__3DS__)
++	if (param_3 == TMapCollisionBase::KIND_MOVE && m3dsDirtyN >= 0)
++		s3dsFinger[j + i * unk8][param_4] = list3;
++#endif
+ }
+ 
+ // TODO: 99.8%. Two residues left.

@@ -98,6 +98,9 @@ extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
 // cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings).
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
+// profile_each_stage = on: the profile_auto run starts again in each stage (a stage_tour ranking
+// each stage's game-logic objects, #191), not only once.
+static bool s_profEachStage;
 // autorun.txt profile_auto_full = on: profile_auto starts the whole profile run (its CPU part samples
 // the game thread by function in a SAMPLE=1 build) rather than the low touch's run.
 static int s_profAutoFull;
@@ -1845,6 +1848,7 @@ static void* game_thread(void*)
 		// ZONES=1 for the render thread's inside submit and present).
 		if (setting_value(kAutoPath, "gx_zones", v, sizeof v) && strcmp(v, "on") == 0) GX3DS_StartZoneSampler();
 		if (setting_value(kAutoPath, "profile_auto", v, sizeof v)) s_profAuto = atoi(v);
+		if (setting_value(kAutoPath, "profile_each_stage", v, sizeof v)) s_profEachStage = strcmp(v, "on") == 0;
 		// profile_steps = gpu: the profile run's windows are the GPU's ceilings (prof_3ds.cpp, kGpuSteps);
 		// reverts: parts of this build put back as before, one window each (kRvSteps); cache: the frame's
 		// cache work three ways (kCacheSteps); fixed: the GPU's fixed work by part (kFixedSteps).
@@ -2817,7 +2821,14 @@ int main()
 					fprintf(stderr, "[3ds] autorun: %u s of free play, quitting\n", playSecs);
 					break;
 				}
+				static unsigned autoArea = ~0u;
+				const unsigned area = sc.curr_stage << 8 | sc.curr_scen;
+				if (s_profEachStage && autoStarted && area != autoArea && SMS3DS_ProfState() == 0) {
+					autoStarted = false;  // a new stage: its own run (profile_each_stage)
+					autoSecs = 0;
+				}
 				if (s_profAuto > 0 && !autoStarted) {
+					autoArea = area;
 					autoSecs = freePlay ? autoSecs + 1 : 0;
 					if (autoSecs >= (unsigned)s_profAuto) {
 						autoStarted = true;
