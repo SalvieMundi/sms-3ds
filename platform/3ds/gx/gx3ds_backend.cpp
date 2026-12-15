@@ -1278,6 +1278,12 @@ struct TexKeyHash {
 };
 struct TexEntry {
 	PicaTex* tex = nullptr;
+	// tex's average RGBA and lowest alpha, set where it is uploaded (hasAvg false: not known). Here, not
+	// in maps keyed by the texture: two map lookups a textured draw, and the maps were never pruned, so
+	// a new texture at a freed one's address took its values.
+	uint32_t avg = 0;
+	uint8_t minA = 0;
+	bool hasAvg = false;
 	uint64_t dataHash = 0, tlutHash = 0;
 	uint32_t checkedFrame = ~0u, usedFrame = 0;
 	uint32_t hashedFrame = 0, hashedClock = 0;  // when the data was last hashed (write-stamp clock)
@@ -1363,6 +1369,16 @@ static bool fontSheet(const void* p) {
 	return false;
 }
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
+// The entries last found, in front of s_texCache: its lookup (a division by the bucket count and a
+// walk through nodes scattered in memory) cost about 2 us a textured draw on a console. An entry's
+// address holds while it is in the map; any erase makes every slot stale (s_texFrontGen).
+struct TexFront {
+	TexKey key;
+	TexEntry* e;
+	uint32_t gen;
+};
+static TexFront s_texFront[256];
+static uint32_t s_texFrontGen = 1;
 static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
 static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
@@ -1802,8 +1818,6 @@ static bool etcRoom() {
 	return s_etcWorker > 0 && s_etcInHead.load(std::memory_order_relaxed) - s_etcInTail.load(std::memory_order_acquire) < kEtcJobs;
 }
 
-static SlabMap<PicaTex*, uint32_t> s_texAvg;  // average RGBA of each uploaded texture
-static SlabMap<PicaTex*, uint8_t> s_texMinA;  // and its lowest alpha
 
 // The worker's encodes into the texture cache (before a draw looks its textures up): each entry
 // still holding the upload it was made from gets its ETC1 texture, with the same levels and the
@@ -1822,10 +1836,6 @@ static void etcSwapIn(TexEntry& e, const EtcJob& j) {
 				if (e.extra) pica_tex_level0_only(t);
 				if (s_texReduce == 3) pica_tex_set_vram_skip(t, e.reduce);
 				if (j.ticks) pica_etc1_note(j.pw, j.ph, j.alpha, j.err, j.ticks);  // (encodes only, not card reads)
-				auto a = s_texAvg.find(e.tex);
-				if (a != s_texAvg.end()) s_texAvg[t] = a->second;
-				auto m = s_texMinA.find(e.tex);
-				if (m != s_texMinA.end()) s_texMinA[t] = m->second;
 				s_etcSwaps++;
 				s_etcSwapKB[0] += pica_tex_bytes(e.tex) >> 10;
 				s_etcSwapKB[1] += pica_tex_bytes(t) >> 10;
@@ -1916,7 +1926,21 @@ static volatile int s_skipColourCopies;
 // lighting in the shader (each lit draw's factor flat, as without normals).
 static volatile int s_lightMode;
 
+// A bit per destination, from its address: most textures a draw looks up are not copies, and the
+// list (tens of copies, each a large struct) was scanned for every one of them.
+static uint64_t s_efbMask;
+static bool s_efbMaskOk;  // false: the list changed since s_efbMask was made
+static inline uint64_t efbBit(const void* p) {
+	const uintptr_t a = uintptr_t(p);
+	return 1ull << ((a >> 5 ^ a >> 11 ^ a >> 17) & 63);
+}
 static EfbCopy* findEfbCopy(const void* p) {
+	if (!s_efbMaskOk) {
+		s_efbMask = 0;
+		for (const EfbCopy& c : s_efbCopies) s_efbMask |= efbBit(c.dest);
+		s_efbMaskOk = true;
+	}
+	if (!(s_efbMask & efbBit(p))) return nullptr;
 	for (EfbCopy& c : s_efbCopies)
 		if (c.dest == p) return &c;
 	return nullptr;
@@ -1969,7 +1993,7 @@ static void evictTextures() {
 		if (victim == s_texCache.end()) return;  // everything is in use this frame
 		s_texBytes -= pica_tex_bytes(victim->second.tex);
 		pica_tex_free(victim->second.tex);
-		s_texCache.erase(victim);
+		s_texFrontGen++, s_texCache.erase(victim);
 		s_texEvicts++;
 	}
 }
@@ -1984,7 +2008,7 @@ static void stageSweep(uint32_t from, const char* when) {
 			kc += pica_tex_bytes(e.tex) >> 10;
 			nc++;
 			pica_tex_free(e.tex);
-			s_efbCopies.erase(s_efbCopies.begin() + i);
+			s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + i);
 		} else {
 			i++;
 		}
@@ -1996,7 +2020,7 @@ static void stageSweep(uint32_t from, const char* when) {
 			kt += b >> 10;
 			nt++;
 			pica_tex_free(it->second.tex);
-			it = s_texCache.erase(it);
+			it = (s_texFrontGen++, s_texCache.erase(it));
 		} else {
 			++it;
 		}
@@ -2403,7 +2427,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				fprintf(tf(), "[trace]   copy to %p (fmt %u) dropped: its memory was written after the copy (copy clock %lu, now %lu)\n",
 				        ptr, unsigned(c->fmt), (unsigned long)c->clock, (unsigned long)writeClock());
 			pica_tex_free(c->tex);
-			s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+			s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
 			s_rsGen++;
 		} else {
 			c->usedFrame = s_rFrames;
@@ -2435,7 +2459,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	uint32_t tlutBytes = fmt == 8 ? 32 : fmt == 9 ? 512 : 0x8000;
 	if (tlut && ((tlutReg & 0x3FF) << 9) + tlutBytes > TMEM_TLUT_SIZE) tlutBytes = TMEM_TLUT_SIZE - ((tlutReg & 0x3FF) << 9);
 
-	TexEntry& e = s_texCache[key];
+	TexFront& front = s_texFront[(uintptr_t(ptr) >> 5 ^ uintptr_t(ptr) >> 13 ^ w * 7 ^ fmt) & 255];
+	if (front.gen != s_texFrontGen || !(front.key == key)) front = TexFront{key, &s_texCache[key], s_texFrontGen};
+	TexEntry& e = *front.e;
 	e.usedFrame = s_rFrames;
 	e.draws++;
 	s_mapEntry[map & 7] = &e;
@@ -2565,8 +2591,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				pica_tex_free(e.tex);
 			}
 			e.tex = pica_tex_create_fmt(tw, th2, PICA_TF_RGBA8);
+			e.hasAvg = false;
 			if (!e.tex) {
-				s_texCache.erase(key);
+				s_texFrontGen++, s_texCache.erase(key);
 				return nullptr;
 			}
 			pica_tex_upload(e.tex, buf.data());
@@ -2606,9 +2633,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				pica_tex_free(e.tex);
 			}
 			e.tex = plain.levels > 1 ? pica_tex_create_mip(plain.pw, plain.ph, plain.levels, 0.f, ptf) : pica_tex_create_fmt(plain.pw, plain.ph, ptf);
+			e.hasAvg = false;
 			if (!e.tex) {
 				free(blob);
-				s_texCache.erase(key);
+				s_texFrontGen++, s_texCache.erase(key);
 				return nullptr;
 			}
 			const uint8_t* q = blob + sizeof hd;
@@ -2623,8 +2651,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			free(blob);
 			if (extra) pica_tex_level0_only(e.tex);
 			pica_tex_set_vram_skip(e.tex, e.reduce);
-			s_texAvg[e.tex] = hd.avg;
-			s_texMinA[e.tex] = hd.minA;
+			e.avg = hd.avg, e.minA = hd.minA, e.hasAvg = true;
 			e.levels = levels, e.half = plain.half, e.top = 0, e.extra = uint8_t(extra), e.movie = -1;
 			e.dataHash = dh, e.tlutHash = th, e.uploadFrame = s_rFrames, e.serial = ++s_texSerial;
 			s_texBytes += pica_tex_bytes(e.tex);
@@ -2679,10 +2706,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		if (s_texReduce != 3) e.reduce = uint8_t(applied);
 		e.tex = levels - top + extra > 1 ? pica_tex_create_mip(pw, ph, levels - top + extra, 0.f, tf)
 		                                 : pica_tex_create_fmt(pw, ph, tf);
+		e.hasAvg = false;
 		if (e.tex && extra) pica_tex_level0_only(e.tex);
 		if (e.tex && s_texReduce == 3) pica_tex_set_vram_skip(e.tex, e.reduce);
 		if (!e.tex) {
-			s_texCache.erase(key);
+			s_texFrontGen++, s_texCache.erase(key);
 			return nullptr;
 		}
 		s_texBytes += pica_tex_bytes(e.tex);
@@ -2698,8 +2726,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			lo = ptr[i] < lo ? ptr[i] : lo;
 		}
 		const uint32_t avg = uint32_t(sum / n);
-		s_texAvg[e.tex] = avg * 0x01010101u;
-		s_texMinA[e.tex] = lo;
+		e.avg = avg * 0x01010101u, e.minA = lo, e.hasAvg = true;
 		e.dataHash = dh;
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
@@ -2748,9 +2775,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			for (int c = 0; c < 4; c++) sum[c] += src[i * 4 + c];
 			lo = src[i * 4 + 3] < lo ? src[i * 4 + 3] : lo;
 		}
-		s_texMinA[e.tex] = lo;
-		s_texAvg[e.tex] = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 |
-		                  uint32_t(sum[3] / px);
+		e.minA = lo;
+		e.avg = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 | uint32_t(sum[3] / px);
+		e.hasAvg = true;
 	}
 	if (levels - top > 1) {
 		pica_tex_upload_level(e.tex, 0, src);
@@ -2788,7 +2815,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		} else {
 			TexprepPlainHead hd;
 			memcpy(&hd, blob, sizeof hd);
-			bool same = (pe->quality & 0xFF) == pica_tex_format(e.tex) && hd.avg == s_texAvg[e.tex] && hd.minA == s_texMinA[e.tex];
+			bool same = (pe->quality & 0xFF) == pica_tex_format(e.tex) && hd.avg == e.avg && hd.minA == e.minA;
 			const uint8_t* q = blob + sizeof hd;
 			uint32_t at = 0, n = 0;
 			for (int l = 0; l < plain.levels && same; l++) {
@@ -2808,7 +2835,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			} else if (s_plainDiffer++ < 40) {
 				fprintf(stderr, "[pack] %ux%u GX%u %s texture %016llx differs from the pack's: format %d/%d, avg %08lx/%08lx, levels %d, first byte %lu\n",
 				        unsigned(w), unsigned(h), unsigned(fmt), persp3d ? "3D" : "2D", (unsigned long long)dh, pica_tex_format(e.tex),
-				        int(pe->quality & 0xFF), (unsigned long)s_texAvg[e.tex], (unsigned long)hd.avg, int(plain.levels), (unsigned long)at);
+				        int(pe->quality & 0xFF), (unsigned long)e.avg, (unsigned long)hd.avg, int(plain.levels), (unsigned long)at);
 			}
 			free(blob);
 		}
@@ -8120,11 +8147,12 @@ static void drawTriangles() {
 					const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, tev.pairMap[p])];
 					tev.pairTexels[p] = ((img0 & 0x3FF) + 1) * (((img0 >> 10) & 0x3FF) + 1);
 					tev.pairFmt[p] = uint8_t((img0 >> 20) & 15);
-					auto a = s_texAvg.find(ptex[p]);
-					if (a != s_texAvg.end())
-						for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((a->second >> (24 - 8 * i)) & 0xFF);
-					auto m = s_texMinA.find(ptex[p]);
-					if (m != s_texMinA.end()) tev.pairMinA[p] = m->second;
+					// (Not a movie plane served in its place: no values for that.)
+					const TexEntry* me = s_mapEntry[tev.pairMap[p] & 7];
+					if (me && me->tex == ptex[p] && me->hasAvg) {
+						for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((me->avg >> (24 - 8 * i)) & 0xFF);
+						tev.pairMinA[p] = me->minA;
+					}
 				}
 			}
 			// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
@@ -11786,7 +11814,7 @@ static void renderCopy(const CopyRec* cr) {
 		EfbCopy* c = d ? findEfbCopy(d) : nullptr;
 		if (skipMap && c) {  // draws read the map's memory instead
 			pica_tex_free(c->tex);
-			s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+			s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
 			c = nullptr;
 		}
 		// Another size or format than its last copy: a new texture. Not for a copy that is not a map
@@ -11797,7 +11825,7 @@ static void renderCopy(const CopyRec* cr) {
 		if (c && !pica_copy_tex_fits(c->tex, tw, th, rgb565)) {
 			if (exact || !pica_copy_tex_at_least(c->tex, tw / 2, th / 2, rgb565)) {
 				pica_tex_free(c->tex);
-				s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
+				s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + (c - s_efbCopies.data()));
 				c = nullptr;
 			} else if (!pica_copy_tex_at_least(c->tex, tw, th, rgb565) && s_rFrames - c->triedFrame >= 60) {
 				c->triedFrame = s_rFrames;
@@ -11823,7 +11851,7 @@ static void renderCopy(const CopyRec* cr) {
 				int v = victim(false);
 				if (v < 0) v = victim(true);
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
-				s_efbCopies.erase(s_efbCopies.begin() + v);
+				s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + v);
 			}
 			// (a map: a channel of a texture shared with maps of its size, goop_pack)
 			auto create = [&] { return exact ? pica_copy_tex_create_map(tw, th) : pica_copy_tex_create(tw, th, rgb565); };
@@ -11834,7 +11862,7 @@ static void renderCopy(const CopyRec* cr) {
 				const int v = victim(false);
 				if (v < 0) break;
 				pica_tex_free(s_efbCopies[size_t(v)].tex);
-				s_efbCopies.erase(s_efbCopies.begin() + v);
+				s_efbMaskOk = false, s_efbCopies.erase(s_efbCopies.begin() + v);
 				t = create();
 				if (t) logCopyOnce(d, "no VRAM for a map's copy: other copies gave way", tw, th);
 			}
@@ -11852,7 +11880,7 @@ static void renderCopy(const CopyRec* cr) {
 				if (reduced) logCopyOnce(d, "no VRAM at its size: a texture of half the size", tw, th);
 			}
 			if (t) {
-				s_efbCopies.push_back(EfbCopy{d, t, 0, 0, 0, 0, {0, 0, 1, 1}, s_rFrames, 0, 0, reduced, s_rFrames});
+				s_efbMaskOk = false, s_efbCopies.push_back(EfbCopy{d, t, 0, 0, 0, 0, {0, 0, 1, 1}, s_rFrames, 0, 0, reduced, s_rFrames});
 				c = &s_efbCopies.back();
 			} else if (!exact) {  // a map keeps its memory as the last readback left it
 				lostCopy(d, cfmt, half, rw, rh, tw, th);
