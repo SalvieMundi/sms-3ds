@@ -243,6 +243,7 @@ void pica_set_copy_arena_kb(uint32_t kb)
 	s_copyArenaUnits = u < 1 ? 1 : u > COPY_UNITS ? COPY_UNITS : u;
 }
 static uint32_t s_copyBytes, s_copyBytesPeak; /* copies' bytes in the region */
+#define COPY_SMALL (256u << 10) /* copy_arena_alloc: smaller copies from the region's top */
 /* Lending (copy_region_lend): frames since a copy was last made or found no room, and since a new
  * stage (pica_vram_new_stage) took the region back. */
 #define COPY_LEND_AFTER 120
@@ -3711,17 +3712,24 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 	if (!s_copyRegion || s_npent + 1 >= POOL_MAX) return NULL;
 	const uint32_t size = pool_round(bytes);
 	void* p = NULL;
-	uint32_t at = 0;
+	/* Small copies from the region's top, large ones (a goop map's 256 or 512 KB) from its bottom
+	 * (#154): a new stage's first small copies are made while the stage before's still hold their
+	 * places (freed two frame starts on), and placed first-fit they were left scattered over the
+	 * region once those went, its largest gap 444 KB, so Pianta Village's goop map on a second
+	 * visit got no 512 KB and a smaller texture. */
+	int gi = -1;
+	uint32_t gat = 0;
 	for (int i = 0; i <= s_npent; i++) {
-		uint32_t lim = i < s_npent ? s_pent[i].off : s_poolSize;
+		uint32_t at = i ? pool_end(i - 1) : 0, lim = i < s_npent ? s_pent[i].off : s_poolSize;
+		if (at >= s_copyHi) break;
 		if (lim > s_copyHi) lim = s_copyHi;
-		const uint32_t a = at > s_copyLo ? at : s_copyLo;
-		if (lim > a && lim - a >= size) {
-			p = pool_put(i, a, size, t, 1);
-			break;
-		}
-		if (i >= s_npent || (at = pool_end(i)) >= s_copyHi) break;
+		if (at < s_copyLo) at = s_copyLo;
+		if (lim <= at || lim - at < size) continue;
+		gi = i;
+		gat = size < COPY_SMALL ? lim - size : at;
+		if (size >= COPY_SMALL) break; /* large: the lowest gap; small: the highest */
 	}
+	if (gi >= 0) p = pool_put(gi, gat, size, t, 1);
 	if (!p) p = pool_copy_take(bytes, t, s_copyLo, s_copyHi);
 	if (!p) return NULL;
 	t->copyPool = 1;
