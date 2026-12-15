@@ -1,0 +1,44 @@
+--- a/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
++++ b/libs/JSystem/src/JKernel/JKRDvdRipper.cpp
+@@ -275,15 +275,31 @@
+ static u32 readCount;
+ static u32 maxDest;
+ 
++#if defined(__3DS__)
++// 3DS port (#84): the game streams compressed stage archives through a buffer of
++// getSzpBufferSize() bytes (4 KB, set by the application), so a stage load does about a
++// thousand disc reads. Each one goes through the port's DVD layer and its interrupt and thread
++// handoff, about 9 ms on the console: 7.5-10 s of every stage load. A fixed 256 KB buffer cuts
++// that to about twenty reads (0.7-1 s a stage, measured on the console). It is kept outside the
++// game's heaps because the system heap, where the original buffer comes from, is 128 KB.
++// Like the other state above, it is used by one decompression at a time.
++static u8 s3dsSzpBuf[0x40000] __attribute__((aligned(32)));
++#endif
++
+ int JKRDecompressFromDVD(JKRDvdFile* dvdFile, void* dst, u32 fileSize,
+                          u32 inMaxDest, u32 inFileOffset, u32 inSrcOffset)
+ {
+ 	u32 result = 0;
+ 
++#if defined(__3DS__)
++	szpBuf = s3dsSzpBuf;
++	szpEnd = szpBuf + sizeof s3dsSzpBuf;
++#else
+ 	szpBuf = (u8*)JKRAllocFromSysHeap(JKRDvdRipper::getSzpBufferSize(), -0x20);
+ 	JUT_ASSERT(szpBuf != nullptr);
+ 
+ 	szpEnd = szpBuf + JKRDvdRipper::getSzpBufferSize();
++#endif
+ 	if (inFileOffset != 0) {
+ 		refBuf = (u8*)JKRAllocFromSysHeap(0x1120, -4);
+ 		JUT_ASSERT(refBuf != nullptr);
+@@ -301,7 +317,9 @@
+ 	u8* data   = firstSrcData();
+ 	if (data != nullptr)
+ 		result = decompSZS_subroutine(data, (u8*)dst);
++#if !defined(__3DS__)
+ 	JKRFree(szpBuf);
++#endif
+ 	if (refBuf) {
+ 		JKRFree(refBuf);
+ 	}
