@@ -19,7 +19,7 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 5
+#define TEXPREP_PACK_VERSION 6
 // An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
 // ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
 // the top, pw x ph its own size, not powers of 2; one level).
@@ -86,6 +86,7 @@ struct TexprepStats {
 	uint32_t files, filesDone;     // disc files to look through, and looked through
 	uint32_t found, written;        // textures found (each once), entries written to the pack
 	uint32_t thorough;              // encoded with the thorough encoder
+	uint32_t ambiguous;             // level 0s shared by textures with different mip levels (left to the game)
 	uint64_t bytesWritten;
 	// Where the time went, in ms, summed over the threads: reading the disc image, unpacking (Yaz0,
 	// archives, models), decoding and encoding, and writing the pack.
