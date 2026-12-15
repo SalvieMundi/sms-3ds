@@ -1290,6 +1290,12 @@ struct TexEntry {
 	uint8_t reduce = 0, maxReduce = 0;           // halvings applied (s_texReduce; auto: its VRAM copy's), and the most it can take
 	uint8_t extra = 0;                           // levels made for its smaller VRAM copies (auto)
 	int8_t movie = -1;                           // made as a movie plane: movie_upload's mode then; -1 not one
+	// Changed at its last upload: hashed again at its next use whatever the write stamps say, until a hash
+	// finds it unchanged. The render thread runs behind the game's, so it can take a copy while the game
+	// is still writing the data: a Shine respawn in Delfino Plaza reloads the stage's archive in place,
+	// and 135 textures were copied half-written (two all black, the Plaza's statue among them on a
+	// console) and kept so until kRecheckFrames had passed (#179).
+	bool settle = false;
 	// texture_reduce = auto: whether it may be kept smaller (a large 3D one without levels, or one
 	// with levels whose level 0 is not blank), and for each step k (half, quarter) the last frames a
 	// draw showed it closer than kReduceClose and kReduceNear times 2^k texels a pixel (densityNote);
@@ -2467,14 +2473,16 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	if (tlut) s_tlutHashed += tlutBytes;
 	e.checkedFrame = s_rFrames;
 	const bool stamps = trustWriteStamps();
-	if (e.tex && th == e.tlutHash && stamps && s_rFrames - e.hashedFrame < kRecheckFrames &&
+	if (e.tex && !e.settle && th == e.tlutHash && stamps && s_rFrames - e.hashedFrame < kRecheckFrames &&
 	    unwrittenSince(ptr, bytes, e.hashedClock) && !reduceChange)
 		return e.tex;
 	// Data the write stamps say the game rewrote (streamed textures, such as THP movie frames every
 	// frame) is uploaded without hashing it first: it has almost always changed. Memory outside the
-	// stamped range (unwrittenSince(p, 0, 0) false) is always hashed.
+	// stamped range (unwrittenSince(p, 0, 0) false) is always hashed, and so is data not uploaded in
+	// the last 60 frames (a one-off rewrite, such as a stage's archive loaded again: its hash tells
+	// settle's next check whether the data has changed since).
 	const bool rewritten = e.tex && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
-	                       !unwrittenSince(ptr, bytes, e.hashedClock);
+	                       !unwrittenSince(ptr, bytes, e.hashedClock) && s_rFrames - e.uploadFrame < 60;
 	e.hashedClock = writeClock();
 	e.hashedFrame = s_rFrames;
 	const uint64_t dh = rewritten ? 0 : hashBytes(ptr, bytes);
@@ -2486,7 +2494,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			if (uintptr_t(ptr) + bytes > s_texOutHi) s_texOutHi = uintptr_t(ptr) + bytes;
 		}
 	}
-	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) return e.tex;
+	if (!rewritten && e.tex && dh == e.dataHash && th == e.tlutHash && !reduceChange) {
+		e.settle = false;
+		return e.tex;
+	}
+	e.settle = e.tex != nullptr;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
 	const int movie = fmt == 1 && moviePlane(ptr) ? s_movieUpload : -1;  // (movie_upload)
