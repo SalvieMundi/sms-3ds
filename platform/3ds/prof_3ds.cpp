@@ -1137,20 +1137,21 @@ void reportLogicRank() {
 	});
 	fprintf(stderr,
 	        "[prof] game-logic objects by their own time, objects timed (ms/frame; in all hit check %.1f, movement %.1f, "
-	        "calc-anim %.1f, last-tick %.1f), performs/frame, phase, vtable, a name:\n",
+	        "calc-anim %.1f, last-tick %.1f), performs/frame, us/perform, phase, vtable, a name:\n",
 	        phaseAll[3], phaseAll[4], phaseAll[7], phaseAll[8]);
 	double listed = 0;
-	for (int i = 0; i < n && i < 30; i++) {
+	for (int i = 0; i < n && i < 45; i++) {  // 45: a stage's characters past its managers (#191)
 		const Entry* e = order[i];
 		const double ms = e->ticks * per;
-		if (ms < 0.05) break;
+		if (ms < 0.03) break;
 		listed += ms;
 		char name[40];
 		snprintf(name, sizeof name, "%s", e->name ? e->name : "");
 		for (char* c = name; *c; c++)
 			if ((unsigned char)*c < 0x20 || (unsigned char)*c >= 0x7f) *c = '?';  // Shift-JIS names
-		fprintf(stderr, "[prof]   %6.2f ms %6.1f %-15s vt %08lx \"%s\"\n", ms, double(e->calls) / kFrames,
-		        kPhaseName[e->phase], (unsigned long)uintptr_t(e->vt), name);
+		const double calls = double(e->calls) / kFrames;
+		fprintf(stderr, "[prof]   %6.2f ms %6.1f %7.1f %-15s vt %08lx \"%s\"\n", ms, calls,
+		        calls > 0 ? ms * 1000 / calls : 0.0, kPhaseName[e->phase], (unsigned long)uintptr_t(e->vt), name);
 	}
 	fprintf(stderr, "[prof]   (listed %.1f of %.1f ms/frame)\n", listed,
 	        phaseAll[3] + phaseAll[4] + phaseAll[7] + phaseAll[8]);
