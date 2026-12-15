@@ -460,10 +460,12 @@ struct PicaTex {
 	float us, ut;
 };
 
-/* A texture freed while a frame may still be drawing with it waits for two frame starts. */
-#define MAX_DEFERRED 256
-static PicaTex* s_dead[2][MAX_DEFERRED];
-static int s_ndead[2];
+/* A texture freed while a frame may still be drawing with it waits for two frame starts. The lists
+ * grow as needed (#78): a stage change frees the stage's textures all at once, over 256 in Delfino
+ * Plaza (361 leaving it once), and a fixed 256 left the rest unfreed for the rest of the session,
+ * 105 textures and 5 MB of linear memory in that case. */
+static PicaTex** s_dead[2];
+static int s_ndead[2], s_capDead[2];
 
 static void tex_count(const PicaTex* t, int sign);
 static void vram_unpend(PicaTex* t);
@@ -510,9 +512,10 @@ static void release_dead(void)
 		}
 		free(s_dead[1][i]);
 	}
-	memcpy(s_dead[1], s_dead[0], sizeof(PicaTex*) * (size_t)s_ndead[0]);
-	s_ndead[1] = s_ndead[0];
-	s_ndead[0] = 0;
+	PicaTex** const list = s_dead[1]; /* (the two lists swapped: the one just emptied takes new frees) */
+	const int cap = s_capDead[1];
+	s_dead[1] = s_dead[0], s_capDead[1] = s_capDead[0], s_ndead[1] = s_ndead[0];
+	s_dead[0] = list, s_capDead[0] = cap, s_ndead[0] = 0;
 	for (int i = 0; i < s_nvlater[1]; i++) pool_free(s_vlater[1][i]);
 	memcpy(s_vlater[1], s_vlater[0], sizeof(void*) * (size_t)s_nvlater[0]);
 	s_nvlater[1] = s_nvlater[0];
@@ -1962,11 +1965,16 @@ void pica_tex_free(PicaTex* t)
 {
 	if (!t) return;
 	t->dead = 1;
-	if (s_ndead[0] < MAX_DEFERRED) {
-		s_dead[0][s_ndead[0]++] = t;
-	} else {
-		/* Should not happen; leak rather than free a texture the GPU may read. */
+	if (s_ndead[0] == s_capDead[0]) {
+		const int cap = s_capDead[0] ? s_capDead[0] * 2 : 256;
+		PicaTex** grown = (PicaTex**)realloc(s_dead[0], sizeof(PicaTex*) * (size_t)cap);
+		if (!grown) { /* (no memory: leak it rather than free a texture the GPU may read) */
+			fprintf(stderr, "[pica] a freed texture kept: no memory to list it\n");
+			return;
+		}
+		s_dead[0] = grown, s_capDead[0] = cap;
 	}
+	s_dead[0][s_ndead[0]++] = t;
 }
 
 uint32_t pica_tex_bytes(const PicaTex* t) { return t ? t->bytes : 0; }
