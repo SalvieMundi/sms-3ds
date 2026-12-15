@@ -1,0 +1,14 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -96,6 +96,11 @@
+     uint32_t a = s0 + P1 + P2, b = s0 + P2, c = s1, d = s1 - P1;
+     size_t left = n;
+     while (left >= 16) {
++        // 3DS port: the data is in FCRAM and mostly not in the cache (textures rechecked every
++        // kRecheckFrames frames, display lists validated); reading a few cache lines ahead lets the
++        // fills overlap the arithmetic instead of each one stalling the loop. (PLD past the end of
++        // the data is harmless: a hint, it never faults.)
++        __builtin_prefetch(p + 128);
+         uint32_t w[4];
+         memcpy(w, p, 16);
+         a = hashRotl(a + w[0] * P2, 13) * P1;
