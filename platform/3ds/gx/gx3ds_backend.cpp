@@ -4098,6 +4098,30 @@ static void resetTev(PicaState& st, TevSetup& t) {
 
 static int konstScalar(uint32_t kc);
 
+// foldConstantStep's answer per TEV setup: whether the step folds and translates, the colour stages
+// after it (the only part of the setup it changes) and the textures it leaves unread. Keyed by a
+// hash of the setup as readTev and the texture lookups left it (pairMinA included), the white pairs,
+// and the konst and TEV registers the trial translation reads. Two ways a set, the newer first: the
+// Plaza has about 45 candidate draws a frame, and a 64-slot table lost about 10 of them every frame.
+struct FoldMemo {
+	uint64_t key;  // 0: empty
+	bool fold;
+	uint32_t colorEnv[16];
+	bool unread[kMaxPairs];
+};
+static constexpr uint32_t kFoldMemoSets = 128;
+static FoldMemo s_foldMemo[kFoldMemoSets][2];
+
+// foldConstantStep's test for a step it could fold, without the setup's copy and the trial
+// translation: most draws have none.
+static bool mayFoldConstantStep(const TevSetup& t) {
+	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
+		const uint32_t ce = t.colorEnv[s0];
+		if (((ce >> 16) & 3) == 3 && !((ce >> 18) & 1) && t.stagePair[s0] >= 0 && (ce & 0xFFFF) == 0x9ECF) return true;
+	}
+	return false;
+}
+
 // A mask's step that is the same everywhere, folded: a stage compares a texture's alpha with a
 // konst (REG = TA > K ? 1 : 0), which with K 255 is 0 everywhere and with K below the texture's
 // lowest alpha 1. The stage becomes that constant, and pairs left unread are marked in unread:
@@ -8106,20 +8130,38 @@ static void drawTriangles() {
 			// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
 			// textures it leaves unread left out, when what remains translates exactly; before any
 			// special case or fallback counts textures.
-			bool unread[kMaxPairs] = {};
-			TevSetup folded = tev;
-			if (foldConstantStep(folded, unread)) {
-				bool w[kMaxPairs];
-				for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || unread[p];
-				PicaState trial = st;
-				resetTev(trial, folded);
-				TevSetup t2 = folded;
-				if (translateTev(t2, w, trial)) {
+			// The answer is remembered per setup (FoldMemo): the trial translation is the costly part,
+			// and the same goop-masked materials draw every frame.
+			if (mayFoldConstantStep(tev)) {
+				uint64_t fk = hashBytes(pwhite, sizeof pwhite, hashBytes(&tev, sizeof tev));
+				fk = hashBytes(rs.kreg, sizeof rs.kreg, hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], fk));
+				if (!fk) fk = 1;
+				FoldMemo* set = s_foldMemo[fk % kFoldMemoSets];
+				if (set[1].key == fk) std::swap(set[0], set[1]);
+				if (set[0].key != fk) {
+					set[1] = set[0];
+					FoldMemo& fm = set[0];
+					fm.key = fk;
+					fm.fold = false;
+					memset(fm.unread, 0, sizeof fm.unread);
+					TevSetup folded = tev;
+					if (foldConstantStep(folded, fm.unread)) {
+						bool w[kMaxPairs];
+						for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || fm.unread[p];
+						PicaState trial = st;
+						resetTev(trial, folded);
+						TevSetup t2 = folded;
+						fm.fold = translateTev(t2, w, trial);
+					}
+					memcpy(fm.colorEnv, folded.colorEnv, sizeof fm.colorEnv);
+				}
+				const FoldMemo& fm = set[0];
+				if (fm.fold) {
 					tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
 					           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
-					tev = folded;
+					memcpy(tev.colorEnv, fm.colorEnv, sizeof fm.colorEnv);
 					for (int p = 0; p < tev.nPairs; p++)
-						if (unread[p]) {
+						if (fm.unread[p]) {
 							ptex[p] = nullptr;
 							pwhite[p] = true;
 						}
