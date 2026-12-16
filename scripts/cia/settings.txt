@@ -125,9 +125,14 @@ stick_deadzone = 15
 stick_sensitivity = 50
 cstick_sensitivity = 70
 
-# The camera (C-stick) and aiming (Circle Pad with R and the spray nozzle, first person, the coaster): off, horizontal, vertical or both
-# inverted. Off: pushing right turns right and pushing up looks up.
-invert_camera = off
+# The camera (C-stick): off, horizontal, vertical or both inverted. Off: pushing right turns right
+# and pushing up looks up. Horizontal is the GameCube game's.
+invert_camera = horizontal
+
+# Aiming (the Circle Pad with R held and the spray nozzle on, in first person and on the coaster):
+# off, horizontal, vertical or both inverted. Off: pushing right aims right and pushing up aims up.
+# Vertical is the GameCube game's.
+invert_aim = vertical
 
 # What touching the bottom right of the bottom screen low down runs (debug_input = on): the game
 # thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole

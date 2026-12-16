@@ -4,12 +4,12 @@
  // inert.
  #ifdef __3DS__
  extern "C" float sms3ds_gyro_pitch; // this frame's gyroscope tilt (pad_sdk.cpp)
-+extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_camera)
++extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_aim)
  #endif
  void CPolarSubCamera::ctrlJetCoasterCamera_()
  {
 +#ifdef __3DS__
-+	// invert_camera (#121): runs only while Mario rides Pinna Park's coaster, where the Circle Pad
++	// invert_aim (#189): runs only while Mario rides Pinna Park's coaster, where the Circle Pad
 +	// aims the cart and tilts the view.
 +	pad3ds_aiming = 2;
 +#endif
@@ -22,12 +22,12 @@
  // stack of temporaries, kept here as the lead.
  #ifdef __3DS__
  extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch; // this frame's gyroscope turn (pad_sdk.cpp)
-+extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_camera)
++extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_aim)
  #endif
  void CPolarSubCamera::ctrlLButtonCamera_()
  {
 +#ifdef __3DS__
-+	// invert_camera (#121): the first-person view, where the Circle Pad aims.
++	// invert_aim (#189): the first-person view, where the Circle Pad aims.
 +	pad3ds_aiming = 2;
 +#endif
  	f32 stickX = -unk120->mCompSPos[4];
@@ -40,7 +40,7 @@
  // SMSGetMarDirector() at the first billboard test and the camera angle read
  // through the MarioMoveCameraUnk258 binder give retail's slots.
 +#ifdef __3DS__
-+extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_camera)
++extern "C" volatile int pad3ds_aiming; // the Circle Pad aims (pad_3ds.c, invert_aim)
 +#endif
  void TMario::playerControl(JDrama::TGraphics* param_1)
  {
@@ -50,7 +50,7 @@
  	thinkYoshiHeadCollision();
  	thinkTorocco();
 +#ifdef __3DS__
-+	// invert_camera (#121): R held with the spray nozzle stops Mario in this stance and the Circle
++	// invert_aim (#189): R held with the spray nozzle stops Mario in this stance and the Circle
 +	// Pad aims the nozzle (calcGunAngle, MarioWait); with the other nozzles R does not, and the
 +	// Circle Pad still moves him.
 +	if (this == gpMarioOriginal && mStatus == MARIO_STATUS_SQUAT)
