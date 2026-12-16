@@ -108,7 +108,7 @@ static bool s_pmActive, s_pmInToken;
 // The goop counters' saved results (pixMetricCount): kept while the map's memory takes no readback
 // (pica_readback_gen) and the stage stays (a new stage's maps are set up where the last one's were).
 static std::atomic<uint32_t> s_pmStage{0};
-static uint32_t s_pmHistReused, s_pmRasterReused;
+static uint32_t s_pmHistReused, s_pmRasterReused, s_pmHistKept;
 static uint32_t s_pmCount, s_pmTris, s_pmTokenValue;
 static uint32_t s_tevEntries;
 // Vertex reuse in the resident runs drawn (runReuse): what the GPU's post-transform vertex cache
@@ -8951,8 +8951,9 @@ static void renderThreadPerf(double frames) {
 		fprintf(stderr, "[perf]   render thread: off (%s), records drawn on the game thread as queued | queue %.0f "
 		        "KB/frame\n", s_rtWanted ? "could not start" : "Left held at launch", kb);
 	}
-	fprintf(stderr, "[perf]   goop counters: %lu histograms and %lu rasterized counts reused so far (map unchanged)\n",
-	        (unsigned long)s_pmHistReused, (unsigned long)s_pmRasterReused);
+	fprintf(stderr, "[perf]   goop counters: %lu histograms and %lu rasterized counts reused so far (map unchanged), %lu "
+	        "histograms kept by the readbacks\n", (unsigned long)s_pmHistReused, (unsigned long)s_pmRasterReused,
+	        (unsigned long)s_pmHistKept);
 	static uint32_t s_toHeap0;
 	fprintf(stderr, "[perf]   %s thread queueing (in batch): registers %.2f, vertices %.2f, indices %.2f ms/frame | "
 	        "%.1f batches/frame moved out of the queue\n", streamOn() ? "GX" : "game", s_perfAvgMs[PERF_QSTATE], s_perfAvgMs[PERF_QVERT],
@@ -10128,6 +10129,7 @@ static void pixMetricCount() {
 		uint32_t hist[256];
 	};
 	static HistMemo s_hm[8];
+	static uint32_t s_pmBytes[256];
 	static uint32_t s_hmNext;
 	const uint32_t gen = pica_readback_gen(mem, fmt == 1 ? w * h : w * h / 2), stage = s_pmStage.load(std::memory_order_relaxed);
 	const uint32_t shape = w << 16 | h << 4 | fmt;
@@ -10138,6 +10140,23 @@ static void pixMetricCount() {
 	if (hm && hm->gen == gen) {
 		memcpy(hist, hm->hist, sizeof hist);
 		s_pmHistReused++;
+	} else if (quad && pica_readback_hist(mem, fmt == 1 ? w * h : w * h / 2, gen, s_pmBytes)) {
+		// The readbacks kept its bytes' count as they changed them (pica_readback_hist): an I4
+		// map's texels are its bytes' two halves.
+		const uint32_t* bh = s_pmBytes;
+		if (fmt == 1) {
+			memcpy(hist, bh, sizeof hist);
+		} else {
+			memset(hist, 0, sizeof hist);
+			for (int b = 0; b < 256; b++) hist[b >> 4] += bh[b], hist[b & 15] += bh[b];
+		}
+		if (!hm) {
+			hm = &s_hm[s_hmNext++ & 7];
+			hm->mem = mem, hm->shape = shape, hm->stage = stage;
+		}
+		hm->gen = gen;
+		memcpy(hm->hist, hist, sizeof hist);
+		s_pmHistKept++;
 	} else if (quad) {
 		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
 		uint32_t zeroWords = 0, i = 0;
@@ -12215,6 +12234,7 @@ void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
 	gx::s_pmStage.fetch_add(1);
+	pica_readback_new_stage();
 	pica_vram_new_stage();
 }
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {

@@ -4671,28 +4671,66 @@ static int s_nrbSame;
 /* Each readback destination's change number: moved once a readback has been written into it, for
  * what the GX thread works out from that memory and keeps while it stays (the goop counters). The
  * memory changes otherwise only when the game sets it up, at a stage's start. */
+/* Each also keeps a count of its memory's byte values (hist), kept up to date as readbacks change
+ * bytes (rb_put8): the goop counters take it rather than counting a map again whenever a few of
+ * its texels changed (Pianta Village's 512x512 map: ~2.4 ms of the GX thread a frame, every frame,
+ * as its enemies goop the ground). Counted from the memory itself when first read back, after a
+ * new stage (the game sets the maps up then) and every RB_HIST_RECOUNT readbacks (anything the
+ * game wrote into it itself is then counted). hseq is odd while it changes. */
 #define RB_GEN_MAX 32
+#define RB_HIST_RECOUNT 120
 static struct {
 	const uint8_t* dest;
 	uint32_t bytes;
 	volatile uint32_t gen;
+	volatile uint32_t hseq;
+	uint32_t hstage, hreads;
+	uint8_t hvalid;
+	uint32_t hist[256];
 } s_rbGen[RB_GEN_MAX];
 static uint32_t s_rbGenNext = 1, s_rbGenSlot;
-static void rb_written(const uint8_t* dest, uint32_t bytes)
+static volatile uint32_t s_rbHistStage = 1;
+static uint32_t* s_rbHist; /* the histogram the readback being converted keeps up to date, or NULL */
+static uint32_t s_rbHistScans;
+void pica_readback_new_stage(void) { s_rbHistStage++; }
+static int rb_slot(const uint8_t* dest, uint32_t bytes)
 {
-	__dmb(); /* its texels before its number */
 	for (int i = 0; i < RB_GEN_MAX; i++)
-		if (s_rbGen[i].dest == dest && s_rbGen[i].bytes == bytes) {
-			s_rbGen[i].gen = s_rbGenNext++;
-			return;
-		}
+		if (s_rbGen[i].dest == dest && s_rbGen[i].bytes == bytes) return i;
 	const int i = (int)(s_rbGenSlot++ % RB_GEN_MAX);
+	s_rbGen[i].hseq++;
 	s_rbGen[i].gen = 0;
 	__dmb();
 	s_rbGen[i].dest = dest;
 	s_rbGen[i].bytes = bytes;
+	s_rbGen[i].hvalid = 0;
 	__dmb();
+	s_rbGen[i].hseq++;
+	return i;
+}
+static void rb_written(const uint8_t* dest, uint32_t bytes)
+{
+	__dmb(); /* its texels before its number */
+	const int i = rb_slot(dest, bytes);
 	s_rbGen[i].gen = s_rbGenNext++;
+}
+int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256])
+{
+	for (int i = 0; i < RB_GEN_MAX; i++) {
+		if (s_rbGen[i].dest != (const uint8_t*)p || s_rbGen[i].bytes != bytes) continue;
+		const uint32_t s1 = s_rbGen[i].hseq;
+		__dmb();
+		if ((s1 & 1) || !s_rbGen[i].hvalid || s_rbGen[i].hstage != s_rbHistStage || s_rbGen[i].gen != gen ||
+		    s_rbGen[i].dest != (const uint8_t*)p)
+			return 0;
+		memcpy(out, s_rbGen[i].hist, sizeof s_rbGen[i].hist);
+		__dmb();
+		if (s_rbGen[i].hseq != s1) return 0;
+		uint32_t sum = 0;
+		for (int v = 0; v < 256; v++) sum += out[v];
+		return sum == bytes;
+	}
+	return 0;
 }
 /* The newest number of a readback written into any part of [p, p + bytes) (they only grow). */
 uint32_t pica_readback_gen(const void* p, uint32_t bytes)
@@ -4926,12 +4964,24 @@ static inline void rb_put8(uint8_t* d, const void* src)
 	uint64_t a, b;
 	memcpy(&a, src, 8);
 	memcpy(&b, d, 8);
-	s_rbDiff |= a ^ b;
+	const uint64_t x = a ^ b;
+	s_rbDiff |= x;
+	if (x && s_rbHist)
+		for (int k = 0; k < 64; k += 8)
+			if ((uint8_t)(x >> k)) {
+				s_rbHist[(uint8_t)(b >> k)]--;
+				s_rbHist[(uint8_t)(a >> k)]++;
+			}
 	memcpy(d, &a, 8);
 }
 static inline void rb_put1(uint8_t* d, uint8_t v)
 {
-	s_rbDiff |= (uint8_t)(*d ^ v);
+	const uint8_t old = *d;
+	s_rbDiff |= (uint8_t)(old ^ v);
+	if (old != v && s_rbHist) {
+		s_rbHist[old]--;
+		s_rbHist[v]++;
+	}
 	*d = v;
 }
 
@@ -5128,6 +5178,24 @@ static void readback_finish(void)
 		end_mark(PICA_END_RB_CONVERT);
 		int tiles = -1;
 		s_rbDiff = 0;
+		/* Its destination's histogram, counted again here when it has to be (rb_slot). */
+		int hs = -1;
+		if (r->chan < 6 && !r->done) {
+			const uint32_t hb = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
+			hs = rb_slot(r->dest, hb);
+			s_rbGen[hs].hseq++;
+			__dmb();
+			if (!s_rbGen[hs].hvalid || s_rbGen[hs].hstage != s_rbHistStage || ++s_rbGen[hs].hreads >= RB_HIST_RECOUNT) {
+				uint32_t* h = s_rbGen[hs].hist;
+				memset(h, 0, sizeof s_rbGen[hs].hist);
+				for (uint32_t k = 0; k < hb; k++) h[r->dest[k]]++;
+				s_rbGen[hs].hvalid = 1;
+				s_rbGen[hs].hstage = s_rbHistStage;
+				s_rbGen[hs].hreads = 0;
+				s_rbHistScans++;
+			}
+			s_rbHist = s_rbGen[hs].hist;
+		}
 		if (r->pack && r->chan < 6) tiles = readback_rows_tiles(r);
 		if (r->mbuf) {
 			LIN_LOCK();
@@ -5178,6 +5246,11 @@ static void readback_finish(void)
 		for (int k = 0; k < RB_PACKS; k++)
 			if (s_rbPacks[k].dest == r->dest) s_rbPacks[k].applied = r->pack && r->slot == k ? r->seq : 0;
 		if (s_rbDiff) rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
+		if (hs >= 0) {
+			s_rbHist = NULL;
+			__dmb();
+			s_rbGen[hs].hseq++;
+		}
 		if (r->tag) {
 			if (tiles >= 0) rb_same_known(r, tiles == 0);
 			else rb_same_note(r, bytes);

@@ -200,6 +200,11 @@ uint32_t pica_rb_raw_z24(const void* dest, int x, int y);
 void pica_efb_readback_tag(const void* dest, uint32_t tag);
 /* The newest change number of the readbacks written into any part of [p, p + bytes) (0: none lately). */
 uint32_t pica_readback_gen(const void* p, uint32_t bytes);
+/* 1 with out[v] = how many of [p, p + bytes)'s bytes hold v, as of change number gen, when the
+ * readbacks keep that count for exactly that memory; 0: count it yourself. */
+int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256]);
+/* A new stage: the readbacks' byte counts are counted from memory again (the game set it up). */
+void pica_readback_new_stage(void);
 /* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
  * one less (two copies in a row came out the same); *tag: the latest one's tag. */
 int pica_efb_readback_same(const void* dest, uint32_t* tag);
