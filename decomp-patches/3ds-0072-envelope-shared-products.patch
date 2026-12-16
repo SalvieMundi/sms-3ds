@@ -1,6 +1,6 @@
 --- a/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
 +++ b/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
-@@ -880,6 +880,29 @@
+@@ -880,6 +880,33 @@
  	// Portable fallback: weightAnmMtx accumulates
  	// sum(weight * (worldMtx * invMtx)) over each envelope's mix matrices.
  	Mtx acc;
@@ -9,15 +9,19 @@
 +	// is made once a call and kept here. port_J3DWeightEnvelopeProduct and
 +	// port_J3DWeightEnvelopeAdd are port_J3DWeightEnvelopeMix's operations
 +	// split in two, so the sums come out bit for bit as before.
++	// They live in the port's own memory (malloc), never a game heap: one
++	// the game frees at a stage change held them while the next stage's
++	// archive was loaded there, which they then wrote over (a crash entering
++	// the Plaza from the title screen).
 +	static Mtx* sEvlpProd;
 +	static u32* sEvlpMade;
 +	static u32 sEvlpCap, sEvlpCall;
 +	const u32 jointNum = mModelData->getJointNum();
 +	if (jointNum > sEvlpCap) {
-+		delete[] sEvlpProd;
-+		delete[] sEvlpMade;
-+		sEvlpProd = new Mtx[jointNum];
-+		sEvlpMade = new u32[jointNum];
++		__builtin_free(sEvlpProd);
++		__builtin_free(sEvlpMade);
++		sEvlpProd = (Mtx*)__builtin_malloc(jointNum * sizeof(Mtx));
++		sEvlpMade = (u32*)__builtin_malloc(jointNum * sizeof(u32));
 +		for (u32 k = 0; k < jointNum; k++)
 +			sEvlpMade[k] = 0;
 +		sEvlpCap = jointNum;
@@ -30,7 +34,7 @@
  #endif // clang-format on
  
  	while (++i < max)
-@@ -965,7 +988,11 @@
+@@ -965,7 +992,11 @@
  #else
  			// port: the DOL's paired-single code, as the console computes
  			// it (platform/mtx/jsys_ps.inc).
