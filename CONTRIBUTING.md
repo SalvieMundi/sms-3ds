@@ -50,7 +50,7 @@ which script to run again after a change to which folder. Two rules:
 | `pack_textures = check` (settings.txt) | Every texture the pack holds is also converted as the game runs and compared byte for byte; the `[perf]` lines count the same and different ones (#169) |
 | `etc1_now = on` | Textures the pack lacks are encoded to ETC1 at upload, on the render thread, and saved beside the pack (slow frames: to fill the card in one run) |
 | `vram_check = on` | VRAM texture copies read back and compared with their originals, a few each frame (`[vram] self-check` lines; ZR held at launch does the same) |
-| `play_shots = 30,300` | Shots at those game frames of free play, counted from its first frame (saved as `shot-<9000 + frame>`) |
+| `play_shots = 30,300` | Shots at those game frames of free play, counted from its first frame (saved as `shot-<9000 + frame>`); with `stage_tour`, again on each stage (the n-th stage after the first adds n x 100000 to the name) |
 
 The others are described where `source_game/main.cpp` reads them. Every run writes
 `sdmc:/sms/log.txt` (the previous one is kept as `log-prev.txt`); its `[perf]` lines give the frame
