@@ -116,8 +116,11 @@ struct ScriptPress {
 static ScriptPress s_press[64];
 static int s_nPress;
 static float s_shotAt[64];
-// autorun.txt play_shots: shots at those game frames of free play (shot-<9000 + frame>.ppm).
+// autorun.txt play_shots: shots at those game frames of free play (shot-<9000 + frame>.ppm), again
+// for each stage of a stage_tour (the n-th stage after the first adds n * 100000 to the name).
 static int s_playShot[64], s_nPlayShot, s_playShotNext;
+static uint32_t s_playFrame0;  // the free play's first frame on the current stage
+static int s_playShotStage;     // stages before this one in the run: shot-<stage * 100000 + 9000 + frame>
 static int s_nShot, s_shotNext;
 static float s_newStageAt[16];  // autorun.txt new_stage_at = <seconds>,...: the renderer told a new stage loads (testing)
 static int s_nNewStage, s_newStageNext;
@@ -2753,16 +2756,25 @@ int main()
 				if (t >= s_press[i].at && t < s_press[i].at + s_press[i].hold) keys |= s_press[i].keys;
 			pad3ds_script = keys;
 			while (s_shotNext < s_nShot && t >= s_shotAt[s_shotNext]) pica_request_shot(int(s_shotAt[s_shotNext++] * 10.0f + 0.5f));
+			if (s_nPlayShot) {
+				// A stage change (stage_tour) starts the list again, counted from that stage's free play.
+				static unsigned shotArea = ~0u;
+				const SceneState sc = read_scene();
+				const unsigned area = sc.curr_stage << 8 | sc.curr_scen;
+				if (sc.state == 5 && area != shotArea) {
+					if (shotArea != ~0u) s_playShotNext = 0, s_playFrame0 = 0, s_playShotStage++;
+					shotArea = area;
+				}
+			}
 			if (s_playShotNext < s_nPlayShot) {
-				static uint32_t playFrame0;
 				uint32_t st[7];
 				GX3DS_GetStats(st);
-				if (!playFrame0) {
+				if (!s_playFrame0) {
 					const SceneState sc = read_scene();
-					if (sc.state == 5 && sc.mar_state == 4) playFrame0 = st[0] ? st[0] : 1;
+					if (sc.state == 5 && sc.mar_state == 4) s_playFrame0 = st[0] ? st[0] : 1;
 				}
-				while (playFrame0 && s_playShotNext < s_nPlayShot && st[0] - playFrame0 >= (uint32_t)s_playShot[s_playShotNext])
-					pica_request_shot(9000 + s_playShot[s_playShotNext++]);
+				while (s_playFrame0 && s_playShotNext < s_nPlayShot && st[0] - s_playFrame0 >= (uint32_t)s_playShot[s_playShotNext])
+					pica_request_shot(s_playShotStage * 100000 + 9000 + s_playShot[s_playShotNext++]);
 			}
 		}
 		pad3ds_poll();  // the game's PADRead takes this reading (pad_3ds.c)
