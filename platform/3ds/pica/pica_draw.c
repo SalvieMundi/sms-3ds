@@ -94,6 +94,23 @@ static int s_botClip, s_botClipU0, s_botClipV0, s_botClipU1, s_botClipV1;
 static volatile int s_botLost;
 void pica_set_hud_bottom(int on) { if (!s_ready) s_botWanted = on != 0; }
 static int s_stereoWanted;            /* pica_set_stereo */
+/* The top screen's framebuffers in VRAM (#210; pica_set_screen_vram, settings.txt screen_vram):
+ * libctru's are in FCRAM, and the frame's transfer into them took the GPU 2.6-3.6 ms a frame on a
+ * New 3DS (FCRAM shared with three busy cores), into VRAM 1.2. Two top-screen buffers, 562 KB,
+ * whether 3D is on or not (no VRAM moved when the slider moves): a frame drawn once goes into the
+ * one not shown, and they are shown in turn; a stereo frame takes both, one an eye, so its
+ * transfer may show while the screen is read (a tear). Taken before the texture pool; presented
+ * with gspPresentBuffer as libctru's gfxPresentFramebuffer does (BGR8, stride 720; mode: the
+ * format | 0x40 in 2D or 0x20 with 3D on | 0x300 for VRAM buffers). Only with overlapped frames
+ * (they do the transfers themselves); else libctru's. */
+static int s_scrVramWanted = 1;
+static uint8_t* s_scrBuf[2];          /* the two buffers */
+static int s_scrOn;                   /* both taken */
+static int s_scrShown;                /* the buffer on the screen (2: both, a stereo frame's) */
+static int s_scrSet;                  /* gspPresentBuffer's register set, in turn */
+static int s_scrNext[2];              /* each queue's: the buffer its frame went into (2: both) */
+void pica_set_screen_vram(int on) { if (!s_ready) s_scrVramWanted = on != 0; }
+int pica_screen_vram(void) { return s_scrOn; }
 static C3D_RenderTarget* s_topR;      /* the right eye's top screen picture (stereo) */
 static int s_eyeR;                    /* pica_present_left done: this frame's present is the right eye's */
 void pica_set_stereo(int on) { if (!s_ready) s_stereoWanted = on != 0; }
@@ -327,6 +344,14 @@ int pica_init(void)
 		}
 		fprintf(stderr, s_topR ? "[pica] stereoscopic 3D: a right-eye top screen (240x400 RGB8, 281 KB of VRAM)\n"
 		                       : "[pica] stereoscopic 3D: no VRAM for the right eye's picture, 3D off\n");
+	}
+	if (s_scrVramWanted) { /* (before the texture pool takes the rest of VRAM) */
+		s_scrBuf[0] = (uint8_t*)vramAlloc(240 * 400 * 3);
+		s_scrBuf[1] = s_scrBuf[0] ? (uint8_t*)vramAlloc(240 * 400 * 3) : NULL;
+		s_scrOn = s_scrBuf[1] != NULL;
+		if (!s_scrOn && s_scrBuf[0]) vramFree(s_scrBuf[0]), s_scrBuf[0] = NULL;
+		fprintf(stderr, "[pica] the top screen's framebuffers: %s (screen_vram)\n",
+		        s_scrOn ? "two in VRAM, 562 KB (2D: shown in turn; 3D: one an eye)" : "libctru's, in FCRAM");
 	}
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
 		s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
@@ -2216,7 +2241,15 @@ static void ovl_done(gxCmdQueue_s* q)
 	if (s_ovSwap[i]) {
 		const int stereo = s_ovSwap[i] == 2; /* (a right-eye picture went too: stereo) */
 		s_ovSwap[i] = 0;
-		gfxScreenSwapBuffers(GFX_TOP, stereo);
+		if (s_scrOn) {
+			const int b = s_scrNext[i];
+			const u32 mode = GSP_BGR8_OES | (gfxIs3D() ? 0x20 : 0x40) | 0x300;
+			s_scrSet ^= 1;
+			gspPresentBuffer(GFX_TOP, s_scrSet, s_scrBuf[b == 2 ? 0 : b], s_scrBuf[b == 2 ? 1 : b], 240 * 3, mode);
+			s_scrShown = b;
+		} else {
+			gfxScreenSwapBuffers(GFX_TOP, stereo);
+		}
 	}
 	if (s_ovSwapBot[i]) {
 		s_ovSwapBot[i] = 0;
@@ -2441,6 +2474,22 @@ static void ovl_frame_end(void)
 	readback_queue();  /* this frame's, fetched from VRAM after its draws */
 	end_mark(PICA_END_RB_FETCH);
 	/* The previous frame has swapped the screens: this transfer targets the new back buffer. */
+	if (s_top->used && s_scrOn) { /* into our VRAM buffers: the one not shown; a stereo frame both */
+		const int stereo = s_topR && s_topR->used;
+		const int b = stereo ? 0 : s_scrShown == 0 ? 1 : 0;
+		s_top->used = false;
+		GX_DisplayTransfer((u32*)s_top->frameBuf.colorBuf, GX_BUFFER_DIM(240, 400), (u32*)s_scrBuf[b],
+		                   GX_BUFFER_DIM(240, 400), DISPLAY_TRANSFER_FLAGS);
+		s_ovSwap[s_ovb] = 1;
+		s_scrNext[s_ovb] = b;
+		if (stereo) {
+			s_topR->used = false;
+			GX_DisplayTransfer((u32*)s_topR->frameBuf.colorBuf, GX_BUFFER_DIM(240, 400), (u32*)s_scrBuf[1],
+			                   GX_BUFFER_DIM(240, 400), DISPLAY_TRANSFER_FLAGS);
+			s_ovSwap[s_ovb] = 2;
+			s_scrNext[s_ovb] = 2;
+		}
+	}
 	if (s_top->used) {
 		s_top->used = false;
 		C3D_FrameBufTransfer(&s_top->frameBuf, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
