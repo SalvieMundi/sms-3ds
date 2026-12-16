@@ -1,0 +1,69 @@
+--- a/include/MoveBG/MapObjFence.hpp
++++ b/include/MoveBG/MapObjFence.hpp
+@@ -140,6 +140,9 @@
+ public:
+ 	TFenceWaterH(const char* name = "水回転フェンス（水平）")
+ 	    : TFenceWater(name)
++#if defined(__3DS__)
++	    , m3dsMtxKnown(false)
++#endif
+ 	{
+ 	}
+ 
+@@ -147,6 +150,13 @@
+ 	virtual void control();
+ 	virtual void changeStatusToGo();
+ 	virtual void changeStatusToWait();
++
++#if defined(__3DS__)
++	// 3DS port (#191, decomp patch 3ds-0071): control's matrix and what it was made from.
++	bool m3dsMtxKnown;
++	u32 m3dsMtxFrom[5];
++	Mtx m3dsMtx;
++#endif
+ };
+ 
+ /// Fence that rides a rail graph when punched and falls off the world at the
+--- a/src/MoveBG/MapObjFence.cpp
++++ b/src/MoveBG/MapObjFence.cpp
+@@ -1,4 +1,7 @@
+ #include <MoveBG/MapObjFence.hpp>
++#if defined(__3DS__)
++#include <string.h>
++#endif
+ #include <MoveBG/MapObjManager.hpp>
+ #include <MoveBG/MapObjMessenger.hpp>
+ #include <Enemy/Conductor.hpp>
+@@ -450,6 +453,19 @@
+ 
+ 	mRotation.z = MsWrap(mTurnAngle + mInitialRotation.z, 0.0f, 360.0f);
+ 
++#if defined(__3DS__)
++	// 3DS port (#191, decomp patch 3ds-0071): the matrix below is made from the rotation's y and
++	// z and the position alone, and while the fence waits (most of the time) none of them
++	// moves: then the last one is copied again instead of made again (two sine and cosine
++	// pairs, a concatenation). Compared bit for bit; checked in Azahar (Pinna) by making it
++	// anyway: none different.
++	u32 from[5];
++	memcpy(from, &mRotation.y, 8);
++	memcpy(from + 2, &mPosition, 12);
++	if (m3dsMtxKnown && memcmp(from, m3dsMtxFrom, sizeof from) == 0) {
++		MTXCopy(m3dsMtx, getModel()->getAnmMtx(0));
++	} else {
++#endif
+ 	JGeometry::TPosition3<JGeometry::TMatrix34<JGeometry::SMatrix34C<f32> > >
+ 	    mtx;
+ 	mtx.identity();
+@@ -464,6 +480,12 @@
+ 	mtx.setTrans(mPosition.x, mPosition.y, mPosition.z);
+ 	MtxPtr matrix = mtx;
+ 	MTXCopy(matrix, getModel()->getAnmMtx(0));
++#if defined(__3DS__)
++	m3dsMtxKnown = true;
++	memcpy(m3dsMtxFrom, from, sizeof from);
++	MTXCopy(matrix, m3dsMtx);
++	}
++#endif
+ 
+ 	mMessenger->mPosition.x = mPosition.x;
+ 	mMessenger->mPosition.y = mPosition.y - 150.0f;
