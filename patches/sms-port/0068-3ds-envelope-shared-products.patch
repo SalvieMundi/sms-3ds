@@ -1,0 +1,89 @@
+--- a/platform/mtx/jsys_ps.inc
++++ b/platform/mtx/jsys_ps.inc
+@@ -324,6 +324,60 @@
+ 	S(&acc[0][2], f10), S(&acc[1][2], f12), S(&acc[2][2], f31);
+ }
+ 
++// The same mix in two steps: world * inv, which does not depend on the weight
++// and so can be made once for a joint shared by several envelopes, then
++// acc += weight * it. Each value goes through the operations above, in their
++// order, so the sums come out the same.
++static void gJ3DWeightEnvelopeProduct(const f32 (*world)[4], const f32 (*inv)[4], f32 (*prod)[4])
++{
++	ps f27 = L(jUnit01);
++	ps f0  = L(&inv[0][0]);
++	ps f1  = L(&world[0][0]);
++	ps f3  = L(&world[1][0]);
++	ps f5  = L(&world[2][0]);
++	ps f8  = muls0(f0, f1);
++	ps f6  = L(&inv[1][0]);
++	ps f30 = muls0(f0, f3);
++	ps f29 = muls0(f0, f5);
++	ps f7  = L(&inv[2][0]);
++	f8     = madds1(f6, f1, f8);
++	ps f2  = L(&world[0][2]);
++	f30    = madds1(f6, f3, f30);
++	ps f4  = L(&world[1][2]);
++	f29    = madds1(f6, f5, f29);
++	f6     = L(&world[2][2]);
++	f8     = madds0(f7, f2, f8);
++	f30    = madds0(f7, f4, f30);
++	f29    = madds0(f7, f6, f29);
++	S(&prod[0][0], f8), S(&prod[1][0], f30), S(&prod[2][0], f29);
++	f7     = L(&inv[0][2]);
++	f8     = L(&inv[1][2]);
++	f30    = muls0(f7, f1);
++	f29    = muls0(f7, f3);
++	ps f28 = muls0(f7, f5);
++	f7     = L(&inv[2][2]);
++	f30    = madds1(f8, f1, f30);
++	f29    = madds1(f8, f3, f29);
++	f28    = madds1(f8, f5, f28);
++	f30    = madds0(f7, f2, f30);
++	f29    = madds0(f7, f4, f29);
++	f28    = madds0(f7, f6, f28);
++	f30    = madd(f27, f2, f30);
++	f29    = madd(f27, f4, f29);
++	f28    = madd(f27, f6, f28);
++	S(&prod[0][2], f30), S(&prod[1][2], f29), S(&prod[2][2], f28);
++}
++static void gJ3DWeightEnvelopeAdd(f32 (*acc)[4], const f32 (*prod)[4], f32 weight)
++{
++	ps f0  = F(weight);
++	S(&acc[0][0], madds0(L(&prod[0][0]), f0, L(&acc[0][0])));
++	S(&acc[1][0], madds0(L(&prod[1][0]), f0, L(&acc[1][0])));
++	S(&acc[2][0], madds0(L(&prod[2][0]), f0, L(&acc[2][0])));
++	S(&acc[0][2], madds0(L(&prod[0][2]), f0, L(&acc[0][2])));
++	S(&acc[1][2], madds0(L(&prod[1][2]), f0, L(&acc[1][2])));
++	S(&acc[2][2], madds0(L(&prod[2][2]), f0, L(&acc[2][2])));
++}
++
+ // --- J3DAnimation.cpp ---
+ 
+ // J3DHermiteInterpolationS, from its keys as floats (psq_l through GQR5, s16
+--- a/platform/mtx/mtx.cpp
++++ b/platform/mtx/mtx.cpp
+@@ -406,6 +406,10 @@
+ DEF1(void, port_J3DPSMulMtxVec33, gJ3DPSMulMtxVec33, (const f32 (*m)[3], const f32* v, f32* d), (m, v, d))
+ DEF1(void, port_J3DWeightEnvelopeMix, gJ3DWeightEnvelopeMix,
+      (f32 (*acc)[4], const f32 (*world)[4], const f32 (*inv)[4], f32 weight), (acc, world, inv, weight))
++DEF1(void, port_J3DWeightEnvelopeProduct, gJ3DWeightEnvelopeProduct,
++     (const f32 (*world)[4], const f32 (*inv)[4], f32 (*prod)[4]), (world, inv, prod))
++DEF1(void, port_J3DWeightEnvelopeAdd, gJ3DWeightEnvelopeAdd, (f32 (*acc)[4], const f32 (*prod)[4], f32 weight),
++     (acc, prod, weight))
+ DEF1(f32, port_J3DHermiteInterpolationS, gJ3DHermiteInterpolationS,
+      (f32 t, f32 time0, f32 value0, f32 tangent0, f32 time1, f32 value1, f32 tangent1),
+      (t, time0, value0, tangent0, time1, value1, tangent1))
+--- a/src/port_ps.h
++++ b/src/port_ps.h
+@@ -23,6 +23,10 @@
+ /* J3DModel.cpp: acc += weight * (world * inv), one mix matrix of
+  * J3DModel::calcWeightEnvelopeMtx */
+ void port_J3DWeightEnvelopeMix(f32 (*acc)[4], const f32 (*world)[4], const f32 (*inv)[4], f32 weight);
++/* the same in two steps: prod = world * inv (no weight in it), then
++ * acc += weight * prod */
++void port_J3DWeightEnvelopeProduct(const f32 (*world)[4], const f32 (*inv)[4], f32 (*prod)[4]);
++void port_J3DWeightEnvelopeAdd(f32 (*acc)[4], const f32 (*prod)[4], f32 weight);
+ /* J3DAnimation.cpp: J3DHermiteInterpolationS with its s16 keys as floats */
+ f32 port_J3DHermiteInterpolationS(f32 t, f32 time0, f32 value0, f32 tangent0, f32 time1, f32 value1, f32 tangent1);
+ /* MathUtil.cpp */

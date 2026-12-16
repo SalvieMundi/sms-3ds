@@ -1,0 +1,45 @@
+--- a/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
+@@ -880,6 +880,29 @@
+ 	// Portable fallback: weightAnmMtx accumulates
+ 	// sum(weight * (worldMtx * invMtx)) over each envelope's mix matrices.
+ 	Mtx acc;
++	// port: most joints are mixed into several envelopes, and their
++	// worldMtx * invMtx (which has no weight in it) is the same in each: it
++	// is made once a call and kept here. port_J3DWeightEnvelopeProduct and
++	// port_J3DWeightEnvelopeAdd are port_J3DWeightEnvelopeMix's operations
++	// split in two, so the sums come out bit for bit as before.
++	static Mtx* sEvlpProd;
++	static u32* sEvlpMade;
++	static u32 sEvlpCap, sEvlpCall;
++	const u32 jointNum = mModelData->getJointNum();
++	if (jointNum > sEvlpCap) {
++		delete[] sEvlpProd;
++		delete[] sEvlpMade;
++		sEvlpProd = new Mtx[jointNum];
++		sEvlpMade = new u32[jointNum];
++		for (u32 k = 0; k < jointNum; k++)
++			sEvlpMade[k] = 0;
++		sEvlpCap = jointNum;
++	}
++	if (++sEvlpCall == 0) {
++		for (u32 k = 0; k < sEvlpCap; k++)
++			sEvlpMade[k] = 0;
++		sEvlpCall = 1;
++	}
+ #endif // clang-format on
+ 
+ 	while (++i < max)
+@@ -965,7 +988,11 @@
+ #else
+ 			// port: the DOL's paired-single code, as the console computes
+ 			// it (platform/mtx/jsys_ps.inc).
+-			port_J3DWeightEnvelopeMix(acc, *worldMtx, invMtx, weight);
++			if (sEvlpMade[idx] != sEvlpCall) {
++				port_J3DWeightEnvelopeProduct(*worldMtx, invMtx, sEvlpProd[idx]);
++				sEvlpMade[idx] = sEvlpCall;
++			}
++			port_J3DWeightEnvelopeAdd(acc, sEvlpProd[idx], weight);
+ #endif // clang-format on
+ 
+ 			*pScale &= mScaleFlagArr[idx];
