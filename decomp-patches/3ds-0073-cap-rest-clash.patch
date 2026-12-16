@@ -1,0 +1,59 @@
+--- a/src/MarioUtil/DrawUtil.cpp
++++ b/src/MarioUtil/DrawUtil.cpp
+@@ -350,8 +350,56 @@
+ // = a + b`, `unk18[0][i] = unk14[i] = t`, no `t` at all): 78.6-93.6%. The
+ // shape is a by-value `operator+` result copied into `t` without elision,
+ // i.e. the header operator's return type, which is settled tree-wide.
++#if defined(__3DS__)
++// 3DS port: MSL's rand() state (platform/misc/msl_rand.c), and that LCG
++// stepped k times at once.
++extern "C" unsigned int sms_msl_rand_seed(void);
++extern "C" void sms_msl_srand(unsigned int seed);
++static u32 TrembleRandSkip3ds(u32 x, u32 k)
++{
++	u32 am = 1, ap = 0, cm = 1103515245u, cp = 12345u;
++	while (k) {
++		if (k & 1) {
++			am *= cm;
++			ap = ap * cm + cp;
++		}
++		cp = (cm + 1) * cp;
++		cm *= cm;
++		k >>= 1;
++	}
++	return am * x + ap;
++}
++#endif
++
+ void TTrembleModelEffect::clash(f32 magnitude)
+ {
++#if defined(__3DS__)
++	// 3DS port: Mario's cap calls clash(0) every frame it isn't shaken. With
++	// s16 positions that leaves zero velocities and the rest pose in every
++	// buffer whatever the random numbers were, so this writes that and moves
++	// rand() on by the three draws per vertex tremble() takes, the game's
++	// random sequence unchanged.
++	const u32 vtxNum = unk0->getModelData()->getVtxNum();
++	if (magnitude == 0.0f && !(unk8 & 2)
++	    && unk0->getModelData()->getVertexData().getVtxNum() == vtxNum) {
++		unk8 |= 1;
++		unk26 = 0;
++		unk24 = 0;
++		const JGeometry::TVec3<s16>* src = (const JGeometry::TVec3<s16>*)unk4;
++		for (u32 i = 0; i < vtxNum; ++i) {
++			unk20[i].x  = 0;
++			unk20[i].y  = 0;
++			unk20[i].z  = 0;
++			unk14[i]    = src[i];
++			unk18[0][i] = src[i];
++			unk18[1][i] = src[i];
++		}
++		sms_msl_srand(TrembleRandSkip3ds(sms_msl_rand_seed(), 3 * vtxNum));
++		unk10 = 0;
++		unk8 |= 4;
++		return;
++	}
++#endif
+ 	tremble(magnitude, 0.0f, 0.0f, 0);
+ 	switch (unk8 & 2) {
+ 	case 0:
