@@ -96,7 +96,8 @@ extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 
 // gx_zones (on: the GX and render threads' zones sampled, in a GX_ZONES=1 build), status_screen (off: the
 // bottom screen not redrawn) and profile_steps (gpu: the profile run's windows are the GPU's
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
-// cache work three ways; fixed: the GPU's fixed work by part; trades: quality trade-offs' ceilings).
+// cache work three ways; fixed: the GPU's fixed work by part; gpusplit: the GPU's time by part (#210);
+// trades: quality trade-offs' ceilings).
 static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
 // profile_each_stage = on: the profile_auto run starts again in each stage (a stage_tour ranking
 // each stage's game-logic objects, #191), not only once.
@@ -1121,6 +1122,7 @@ extern "C" void SMS3DS_ProfRevertSteps(void);   // ... profile_steps = reverts
 extern "C" void SMS3DS_ProfCacheSteps(void);    // ... profile_steps = cache
 extern "C" void SMS3DS_ProfRankSteps(void);     // ... profile_steps = rank
 extern "C" void SMS3DS_ProfFixedSteps(void);    // ... profile_steps = fixed
+extern "C" void SMS3DS_ProfGpuSplitSteps(void); // ... profile_steps = gpusplit (#210)
 extern "C" void SMS3DS_ProfTradeSteps(void);    // ... profile_steps = trades
 extern "C" void SMS3DS_ProfLightingSteps(void);  // ... profile_steps = lighting
 extern "C" void SMS3DS_ProfGxCostSteps(void);    // ... profile_steps = gxcost
@@ -1867,6 +1869,7 @@ static void* game_thread(void*)
 			if (strcmp(v, "cache") == 0) SMS3DS_ProfCacheSteps();
 			if (strcmp(v, "rank") == 0) SMS3DS_ProfRankSteps();
 			if (strcmp(v, "fixed") == 0) SMS3DS_ProfFixedSteps();
+			if (strcmp(v, "gpusplit") == 0) SMS3DS_ProfGpuSplitSteps();
 			if (strcmp(v, "trades") == 0) SMS3DS_ProfTradeSteps();
 			if (strcmp(v, "lighting") == 0) SMS3DS_ProfLightingSteps();
 			if (strcmp(v, "gxcost") == 0) SMS3DS_ProfGxCostSteps();
