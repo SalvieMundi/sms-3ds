@@ -4331,8 +4331,9 @@ static bool translateTevFallback(TevSetup& tev, const bool pwhite[kMaxPairs], Pi
 // The setup checked against GX's arithmetic (gx3ds_tevsym.cpp, tevSymError) and, when the
 // translation is off by more than kTevSymAccept, compiled through its algebra (tevSymCompile);
 // the more accurate one is drawn. The decision is kept per setup with its constants left out
-// (tevStructKey): later setups that differ only there (colours animated every frame) reuse the
-// translation without a check, or compile with the variant chosen, without the search.
+// (tevStructKey) but for which registers are past 0-255: later setups that differ only there
+// (colours animated every frame) reuse the translation without a check, or compile with the
+// variant chosen, without the search.
 static const int kTevSymAccept = 24, kTevSymMargin = 8;  // thousandths (as tevSymError)
 static SlabMap<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
 
@@ -4351,7 +4352,17 @@ static uint64_t tevStructKey(const TevSetup& t, const bool pwhite[kMaxPairs]) {
 	for (int p = 0; p < t.nPairs; p++) flags |= uint32_t(pwhite[p]) << p;
 	for (int c = 0; c < 2; c++)
 		flags |= uint32_t(t.rgbVarying[c] | t.aVarying[c] << 1 | t.chanSpec[c] << 2) << (8 + 4 * c);
-	mix(flags | uint32_t(t.nPairs) << 16 | uint32_t(t.rasRgbChan) << 20 | uint32_t(t.rasAChan) << 22);
+	// Which TEV registers hold a component outside 0-255 (GX's signed 11 bits): the translation clamps
+	// its operations at 0 and 1 where GX does not, so it can be exact for a structure's in-range
+	// colours and off for over-range ones (#193: a Pianta's skin, C0 = 350 360 340, took the choice
+	// other Piantas' in-range colours made on an earlier stage, and came out neon).
+	uint32_t over = 0;
+	for (int r = 0; r < 4; r++)
+		for (int c = 0; c < 4; c++) {
+			const int v = tevRegComp(r, c);
+			over |= uint32_t(v < 0 || v > 255) << r;
+		}
+	mix(flags | uint32_t(t.nPairs) << 16 | uint32_t(t.rasRgbChan) << 20 | uint32_t(t.rasAChan) << 22 | over << 24);
 	return h;
 }
 
