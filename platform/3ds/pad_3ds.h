@@ -51,10 +51,11 @@ extern volatile int pad3ds_zr_opposite;
 // The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
 // 15 unless it says otherwise): within it a stick reads centred.
 extern volatile int pad3ds_stick_deadzone;
-// The flips settings.txt invert_camera asks for (#121), as the C-stick needs them: bit 1 across,
-// bit 2 up and down. The game turns the camera the opposite way across, so "off" (the default) is
-// bit 1: no inversion as players expect. While the Circle Pad aims it gets the opposite flips.
-extern volatile int pad3ds_invert_camera;
+// The flips settings.txt invert_camera (the C-stick camera, #121) and invert_aim (the Circle Pad
+// while it aims, #189) ask for, on top of the game's own directions: bit 1 across, bit 2 up and
+// down. 0 by default: the game as on the GameCube (its camera inverted across, its aiming up and
+// down). main.cpp turns the settings, which say what players see, into these flips.
+extern volatile int pad3ds_invert_camera, pad3ds_invert_aim;
 // The Circle Pad aims (R held with the spray nozzle, the first-person view, Pinna Park's coaster):
 // the game sets it to 2 each frame there (decomp patch 3ds-0061) and PADRead counts it down.
 extern volatile int pad3ds_aiming;

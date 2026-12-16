@@ -996,9 +996,14 @@ static const char kDefaultSettings[] =
     "stick_sensitivity = 50\n"
     "cstick_sensitivity = 70\n"
     "\n"
-    "# The camera (C-stick) and aiming (Circle Pad with R and the spray nozzle, first person, the coaster): off, horizontal, vertical or both\n"
-    "# inverted. Off: pushing right turns right and pushing up looks up.\n"
-    "invert_camera = off\n"
+    "# The camera (C-stick): off, horizontal, vertical or both inverted. Off: pushing right turns right\n"
+    "# and pushing up looks up. Horizontal is the GameCube game's.\n"
+    "invert_camera = horizontal\n"
+    "\n"
+    "# Aiming (the Circle Pad with R held and the spray nozzle on, in first person and on the coaster):\n"
+    "# off, horizontal, vertical or both inverted. Off: pushing right aims right and pushing up aims up.\n"
+    "# Vertical is the GameCube game's.\n"
+    "invert_aim = vertical\n"
     "\n"
     "# A stage's first frames, slow while everything in view is seen for the first time, spent with the\n"
     "# stage frozen before its opening starts (on/off).\n"
@@ -1242,7 +1247,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -2399,11 +2404,20 @@ int main()
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
-		// invert_camera, as players see it; the game's own controls are inverted across already.
-		if (setting_value(s_settingsPath, "invert_camera", v, sizeof v))
-			pad3ds_invert_camera = !strcmp(v, "horizontal") ? 0 : !strcmp(v, "vertical") ? 3 : !strcmp(v, "both") ? 2 : 1;
-		static const char* const kInvert[4] = {"horizontal", "off", "both", "vertical"};
-		fprintf(stderr, "[3ds] camera and aiming inverted: %s (invert_camera)\n", kInvert[pad3ds_invert_camera & 3]);
+		// invert_camera and invert_aim, as players see them (bit 1 across, bit 2 up and down), made
+		// flips on top of the game's own directions: its camera turns inverted across, its aiming
+		// inverted up and down. Their defaults are the game's (no flips).
+		static const char* const kInvert[4] = {"off", "horizontal", "vertical", "both"};
+		auto invertSetting = [&](const char* name, int game) {
+			int seen = game;
+			if (setting_value(s_settingsPath, name, v, sizeof v))
+				for (int i = 0; i < 4; i++)
+					if (!strcmp(v, kInvert[i])) seen = i;
+			fprintf(stderr, "[3ds] %s: %s\n", name, kInvert[seen]);
+			return seen ^ game;
+		};
+		pad3ds_invert_camera = invertSetting("invert_camera", 1);
+		pad3ds_invert_aim = invertSetting("invert_aim", 2);
 		const char* key[2] = {"stick_sensitivity", "cstick_sensitivity"};
 		volatile int* to[2] = {&pad3ds_stick_sensitivity, &pad3ds_cstick_sensitivity};
 		for (int i = 0; i < 2; i++)
