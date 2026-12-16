@@ -1,0 +1,183 @@
+--- a/libs/JSystem/include/JSystem/J3D/J3DGraphAnimator/J3DModel.hpp
++++ b/libs/JSystem/include/JSystem/J3D/J3DGraphAnimator/J3DModel.hpp
+@@ -245,6 +245,10 @@
+ 	virtual void entry();
+ 	virtual void calc();
+ 	virtual void viewCalc();
++#if defined(__3DS__)
++	void viewCalc3ds();
++	bool viewCalcSame3ds();
++#endif
+ 
+ 	void calcNrmMtx();
+ 	void calcBumpMtx();
+--- a/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphAnimator/J3DModel.cpp
+@@ -566,8 +566,14 @@
+ 
+ J3DModel::~J3DModel() { }
+ 
++#if defined(__3DS__)
++static void viewSameForget3ds(const J3DModel* model);
++#endif
+ void J3DModel::initialize()
+ {
++#if defined(__3DS__)
++	viewSameForget3ds(this);
++#endif
+ 	unkC        = nullptr;
+ 	unk8        = 0;
+ 	mModelData  = nullptr;
+@@ -1191,8 +1197,152 @@
+ 	mModelData->unk14->recursiveEntry(mModelData->mRootNode);
+ }
+ 
++#if defined(__3DS__)
++// 3DS port: a model whose view matrix, joint and envelope matrices and scale
++// flags are byte-for-byte what they were at its last viewCalc gets the same
++// draw and normal matrices, and those are still in the buffer it wrote then:
++// that call's swap left them at [1], where the draw reads.  Such a call skips
++// the swap and the maths (37-58% of calls with the camera still, fewer while
++// Mario walks; Azahar check: none of ~35,000 reused results differed in the
++// entries viewCalc writes).  The inputs live in a port-side table keyed by the
++// model and view (the game's heaps are sized for the original), are dropped
++// when a model is (re)constructed at that address, and the table empties when
++// full or past its memory cap.  Bump-mapped models always recompute.
++#include <stdlib.h>
++#include <string.h>
++namespace {
++struct ViewSame3ds {
++	const J3DModel* model;
++	u32 view;
++	void* drawBuf; // [1] when these inputs were computed
++	void* nrmBuf;
++	u8* in;
++	u32 size;
++};
++enum { kViewSameSlots = 1024, kViewSameProbe = 16, kViewSameCap = 768 * 1024 };
++ViewSame3ds sViewSame[kViewSameSlots];
++u32 sViewSameUsed, sViewSameBytes;
++
++void viewSameClear3ds()
++{
++	for (int i = 0; i < kViewSameSlots; i++)
++		free(sViewSame[i].in);
++	memset(sViewSame, 0, sizeof sViewSame);
++	sViewSameUsed = sViewSameBytes = 0;
++}
++
++u32 viewSameHash3ds(const J3DModel* model, u32 view)
++{
++	return (u32)((((u64)(uintptr_t)model >> 2) + view * 0x9E3779B1u) * 0x9E3779B97F4A7C15ull >> 54);
++}
++
++// The slot for (model, view); a new one when absent; null when none is free.
++ViewSame3ds* viewSameSlot3ds(const J3DModel* model, u32 view)
++{
++	u32 h = viewSameHash3ds(model, view);
++	for (int k = 0; k < kViewSameProbe; k++) {
++		ViewSame3ds& e = sViewSame[(h + k) & (kViewSameSlots - 1)];
++		if (e.model == model && e.view == view)
++			return &e;
++		if (e.model == nullptr) {
++			e.model = model;
++			e.view  = view;
++			sViewSameUsed++;
++			return &e;
++		}
++	}
++	return nullptr;
++}
++} // namespace
++
++static void viewSameForget3ds(const J3DModel* model)
++{
++	for (u32 view = 0; view < 4; view++) {
++		u32 h = viewSameHash3ds(model, view);
++		for (int k = 0; k < kViewSameProbe; k++) {
++			ViewSame3ds& e = sViewSame[(h + k) & (kViewSameSlots - 1)];
++			if (e.model == model && e.view == view)
++				e.drawBuf = e.nrmBuf = nullptr; // keeps the slot; never matches again until refilled
++		}
++	}
++}
++
++// Compares this call's inputs with the stored ones and stores them; true when
++// they all matched and the buffers still hold that call's results.
++bool J3DModel::viewCalcSame3ds()
++{
++	J3DModelData* d = mModelData;
++	if (d->unk18 == 1)
++		return false; // bump matrices
++	const u16 full = d->getDrawFullWgtMtxNum(), num = d->getDrawMtxNum(), ev = d->getWEvlpMtxNum();
++	const u32 size = sizeof(Mtx) + 4 + (full + ev) * sizeof(Mtx) + num * 2;
++	if (sViewSameUsed > kViewSameSlots * 3 / 4 || sViewSameBytes > kViewSameCap)
++		viewSameClear3ds();
++	ViewSame3ds* e = viewSameSlot3ds(this, mCurrentViewNo);
++	if (e == nullptr)
++		return false;
++	bool same = e->in != nullptr && e->size == size && e->drawBuf == mDrawMtxBuf[1][mCurrentViewNo]
++	         && e->nrmBuf == mNrmMtxBuf[1][mCurrentViewNo];
++	if (e->size != size) {
++		free(e->in);
++		sViewSameBytes -= e->in ? e->size : 0;
++		e->in   = (u8*)malloc(size);
++		e->size = e->in ? size : 0;
++		sViewSameBytes += e->size;
++		if (e->in == nullptr)
++			return false;
++	}
++	// Compare and store in one pass: each piece is copied only where it differs.
++	u8* p = e->in;
++#define VIEW_SAME_PIECE(src, n)                     \
++	{                                               \
++		if (memcmp(p, (src), (n)) != 0) {           \
++			same = false;                           \
++			memcpy(p, (src), (n));                  \
++		}                                           \
++		p += (n);                                   \
++	}
++	VIEW_SAME_PIECE(j3dSys.getViewMtx(), sizeof(Mtx));
++	const u32 flag1 = checkFlag(1) ? 1 : 0;
++	VIEW_SAME_PIECE(&flag1, 4);
++	for (u16 i = 0; i < full; i++)
++		VIEW_SAME_PIECE(mNodeMatrices[d->getDrawMtxIndex(i)], sizeof(Mtx));
++	if (ev != 0)
++		VIEW_SAME_PIECE(mWeightEvlpMatrices, ev * sizeof(Mtx));
++#undef VIEW_SAME_PIECE
++	for (u16 i = 0; i < num; i++) {
++		const u16 x  = d->getDrawMtxIndex(i);
++		const u8 s0 = mScaleFlagArr[x];
++		const u8 s1 = d->getDrawMtxFlag(i) ? mEvlpScaleFlagArr[x] : 0;
++		if (p[0] != s0 || p[1] != s1) {
++			same = false;
++			p[0] = s0;
++			p[1] = s1;
++		}
++		p += 2;
++	}
++	return same;
++}
++
+ void J3DModel::viewCalc()
+ {
++	if (viewCalcSame3ds()) {
++		prepareShapePackets();
++		return;
++	}
++	viewCalc3ds();
++	ViewSame3ds* e = viewSameSlot3ds(this, mCurrentViewNo);
++	if (e != nullptr) {
++		e->drawBuf = mDrawMtxBuf[1][mCurrentViewNo];
++		e->nrmBuf  = mNrmMtxBuf[1][mCurrentViewNo];
++	}
++}
++
++void J3DModel::viewCalc3ds()
++#else
++void J3DModel::viewCalc()
++#endif
++{
+ 	{
+ 		SMS3DS_ZONE_IF(SMS3DS_ZoneSky, 56);
+ 		swapDrawMtx();
