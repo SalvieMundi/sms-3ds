@@ -1,0 +1,110 @@
+--- a/libs/JSystem/include/JSystem/JParticle/JPAEmitter.hpp
++++ b/libs/JSystem/include/JSystem/JParticle/JPAEmitter.hpp
+@@ -100,6 +100,9 @@
+ 	void createChildParticle(JPABaseParticle*);
+ 	void getEmitterGlobalTranslation(JGeometry::TVec3<f32>&);
+ 	void calcEmitterGlobalParams();
++#if defined(__3DS__)
++	void calcEmitterGlobalParams3ds();
++#endif
+ 	void loadBaseEmitterBlock(JPADataBlock*);
+ 	void executeBeforeCallBack();
+ 	void executeAfterCallBack();
+--- a/libs/JSystem/src/JParticle/JPAEmitter.cpp
++++ b/libs/JSystem/src/JParticle/JPAEmitter.cpp
+@@ -1,4 +1,5 @@
+ #include <JSystem/JParticle/JPAEmitter.hpp>
++#include <string.h>
+ #include <JSystem/JParticle/JPAEmitterManager.hpp>
+ #include <JSystem/JParticle/JPAParticle.hpp>
+ #include <JSystem/JParticle/JPAResourceManager.hpp>
+@@ -215,7 +216,89 @@
+ // `mMtx` reads fix the registers but drop 0xc of frame per site.  The one
+ // remaining swap is `getTrans`: ref() there fixes it but loses 8 of frame,
+ // and every per-component ref/at/raw mix was either wrong-framed or off.
++#if defined(__3DS__)
++// 3DS port: an emitter that has not moved since its last step gets the same
++// results here, and 70-90% of emitter steps are such repeats (Mario's dust,
++// water and sparkles sit still for many steps; two steps run a frame).  The
++// inputs below are everything the step reads; on an exact byte match the
++// stored results are put back instead of redoing the rotation, scale and
++// direction matrices.  Results that are plain copies of inputs are rebuilt
++// from the emitter, not stored.  Emitters live in two fixed arrays (256 and
++// 32 per JPAEmitterManager), so the array position indexes the table and
++// live emitters, taken from the top of their free list, rarely share a slot.
++namespace {
++struct GpIn {
++	const void* self;
++	const void* info;
++	u8 sweep;
++	u8 pad;
++	S16Vec rot;
++	JGeometry::TVec3<f32> scale, trans, dyn, gtrans, dir;
++	Mtx grot;
++};
++struct GpOut {
++	JGeometry::TVec3<f32> unk24, unk30, unk3C;
++	Mtx unk9C, unkCC, unkFC, unk12C;
++};
++struct GpEntry {
++	GpIn in;
++	GpOut out;
++};
++GpEntry sGpCache[128];
++} // namespace
++
++void JPABaseEmitter::calcEmitterGlobalParams()
++{
++	JPAEmitterInfo& eio = JPAEmitterInfoObj;
++	const bool sweep = mEmitterDataBlockInfo->getSweepShape() != nullptr
++	    && mEmitterDataBlockInfo->getSweepShape()->mChildrenAffectedByFields;
++	GpIn k;
++	memset(&k, 0, sizeof k); // padding too: the key is compared as bytes
++	k.self  = this;
++	k.info  = mEmitterDataBlockInfo;
++	k.sweep = sweep;
++	k.rot   = mRot;
++	k.scale.set(mScale);
++	k.trans.set(mTrans);
++	k.dyn.set(mGlobalDynamicsScale);
++	k.gtrans.set(mGlobalTranslation);
++	k.dir.set(mEmitterDirection);
++	MTXCopy(mGlobalRotation, k.grot);
++	GpEntry& c = sGpCache[((u32)(uintptr_t)this / sizeof(JPABaseEmitter)) & 127];
++	if (memcmp(&c.in, &k, sizeof k) != 0) {
++		calcEmitterGlobalParams3ds();
++		memcpy(&c.in, &k, sizeof k);
++		c.out.unk24 = eio.unk24;
++		c.out.unk30 = eio.unk30;
++		c.out.unk3C = eio.unk3C;
++		MTXCopy(eio.unk9C, c.out.unk9C);
++		MTXCopy(eio.unkCC, c.out.unkCC);
++		MTXCopy(eio.unkFC, c.out.unkFC);
++		MTXCopy(eio.unk12C, c.out.unk12C);
++		return;
++	}
++	eio.mCurrentEmitter          = this;
++	eio.mCurrentFieldManager     = &mFieldManager;
++	eio.mChildrenAffectedByFields = sweep;
++	eio.unk18.set(mGlobalDynamicsScale);
++	eio.unkC.scale(1.0f, eio.unk18);
++	MTXCopy(mGlobalRotation, eio.unk6C);
++	eio.unk24 = c.out.unk24;
++	eio.unk30 = c.out.unk30;
++	eio.unk3C = c.out.unk3C;
++	MTXCopy(c.out.unk9C, eio.unk9C);
++	MTXCopy(c.out.unkCC, eio.unkCC);
++	MTXCopy(c.out.unkFC, eio.unkFC);
++	MTXCopy(c.out.unk12C, eio.unk12C);
++	eio.mEmitterAxisX.set(eio.unkCC.ref(0, 0), eio.unkCC.ref(1, 0), eio.unkCC.ref(2, 0));
++	eio.mEmitterAxisY.set(eio.unkCC.ref(0, 1), eio.unkCC.ref(1, 1), eio.unkCC.ref(2, 1));
++	eio.mEmitterAxisZ.set(eio.unkCC.ref(0, 2), eio.unkCC.ref(1, 2), eio.unkCC.ref(2, 2));
++}
++
++void JPABaseEmitter::calcEmitterGlobalParams3ds()
++#else
+ void JPABaseEmitter::calcEmitterGlobalParams()
++#endif
+ {
+ 	JPAEmitterInfo& eio = JPAEmitterInfoObj;
+ 
