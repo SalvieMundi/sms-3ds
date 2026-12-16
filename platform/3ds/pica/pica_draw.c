@@ -4915,6 +4915,26 @@ static uint32_t s_rbCol[RB_MAX_W];
 
 /* A packed readback (readback_pack_draw) into the game's memory: destination row y's eight texels
  * from column 8g are pack pixels 2g and 2g + 1 of its row, 8 bytes in a row in the target's tiles. */
+/* Whether a readback changed its destination's bytes: each converter stores through rb_put8, which
+ * notes a difference from what was there. A readback that wrote the same bytes back (a goop map
+ * the game drew again as it was, a tile readback with no tile flagged) leaves the destination's
+ * change number as it was, so what the GX thread worked out from that memory stays (the goop
+ * counters' histograms: Pianta Village's 512x512 map was counted again every frame). */
+static uint64_t s_rbDiff;
+static inline void rb_put8(uint8_t* d, const void* src)
+{
+	uint64_t a, b;
+	memcpy(&a, src, 8);
+	memcpy(&b, d, 8);
+	s_rbDiff |= a ^ b;
+	memcpy(d, &a, 8);
+}
+static inline void rb_put1(uint8_t* d, uint8_t v)
+{
+	s_rbDiff |= (uint8_t)(*d ^ v);
+	*d = v;
+}
+
 static void readback_rows_packed(const Readback* r)
 {
 	const uint32_t tileRow = (uint32_t)r->tilesPerRow * 32, rowBytes = (uint32_t)r->ncols * 256;
@@ -4928,7 +4948,7 @@ static void readback_rows_packed(const Readback* r)
 		const uint32_t Y = (uint32_t)(rb_v(r, y) - r->pv0), yy = Y & 7;
 		const uint8_t* prow = r->buf + (Y >> 3) * rowBytes + ((yy & 1) << 1 | (yy & 2) << 2 | (yy & 4) << 3) * 4;
 		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (int g = 0; g < groups; g++) memcpy(drow + g * 32, prow + col[g], 8);
+		for (int g = 0; g < groups; g++) rb_put8(drow + g * 32, prow + col[g]);
 	}
 }
 
@@ -4986,7 +5006,7 @@ static int readback_rows_tiles(const Readback* r)
 			/* groups 4tx .. 4tx + 3: pack pixels 8tx .. 8tx + 7 */
 			for (int g = (int)tx * 4; g < (int)tx * 4 + 4 && g < groups; g++) {
 				const uint32_t px = (uint32_t)g * 2, xx = px & 7;
-				memcpy(drow + g * 32, prow + tx * 256 + ((xx & 2) << 1 | (xx & 4) << 2) * 4, 8);
+				rb_put8(drow + g * 32, prow + tx * 256 + ((xx & 2) << 1 | (xx & 4) << 2) * 4);
 			}
 		}
 	}
@@ -5023,8 +5043,8 @@ static void readback_rows(const Readback* r)
 		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
 		int x = 0;
 		if (v == lastV) {
-			for (; x + 8 <= dw; x += 8) memcpy(drow + (x >> 3) * 32, lastRow + (x >> 3) * 32, 8);
-			for (; x < dw; x++) drow[(x >> 3) * 32 + (x & 7)] = lastRow[(x >> 3) * 32 + (x & 7)];
+			for (; x + 8 <= dw; x += 8) rb_put8(drow + (x >> 3) * 32, lastRow + (x >> 3) * 32);
+			for (; x < dw; x++) rb_put1(drow + (x >> 3) * 32 + (x & 7), lastRow[(x >> 3) * 32 + (x & 7)]);
 			continue;
 		}
 		const int vy = v & 7;
@@ -5032,18 +5052,17 @@ static void readback_rows(const Readback* r)
 		if (lum) {
 			for (; x < dw; x++) {
 				const uint8_t* px = trow + s_rbCol[x];
-				drow[(x >> 3) * 32 + (x & 7)] = (uint8_t)((px[3] * 77 + px[2] * 150 + px[1] * 29) >> 8);
+				rb_put1(drow + (x >> 3) * 32 + (x & 7), (uint8_t)((px[3] * 77 + px[2] * 150 + px[1] * 29) >> 8));
 			}
 		} else {
 			for (; x + 8 <= dw; x += 8) {
 				const uint32_t* c = s_rbCol + x;
 				const uint32_t lo = trow[c[0]] | (uint32_t)trow[c[1]] << 8 | (uint32_t)trow[c[2]] << 16 | (uint32_t)trow[c[3]] << 24;
 				const uint32_t hi = trow[c[4]] | (uint32_t)trow[c[5]] << 8 | (uint32_t)trow[c[6]] << 16 | (uint32_t)trow[c[7]] << 24;
-				uint8_t* d = drow + (x >> 3) * 32;
-				memcpy(d, &lo, 4); /* little-endian: texel x first */
-				memcpy(d + 4, &hi, 4);
+				const uint64_t v = lo | (uint64_t)hi << 32; /* little-endian: texel x first */
+				rb_put8(drow + (x >> 3) * 32, &v);
 			}
-			for (; x < dw; x++) drow[(x >> 3) * 32 + (x & 7)] = trow[s_rbCol[x]];
+			for (; x < dw; x++) rb_put1(drow + (x >> 3) * 32 + (x & 7), trow[s_rbCol[x]]);
 		}
 		lastV = v;
 		lastRow = drow;
@@ -5108,6 +5127,7 @@ static void readback_finish(void)
 		}
 		end_mark(PICA_END_RB_CONVERT);
 		int tiles = -1;
+		s_rbDiff = 0;
 		if (r->pack && r->chan < 6) tiles = readback_rows_tiles(r);
 		if (r->mbuf) {
 			LIN_LOCK();
@@ -5157,7 +5177,7 @@ static void readback_finish(void)
 		/* The destination now holds this pack (by tile: its flags brought it from the last one). */
 		for (int k = 0; k < RB_PACKS; k++)
 			if (s_rbPacks[k].dest == r->dest) s_rbPacks[k].applied = r->pack && r->slot == k ? r->seq : 0;
-		rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
+		if (s_rbDiff) rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
 		if (r->tag) {
 			if (tiles >= 0) rb_same_known(r, tiles == 0);
 			else rb_same_note(r, bytes);
