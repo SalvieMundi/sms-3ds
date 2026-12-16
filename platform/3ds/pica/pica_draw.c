@@ -2125,16 +2125,19 @@ void pica_end_ticks(uint64_t out[PICA_END_COUNT]) { memcpy(out, s_endTicks, size
  * 10-15 are 3 with more of what the GPU still does left out, for the parts of that: 10 the
  * CPU-path draws, 11 the EFB copies' passes, 12 the copies' clears of their rectangles, 13 the
  * EFB's fill at each frame's start, 14 the GX-mode draws' setup too, 15 all of these (presenting
- * and the screen transfer left). */
+ * and the screen transfer left). 16-18 split what 15 leaves (#210): 16 is 15 without the present
+ * pass (the EFB's quad drawn on the top screen), 17 without the screens' transfers (the screens keep
+ * their last picture), 18 without both. */
 static int s_gpuTest;
-enum { SKIP_CPU = 1, SKIP_COPY = 2, SKIP_RECT = 4, SKIP_FILL = 8, SKIP_SETUP = 16 };
-/* GX-mode draws left out (tests 3, 10-15) */
-static inline int test_no_draws(void) { return s_gpuTest == 3 || (s_gpuTest >= 10 && s_gpuTest <= 15); }
-/* Whether tests 10-15 leave out this part (SKIP_*) */
+enum { SKIP_CPU = 1, SKIP_COPY = 2, SKIP_RECT = 4, SKIP_FILL = 8, SKIP_SETUP = 16, SKIP_PRESENT = 32, SKIP_XFER = 64 };
+/* GX-mode draws left out (tests 3, 10-18) */
+static inline int test_no_draws(void) { return s_gpuTest == 3 || (s_gpuTest >= 10 && s_gpuTest <= 18); }
+/* Whether tests 10-18 leave out this part (SKIP_*) */
 static inline int test_skips(int part)
 {
-	static const uint8_t kSkips[6] = {SKIP_CPU, SKIP_COPY, SKIP_RECT, SKIP_FILL, SKIP_SETUP, 31};
-	return s_gpuTest >= 10 && s_gpuTest <= 15 && (kSkips[s_gpuTest - 10] & part);
+	static const uint8_t kSkips[9] = {SKIP_CPU, SKIP_COPY, SKIP_RECT, SKIP_FILL, SKIP_SETUP, 31, 31 | SKIP_PRESENT,
+	                                  31 | SKIP_XFER, 31 | SKIP_PRESENT | SKIP_XFER};
+	return s_gpuTest >= 10 && s_gpuTest <= 18 && (kSkips[s_gpuTest - 10] & part);
 }
 /* What the GPU does besides the GX-mode draws, for [perf] (pica_fixed_stats): CPU-path draws, EFB
  * copies and the pixels drawn into them, copies' rectangle clears and their pixels (in the EFB
@@ -2474,6 +2477,11 @@ static void ovl_frame_end(void)
 	readback_queue();  /* this frame's, fetched from VRAM after its draws */
 	end_mark(PICA_END_RB_FETCH);
 	/* The previous frame has swapped the screens: this transfer targets the new back buffer. */
+	if (test_skips(SKIP_XFER)) { /* (GPU test 17, 18: the screens keep their last picture) */
+		s_top->used = false;
+		if (s_topR) s_topR->used = false;
+		if (s_bot) s_bot->used = false;
+	}
 	if (s_top->used && s_scrOn) { /* into our VRAM buffers: the one not shown; a stereo frame both */
 		const int stereo = s_topR && s_topR->used;
 		const int b = stereo ? 0 : s_scrShown == 0 ? 1 : 0;
@@ -4192,7 +4200,7 @@ void pica_present_left(void)
 	if (s_aspect43 && !s_presentHide) C3D_RenderTargetClear(s_top, C3D_CLEAR_COLOR, 0, 0);
 	draw_on(s_top);
 	set_cpu_proj(&s_projTop);
-	if (!s_presentHide) draw_efb_quad(1, &s_efbTex);
+	if (!s_presentHide && !test_skips(SKIP_PRESENT)) draw_efb_quad(1, &s_efbTex);
 	/* The draws so far into the frame's queue now: the EFB's clear for the right eye (pica_clear,
 	 * next) is a GPU fill queued at once, and ran before them, blanking the left eye's picture. */
 	flush_rings(); /* (their vertices, before the GPU reads them) */
@@ -4227,7 +4235,7 @@ void pica_present(void)
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;
 	if (s_view > 0 && s_view <= s_nLastFrameCopies) show = &s_lastFrameCopies[s_view - 1]->tex;
-	if (!s_presentHide) draw_efb_quad(1, show);
+	if (!s_presentHide && !test_skips(SKIP_PRESENT)) draw_efb_quad(1, show);
 	end_mark(PICA_END_PASS);
 	/* No ring flush: the frame's end writes back the whole linear heap (ovl_frame_end, and
 	 * C3D_FrameEnd(0) without overlap), rings included. Flushed again here by range, the ring's

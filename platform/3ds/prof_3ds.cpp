@@ -944,6 +944,46 @@ const GameStep kFixedSteps[kFixedN] = {
     kStdSteps[kGsChecks],
 };
 #undef SMS3DS_STEP
+// autorun.txt profile_steps = gpusplit (main.cpp, SMS3DS_ProfGpuSplitSteps, #210): the GPU's time
+// split in one run per stage (a stage_tour with profile_each_stage), each GPU test (pica_draw.c)
+// a ceiling between normal windows: its fixed work (no draws; then no EFB copies too; presenting
+// only), pixels (cut to 8x8; then with the shader's lighting and texture coordinates left out; then
+// positions only), vertex work alone (positions collapsed: nothing rasterised), textures (those
+// outside VRAM, then all, swapped for one 8x8 in VRAM), and the sides' clipping (the picture shrunk
+// 8x). Each step's GPU time against its normal neighbours is that part's. Phases untimed, no checks.
+#define SMS3DS_STEP(name, gpu, role) {name, 0, 0, gpu, 0, 0, 1, 0, -1, -1, 0, -1, -1, -1, -1, -1, role, 0, 0, 0, -1, 0, 0}
+enum { kGpuSplitN = 28 };
+const GameStep kGpuSplitSteps[kGpuSplitN] = {
+    SMS3DS_STEP("warm-up (not compared)", 0, kRoleWarm),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws (its fixed work)", 3, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws, no EFB copies", 11, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws, presenting only", 15, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws, presenting only, no present pass", 16, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws, presenting only, no screen transfers", 17, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: no draws, nothing at all (no present pass, no transfers)", 18, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: pixels cut to 8x8", 1, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: pixels cut to 8x8, no lighting or texture coordinates", 5, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: pixels cut to 8x8, positions only", 6, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: vertices fetched and shaded, nothing rasterised", 2, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: textures outside VRAM swapped for an 8x8 one in it", 7, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: every texture swapped for an 8x8 one in VRAM", 8, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+    SMS3DS_STEP("GPU: the picture shrunk 8x (nothing crosses the sides)", 4, kRoleCeiling),
+    SMS3DS_STEP("this build", 0, kRoleNormal),
+};
+#undef SMS3DS_STEP
 // autorun.txt profile_steps = trades (main.cpp, SMS3DS_ProfTradeSteps): the quality trade-offs that
 // could bring the New 3DS to 30 fps, each as a ceiling (the whole of it left out) between normal
 // windows: the sea (TMapObjWave), the bind shadows (TMBindShadowManager), the Shine's shadow volume
@@ -1019,7 +1059,8 @@ enum { kStepMax2 = kGpuN > kGsN ? kGpuN : kGsN, kStepMax3 = kRvN > kStepMax2 ? k
        kStepMax9 = kLightingN > kStepMax6 ? kLightingN : kStepMax6,
        kStepMax10 = kGxCostN > kStepMax9 ? kGxCostN : kStepMax9,
        kStepMax11 = kContentionN > kStepMax10 ? kContentionN : kStepMax10,
-       kGameStepMax = kReadbackN > kStepMax11 ? kReadbackN : kStepMax11 };
+       kStepMax12 = kReadbackN > kStepMax11 ? kReadbackN : kStepMax11,
+       kGameStepMax = kGpuSplitN > kStepMax12 ? kGpuSplitN : kStepMax12 };
 static_assert(kGameStepMax <= 32, "s_gameSkips");
 // The run's steps: the standard ones, or the GPU's ceilings.
 const GameStep* s_steps = kStdSteps;
@@ -2419,6 +2460,12 @@ extern "C" void SMS3DS_ProfFixedSteps(void) {
 	s_steps = kFixedSteps;
 	s_stepN = kFixedN;
 	s_stepVerify = kFixedN - 1;
+}
+// autorun.txt profile_steps = gpusplit (main.cpp): the GPU's time by part (kGpuSplitSteps, #210).
+extern "C" void SMS3DS_ProfGpuSplitSteps(void) {
+	s_steps = kGpuSplitSteps;
+	s_stepN = kGpuSplitN;
+	s_stepVerify = -1;
 }
 // autorun.txt profile_steps = cache (main.cpp): the frame's cache work, three ways (kCacheSteps).
 extern "C" void SMS3DS_ProfCacheSteps(void) {
