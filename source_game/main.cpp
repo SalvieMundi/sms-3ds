@@ -1049,6 +1049,7 @@ extern "C" void GX3DS_SetEtc1Now(int on);  // gx3ds_backend.cpp: autorun.txt etc
 extern "C" void GX3DS_SetTinySkinned(float px);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
+extern "C" void pica_set_screen_vram(int on);  // settings.txt screen_vram (pica_draw.c, #210)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);
 // #169: the disc files the game opens, so the texture pack can read their textures ahead
@@ -1249,7 +1250,7 @@ static const char* const k3dsSettings[] = {
 	"input_record", "list_refill", "long_frame_ms", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
-	"reset_textures_once", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
+	"reset_textures_once", "screen_vram", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
 	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
@@ -2364,6 +2365,10 @@ int main()
 			}
 			fprintf(stderr, "[3ds] stereoscopic 3D: %s (stereo)\n", stereo ? "on while the 3D slider is up" : "off");
 		}
+		// The top screen's framebuffers in VRAM (#210): the frame's transfer to the screen is cheaper
+		// for the GPU there (two buffers, 562 KB; in 3D one an eye, which may tear). screen_vram =
+		// off: libctru's, in FCRAM.
+		if (setting_value(s_settingsPath, "screen_vram", v, sizeof v) && strcmp(v, "off") == 0) pica_set_screen_vram(0);
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
 		s_healthAlways = hudBottom && !(setting_value(s_settingsPath, "health_meter", v, sizeof v) && strcmp(v, "hurt") == 0);
