@@ -9732,6 +9732,59 @@ static bool s_stereoOn;               // settings.txt stereo
 static bool s_frameStart = true;      // the next record starts a frame
 static bool s_eyeRewind;              // the left eye's display copy done: the right eye from the start
 static bool s_eyeSkipBot;             // the right eye, in a bottom screen pass: its draws left out
+// Passes both eyes would draw the same (#210): the draws since the last texture copy, all in
+// a scissor narrower than the picture (stereoView: the eye does not shift them) and inside the
+// rectangle of the copy that ends them, which clears it (a shadow or goop map's pass). The left
+// eye's copy holds them for both: the right eye leaves the draws and the copy out, its clear kept.
+static const int kEyeSegs = 64;
+static bool s_segShared[kEyeSegs];  // by texture copy of the frame (the left eye's)
+static int s_segN;                  // texture copies of this eye so far
+static bool s_segFlat, s_segDrawn;  // the left eye: this pass's draws, all unshifted; any
+static int s_segX0, s_segY0, s_segX1, s_segY1;  // their scissors' bounds
+static bool s_eyeSkipSeg;           // the right eye: this pass's draws left out (shared)
+static uint32_t s_eyeSharedDraws, s_eyeSharedPasses;
+static inline void segReset() {
+	s_segFlat = true, s_segDrawn = false;
+	s_segX0 = s_segY0 = 1 << 20, s_segX1 = s_segY1 = -(1 << 20);
+}
+// The left eye, a draw: the pass it is in stays shared while its draws do not shift.
+static inline void segDraw() {
+	if (s_onBottom) return;  // (the right eye leaves bottom screen passes out anyway)
+	s_segDrawn = true;
+	if (!s_segFlat) return;
+	if (stereoView(0.f)) {
+		s_segFlat = false;
+		return;
+	}
+	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
+	s_segY0 = std::min(s_segY0, int(tl & 0x7FF) - 342), s_segX0 = std::min(s_segX0, int((tl >> 12) & 0x7FF) - 342);
+	s_segY1 = std::max(s_segY1, int(br & 0x7FF) - 342 + 1), s_segX1 = std::max(s_segX1, int((br >> 12) & 0x7FF) - 342 + 1);
+}
+// A texture copy, before it is made: the left eye notes whether its pass is shared; the right eye
+// says whether to leave the copy out (its pass's draws were) and which pass comes next.
+static bool segCopy(bool clear) {
+	if (s_eye == 0) {
+		bool shared = false;
+		if (s_segDrawn && s_segFlat && clear) {
+			const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
+			const int x = int(tl & 0x3FF), y = int((tl >> 10) & 0x3FF);
+			const int w = int(wh & 0x3FF) + 1, h = int((wh >> 10) & 0x3FF) + 1;
+			shared = s_segX0 >= x && s_segY0 >= y && s_segX1 <= x + w && s_segY1 <= y + h;
+		}
+		if (s_segN < kEyeSegs) s_segShared[s_segN] = shared;
+		s_segN++;
+		// The pass after it not shared until its copy says so: the last one is the picture.
+		if (s_segN < kEyeSegs) s_segShared[s_segN] = false;
+		segReset();
+		return false;
+	}
+	if (s_eye != 1) return false;
+	const bool skip = s_eyeSkipSeg;
+	s_segN++;
+	s_eyeSkipSeg = s_segN < kEyeSegs && s_segShared[s_segN];
+	if (skip) s_eyeSharedPasses++;
+	return skip;
+}
 static uint32_t s_eyeStart;           // the frame's first record (ring position)
 static State* s_rsEye;                // the register file at the frame's start
 static uint32_t s_xrSentEye[XF_REG_COUNT], s_xrNativeEye[3];
@@ -9771,12 +9824,17 @@ static void stereoFrameBegin(uint32_t t) {
 	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
 	static uint32_t s_logFrames;
 	if (++s_logFrames % 600 == 0)
+		fprintf(stderr, "[3ds] stereo: the right eye left out %u passes both eyes draw the same (%u draws)\n",
+		        (unsigned)s_eyeSharedPasses, (unsigned)s_eyeSharedDraws), s_eyeSharedPasses = s_eyeSharedDraws = 0;
 		fprintf(stderr, "[3ds] stereo: %u screen-copy draws left out, %u frames drawn once (%u too big, %u not cleared) (last 600 3D frames)\n",
 		        (unsigned)s_stereoScreenSkips, (unsigned)(s_stereoDropped + s_stereoUncleared), (unsigned)s_stereoDropped,
 		        (unsigned)s_stereoUncleared), s_stereoScreenSkips = s_stereoDropped = s_stereoUncleared = 0;
 	s_eyeStart = t;
 	s_eye = 0;
 	s_eyeShift = -kEyeMaxPx * slider;
+	s_segN = 0;
+	s_segShared[0] = false;
+	segReset();
 }
 static void stereoRewind() {
 	memcpy(&rs, s_rsEye, sizeof(State));
@@ -9788,6 +9846,8 @@ static void stereoRewind() {
 	s_eyeShift = -s_eyeShift;
 	s_eyeSkipBot = false;
 	s_onBottom = false;
+	s_segN = 0;
+	s_eyeSkipSeg = s_segShared[0];
 	// The right eye repeats the left's copies in order: its map passes (renderCopy, the frame
 	// before's copies) counted from the frame's first again, or none matched and Mario's shadow pass
 	// was drawn into the picture's corner.
@@ -9809,8 +9869,13 @@ static void renderDrain() {
 		switch (h->type) {
 		case RC_STATE: renderState(body); break;
 		case RC_DRAW:
-			if (!(right && s_eyeSkipBot)) renderDraw(h);
-			else renderDrawState(h), drawRecDone(h);
+			if (!(right && (s_eyeSkipBot || s_eyeSkipSeg))) {
+				if (s_eye == 0) segDraw();
+				renderDraw(h);
+			} else {
+				renderDrawState(h), drawRecDone(h);
+				if (!s_eyeSkipBot) s_eyeSharedDraws++;
+			}
 			break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
 		case RC_PEEK: if (!right) renderPeek(body); break;
@@ -11818,6 +11883,14 @@ static void renderCopy(const CopyRec* cr) {
 	}
 	s_stats.copies++;
 	bool disp = (ctrl >> 14) & 1;  // copy to the external frame buffer: the frame is done
+	// A pass both eyes draw the same (segCopy): the right eye's copy left out, its clear kept. (Before
+	// the bottom screen's early return, so both eyes count the same copies.)
+	bool eyeShared = false;
+	if (!disp) {
+		const uint32_t f = ((ctrl >> 3) & 1) << 3 | ((ctrl >> 4) & 7);
+		const bool map = f == 1 || (f >= 7 && f <= 10);
+		eyeShared = segCopy(((ctrl >> 11) & 1) && !(s_skipColourCopies && !map));
+	}
 	// Stereo's right eye in a bottom screen pass: its copies left out, but not the display copy (a
 	// HUD pass can end at the frame's end, without a switch back).
 	if (s_eye == 1 && s_eyeSkipBot) {
@@ -11954,19 +12027,19 @@ static void renderCopy(const CopyRec* cr) {
 			memcpy(c->win, win, sizeof win);
 			// A goop map's copy the same as its last (mapSame): its texture and memory hold it already.
 			const bool readsBack = cfmt == 1 || (cfmt >= 8 && cfmt <= 10);
-			const bool same = readsBack && !leftOut && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
-			if (!same) c->clock = writeClock();
+			const bool same = readsBack && !leftOut && !eyeShared && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
+			if (!same && !eyeShared) c->clock = writeClock();
 			// Alpha reads as 1 when the EFB format has none (anything but RGBA6_Z24, as sms-pc-port's
 			// copy) or the copy's texture format has none (RGB565: a GX texture of it decodes alpha 1).
 			const uint32_t pix = rs.bp[BP_PE_CONTROL] & 7;
 			c->fmt = cfmt;
 			// A frame a GPU test may have touched (profile runs): a map's copy is left out, so the
 			// map stays as before the test (the goop map is drawn from its last copy, then copied).
-			const bool keep = exact && pica_gpu_test_seen();
+			const bool keep = (exact && pica_gpu_test_seen()) || eyeShared;
 			// A Z copy as Z24X8 (Bowser's hot tub: the water's height field is drawn as depth and
 			// copied, and the CPU reads it to shape the water and float what is on it): from the
 			// depth buffer, read back to memory.
-			const bool zcopy = pix == 3 && cfmt == 6 && !leftOut;
+			const bool zcopy = pix == 3 && cfmt == 6 && !leftOut && !eyeShared;
 			if (zcopy) {
 				RZONE(RZ_COPY_GPU);
 				pica_efb_depth_copy_to(c->tex, c->win, rowScale);
