@@ -485,7 +485,8 @@ static volatile int s_clearedArea = -1;  // stage << 8 | scenario the clear was 
 #if defined(SMS3DS_HEAPMAP)
 extern "C" void SMS3DS_HeapMapWalk(uint32_t frame, const char* why);
 #endif
-extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pages, uint32_t* fallbacks, uint32_t* fallbackBytes);
+extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pages, uint32_t* pagesBack, uint32_t* fallbacks,
+                                  uint32_t* fallbackBytes);
 extern "C" uint32_t SMS3DS_SmallRegionKB(void);  // smallheap_3ds.cpp
 static void SMS3DS_MemReserveRetake(void);  // below: the out-of-heap reserve
 extern "C" void SMS3DS_StageClear(int stage, int scenario)
@@ -499,12 +500,12 @@ extern "C" void SMS3DS_StageClear(int stage, int scenario)
 	        (unsigned long)m0.uordblks >> 10, (unsigned long)m1.uordblks >> 10, (unsigned long)m1.arena >> 10,
 	        (unsigned long)m1.fordblks >> 10);
 #if !defined(SMS3DS_HEAPCHECK)
-	uint32_t su, sp, spg, sf, sfb;
-	SMS3DS_SmallStats(&su, &sp, &spg, &sf, &sfb);
-	fprintf(stderr, "[3ds] small blocks' region (%lu KB): %lu KB in blocks, %lu KB at most, %lu pages of %lu given to sizes, "
-	        "%lu requests found it full (%lu KB)\n", (unsigned long)SMS3DS_SmallRegionKB(), (unsigned long)su >> 10,
-	        (unsigned long)sp >> 10, (unsigned long)spg, (unsigned long)SMS3DS_SmallRegionKB() / 4, (unsigned long)sf,
-	        (unsigned long)sfb >> 10);
+	uint32_t su, sp, spg, spb, sf, sfb;
+	SMS3DS_SmallStats(&su, &sp, &spg, &spb, &sf, &sfb);
+	fprintf(stderr, "[3ds] small blocks' region (%lu KB): %lu KB in blocks, %lu KB at most, %lu pages of %lu given to sizes "
+	        "(%lu emptied and given back so far), %lu requests found it full (%lu KB)\n", (unsigned long)SMS3DS_SmallRegionKB(),
+	        (unsigned long)su >> 10, (unsigned long)sp >> 10, (unsigned long)spg, (unsigned long)SMS3DS_SmallRegionKB() / 4,
+	        (unsigned long)spb, (unsigned long)sf, (unsigned long)sfb >> 10);
 #endif
 #if defined(SMS3DS_HEAPMAP)
 	SMS3DS_HeapMapWalk(0, "after the stage clear");
