@@ -91,6 +91,7 @@ static bool s_plainSettings = true;
 static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
 static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
 static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
+static uint32_t s_pfRelief, s_pfReliefKB;  // pfRelief: times the read-ahead gave way to a texture, KB freed
 static uint64_t s_pfBytes, s_pfTicks;
 static void pfAgeLocked();
 static size_t pfHeldLocked();
@@ -924,10 +925,13 @@ static void perfFrameEnd() {
 				std::lock_guard<std::mutex> l(s_pfLock);
 				pfAgeLocked();
 				const size_t held = pfHeldLocked();
+				uint32_t texFailed, texRelieved;
+				pica_tex_linear_stats(&texFailed, &texRelieved);
 				if (s_pfFiles || s_pfHits || s_pfMisses)
-					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now\n",
+					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now | gave way to textures %u times (%u KB) | textures without linear memory: %u made after that, %u not made\n",
 					        unsigned(s_pfFiles), unsigned(s_pfBytes >> 10), unsigned(s_pfReads), double(s_pfTicks) / kTicksPerMs,
-					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10));
+					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10), unsigned(s_pfRelief), unsigned(s_pfReliefKB),
+					        texRelieved, texFailed);
 			}
 			texInventory(frames);
 		}
@@ -1624,6 +1628,23 @@ static void pfThread() {
 		s_pfQueue.erase(s_pfQueue.begin());
 	}
 }
+// pica's call when a texture finds no linear memory (#228): the read-ahead gives way, taken bytes
+// first, then whole sets oldest first, until the texture and a margin fit. Textures that miss here
+// are read from the SD card when asked for. Not if the lock is held (this thread inside packRead).
+static size_t pfRelief(size_t want) {
+	std::unique_lock<std::mutex> l(s_pfLock, std::try_to_lock);
+	if (!l.owns_lock() || s_pfSets.empty()) return 0;
+	const size_t goal = want + (512u << 10), before = pfHeldLocked();
+	size_t held = pfFreeTakenLocked(before, 0);
+	while (!s_pfSets.empty() && pica_linear_free() < goal) {
+		held -= s_pfSets.front()->bytes;
+		pfFreeSet(s_pfSets.front());
+		s_pfSets.erase(s_pfSets.begin());
+	}
+	s_pfRelief++;
+	s_pfReliefKB += uint32_t((before - held) >> 10);
+	return before - held;
+}
 // Archives the game opens once, at boot, whose textures are made again after every stage change
 // (the textures go with the stage): read ahead again with each archive opened after them. In
 // Delfino Plaza 45 of 57 textures still read singly were theirs (game_6: the HUD and menus).
@@ -1652,6 +1673,7 @@ extern "C" void GX3DS_PackPrefetch(const char* path) {
 	if (s_pfQueue.size() == before) return;
 	if (!s_pfStarted) {
 		s_pfStarted = true;
+		pica_set_linear_relief(pfRelief);
 		std::thread(pfThread).detach();
 	}
 	s_pfWake.notify_one();
@@ -10563,9 +10585,37 @@ static int orderWhy() {  // 0: free, else the first reason it is not (s_reordWhy
 }
 static bool orderFree() { return orderWhy() == 0; }
 
+// Scratch vectors of the run reordering and reuse counts below, sized by the largest run seen: given
+// back at each stage clear (#228). Sand Bird's lists left them at several MB for the rest of the
+// session (in use after each clear rose from 66.4 to 71 MB on the console). GX thread only.
+struct ScratchEntry {
+	void (*release)(void*);
+	size_t (*bytes)(void*);
+	void* v;
+};
+static ScratchEntry s_scratch[48];
+static int s_scratchN;
+template <class V> struct ScratchHook {
+	explicit ScratchHook(V& v) {
+		if (s_scratchN < int(sizeof s_scratch / sizeof s_scratch[0]))
+			s_scratch[s_scratchN++] = ScratchEntry{
+			    [](void* p) { V().swap(*static_cast<V*>(p)); },
+			    [](void* p) { return static_cast<V*>(p)->capacity() * sizeof(typename V::value_type); }, &v};
+	}
+};
+#define SCRATCH(name, ...) static __VA_ARGS__ name; static ScratchHook<__VA_ARGS__> name##Hook(name)
+static size_t scratchRelease() {
+	size_t bytes = 0;
+	for (int i = 0; i < s_scratchN; i++) {
+		bytes += s_scratch[i].bytes(s_scratch[i].v);
+		s_scratch[i].release(s_scratch[i].v);
+	}
+	return bytes;
+}
+
 // Distinct vertices by content: canon[v] is the first vertex with v's bytes. Returns their count.
 static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stride, std::vector<uint32_t>& canon) {
-	static std::vector<uint32_t> table;
+	SCRATCH(table, std::vector<uint32_t>);
 	canon.resize(n);
 	uint32_t size = 16;
 	while (size < n * 2) size <<= 1;
@@ -10605,8 +10655,10 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 // shaded up to 26% more in Bianco Hills (the cache starting over at each group).
 static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
                          std::vector<uint32_t>& out) {
-	static std::vector<std::pair<uint32_t, uint32_t>> key;
-	static std::vector<uint32_t> gidx, back, sub;
+	SCRATCH(key, std::vector<std::pair<uint32_t, uint32_t>>);
+	SCRATCH(gidx, std::vector<uint32_t>);
+	SCRATCH(back, std::vector<uint32_t>);
+	SCRATCH(sub, std::vector<uint32_t>);
 	const uint32_t nt = nidx / 3;
 	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
 	auto P = [&](uint32_t v, int k) {
@@ -10649,7 +10701,7 @@ static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* po
 	{
 		gidx.clear();
 		back.clear();
-		static std::vector<uint32_t> num;
+		SCRATCH(num, std::vector<uint32_t>);
 		uint32_t nv = 0;
 		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
 		num.assign(nv, ~0u);
@@ -10668,8 +10720,12 @@ static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* po
 	}
 }
 static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
-	static std::vector<uint32_t> start, adj, live, ctime, dead;
-	static std::vector<uint8_t> done;
+	SCRATCH(start, std::vector<uint32_t>);
+	SCRATCH(adj, std::vector<uint32_t>);
+	SCRATCH(live, std::vector<uint32_t>);
+	SCRATCH(ctime, std::vector<uint32_t>);
+	SCRATCH(dead, std::vector<uint32_t>);
+	SCRATCH(done, std::vector<uint8_t>);
 	const uint32_t nt = nidx / 3;
 	start.assign(n + 1, 0);
 	for (uint32_t i = 0; i < nt * 3; i++) start[idx[i] + 1]++;
@@ -10678,7 +10734,7 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 	for (uint32_t v = 0; v < n; v++) live[v] = start[v + 1] - start[v];
 	adj.resize(nt * 3);
 	{
-		static std::vector<uint32_t> fill;
+		SCRATCH(fill, std::vector<uint32_t>);
 		fill.assign(start.begin(), start.end() - 1);
 		for (uint32_t t = 0; t < nt; t++)
 			for (int j = 0; j < 3; j++) adj[fill[idx[t * 3 + j]]++] = t;
@@ -10688,7 +10744,7 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 	dead.clear();
 	out.clear();
 	uint32_t s = k + 1, cursor = 0;
-	static std::vector<uint32_t> cand;
+	SCRATCH(cand, std::vector<uint32_t>);
 	int64_t f = 0;
 	while (f >= 0 && live[uint32_t(f)] == 0) f = ++cursor < n ? int64_t(cursor) : -1;
 	while (f >= 0) {
@@ -10735,7 +10791,10 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 // shades a vertex again whenever its index has left the cache, and duplicates never hit it).
 static void runReuse(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32_t* idx, uint32_t nidx,
                      uint32_t* st) {
-	static std::vector<uint32_t> canon, ins, merged, order;
+	SCRATCH(canon, std::vector<uint32_t>);
+	SCRATCH(ins, std::vector<uint32_t>);
+	SCRATCH(merged, std::vector<uint32_t>);
+	SCRATCH(order, std::vector<uint32_t>);
 	const uint32_t distinct = distinctVertices(verts, n, stride, canon);
 	static const uint32_t kSizes[3] = {8, 16, 32};
 	ins.resize(n);
@@ -10886,7 +10945,10 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	uint8_t* dst = pg.base + size_t(vb) * stride;
 	uint32_t nstored = n, flags = 0;
 	if (s_mergeDup) {
-		static std::vector<uint32_t> canon, slot, merged, order;
+		SCRATCH(canon, std::vector<uint32_t>);
+		SCRATCH(slot, std::vector<uint32_t>);
+		SCRATCH(merged, std::vector<uint32_t>);
+		SCRATCH(order, std::vector<uint32_t>);
 		distinctVertices(verts, n, stride, canon);
 		slot.resize(n);
 		nstored = 0;
@@ -10949,7 +11011,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	runReuse(verts, n, stride, idx, nidx, &s_aidx[io - kRunInfo + 7]);
 	{
 		// the vertices a 16-entry FIFO cache shades for the indices as stored (merged, reordered)
-		static std::vector<uint32_t> ins;
+		SCRATCH(ins, std::vector<uint32_t>);
 		ins.assign(nstored, ~0u);
 		uint32_t shaded = 0;
 		for (uint32_t i = 0; i < nidx; i++) {
@@ -11853,6 +11915,7 @@ void stageClear() {
 		decltype(s_idx)().swap(s_idx);
 	}
 	const uint32_t pagesKb = uint32_t(s_abytes >> 10);
+	const size_t scratchKb = scratchRelease() >> 10;
 	s_aresetDue = true;
 	arenaFrameEnd(true);
 	s_newStage.store(false);  // done here, not again at the next frame's end
@@ -11863,8 +11926,9 @@ void stageClear() {
 	hd->size = size;
 	rcCommit(size);
 	fprintf(stderr, "[gx] stage clear: the display-list cache (%lu lists, %lu KB%s), the resident vertex pages (%lu KB) and the "
-	        "batch's heap buffers (%lu KB) emptied\n", (unsigned long)n, (unsigned long)kb, dl ? "" : ", NOT emptied: a list mid-replay",
-	        (unsigned long)pagesKb, (unsigned long)(batchKb >> 10));
+	        "batch's heap buffers (%lu KB) emptied, the run reordering's scratch (%lu KB) freed\n", (unsigned long)n,
+	        (unsigned long)kb, dl ? "" : ", NOT emptied: a list mid-replay", (unsigned long)pagesKb, (unsigned long)(batchKb >> 10),
+	        (unsigned long)scratchKb);
 }
 
 void screenSwitch(uint8_t bottom) {

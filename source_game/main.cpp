@@ -485,7 +485,8 @@ static volatile int s_clearedArea = -1;  // stage << 8 | scenario the clear was 
 #if defined(SMS3DS_HEAPMAP)
 extern "C" void SMS3DS_HeapMapWalk(uint32_t frame, const char* why);
 #endif
-extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pages, uint32_t* fallbacks, uint32_t* fallbackBytes);
+extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pages, uint32_t* pagesBack, uint32_t* fallbacks,
+                                  uint32_t* fallbackBytes);
 extern "C" uint32_t SMS3DS_SmallRegionKB(void);  // smallheap_3ds.cpp
 static void SMS3DS_MemReserveRetake(void);  // below: the out-of-heap reserve
 extern "C" void SMS3DS_StageClear(int stage, int scenario)
@@ -499,12 +500,12 @@ extern "C" void SMS3DS_StageClear(int stage, int scenario)
 	        (unsigned long)m0.uordblks >> 10, (unsigned long)m1.uordblks >> 10, (unsigned long)m1.arena >> 10,
 	        (unsigned long)m1.fordblks >> 10);
 #if !defined(SMS3DS_HEAPCHECK)
-	uint32_t su, sp, spg, sf, sfb;
-	SMS3DS_SmallStats(&su, &sp, &spg, &sf, &sfb);
-	fprintf(stderr, "[3ds] small blocks' region (%lu KB): %lu KB in blocks, %lu KB at most, %lu pages of %lu given to sizes, "
-	        "%lu requests found it full (%lu KB)\n", (unsigned long)SMS3DS_SmallRegionKB(), (unsigned long)su >> 10,
-	        (unsigned long)sp >> 10, (unsigned long)spg, (unsigned long)SMS3DS_SmallRegionKB() / 4, (unsigned long)sf,
-	        (unsigned long)sfb >> 10);
+	uint32_t su, sp, spg, spb, sf, sfb;
+	SMS3DS_SmallStats(&su, &sp, &spg, &spb, &sf, &sfb);
+	fprintf(stderr, "[3ds] small blocks' region (%lu KB): %lu KB in blocks, %lu KB at most, %lu pages of %lu given to sizes "
+	        "(%lu emptied and given back so far), %lu requests found it full (%lu KB)\n", (unsigned long)SMS3DS_SmallRegionKB(),
+	        (unsigned long)su >> 10, (unsigned long)sp >> 10, (unsigned long)spg, (unsigned long)SMS3DS_SmallRegionKB() / 4,
+	        (unsigned long)spb, (unsigned long)sf, (unsigned long)sfb >> 10);
 #endif
 #if defined(SMS3DS_HEAPMAP)
 	SMS3DS_HeapMapWalk(0, "after the stage clear");
@@ -2142,6 +2143,8 @@ static const size_t kMemReserve = 4u << 20;
 // Linear memory (textures, vertex pages, GPU buffers, the texture pack's read-ahead) never fell under
 // 6.3 MB free in a long console session, and the read-ahead it held then gives itself back under 4 MB;
 // the heap ran out after Sand Bird (79 of 83.5 MB in use, #222). 3 MB moved: the heap gets 84 MB.
+// 27.7 MB (#228) was too tight: stage loads ran linear memory out and textures went unmade (Bianco
+// Hills' third episode's goop map came up fully covered); those now make the read-ahead give way.
 extern "C" { u32 __ctru_linear_heap_size = 29u << 20; }
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
