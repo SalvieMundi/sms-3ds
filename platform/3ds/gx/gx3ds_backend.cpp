@@ -1340,8 +1340,9 @@ static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDe
 static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
 // Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
 // place in it) so each frame does as much: a texture shown close is at full size again within as
-// many frames.
-static const uint32_t kDensEvery = 4;
+// many frames (under a second). Every 4 frames cost the render thread 0.7-1.3 ms a frame; every 20,
+// 0.2-0.4 ms, about as many textures kept smaller (console, Pinna/Ricco/Bianco, 2026-12-19).
+static const uint32_t kDensEvery = 20;
 // The cache entry of each map's texture for the draw being set up (textureForMap; null for EFB
 // copies and the rest), for densityNote.
 static TexEntry* s_mapEntry[8];
