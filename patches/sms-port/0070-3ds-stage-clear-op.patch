@@ -1,0 +1,38 @@
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -371,6 +371,8 @@
+                                  // written with them, as its separate writes would have been
+     kStreamOpScreen = 0xD2,      // u8: the draws that follow on the bottom screen (1: the HUD there,
+                                  // 3DS settings.txt hud_screen) or the top (0); GXPC_StreamScreen
++    kStreamOpStageClear = 0xD3,  // 3DS port: the stage left behind's caches emptied here, in order,
++                                 // before the next stage loads (stageClear; #222)
+ };
+ // The bytes of a kStreamOpJ3DShape before its groups, its op byte included (sms3ds_j3d.h).
+ enum { kJ3DShapeHead = 4 + offsetof(SMS3DSJ3DShapeOp, group) };
+@@ -413,6 +415,7 @@
+                                    // registers as the native records left them (else g's kreg,
+                                    // texture images, copy destination, as every batch)
+ void j3dStateOut();                // the registers written since the last state record, sent now
++void stageClear();                 // kStreamOpStageClear (3DS back end)
+ void screenSwitch(uint8_t bottom); // kStreamOpScreen: the draws that follow on the bottom screen (1) or the top (0)
+ void j3dEmitSig(const uint32_t* w, uint32_t n);  // verify mode: the registers the render side should hold
+ void j3dEffKregTex(uint32_t* kreg, const uint8_t** tex);  // gx_fifo.cpp: konst colours, texture images now
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1312,7 +1312,7 @@
+         return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group) + p[3] * uint32_t(kJ3DShapeMtxBytes);
+     case kStreamOpBlockDef: return avail < 5 ? 5 : 5 + 3 * (uint32_t(p[3]) << 8 | p[4]);
+     case kStreamOpBlock: return avail < 5 ? 5 : 5 + 4 * (uint32_t(p[3]) << 8 | p[4]);
+-    default: return 1;  // kStreamOpFlush, kStreamOpTexInval, kStreamOpJ3DEnd
++    default: return 1;  // kStreamOpFlush, kStreamOpTexInval, kStreamOpJ3DEnd, kStreamOpStageClear
+     }
+ }
+ #endif
+@@ -1600,6 +1600,7 @@
+         break;
+     case kStreamOpOrigin: setOrigin(p[1] & 7); break;
+     case kStreamOpScreen: screenSwitch(p[1]); break;
++    case kStreamOpStageClear: stageClear(); break;
+     case kStreamOpJ3DMat:
+     case kStreamOpJ3DShape:
+     case kStreamOpJ3DEnd: natOp(p); break;

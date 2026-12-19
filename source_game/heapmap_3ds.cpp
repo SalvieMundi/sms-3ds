@@ -128,6 +128,10 @@ uint32_t threadId() {
 }  // namespace
 
 extern "C" {
+// smallheap_3ds.cpp: blocks of up to 512 bytes come from their own region first (#222).
+void* SMS3DS_SmallAlloc(size_t n);
+int SMS3DS_SmallFree(void* p);
+size_t SMS3DS_SmallSize(const void* p);
 
 void* __wrap__Znwj(size_t n) {
 	t_req = n;
@@ -146,6 +150,8 @@ void* __wrap__Znaj(size_t n) {
 	return p;
 }
 void* __wrap_calloc(size_t a, size_t b) {
+	if (uint64_t(a) * b <= 512)
+		if (void* p = SMS3DS_SmallAlloc(a * b)) return memset(p, 0, a * b);
 	t_req = a * b;
 	t_caller = __builtin_return_address(0);
 	void* p = __real_calloc(a, b);
@@ -153,6 +159,7 @@ void* __wrap_calloc(size_t a, size_t b) {
 	return p;
 }
 void* __wrap_malloc(size_t n) {
+	if (void* p = SMS3DS_SmallAlloc(n)) return p;
 	if (!t_inNew) {
 		t_req = n;
 		t_caller = __builtin_return_address(0);
@@ -162,6 +169,19 @@ void* __wrap_malloc(size_t n) {
 	return p;
 }
 void* __wrap_realloc(void* p, size_t n) {
+	if (const size_t have = SMS3DS_SmallSize(p)) {  // a region block
+		if (!n) {
+			SMS3DS_SmallFree(p);
+			return nullptr;
+		}
+		if (n <= have) return p;
+		void* q = __wrap_malloc(n);
+		if (q) {
+			memcpy(q, p, have);
+			SMS3DS_SmallFree(p);
+		}
+		return q;
+	}
 	t_req = n;
 	t_caller = __builtin_return_address(0);
 	void* q = __real_realloc(p, n);
@@ -177,6 +197,7 @@ void* __wrap_memalign(size_t a, size_t n) {
 	return p;
 }
 void __wrap_free(void* p) {
+	if (SMS3DS_SmallFree(p)) return;
 	ownDel(p);
 	__real_free(p);
 }
@@ -266,7 +287,14 @@ void pinAdd(void* caller, uint32_t bytes, uint32_t freeBeside) {
 	s_pins[i].freeBeside += freeBeside;
 }
 }  // namespace
+static LightLock s_walkLock = 1;  // one walk at a time: the status thread's, or one asked for (SMS3DS_HeapMapWalk)
+static void holeReportLocked(uint32_t frame);
 static void holeReport(uint32_t frame) {
+	LightLock_Lock(&s_walkLock);
+	holeReportLocked(frame);
+	LightLock_Unlock(&s_walkLock);
+}
+static void holeReportLocked(uint32_t frame) {
 	if (!s_base || !s_own) return;
 	struct _reent* r = _REENT;
 	__malloc_lock(r);
@@ -373,6 +401,13 @@ static void stackReport(uint32_t frame) {
 		fprintf(stderr, "[heapmap] f=%lu: game thread stack, deepest so far %lu KB\n", (unsigned long)frame,
 		        (unsigned long)(used >> 10));
 	}
+}
+
+// A walk now, from the caller's thread (the GX thread, right after a new stage's caches were emptied:
+// what is left beside the holes then outlived the stage before, #222).
+void SMS3DS_HeapMapWalk(uint32_t frame, const char* why) {
+	fprintf(stderr, "[holes] walk: %s\n", why);
+	holeReport(frame);
 }
 
 // The status thread, each redraw: the growths since the last, then the heap's state if any.
