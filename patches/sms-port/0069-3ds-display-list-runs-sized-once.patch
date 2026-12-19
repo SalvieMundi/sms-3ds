@@ -1,0 +1,89 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -2104,6 +2104,52 @@
+     return on != 0;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port: a new run's vectors take their final size at once. Grown by doubling, a big list's
++// run (Sand Bird's stage, 3.2 MB of vertices) left each smaller copy behind as a hole the next
++// could not use, ~5 MB of them in the heap's middle as a stage loads: after a long session that
++// spread the heap past its end (#222). The rest of the list is read ahead while its primitives
++// keep this one's VAT and class, so they keep its format and land in this run; a run that goes
++// on past that (another VAT of the same format) grows as before from there.
++static const uint8_t* s_dlRecEnd = nullptr;  // the end of the list being recorded
++static uint32_t dlIndexCount(uint8_t op, uint32_t n) {
++    switch (op & 0xF8) {
++    case 0x80:
++    case 0x88: return n / 4 * 6;
++    case 0x90: return n / 3 * 3;
++    case 0x98:
++    case 0xA0: return n > 2 ? (n - 2) * 3 : 0;
++    case 0xA8: return n / 2 * 2;
++    case 0xB0: return n > 1 ? (n - 1) * 2 : 0;
++    default: return n;
++    }
++}
++static void dlReserveRun(DlRun& r, uint8_t opcode, const uint8_t* p, uint32_t count, int vat, uint32_t stride,
++                         bool src) {
++    const uint32_t vs = layoutFor(vat).size;
++    const PrimClass cls = primClass(opcode);
++    size_t verts = count, idx = dlIndexCount(opcode, count);
++    const uint8_t* q = p + size_t(count) * vs;
++    const uint8_t* const end = s_dlRecEnd;
++    while (end && q < end) {
++        const uint8_t op = *q;
++        if (op == 0x00 || op == 0x48 || op == 0x44) {
++            q++;
++            continue;
++        }
++        if (op < 0x80 || op >= 0xC0 || (op & 7) != vat || primClass(op) != cls || end - q < 3) break;
++        const uint32_t n = be16(q + 1);
++        if (size_t(end - q - 3) < size_t(n) * vs) break;
++        verts += n;
++        idx += dlIndexCount(op, n);
++        q += 3 + size_t(n) * vs;
++    }
++    r.verts.reserve(verts * stride);
++    r.idx.reserve(idx);
++    if (src) r.src.reserve(verts * vs);
++}
++#endif
++
+ static void dlRecordPrimitive(uint8_t opcode, const uint8_t* p, uint32_t count, int vat, const DecSetup& S,
+                               const uint8_t* out) {
+     DlEntry& e = *s_dlRec;
+@@ -2114,10 +2160,16 @@
+     e.lastVat = uint8_t(vat);
+     if (S.fmt & VF_MTX) e.usesMtx = true;
+     PrimClass cls = primClass(opcode);
++#if defined(__3DS__)
++    const bool newRun = e.runs.empty() || e.runs.back().cls != cls || e.runs.back().fmt != S.fmt;
++    if (newRun) e.runs.push_back(DlRun{cls, S.fmt, S.stride, 0, {}, {}});
++#else
+     if (e.runs.empty() || e.runs.back().cls != cls || e.runs.back().fmt != S.fmt)
+         e.runs.push_back(DlRun{cls, S.fmt, S.stride, 0, {}, {}});
++#endif
+     DlRun& r = e.runs.back();
+ #if defined(__3DS__)
++    if (newRun) dlReserveRun(r, opcode, p, count, vat, S.stride, e.refillRec);
+     if (e.refillRec) {
+         const uint32_t vs = layoutFor(vat).size;
+         if (r.srcVat < 0) {
+@@ -2922,10 +2974,16 @@
+     }
+ #endif
+     s_dlRec = &e;
++#if defined(__3DS__)
++    s_dlRecEnd = data + size;
++#endif
+     s_dlRecFail = false;
+     uint32_t need = 0;
+     uint32_t used = parse(data, size, &need);
+     s_dlRec = nullptr;
++#if defined(__3DS__)
++    s_dlRecEnd = nullptr;
++#endif
+     if (used < size) logmsg("display list ends inside a command (%u of %u bytes used)", used, size);
+     if (s_dlRecFail || used < size) {  // not only draws: kept if it only sets state
+         e.runs.clear();
