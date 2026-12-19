@@ -2143,7 +2143,9 @@ static const size_t kMemReserve = 4u << 20;
 // Linear memory (textures, vertex pages, GPU buffers, the texture pack's read-ahead) never fell under
 // 6.3 MB free in a long console session, and the read-ahead it held then gives itself back under 4 MB;
 // the heap ran out after Sand Bird (79 of 83.5 MB in use, #222). 3 MB moved: the heap gets 84 MB.
-extern "C" { u32 __ctru_linear_heap_size = 29u << 20; }
+// At 29 MB the lowest point in the next long session was 3.3 MB free; 1.3 MB more moved (#228),
+// leaving about 2 MB (a multiple of 4 KB pages).
+extern "C" { u32 __ctru_linear_heap_size = (27u << 20) + (716u << 10); }
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
 // The reserve given back, if it is held (1): operator new's handler, and a thread start that found no
