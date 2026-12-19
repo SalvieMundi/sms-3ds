@@ -93,6 +93,36 @@ static int16_t s_botRect[16][4];
 static int s_botClip, s_botClipU0, s_botClipV0, s_botClipU1, s_botClipV1;
 static volatile int s_botLost;
 void pica_set_hud_bottom(int on) { if (!s_ready) s_botWanted = on != 0; }
+/* Drawn first on the bottom screen's picture each frame the HUD clears it (pica_bottom_pass 1), under the
+ * HUD: the stage's map (source_game/mapview_3ds.cpp). On the render thread. */
+static int (*s_botUnder)(void);   /* the map's state for this frame; 1: it differs from the last */
+static void (*s_botPaint)(void);  /* ... and painted */
+void pica_set_bottom_under(int (*prepare)(void), void (*paint)(void)) { s_botUnder = prepare, s_botPaint = paint; }
+/* An unchanged bottom screen not drawn again (pica_set_bottom_skip; autorun bottom_skip = off: drawn
+ * every frame): with the HUD's layer, a frame where the map's state and the layer are as they were
+ * neither draws the screen nor hands it over (its copy to the display cost the GPU about 1.4 ms a
+ * frame: bottom screen probe, console, 18 Dec); the screen shows what it showed. */
+static int s_botSkip = 1;
+static int s_botTouched;          /* the layer drawn on this frame (the HUD changed) */
+static int s_botComposedLayer;    /* the last composed frame laid the layer over (s_botDrawn then) */
+static int s_botComposeForce = 1; /* the next frame composed whatever happens (the first) */
+static uint32_t s_botSkipped, s_botComposed;
+void pica_set_bottom_skip(int on) { s_botSkip = on != 0; }
+/* The HUD's own layer (pica_set_hud_layer, before the first frame: the bottom screen's map). With a
+ * map under the HUD, the HUD's picture cannot stay on the screen between frames, as hud_redraw =
+ * changes keeps it: the map moves under it. So the HUD is drawn into this see-through texture instead
+ * (the same redraw only where it changed, its clears transparent, its draws writing coverage as
+ * premultiplied alpha), and each frame the screen is cleared, the map drawn and the layer laid over it
+ * (present_bottom). RGBA4. A texture is 256x512 at the least (powers of two), but only its 320 rows
+ * the picture takes are allocated: a 256x320 render target (160 KB of VRAM, not 256), read as a
+ * 256x512 texture whose memory would start 96 KB before it. The rows run last first in memory, so
+ * the 192 rows never read (the texture's top) are the ones left out. */
+#define HUD_LAYER_SKIP (192u * 256u * 2u)
+static int s_hudLayerWanted, s_hudLayer;
+static C3D_Tex s_hudTex;
+static C3D_RenderTarget* s_hudRT;
+void pica_set_hud_layer(int on) { s_hudLayerWanted = on != 0; }
+int pica_hud_layer(void) { return s_hudLayer; }
 static int s_stereoWanted;            /* pica_set_stereo */
 /* The top screen's framebuffers in VRAM (#210; pica_set_screen_vram, settings.txt screen_vram):
  * libctru's are in FCRAM, and the frame's transfer into them took the GPU 2.6-3.6 ms a frame on a
@@ -123,7 +153,7 @@ static float s_sliderForced = -1.0f; /* pica_force_slider_3d (testing: autorun.t
 void pica_force_slider_3d(float v) { s_sliderForced = v; }
 float pica_slider_3d(void) { return s_sliderForced >= 0.0f ? s_sliderForced : osGet3DSliderState(); }
 void pica_set_hud_cache(int on) { if (!s_ready) s_botCacheWanted = on != 0; }
-static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? s_bot : s_efb; }
+static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? (s_hudLayer ? s_hudRT : s_bot) : s_efb; }
 static C3D_Tex s_efbTex;
 static DVLB_s* s_dvlb;
 static shaderProgram_s s_prog;
@@ -367,6 +397,24 @@ int pica_init(void)
 		if (s_bot && s_botCacheWanted) /* (hud_redraw = always never restores from it) */
 			s_botCache = (uint8_t*)vramAlloc(BOT_CACHE_BYTES);
 		s_botShown = s_bot != NULL; /* (so the first frame clears it: the screen's memory starts unset) */
+		if (s_bot && s_botCache && s_hudLayerWanted && (s_hudRT = C3D_RenderTargetCreate(256, 320, GPU_RB_RGBA4, -1))) {
+			uint8_t* const data = (uint8_t*)s_hudRT->frameBuf.colorBuf - HUD_LAYER_SKIP;
+			if ((uintptr_t)data >= OS_VRAM_VADDR) {
+				memset(&s_hudTex, 0, sizeof s_hudTex);
+				s_hudTex.data = data;
+				s_hudTex.width = 256, s_hudTex.height = 512;
+				s_hudTex.fmt = GPU_RGBA4;
+				s_hudTex.size = 256 * 512 * 2;
+				s_hudTex.param = GPU_TEXTURE_MODE(GPU_TEX_2D);
+				C3D_TexSetFilter(&s_hudTex, GPU_NEAREST, GPU_NEAREST);
+				s_hudLayer = 1;
+			} else {
+				C3D_RenderTargetDelete(s_hudRT), s_hudRT = NULL;
+			}
+		}
+		if (s_hudLayerWanted)
+			fprintf(stderr, s_hudLayer ? "[pica] the HUD's own layer, laid over the map: 256x320 RGBA4, 160 KB of VRAM\n"
+			                           : "[pica] no VRAM for the HUD's layer: the HUD redrawn whole while a map is shown\n");
 		fprintf(stderr, s_bot ? "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n"
 		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");
 	}
@@ -2577,6 +2625,7 @@ static void draw_on(C3D_RenderTarget* t)
 		C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
 	}
 	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) C3D_SetViewport(0, 0, efb_vw(), efb_vh());
+	if (t == s_hudRT && t) C3D_SetViewport(0, 0, 240, 320); /* (the bottom screen's picture in its corner) */
 }
 
 static void frame_end(void)
@@ -3541,7 +3590,20 @@ static void apply_state(const PicaState* st, uint32_t same)
 		else
 			C3D_DepthTest(st->depth_test, (GPU_TESTFUNC)depth_func_rev(st->depth_func),
 			              (GPU_WRITEMASK)((st->write_mask & GPU_WRITE_COLOR) | (st->depth_write ? GPU_WRITE_DEPTH : 0)));
-		if (st->blend) {
+		if (s_botOn && s_hudLayer) {
+			/* Into the HUD's layer: its alpha the coverage the screen gets (premultiplied: over the map,
+			 * colour + map * (1 - alpha)). Alpha is written whatever the game asks; a blended draw adds
+			 * its own over what is there, an opaque one covers. */
+			C3D_DepthTest(false, GPU_ALWAYS, (GPU_WRITEMASK)((st->write_mask & GPU_WRITE_COLOR) | GPU_WRITE_ALPHA));
+			if (st->blend) {
+				C3D_AlphaBlend((GPU_BLENDEQUATION)st->blend_eq, GPU_BLEND_ADD, (GPU_BLENDFACTOR)st->blend_src,
+				               (GPU_BLENDFACTOR)st->blend_dst, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+				C3D_BlendingColor(st->blend_color);
+			} else {
+				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_CONSTANT_ALPHA, GPU_ZERO);
+				C3D_BlendingColor(0xFF000000);
+			}
+		} else if (st->blend) {
 			C3D_AlphaBlend((GPU_BLENDEQUATION)st->blend_eq, (GPU_BLENDEQUATION)st->blend_aeq, (GPU_BLENDFACTOR)st->blend_src,
 			               (GPU_BLENDFACTOR)st->blend_dst, (GPU_BLENDFACTOR)st->blend_asrc, (GPU_BLENDFACTOR)st->blend_adst);
 			C3D_BlendingColor(st->blend_color);
@@ -3713,9 +3775,11 @@ static void bottom_copy(int slot, int save)
 		C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	}
 	/* (the tile rows in memory run the other way from the scissor's rows: the last first) */
-	const uint32_t width = (uint32_t)(tu1 - tu0) * 128u, gap = 30u * 128u - width;
+	/* (the layer: 32 tiles a row, 40 rows; its tiles as big, RGBA4 being 16 bits as RGB565) */
+	const uint32_t rowTiles = s_hudLayer ? 32u : 30u, rows = 40u;
+	const uint32_t width = (uint32_t)(tu1 - tu0) * 128u, gap = rowTiles * 128u - width;
 	const uint32_t size = width * (uint32_t)(tv1 - tv0);
-	uint8_t* pic = (uint8_t*)s_bot->frameBuf.colorBuf + ((uint32_t)(40 - tv1) * 30u + (uint32_t)tu0) * 128u;
+	uint8_t* pic = (uint8_t*)(s_hudLayer ? s_hudRT : s_bot)->frameBuf.colorBuf + ((rows - (uint32_t)tv1) * rowTiles + (uint32_t)tu0) * 128u;
 	if (save)
 		GX_TextureCopy((u32*)pic, GX_BUFFER_DIM(width >> 4, gap >> 4), (u32*)s_botCache,
 		               GX_BUFFER_DIM(width >> 4, 0), size, 8);
@@ -3748,7 +3812,7 @@ void pica_bottom_pass(int mode)
 		if (s_botOn) {
 			const int16_t* r = s_botRect[mode & 15];
 			pica_clear_rect((float)(r[0] - 32), (float)(r[1] - 32), (float)(r[2] - r[0] + 64),
-			                (float)(r[3] - r[1] + 64), 0x000000FFu, 0);
+			                (float)(r[3] - r[1] + 64), s_hudLayer ? 0u : 0x000000FFu, 0);
 		}
 		s_last_valid = 0; /* (the scissor again) */
 		return;
@@ -3767,17 +3831,72 @@ void pica_bottom_pass(int mode)
 		return;
 	}
 	const int on = mode != 0;
+	if (on) s_botTouched = 1;
 	if (on == s_botOn) return;
 	if (!s_in_frame) frame_begin();
 	s_botOn = on;
 	efb_proj_make();
 	set_cpu_proj(&s_projEfb);
 	s_last_valid = 0;
+	const int under = on && !s_botDrawn && mode == 1 && s_botUnder && !s_hudLayer;
 	if (on && !s_botDrawn) {
-		if (mode == 1) C3D_RenderTargetClear(s_bot, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB565) */
+		if (mode == 1) C3D_RenderTargetClear(s_hudLayer ? s_hudRT : s_bot, C3D_CLEAR_COLOR, 0, 0); /* (black in RGB565; the layer: see-through) */
 		s_botDrawn = 1;
 	}
 	draw_on(game_rt());
+	if (under) s_botUnder(), s_botPaint();
+}
+
+/* The map's draws on the bottom screen's picture (pica_set_bottom_under): n triangles' corners in its
+ * pixels as the player sees it (320x240 from the top left), each corner's texture coordinates, the
+ * texels times rgba (0xRRGGBBAA); t NULL: rgba alone. Blended over what is there by its alpha. */
+static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uint32_t rgba, int premul);
+void pica_bottom_tris(void* tex, const float* xy, const float* uv, int n, uint32_t rgba)
+{
+	bottom_tris((C3D_Tex*)tex, xy, uv, n, rgba, 0);
+}
+static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uint32_t rgba, int premul)
+{
+	if (!s_botOn || n <= 0) return;
+	PicaVtx* v;
+	uint16_t* idx;
+	uint32_t keep = s_dropped;
+	int ok = pica_alloc(n * 3, n * 3, &v, &idx);
+	s_dropped = keep; /* not a game draw */
+	if (!ok) return;
+	/* (the HUD's GX pixels, 640x448 over the screen's 320x240) */
+	const float kx = 640.0f / 320.0f, ky = 448.0f / 240.0f;
+	for (int i = 0; i < n * 3; i++) {
+		memset(&v[i], 0, sizeof v[i]);
+		v[i].x = xy[i * 2] * kx;
+		v[i].y = xy[i * 2 + 1] * ky;
+		v[i].z = -1.0f;
+		v[i].w = 1.0f;
+		if (uv) v[i].tc[0][0] = uv[i * 2], v[i].tc[0][1] = uv[i * 2 + 1];
+		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
+		idx[i] = (uint16_t)i;
+	}
+	C3D_TexEnv* env = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvColor(env, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
+	if (t) {
+		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+		C3D_TexBind(0, t);
+	} else {
+		C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+	}
+	passthrough_from(1);
+	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_AlphaTest(false, GPU_ALWAYS, 0);
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, premul ? GPU_ONE : GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+	cpu_mode();
+	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
+	C3D_DrawElements(GPU_TRIANGLES, n * 3, C3D_UNSIGNED_SHORT, idx);
+	s_last_valid = 0;
 }
 
 void pica_efb_uv(float x, float y, float* s, float* t)
@@ -4191,10 +4310,54 @@ void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale)
 static int s_presentHide;
 void pica_present_hide(int on) { s_presentHide = on != 0; }
 
+/* With the HUD's layer: the bottom screen made each frame, the map and the layer over it (the layer
+ * only if the HUD was drawn or kept this frame). The layer's texel for the screen's pixel (x, y) is
+ * where the HUD's tilted projection put it: (240 - y, 320 - x), in its 240x320 corner. */
+static void hud_composite(void)
+{
+	s_botOn = 1;
+	efb_proj_make();
+	set_cpu_proj(&s_projEfb);
+	s_last_valid = 0;
+	draw_on(s_bot);
+	C3D_RenderTargetClear(s_bot, C3D_CLEAR_COLOR, 0, 0);
+	if (s_botPaint) s_botPaint();
+	if (s_botDrawn) {
+		const float xy[12] = {0, 0, 320, 0, 320, 240, 0, 0, 320, 240, 0, 240};
+		float uv[12];
+		for (int i = 0; i < 6; i++) uv[i * 2] = (240.0f - xy[i * 2 + 1]) / 256.0f, uv[i * 2 + 1] = (320.0f - xy[i * 2]) / 512.0f;
+		bottom_tris(&s_hudTex, xy, uv, 2, 0xFFFFFFFFu, 1);
+	}
+	s_botOn = 0;
+	efb_proj_make();
+	set_cpu_proj(&s_projEfb);
+	s_last_valid = 0;
+}
+
 /* The bottom screen at a frame's end. */
 static void present_bottom(void)
 {
 	if (s_botOn) pica_bottom_pass(0); /* (a HUD pass the frame ended in) */
+	if (s_hudLayer) {
+		const int mapChanged = s_botUnder ? s_botUnder() : 0;
+		const int changed = mapChanged || s_botTouched || s_botDrawn != s_botComposedLayer || s_botComposeForce;
+		s_botTouched = 0;
+		if (!s_botSkip || changed) {
+			hud_composite();
+			s_botComposedLayer = s_botDrawn, s_botComposeForce = 0, s_botComposed++;
+		} else {
+			s_botSkipped++;
+		}
+		if (s_botSkip && s_botComposed + s_botSkipped >= 150) {
+			fprintf(stderr, "[pica] bottom screen: %lu of %lu frames unchanged, not drawn or handed over\n",
+			        (unsigned long)s_botSkipped, (unsigned long)(s_botComposed + s_botSkipped));
+			s_botComposed = s_botSkipped = 0;
+		}
+		if (!s_botDrawn && s_botShown) s_botLost = 1; /* (the HUD drawn whole when it comes back) */
+		s_botShown = s_botDrawn;
+		s_botDrawn = 0;
+		return;
+	}
 	/* A frame that drew nothing on the bottom screen after one that did: cleared, once (the movies,
 	 * the title: no HUD left behind). */
 	if (s_bot && !s_botDrawn && s_botShown) {

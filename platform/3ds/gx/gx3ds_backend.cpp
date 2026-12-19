@@ -11790,7 +11790,10 @@ extern "C" void GX3DS_SetHudRedraw(int always) {
 	s_hudRedrawAlways = always != 0;
 	pica_set_hud_cache(s_hudBottom && !s_hudRedrawAlways);
 }
-extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
+// (and all of it while the stage's map is under it: the map moves under the HUD, mapview_3ds.cpp)
+extern "C" int SMS3DS_MapShown(void);
+// (with a map under the HUD: only in its own layer, pica_set_hud_layer; without the layer, whole each frame)
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways && (!SMS3DS_MapShown() || pica_hud_layer()); }
 void screenSwitch(uint8_t bottom) {
 	if (batchHasVertices()) flushBatch();
 	rcInit();

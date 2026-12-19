@@ -398,8 +398,16 @@ static uint64_t encode_block_hq(const uint8_t (*px)[4], const uint8_t* use, uint
 uint64_t etc1_encode_tex(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba, int alpha, const Etc1Effort* ef)
 {
 	uint64_t total = 0;
-	uint64_t* out = (uint64_t*)dst;
+	/* (written a byte copy at a time: a caller's buffer need not be 8-aligned, and the console's CPU faults
+	 * on an 8-byte store that is not) */
+	uint8_t* out = (uint8_t*)dst;
+#define PUT64(v) do { const uint64_t put_ = (v); memcpy(out, &put_, 8); out += 8; } while (0)
 	uint8_t px[16][4], use[16];
+	/* One colour throughout, every texel counting: the same 8 bytes for that colour every time, so
+	 * kept and handed out again (the maps' flat areas: water, ground, the void) */
+	uint32_t memoKey[16], memoErr[16];
+	uint64_t memoBlock[16];
+	memset(memoKey, 0xFF, sizeof memoKey); /* (no colour is 0xFFFFFFFF: colours are 24-bit) */
 	for (uint32_t ty = 0; ty < h; ty += 8)
 		for (uint32_t tx = 0; tx < w; tx += 8)
 			for (int b = 0; b < 4; b++) {
@@ -416,10 +424,25 @@ uint64_t etc1_encode_tex(void* dst, uint32_t w, uint32_t h, const uint8_t* rgba,
 				int any = 0;
 				for (int i = 0; i < 16; i++) any |= use[i];
 				if (!any) memset(use, 1, sizeof use); /* all transparent: any colour */
-				if (alpha) *out++ = aw;
+				if (alpha) PUT64(aw);
 				uint32_t err;
-				*out++ = ef->fast ? encode_block((const uint8_t (*)[4])px, use, &err) : encode_block_hq((const uint8_t (*)[4])px, use, &err, ef);
+				int flat = 1;
+				for (int i = 0; i < 16 && flat; i++) flat = use[i] && px[i][0] == px[0][0] && px[i][1] == px[0][1] && px[i][2] == px[0][2];
+				if (flat) {
+					const uint32_t key = (uint32_t)px[0][0] << 16 | (uint32_t)px[0][1] << 8 | px[0][2];
+					const uint32_t slot = (key ^ key >> 8 ^ key >> 16) & 15;
+					if (memoKey[slot] != key) {
+						memoBlock[slot] = ef->fast ? encode_block((const uint8_t (*)[4])px, use, &memoErr[slot])
+						                           : encode_block_hq((const uint8_t (*)[4])px, use, &memoErr[slot], ef);
+						memoKey[slot] = key;
+					}
+					PUT64(memoBlock[slot]);
+					err = memoErr[slot];
+				} else {
+					PUT64(ef->fast ? encode_block((const uint8_t (*)[4])px, use, &err) : encode_block_hq((const uint8_t (*)[4])px, use, &err, ef));
+				}
 				total += err;
 			}
+#undef PUT64
 	return total;
 }

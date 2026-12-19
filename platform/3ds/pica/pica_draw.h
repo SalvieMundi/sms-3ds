@@ -211,6 +211,12 @@ int pica_efb_readback_same(const void* dest, uint32_t* tag);
 /* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
  * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
 void pica_bottom_pass(int mode);
+/* The stage's map under the bottom screen's HUD (mapview_3ds.cpp): fn draws it, on the render thread, each
+ * frame the HUD clears the picture; pica_bottom_tris its draws (pixels of the 320x240 screen; t NULL:
+ * one colour; rgba 0xRRGGBBAA, blended by its alpha). */
+void pica_set_bottom_under(int (*prepare)(void), void (*paint)(void)); /* prepare: 1 when it differs from the last frame */
+void pica_set_bottom_skip(int on); /* an unchanged bottom screen not drawn again (default on) */
+void pica_bottom_tris(void* tex /* C3D_Tex* */, const float* xy, const float* uv, int n, uint32_t rgba);
 /* A rectangle (GX pixels) for pica_bottom_pass's save and restore modes; 0 when the cache cannot hold it. */
 int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1);
 /* 1 once after the bottom screen's picture was cleared for a frame without the HUD (then 0 again). */
@@ -222,6 +228,10 @@ void pica_set_hud_bottom(int on);
 /* Before the renderer starts: keep 64 KB of VRAM to restore the HUD's unchanged parts from
    (settings.txt hud_redraw = changes; always redraws all of it and needs none). */
 void pica_set_hud_cache(int on);
+/* The HUD drawn into its own see-through layer, laid over the bottom screen's map each frame (before
+ * the first frame); pica_hud_layer: it was made (VRAM). */
+void pica_set_hud_layer(int on);
+int pica_hud_layer(void);
 /* The EFB-copy textures' VRAM arena: in use now, most in use so far, and its size (0: none). */
 void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB);
 /* KB of the EFB copies' VRAM region lent to textures (they give it back at a new stage, or when a copy

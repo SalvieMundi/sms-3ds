@@ -16,7 +16,7 @@ BUILD       := build3ds
 # (needs scripts/build_game_lib.sh, build_platform_lib.sh, build_gx_lib.sh, link_test.sh first).
 MODE        ?= stage0
 ifeq ($(MODE),game)
-SOURCES     := source_game platform/3ds/pica platform/3ds/texprep
+SOURCES     := source_game platform/3ds/pica platform/3ds/texprep platform/3ds/mapprep
 else
 SOURCES     := source platform/3ds
 endif
@@ -180,8 +180,14 @@ ifeq ($(strip $(NO_SMDH)),)
 endif
 
 .PHONY: all clean cia
-all: $(BUILD)
+all: $(BUILD) $(if $(filter game,$(MODE)),$(BUILD)/mapobj_table.inc)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+# The map objects' table platform/3ds/mapprep builds in (#89), from the decompilation's MapObjInit.cpp, by a
+# generator built for this machine (HOSTCXX) with the same parser the PC tool uses.
+HOSTCXX ?= g++
+$(BUILD)/mapobj_table.inc: decomp/src/MoveBG/MapObjInit.cpp tools/mapprep/objtable_gen.cpp platform/3ds/mapprep/mapobjtable.h | $(BUILD)
+	@$(HOSTCXX) -O1 -std=c++17 -o $(BUILD)/objtable_gen tools/mapprep/objtable_gen.cpp
+	@$(BUILD)/objtable_gen $< $@
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf
