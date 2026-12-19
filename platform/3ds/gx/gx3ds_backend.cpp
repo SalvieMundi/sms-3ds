@@ -3485,6 +3485,7 @@ struct TevSetup {
 	int unitPair[PICA_MAX_TEX];
 	int16_t symErrOld, symErrNew;  // tevSymImprove's checks (-1: none): the translation's error, the compiled one's
 	bool symUsed;                  // the compiled one drawn
+	bool movieGate;                // thpPrefixToTexture: a movie with stages after it (Delfino Plaza's warp gates)
 };
 
 static void readTev(TevSetup& t) {
@@ -4889,6 +4890,7 @@ static void thpPrefixToTexture(TevSetup& t) {
 	n++;
 	for (uint32_t s = at; s < o.numStages; s++) put(s);
 	t.numStages = n;
+	t.movieGate = true;
 	t.pairFmt[o.stagePair[2]] = 6;  // a colour texture now (RGBA8 for the fallback's choices)
 }
 
@@ -6836,7 +6838,9 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 	const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7;
 	if (!numInd) return false;
 	kind = isShadowMarioSetup(tev) ? IND_SHADOW_MARIO : tev.numStages == 1 && ucopy[0] ? IND_HEAT_HAZE : IND_WATER;
-	if (!s_indOn[kind]) return false;
+	// The warp gates' wobble (#138) whatever indirect_water says: a square of 4 vertices, cheap on the
+	// CPU path, where water's and the goop's many vertices are not.
+	if (!s_indOn[kind] && !(kind == IND_WATER && tev.movieGate)) return false;
 	bool any = false;
 	for (uint32_t s = 0; s < tev.numStages; s++) {
 		const uint32_t cmd = rs.bp[0x10 + tev.srcStage[s]];  // (#138: the gate's warp, on stages the movie's prefix moved)
