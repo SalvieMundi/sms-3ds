@@ -1306,11 +1306,13 @@ static bool line_key(const char* line, bool commented, char* key, size_t keySize
 	while (*p == ' ' || *p == '\t') p++;
 	return k > 0 && *p == '=';
 }
-// Whether `key` is a setting: settings.txt or the defaults (kDefaultSettings) name it, set or
-// commented out.
+// Whether `key` is a setting: one this port reads itself (k3dsSettings), or one settings.txt or the
+// defaults (kDefaultSettings) name, set or commented out.
 static bool setting_known(const char* key, const char* settingsText)
 {
 	char k[48];
+	for (const char* known : k3dsSettings)  // (a setting left out of both texts: gx_poll, ...)
+		if (strcmp(known, key) == 0) return true;
 	const char* texts[2] = {settingsText, kDefaultSettings};
 	for (const char* text : texts)
 		for (const char* l = text; l && *l;) {
