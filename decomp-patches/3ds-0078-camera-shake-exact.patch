@@ -1,0 +1,40 @@
+--- a/src/Camera/camerashake.cpp
++++ b/src/Camera/camerashake.cpp
+@@ -6,6 +6,9 @@
+ #include <JSystem/JGeometry/JGUtil.hpp>
+ #include <JSystem/JMath.hpp>
+ #include <macros.h>
++#if defined(__3DS__)
++#include <math.h>
++#endif
+ 
+ TCameraShake* gpCameraShake;
+ 
+@@ -228,7 +231,27 @@
+ 			}
+ 		}
+ 
++#if defined(__3DS__)
++		// 3DS port (#225): the shake's angles added to the camera's exact aim, not to its aim
++		// rounded through 16-bit angles and the 4096-entry sine table (0.088 degree steps). Since
++		// #161 the aim is not rounded on other frames, so a small shake (Wiggler's steps at
++		// Gelato Beach) moved the whole picture sideways on its frames alone, every half second.
++		{
++			const f32 dx = pos->x - origin.x, dy = pos->y - origin.y, dz = pos->z - origin.z;
++			const f32 kRad = 6.2831853f / 65536.0f;
++			// The shake alone: the wrapped differences from the angles rounded above.
++			s16 v0, h0;
++			f32 r0;
++			CLBCrossToPolar(origin, origPos, &r0, &v0, &h0);
++			const f32 pitch = atan2f(dy, sqrtf(dx * dx + dz * dz)) + f32(s16(vAngle - v0)) * kRad;
++			const f32 yaw   = atan2f(dx, dz) + f32(s16(hAngle - h0)) * kRad;
++			pos->x = origin.x + r * cosf(pitch) * sinf(yaw);
++			pos->y = origin.y + r * sinf(pitch);
++			pos->z = origin.z + r * cosf(pitch) * cosf(yaw);
++		}
++#else
+ 		CLBPolarToCross(origin, pos, r, vAngle, hAngle);
++#endif
+ 	}
+ 
+ 	JGeometry::TVec3<f32> dir;
