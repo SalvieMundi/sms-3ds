@@ -91,6 +91,7 @@ static bool s_plainSettings = true;
 static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
 static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
 static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
+static uint32_t s_pfRelief, s_pfReliefKB;  // pfRelief: times the read-ahead gave way to a texture, KB freed
 static uint64_t s_pfBytes, s_pfTicks;
 static void pfAgeLocked();
 static size_t pfHeldLocked();
@@ -924,10 +925,13 @@ static void perfFrameEnd() {
 				std::lock_guard<std::mutex> l(s_pfLock);
 				pfAgeLocked();
 				const size_t held = pfHeldLocked();
+				uint32_t texFailed, texRelieved;
+				pica_tex_linear_stats(&texFailed, &texRelieved);
 				if (s_pfFiles || s_pfHits || s_pfMisses)
-					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now\n",
+					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now | gave way to textures %u times (%u KB) | textures without linear memory: %u made after that, %u not made\n",
 					        unsigned(s_pfFiles), unsigned(s_pfBytes >> 10), unsigned(s_pfReads), double(s_pfTicks) / kTicksPerMs,
-					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10));
+					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10), unsigned(s_pfRelief), unsigned(s_pfReliefKB),
+					        texRelieved, texFailed);
 			}
 			texInventory(frames);
 		}
@@ -1624,6 +1628,23 @@ static void pfThread() {
 		s_pfQueue.erase(s_pfQueue.begin());
 	}
 }
+// pica's call when a texture finds no linear memory (#228): the read-ahead gives way, taken bytes
+// first, then whole sets oldest first, until the texture and a margin fit. Textures that miss here
+// are read from the SD card when asked for. Not if the lock is held (this thread inside packRead).
+static size_t pfRelief(size_t want) {
+	std::unique_lock<std::mutex> l(s_pfLock, std::try_to_lock);
+	if (!l.owns_lock() || s_pfSets.empty()) return 0;
+	const size_t goal = want + (512u << 10), before = pfHeldLocked();
+	size_t held = pfFreeTakenLocked(before, 0);
+	while (!s_pfSets.empty() && pica_linear_free() < goal) {
+		held -= s_pfSets.front()->bytes;
+		pfFreeSet(s_pfSets.front());
+		s_pfSets.erase(s_pfSets.begin());
+	}
+	s_pfRelief++;
+	s_pfReliefKB += uint32_t((before - held) >> 10);
+	return before - held;
+}
 // Archives the game opens once, at boot, whose textures are made again after every stage change
 // (the textures go with the stage): read ahead again with each archive opened after them. In
 // Delfino Plaza 45 of 57 textures still read singly were theirs (game_6: the HUD and menus).
@@ -1652,6 +1673,7 @@ extern "C" void GX3DS_PackPrefetch(const char* path) {
 	if (s_pfQueue.size() == before) return;
 	if (!s_pfStarted) {
 		s_pfStarted = true;
+		pica_set_linear_relief(pfRelief);
 		std::thread(pfThread).detach();
 	}
 	s_pfWake.notify_one();
