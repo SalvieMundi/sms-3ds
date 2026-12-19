@@ -1,0 +1,20 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -53,6 +53,7 @@
+ // 3DS demo builds (sms3ds-<demo>.3dsx): the stage and scenario every scene change goes to after
+ // the Nintendo logo; stage -1 in the normal build. Defined in source_game/main.cpp.
+ extern "C" int SMS3DS_DemoStage, SMS3DS_DemoScenario;
++extern "C" void SMS3DS_StageClear(int stage, int scenario);  // main.cpp (#222)
+ #endif
+ #include <System/MarNameRefGen.hpp>
+ #include <System/StageUtil.hpp>
+@@ -764,6 +765,9 @@
+ 
+ 		default:
+ 			mHeap->freeAll();
++			// 3DS port (#222): the renderer's caches of the stage left behind emptied now, before
++			// the next stage loads (main.cpp, SMS3DS_StageClear).
++			SMS3DS_StageClear(mNextArea.getStage(), mNextArea.getScenario());
+ 			break;
+ 		}
+ 

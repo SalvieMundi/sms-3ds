@@ -91,6 +91,7 @@ static bool s_plainSettings = true;
 static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
 static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
 static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
+static uint32_t s_pfRelief, s_pfReliefKB;  // pfRelief: times the read-ahead gave way to a texture, KB freed
 static uint64_t s_pfBytes, s_pfTicks;
 static void pfAgeLocked();
 static size_t pfHeldLocked();
@@ -173,6 +174,15 @@ public:
 	void clear() {
 		n_ = 0;
 		open_ = ring_ = false;
+	}
+	// The heap copy given back (between frames, no batch open): one big batch at a stage's start
+	// grows it to MBs (Sand Bird, 2 MB), and kept for the session it sat in the heap's middle once
+	// the stage's other blocks around it were freed (#222). Returns the bytes freed.
+	size_t releaseHeap() {
+		if (open_) return 0;
+		const size_t b = heap_.capacity();
+		std::vector<uint8_t>().swap(heap_);
+		return b;
 	}
 
 private:
@@ -414,6 +424,7 @@ static uint32_t s_perfCullRuns0, s_perfCullVerts0;
 extern "C" size_t GXPC_DlCacheBytes(void);
 extern "C" uint32_t GXPC_DlRefillStats[6];  // gx_fifo.cpp (sms-port patch 0061)
 extern "C" uint32_t GXPC_J3DPkgBytes(void);  // sms-port patch 0053: the compiled shapes' memory
+extern "C" __attribute__((weak)) void SMS3DS_HeapMapWalk(uint32_t frame, const char* why);  // HEAPMAP=1 builds
 extern "C" __attribute__((weak)) int SMS3DS_MemReserveSpent(void);  // main.cpp: the heap's reserve given back
 extern "C" __attribute__((weak)) void SMS3DS_MemReserveRestore(void);
 extern "C" uint32_t GXPC_DlEntryCount(void);
@@ -425,6 +436,7 @@ static uint32_t s_perfCmdCount0[7];
 extern "C" void GXPC_SetStream(uint8_t* (*swap)(uint8_t*, uint32_t, uint32_t*), void (*token)(uint16_t));  // patch 0017
 extern "C" uint32_t GXPC_StreamParse(const uint8_t* p, uint32_t n, uint32_t* need);
 extern "C" void GXPC_StreamFlush(void);
+extern "C" void GXPC_StreamOp(uint8_t op, const void* args, uint32_t n);  // gx_fifo.cpp
 extern "C" void port_irq_kick(void);                 // the emulated OS (port_os.h): an interrupt source has work
 extern "C" void port_irq_add_source(void (*fn)(void));
 extern void (*drawSyncCallback)(uint16_t);  // gx_fifo.cpp
@@ -913,10 +925,13 @@ static void perfFrameEnd() {
 				std::lock_guard<std::mutex> l(s_pfLock);
 				pfAgeLocked();
 				const size_t held = pfHeldLocked();
+				uint32_t texFailed, texRelieved;
+				pica_tex_linear_stats(&texFailed, &texRelieved);
 				if (s_pfFiles || s_pfHits || s_pfMisses)
-					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now\n",
+					fprintf(stderr, "[perf]   textures read ahead (#169): %u disc files, %u KB in %u reads, %.0f ms so far | %u taken from them, %u read singly while some were held | %u KB held now | gave way to textures %u times (%u KB) | textures without linear memory: %u made after that, %u not made\n",
 					        unsigned(s_pfFiles), unsigned(s_pfBytes >> 10), unsigned(s_pfReads), double(s_pfTicks) / kTicksPerMs,
-					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10));
+					        unsigned(s_pfHits), unsigned(s_pfMisses), unsigned(held >> 10), unsigned(s_pfRelief), unsigned(s_pfReliefKB),
+					        texRelieved, texFailed);
 			}
 			texInventory(frames);
 		}
@@ -1328,6 +1343,7 @@ static bool s_hudHalf = true, s_hudRgba4 = true;
 // same; only close-up surfaces lose detail. all also keeps 3D textures without mip levels, 64 texels
 // a side or more, at half size (box-filtered); not fonts, nor data rewritten in the last second.
 static int s_texReduce = 0;  // 0 off, 1 mips, 2 all, 3 auto
+static uint32_t s_reduceToSmaller, s_reduceToLarger, s_reduceFresh;  // auto: switches and fresh textures (texReduceLog)
 static const float kReduceClose = 2.0f, kReduceNear = 2.4f;
 static const uint32_t kReduceWait = 60;
 // Changes of size a frame. A change is a new VRAM copy of other levels (pica_tex_set_vram_skip; the
@@ -1612,6 +1628,23 @@ static void pfThread() {
 		s_pfQueue.erase(s_pfQueue.begin());
 	}
 }
+// pica's call when a texture finds no linear memory (#228): the read-ahead gives way, taken bytes
+// first, then whole sets oldest first, until the texture and a margin fit. Textures that miss here
+// are read from the SD card when asked for. Not if the lock is held (this thread inside packRead).
+static size_t pfRelief(size_t want) {
+	std::unique_lock<std::mutex> l(s_pfLock, std::try_to_lock);
+	if (!l.owns_lock() || s_pfSets.empty()) return 0;
+	const size_t goal = want + (512u << 10), before = pfHeldLocked();
+	size_t held = pfFreeTakenLocked(before, 0);
+	while (!s_pfSets.empty() && pica_linear_free() < goal) {
+		held -= s_pfSets.front()->bytes;
+		pfFreeSet(s_pfSets.front());
+		s_pfSets.erase(s_pfSets.begin());
+	}
+	s_pfRelief++;
+	s_pfReliefKB += uint32_t((before - held) >> 10);
+	return before - held;
+}
 // Archives the game opens once, at boot, whose textures are made again after every stage change
 // (the textures go with the stage): read ahead again with each archive opened after them. In
 // Delfino Plaza 45 of 57 textures still read singly were theirs (game_6: the HUD and menus).
@@ -1640,6 +1673,7 @@ extern "C" void GX3DS_PackPrefetch(const char* path) {
 	if (s_pfQueue.size() == before) return;
 	if (!s_pfStarted) {
 		s_pfStarted = true;
+		pica_set_linear_relief(pfRelief);
 		std::thread(pfThread).detach();
 	}
 	s_pfWake.notify_one();
@@ -2468,7 +2502,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	s_mapEntry[map & 7] = &e;
 	if (e.tex && s_movieUpload == 3 && fmt == 1 && moviePlane(ptr))
 		if (PicaTex* mt = movieServe(ptr, e.tex)) return mt;
-	if (!e.tex) e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
+	if (!e.tex) {
+		e.nearFrame[0] = e.nearFrame[1] = s_rFrames;  // full size until its draws have been seen
+		if (e.reducible) s_reduceFresh++;
+	}
 	// Down a step at once when a draw showed it closer than its step allows; up one when every draw
 	// has shown it far enough for the next for kReduceWait frames (and as long since its last upload).
 	int wantLevel = 0;
@@ -2486,6 +2523,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		wantLevel = lv;
 		if (e.tex && lv != e.reduce) {
+			(lv > e.reduce ? s_reduceToSmaller : s_reduceToLarger)++;
 			pica_tex_set_vram_skip(e.tex, lv);
 			e.reduce = uint8_t(lv);
 		}
@@ -7933,6 +7971,9 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 
 static void texReduceLog(double frames) {
 	if (s_texReduce != 3) return;
+	fprintf(stderr, "[perf]   texture_reduce auto, this window: %lu switched to smaller, %lu to larger, %lu reducible textures made (again) "
+	        "at full size\n", (unsigned long)s_reduceToSmaller, (unsigned long)s_reduceToLarger, (unsigned long)s_reduceFresh);
+	s_reduceToSmaller = s_reduceToLarger = s_reduceFresh = 0;
 	uint32_t n = 0, nRed = 0, nQuarter = 0;
 	for (const auto& kv : s_texCache) {
 		const TexEntry& e = kv.second;
@@ -8856,7 +8897,7 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -9856,6 +9897,24 @@ static void stereoRewind() {
 }
 
 static uint32_t s_rpos;  // the next record to draw (render side; s_tail lags it during a left eye)
+// The stage clear's render-thread part (RC_STAGECLEAR, after stageClear on the GX thread): every
+// texture and EFB copy of the stage left behind, and the density and skinned-geometry caches, go
+// now instead of at the next stage's first frame or first measured draw, so none of their blocks is
+// left between the next stage's (#222). Then the game thread, waiting in GX3DS_StageClear, goes on.
+static std::atomic<uint32_t> s_stageClears{0};
+static void renderStageClear() {
+	SlabMap<uint64_t, DensGeo>().swap(s_densGeo);
+	s_densBytes = 0;
+	s_densGen = arenaGeneration();
+	SlabMap<uint64_t, SkinGeo>().swap(s_skinGeo);
+	s_skinGen = arenaGeneration();
+	s_stageFrame.store(0, std::memory_order_relaxed);
+	stageSweep(s_rFrames + 1, "the stage clear");
+	s_stageLate = s_rFrames + kStageLateFrames;  // what the next stage's loading made and left unused, as before
+	s_stageLateFrom = s_rFrames + 1;
+	s_stageClears.fetch_add(1, std::memory_order_release);
+}
+
 static void renderDrain() {
 	uint32_t t = s_rpos;
 	const uint32_t hd = s_head.load();
@@ -9880,6 +9939,7 @@ static void renderDrain() {
 			break;
 		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
 		case RC_PEEK: if (!right) renderPeek(body); break;
+		case RC_STAGECLEAR: if (!right) renderStageClear(); break;
 		case RC_SCREEN:
 			// The right eye: only a switch of screens (pica_bottom_pass's 0, 1, 2) changes it; its
 			// clips, tile copies (0x40/0x80/0xC0) and marks (3, 4) leave the screen as it was, and
@@ -10525,9 +10585,37 @@ static int orderWhy() {  // 0: free, else the first reason it is not (s_reordWhy
 }
 static bool orderFree() { return orderWhy() == 0; }
 
+// Scratch vectors of the run reordering and reuse counts below, sized by the largest run seen: given
+// back at each stage clear (#228). Sand Bird's lists left them at several MB for the rest of the
+// session (in use after each clear rose from 66.4 to 71 MB on the console). GX thread only.
+struct ScratchEntry {
+	void (*release)(void*);
+	size_t (*bytes)(void*);
+	void* v;
+};
+static ScratchEntry s_scratch[48];
+static int s_scratchN;
+template <class V> struct ScratchHook {
+	explicit ScratchHook(V& v) {
+		if (s_scratchN < int(sizeof s_scratch / sizeof s_scratch[0]))
+			s_scratch[s_scratchN++] = ScratchEntry{
+			    [](void* p) { V().swap(*static_cast<V*>(p)); },
+			    [](void* p) { return static_cast<V*>(p)->capacity() * sizeof(typename V::value_type); }, &v};
+	}
+};
+#define SCRATCH(name, ...) static __VA_ARGS__ name; static ScratchHook<__VA_ARGS__> name##Hook(name)
+static size_t scratchRelease() {
+	size_t bytes = 0;
+	for (int i = 0; i < s_scratchN; i++) {
+		bytes += s_scratch[i].bytes(s_scratch[i].v);
+		s_scratch[i].release(s_scratch[i].v);
+	}
+	return bytes;
+}
+
 // Distinct vertices by content: canon[v] is the first vertex with v's bytes. Returns their count.
 static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stride, std::vector<uint32_t>& canon) {
-	static std::vector<uint32_t> table;
+	SCRATCH(table, std::vector<uint32_t>);
 	canon.resize(n);
 	uint32_t size = 16;
 	while (size < n * 2) size <<= 1;
@@ -10567,8 +10655,10 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 // shaded up to 26% more in Bianco Hills (the cache starting over at each group).
 static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
                          std::vector<uint32_t>& out) {
-	static std::vector<std::pair<uint32_t, uint32_t>> key;
-	static std::vector<uint32_t> gidx, back, sub;
+	SCRATCH(key, std::vector<std::pair<uint32_t, uint32_t>>);
+	SCRATCH(gidx, std::vector<uint32_t>);
+	SCRATCH(back, std::vector<uint32_t>);
+	SCRATCH(sub, std::vector<uint32_t>);
 	const uint32_t nt = nidx / 3;
 	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
 	auto P = [&](uint32_t v, int k) {
@@ -10611,7 +10701,7 @@ static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* po
 	{
 		gidx.clear();
 		back.clear();
-		static std::vector<uint32_t> num;
+		SCRATCH(num, std::vector<uint32_t>);
 		uint32_t nv = 0;
 		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
 		num.assign(nv, ~0u);
@@ -10630,8 +10720,12 @@ static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* po
 	}
 }
 static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
-	static std::vector<uint32_t> start, adj, live, ctime, dead;
-	static std::vector<uint8_t> done;
+	SCRATCH(start, std::vector<uint32_t>);
+	SCRATCH(adj, std::vector<uint32_t>);
+	SCRATCH(live, std::vector<uint32_t>);
+	SCRATCH(ctime, std::vector<uint32_t>);
+	SCRATCH(dead, std::vector<uint32_t>);
+	SCRATCH(done, std::vector<uint8_t>);
 	const uint32_t nt = nidx / 3;
 	start.assign(n + 1, 0);
 	for (uint32_t i = 0; i < nt * 3; i++) start[idx[i] + 1]++;
@@ -10640,7 +10734,7 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 	for (uint32_t v = 0; v < n; v++) live[v] = start[v + 1] - start[v];
 	adj.resize(nt * 3);
 	{
-		static std::vector<uint32_t> fill;
+		SCRATCH(fill, std::vector<uint32_t>);
 		fill.assign(start.begin(), start.end() - 1);
 		for (uint32_t t = 0; t < nt; t++)
 			for (int j = 0; j < 3; j++) adj[fill[idx[t * 3 + j]]++] = t;
@@ -10650,7 +10744,7 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 	dead.clear();
 	out.clear();
 	uint32_t s = k + 1, cursor = 0;
-	static std::vector<uint32_t> cand;
+	SCRATCH(cand, std::vector<uint32_t>);
 	int64_t f = 0;
 	while (f >= 0 && live[uint32_t(f)] == 0) f = ++cursor < n ? int64_t(cursor) : -1;
 	while (f >= 0) {
@@ -10697,7 +10791,10 @@ static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, 
 // shades a vertex again whenever its index has left the cache, and duplicates never hit it).
 static void runReuse(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32_t* idx, uint32_t nidx,
                      uint32_t* st) {
-	static std::vector<uint32_t> canon, ins, merged, order;
+	SCRATCH(canon, std::vector<uint32_t>);
+	SCRATCH(ins, std::vector<uint32_t>);
+	SCRATCH(merged, std::vector<uint32_t>);
+	SCRATCH(order, std::vector<uint32_t>);
 	const uint32_t distinct = distinctVertices(verts, n, stride, canon);
 	static const uint32_t kSizes[3] = {8, 16, 32};
 	ins.resize(n);
@@ -10848,7 +10945,10 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	uint8_t* dst = pg.base + size_t(vb) * stride;
 	uint32_t nstored = n, flags = 0;
 	if (s_mergeDup) {
-		static std::vector<uint32_t> canon, slot, merged, order;
+		SCRATCH(canon, std::vector<uint32_t>);
+		SCRATCH(slot, std::vector<uint32_t>);
+		SCRATCH(merged, std::vector<uint32_t>);
+		SCRATCH(order, std::vector<uint32_t>);
 		distinctVertices(verts, n, stride, canon);
 		slot.resize(n);
 		nstored = 0;
@@ -10911,7 +11011,7 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	runReuse(verts, n, stride, idx, nidx, &s_aidx[io - kRunInfo + 7]);
 	{
 		// the vertices a 16-entry FIFO cache shades for the indices as stored (merged, reordered)
-		static std::vector<uint32_t> ins;
+		SCRATCH(ins, std::vector<uint32_t>);
 		ins.assign(nstored, ~0u);
 		uint32_t shaded = 0;
 		for (uint32_t i = 0; i < nidx; i++) {
@@ -11707,9 +11807,17 @@ void executeCopy(uint32_t ctrl) {
 				s_newStage.store(false);
 				if (newStage) s_stageFrame.store(s_gFrames, std::memory_order_release);
 				s_aresetDue = fresh = true;
-				fprintf(stderr, "[gx] %s: the display-list cache (%lu lists, %lu KB) and the resident vertex pages (%lu KB) emptied\n",
-				        relief ? "out of heap" : "new stage", (unsigned long)n, (unsigned long)kb, (unsigned long)(s_abytes >> 10));
+				// The batch's own buffers too, when a big batch grew them (#222); small ones are kept.
+				size_t batchKb = s_vdata.releaseHeap();
+				if (!batchHasVertices() && s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
+					batchKb += s_idx.capacity() * sizeof(uint32_t);
+					decltype(s_idx)().swap(s_idx);
+				}
+				fprintf(stderr, "[gx] %s: the display-list cache (%lu lists, %lu KB), the resident vertex pages (%lu KB) and "
+				        "the batch's heap buffers (%lu KB) emptied\n", relief ? "out of heap" : "new stage", (unsigned long)n,
+				        (unsigned long)kb, (unsigned long)(s_abytes >> 10), (unsigned long)(batchKb >> 10));
 				if (relief && SMS3DS_MemReserveRestore) SMS3DS_MemReserveRestore();
+				if (SMS3DS_HeapMapWalk) SMS3DS_HeapMapWalk(s_gFrames, "after the caches were emptied");
 			}
 		}
 		arenaFrameEnd(fresh);
@@ -11795,6 +11903,37 @@ extern "C" void GX3DS_SetHudRedraw(int always) {
 extern "C" int SMS3DS_MapShown(void);
 // (with a map under the HUD: only in its own layer, pica_set_hud_layer; without the layer, whole each frame)
 extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways && (!SMS3DS_MapShown() || pica_hud_layer()); }
+// kStreamOpStageClear (GX3DS_StageClear): the game has freed the stage it leaves and has yet to load
+// the next. Everything the renderer kept for the stage left behind goes here, in one step: the
+// display-list cache, the batch's heap buffers and the resident vertex pages (after the render thread
+// and the GPU are done with them), then the render thread's part (renderStageClear). What the next
+// stage allocates then finds the heap as free as it gets, not holes between the last stage's leftovers.
+void stageClear() {
+	flushBatch();
+	const uint32_t n = GXPC_DlEntryCount(), kb = uint32_t(GXPC_DlCacheBytes() >> 10);
+	const bool dl = GXPC_DlCacheClearNow();
+	size_t batchKb = s_vdata.releaseHeap();
+	if (s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
+		batchKb += s_idx.capacity() * sizeof(uint32_t);
+		decltype(s_idx)().swap(s_idx);
+	}
+	const uint32_t pagesKb = uint32_t(s_abytes >> 10);
+	const size_t scratchKb = scratchRelease() >> 10;
+	s_aresetDue = true;
+	arenaFrameEnd(true);
+	s_newStage.store(false);  // done here, not again at the next frame's end
+	rcInit();
+	const uint32_t size = uint32_t(sizeof(RecHdr) + 7) & ~7u;
+	RecHdr* hd = reinterpret_cast<RecHdr*>(rcReserve(size));
+	hd->type = RC_STAGECLEAR;
+	hd->size = size;
+	rcCommit(size);
+	fprintf(stderr, "[gx] stage clear: the display-list cache (%lu lists, %lu KB%s), the resident vertex pages (%lu KB) and the "
+	        "batch's heap buffers (%lu KB) emptied, the run reordering's scratch (%lu KB) freed\n", (unsigned long)n,
+	        (unsigned long)kb, dl ? "" : ", NOT emptied: a list mid-replay", (unsigned long)pagesKb, (unsigned long)(batchKb >> 10),
+	        (unsigned long)scratchKb);
+}
+
 void screenSwitch(uint8_t bottom) {
 	if (batchHasVertices()) flushBatch();
 	rcInit();
@@ -12151,6 +12290,7 @@ static void renderCopy(const CopyRec* cr) {
 		if (sf && s_rFrames >= sf) {  // the frame the new stage was found at (its index sf - 1) drawn
 			s_stageFrame.store(0, std::memory_order_relaxed);
 			stageSweep(sf - 1, "the new stage's first frame");
+			if (SMS3DS_HeapMapWalk) SMS3DS_HeapMapWalk(s_rFrames, "after the new stage's first-frame texture sweep");
 			s_stageLate = s_rFrames + kStageLateFrames;
 			s_stageLateFrom = sf;
 		} else if (s_stageLate && s_rFrames >= s_stageLate) {
@@ -12308,6 +12448,31 @@ void GX3DS_SetQueueKB(int kb) {  // settings.txt gx_queue_kb, before GXInit
 void GX3DS_SetGamePoll(int on) { gx::s_gamePoll = on != 0; }
 void GX3DS_SetSkipColourCopies(int on) { gx::s_skipColourCopies = on != 0; }
 void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
+// The game thread, between freeing the stage it leaves and loading the next (decomp patch 3ds-0077,
+// TApplication::proc): the renderer's caches of the stage left behind emptied (stageClear), waited
+// for. Without the GX thread (before the first frame) the next frame's end does it, as GX3DS_NewStage.
+void GX3DS_StageClear(void) {
+	gx::s_pmStage.fetch_add(1);
+	pica_readback_new_stage();
+	pica_vram_new_stage();
+	if (!gx::s_streamOn) {
+		gx::s_newStage.store(true);
+		return;
+	}
+	const uint32_t want = gx::s_stageClears.load() + 1;
+	const uint64_t kMs = 268112;  // system ticks a millisecond
+	const uint64_t t0 = gx::svcGetSystemTick();
+	gx::GXPC_StreamOp(gx::kStreamOpStageClear, nullptr, 0);
+	gx::GXPC_StreamFlush();
+	while (gx::s_stageClears.load(std::memory_order_acquire) < want) {
+		if (gx::svcGetSystemTick() - t0 > 5000 * kMs) {
+			fprintf(stderr, "[gx] stage clear: not done after 5 s, the game goes on\n");
+			return;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	fprintf(stderr, "[gx] stage clear: done in %lu ms\n", (unsigned long)((gx::svcGetSystemTick() - t0) / kMs));
+}
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
 	gx::s_pmStage.fetch_add(1);
@@ -12447,7 +12612,12 @@ struct Guard {
 	~Guard() { ::LightLock_Unlock(&s_lock); }
 };
 }  // namespace
+// Up to 512 bytes: malloc, which takes them from the small blocks' region (smallheap_3ds.cpp, #222): its
+// pages sit at the heap's bottom, where this file's 64 KB slabs, never given back, sat between the
+// stages' big blocks and held the holes beside them apart. The slabs keep the larger sizes.
+static const size_t kToRegion = 512;
 void* alloc(size_t bytes) {
+	if (bytes <= kToRegion) return malloc(bytes ? bytes : 1);
 	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
 	const size_t sz = (c + 1) * kStep;
 	Guard g;
@@ -12471,6 +12641,10 @@ void* alloc(size_t bytes) {
 }
 void release(void* p, size_t bytes) {
 	if (!p) return;
+	if (bytes <= kToRegion) {
+		free(p);
+		return;
+	}
 	const size_t c = (bytes + kStep - 1) / kStep - (bytes ? 1 : 0);
 	Guard g;
 	*static_cast<void**>(p) = s_free[c];

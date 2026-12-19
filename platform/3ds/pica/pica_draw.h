@@ -9,6 +9,7 @@
  * All calls must come from one thread (the game thread, which runs GX). */
 #ifndef SMS3DS_PICA_DRAW_H
 #define SMS3DS_PICA_DRAW_H
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -355,6 +356,10 @@ uint32_t pica_cmd_peak(void);
 uint32_t pica_cmd_capacity(void);
 /* Linear (GPU-visible) memory still free, in bytes. */
 uint32_t pica_linear_free(void);
+/* A texture that finds no linear memory calls fn(bytes wanted) first, which frees what it can
+ * (returns the bytes freed), then tries once more (#228). Counts: failed for good, saved so. */
+void pica_set_linear_relief(size_t (*fn)(size_t want));
+void pica_tex_linear_stats(uint32_t* failed, uint32_t* relieved);
 /* Mid-frame submissions of the command list so far (the GPU starts on a frame's first parts). */
 uint32_t pica_splits(void);
 /* The GX queue's entry counters, for stall reports. */

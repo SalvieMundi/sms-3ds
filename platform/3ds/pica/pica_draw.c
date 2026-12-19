@@ -671,12 +671,43 @@ static void tex_count(const PicaTex* t, int sign)
 		s_linTexCount += sign;
 	}
 }
+/* Called when a texture finds no linear memory: frees what can go (the texture pack's read-ahead)
+ * and returns the bytes freed (#228). Set by the GX back end. */
+static size_t (*s_linRelief)(size_t want);
+static uint32_t s_texNoLinear, s_texRelieved, s_texNoLinearSaid;
+void pica_set_linear_relief(size_t (*fn)(size_t want)) { s_linRelief = fn; }
+void pica_tex_linear_stats(uint32_t* failed, uint32_t* relieved)
+{
+	*failed = s_texNoLinear;
+	*relieved = s_texRelieved;
+}
 static bool tex_init(C3D_Tex* tex, uint32_t w, uint32_t h, int maxLevel, GPU_TEXCOLOR fmt)
 {
 	C3D_TexInitParams p = {(u16)w, (u16)h, (u8)maxLevel, fmt, GPU_TEX_2D, false};
 	LIN_LOCK();
-	const bool ok = C3D_TexInitWithParams(tex, NULL, p);
+	bool ok = C3D_TexInitWithParams(tex, NULL, p);
 	LIN_UNLOCK();
+	/* A texture without memory was drawn as nothing (white, or the last bound): in Bianco Hills'
+	 * third episode its goop map's source, so the map came out fully covered. Linear memory then
+	 * held 3.5 MB of textures read ahead that are only there to save SD card reads. */
+	if (!ok && s_linRelief) {
+		const size_t want = (size_t)w * h * 4 * 4 / 3;  /* (at most: 32 bits a texel, every level) */
+		if (s_linRelief(want)) {
+			LIN_LOCK();
+			ok = C3D_TexInitWithParams(tex, NULL, p);
+			LIN_UNLOCK();
+			if (ok) s_texRelieved++;
+		}
+	}
+	if (!ok) {
+		s_texNoLinear++;
+		if (s_texNoLinearSaid < 8) {
+			s_texNoLinearSaid++;
+			fprintf(stderr, "[pica] texture %lux%lu (%d levels): no linear memory, %lu KB free; not drawn (%lu so far)\n",
+			        (unsigned long)w, (unsigned long)h, maxLevel + 1, (unsigned long)(linearSpaceFree() >> 10),
+			        (unsigned long)s_texNoLinear);
+		}
+	}
 	return ok;
 }
 /* The textures' VRAM: one block taken at start-up (pool_init), handed out here. libctru's allocator
@@ -4497,6 +4528,34 @@ typedef struct {
 static Readback s_rbCur[MAX_READBACK], s_rbRun[MAX_READBACK], s_rbArrived[MAX_READBACK];
 static int s_nrbCur, s_nrbRun, s_nrbArrived;
 static uint32_t s_rbDone, s_rbSkipped, s_rbFull_said;
+/* A readback's buffer (#228): when linear memory is full the texture pack's read-ahead gives way
+ * first (as for textures, tex_init); a readback still without one is dropped, and said. */
+static uint32_t s_rbDropped, s_rbDroppedSaid;
+static uint8_t* rb_buf_alloc(uint32_t size)
+{
+	LIN_LOCK();
+	uint8_t* p = (uint8_t*)linearAlloc(size);
+	LIN_UNLOCK();
+	if (!p && s_linRelief && s_linRelief(size)) {
+		LIN_LOCK();
+		p = (uint8_t*)linearAlloc(size);
+		LIN_UNLOCK();
+	}
+	if (p) return p;
+	s_rbDropped++;
+	if (s_rbDroppedSaid < 8) {
+		s_rbDroppedSaid++;
+		fprintf(stderr, "[pica] readback dropped: no linear memory for %lu bytes (%lu dropped so far)\n", (unsigned long)size,
+		        (unsigned long)s_rbDropped);
+	}
+	return NULL;
+}
+static void rb_buf_free(uint8_t* p)
+{
+	LIN_LOCK();
+	linearFree(p);
+	LIN_UNLOCK();
+}
 
 /* Readback packing (#79). The convert's cost on a New 3DS follows the bytes fetched, not the order
  * they are read in (a convert reading the tiles in order was no faster): Pianta Village's
@@ -5141,9 +5200,7 @@ static void readback_queue(void)
 		}
 		const uint32_t width = (uint32_t)r->ncols * 256;
 		const uint32_t size = width * r->nrows;
-		LIN_LOCK();
-		r->buf = (uint8_t*)linearAlloc(size);
-		LIN_UNLOCK();
+		r->buf = rb_buf_alloc(size);
 		if (!r->buf) continue;
 		/* Without the whole-heap flush, lines the CPU left dirty here could be written back over
 		 * what the GPU copies in. */
@@ -5463,9 +5520,7 @@ static void readback_finish(void)
 				__dmb();
 				*r->done = r->doneVal;
 			}
-			LIN_LOCK();
-			linearFree(r->buf);
-			LIN_UNLOCK();
+			rb_buf_free(r->buf);
 			r->buf = NULL;
 			s_rbDone++;
 			continue;
@@ -5521,18 +5576,18 @@ static void readback_finish(void)
 			__dmb();
 			*r->done = r->doneVal;
 		}
-		LIN_LOCK();
-		linearFree(r->buf);
-		LIN_UNLOCK();
+		rb_buf_free(r->buf);
 		r->buf = NULL;
 		s_rbDone++;
 	}
 	if (s_nrbArrived) s_rbDumpAll = 0;
 	s_nrbArrived = 0;
 	if (s_rbTileReads + s_rbWholeReads >= 1800) {
-		fprintf(stderr, "[pica] goop readbacks: %lu by tile (%lu of %lu tiles converted, %.2f%%), %lu whole\n",
+		fprintf(stderr, "[pica] goop readbacks: %lu by tile (%lu of %lu tiles converted, %.2f%%), %lu whole | %lu dropped "
+		        "so far (no linear memory)\n",
 		        (unsigned long)s_rbTileReads, (unsigned long)s_rbTilesDone, (unsigned long)s_rbTilesAll,
-		        s_rbTilesAll ? 100.0 * s_rbTilesDone / s_rbTilesAll : 0.0, (unsigned long)s_rbWholeReads);
+		        s_rbTilesAll ? 100.0 * s_rbTilesDone / s_rbTilesAll : 0.0, (unsigned long)s_rbWholeReads,
+		        (unsigned long)s_rbDropped);
 		s_rbTileReads = s_rbWholeReads = s_rbTilesDone = s_rbTilesAll = 0;
 	}
 }

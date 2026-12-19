@@ -203,6 +203,7 @@ void GX3DS_SetVerboseLog(int on);
 void GX3DS_SetSkipTev(unsigned id, unsigned to);  // gx3ds_backend.cpp: autorun.txt skip_tev (debugging)
 void GX3DS_SetFourTexDrop(int which);  // gx3ds_backend.cpp: autorun.txt tev4_drop (testing)
 void GX3DS_NewStage(void);  // gx3ds_backend.cpp: a new stage loads (the renderer's caches of the last go)
+void GX3DS_StageClear(void);  // gx3ds_backend.cpp: the same, done and waited for (SMS3DS_StageClear)
 extern volatile uint64_t GX3DS_MainBusyTicks;  // gx3ds_backend.cpp: the [perf] "status screen" share
 
 // Every thread's time in fopen, fread, fwrite and fclose, and the bytes moved (the Makefile's
@@ -493,6 +494,42 @@ static bool s_recording, s_replay;  // input_record / input_replay (pad_3ds.c)
 extern "C" volatile int SMS3DS_WarpStage, SMS3DS_WarpEpisode;
 volatile int SMS3DS_WarpStage = -1, SMS3DS_WarpEpisode;
 
+// The stage clear (decomp patch 3ds-0077): the game thread, in TApplication::proc, between freeing the
+// stage it leaves (its heap's freeAll) and loading the next: the renderer's caches of the stage left
+// behind are emptied then, before the next stage allocates anything, instead of when log_scene sees
+// the new area a few frames into its load (#222: the next stage's big blocks found the heap in holes).
+// log_scene's own GX3DS_NewStage is then left out for that area.
+static volatile int s_clearedArea = -1;  // stage << 8 | scenario the clear was for (-1: none pending)
+#if defined(SMS3DS_HEAPMAP)
+extern "C" void SMS3DS_HeapMapWalk(uint32_t frame, const char* why);
+#endif
+extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pages, uint32_t* pagesBack, uint32_t* fallbacks,
+                                  uint32_t* fallbackBytes);
+extern "C" uint32_t SMS3DS_SmallRegionKB(void);  // smallheap_3ds.cpp
+static void SMS3DS_MemReserveRetake(void);  // below: the out-of-heap reserve
+extern "C" void SMS3DS_StageClear(int stage, int scenario)
+{
+	const struct mallinfo m0 = mallinfo();
+	GX3DS_StageClear();
+	SMS3DS_MemReserveRetake();
+	const struct mallinfo m1 = mallinfo();
+	s_clearedArea = (stage & 0xFF) << 8 | (scenario & 0xFF);
+	fprintf(stderr, "[3ds] stage clear before %d-%d: heap %lu -> %lu KB in use, arena %lu KB, %lu KB free in it\n", stage, scenario,
+	        (unsigned long)m0.uordblks >> 10, (unsigned long)m1.uordblks >> 10, (unsigned long)m1.arena >> 10,
+	        (unsigned long)m1.fordblks >> 10);
+#if !defined(SMS3DS_HEAPCHECK)
+	uint32_t su, sp, spg, spb, sf, sfb;
+	SMS3DS_SmallStats(&su, &sp, &spg, &spb, &sf, &sfb);
+	fprintf(stderr, "[3ds] small blocks' region (%lu KB): %lu KB in blocks, %lu KB at most, %lu pages of %lu given to sizes "
+	        "(%lu emptied and given back so far), %lu requests found it full (%lu KB)\n", (unsigned long)SMS3DS_SmallRegionKB(),
+	        (unsigned long)su >> 10, (unsigned long)sp >> 10, (unsigned long)spg, (unsigned long)SMS3DS_SmallRegionKB() / 4,
+	        (unsigned long)spb, (unsigned long)sf, (unsigned long)sfb >> 10);
+#endif
+#if defined(SMS3DS_HEAPMAP)
+	SMS3DS_HeapMapWalk(0, "after the stage clear");
+#endif
+}
+
 static void log_scene(uint32_t frames, uint32_t batches)
 {
 	if (TFlagManager* fm = TFlagManager::smInstance)
@@ -506,7 +543,10 @@ static void log_scene(uint32_t frames, uint32_t batches)
 	bool changed = !have_last || memcmp(&s, &last, sizeof s) != 0;
 	// Another stage or scenario: a new stage loads, and the display lists cached for the last one
 	// go (the stages left behind filled the heap: crash dump 41).
-	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) GX3DS_NewStage();
+	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) {
+		if (s_clearedArea == int(s.curr_stage << 8 | s.curr_scen)) s_clearedArea = -1;  // done by the stage clear
+		else GX3DS_NewStage();
+	}
 	if (s_bootOnce && s.state == 5 && s.curr_stage == (unsigned)SMS3DS_DemoStage) {
 		SMS3DS_DemoStage = -1;
 		s_bootOnce = false;
@@ -2117,6 +2157,13 @@ void __libctru_exit(int rc)
 // (SMS3DS_MemReserveSpent, SMS3DS_MemReserveRestore). Only with the reserve spent does the
 // allocation fail as before (the process ends: the [3ds] exiting lines name the thread and its stack).
 static const size_t kMemReserve = 4u << 20;
+// libctru's split of the application's memory (its weak default: 32 MB linear, the rest the heap).
+// Linear memory (textures, vertex pages, GPU buffers, the texture pack's read-ahead) never fell under
+// 6.3 MB free in a long console session, and the read-ahead it held then gives itself back under 4 MB;
+// the heap ran out after Sand Bird (79 of 83.5 MB in use, #222). 3 MB moved: the heap gets 84 MB.
+// 27.7 MB (#228) was too tight: stage loads ran linear memory out and textures went unmade (Bianco
+// Hills' third episode's goop map came up fully covered); those now make the read-ahead give way.
+extern "C" { u32 __ctru_linear_heap_size = 29u << 20; }
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
 // The reserve given back, if it is held (1): operator new's handler, and a thread start that found no
@@ -2143,16 +2190,27 @@ static void out_of_memory()
 	std::set_new_handler(nullptr);
 }
 // The GX thread (gx3ds_backend.cpp), between two frames: whether the reserve went, and taking it again
-// once its caches are emptied.
+// once its caches are emptied. Emptied once either way: when the reserve finds no room, the GX thread
+// used to empty its caches again every frame, everything recorded and uploaded again each time, 2 fps
+// for the rest of the session (#222) while 69 of 83 MB were in use. The next stage clear (with the
+// stage left behind freed, the most room there is) tries the reserve again (SMS3DS_MemReserveRetake).
 extern "C" int SMS3DS_MemReserveSpent(void) { return s_memReserveSpent; }
 extern "C" void SMS3DS_MemReserveRestore(void)
 {
+	s_memReserveSpent = 0;
 	if (s_memReserve) return;
 	s_memReserve = malloc(kMemReserve);
 	const struct mallinfo mi = mallinfo();
 	fprintf(stderr, "[mem] caches emptied: %lu KB in use, arena %lu KB; the reserve %s\n", (unsigned long)mi.uordblks >> 10,
-	        (unsigned long)mi.arena >> 10, s_memReserve ? "taken again" : "not taken again (no room): the next failure ends the game");
-	if (s_memReserve) s_memReserveSpent = 0;
+	        (unsigned long)mi.arena >> 10,
+	        s_memReserve ? "taken again" : "not taken again (no room; tried again at the next stage clear): a failure before then ends the game");
+}
+// The stage clear (SMS3DS_StageClear): the reserve taken again if an emergency left it given back.
+static void SMS3DS_MemReserveRetake(void)
+{
+	if (s_memReserve) return;
+	s_memReserve = malloc(kMemReserve);
+	fprintf(stderr, "[mem] the stage clear: the reserve %s\n", s_memReserve ? "taken again" : "still not taken again (no room)");
 }
 
 // ---- Before the game: the disc image, and the one-time texture pass ----

@@ -116,6 +116,13 @@ SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=me
 SMSLIBS  += -Wl,--wrap=_sbrk_r -Wl,--wrap=free
 SMSLIBS  += -Wl,--wrap=linearAlloc -Wl,--wrap=linearMemAlign -Wl,--wrap=linearFree
 endif
+# Blocks of up to 512 bytes from a region of their own (source_game/smallheap_3ds.cpp, #222); HEAPMAP=1
+# builds wrap these already (their wrappers call the region first), HEAPCHECK=1 builds go without it.
+ifneq ($(HEAPMAP),1)
+ifneq ($(HEAPCHECK),1)
+SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=calloc
+endif
+endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj
 endif
