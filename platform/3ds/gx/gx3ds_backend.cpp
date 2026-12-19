@@ -6081,7 +6081,10 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 	}
 	for (int e = 0; e < 5; e++)
 		for (int k = 0; k < 3; k++) A[e][k] = fabsf(E[e][k]);
-	const bool tiny = s_tinyPx > 0.f;
+	// Never in an orthographic draw or a map pass (#190): those are the goop map's paint stamps, a
+	// few map texels each but stretched over the ground once drawn, so their size here says nothing
+	// about their size on screen (and an orthographic draw's size does not shrink with distance).
+	const bool tiny = s_tinyPx > 0.f && !ortho && !s_mapOn;
 	// The whole batch first: its runs' box inside every plane (by a margin, for rounding) keeps
 	// every chunk, as each chunk's box holds some of its vertices. Without tiny_draws that is the
 	// answer. With it, the chunks' box (ulo, uhi below) holds the runs' box: its nearest w no farther
