@@ -3470,6 +3470,7 @@ struct TevSetup {
 	uint32_t numStages;
 	uint32_t colorEnv[16], alphaEnv[16], order[16], ksel[16], swap[4];
 	int stagePair[16];  // texture pair each stage samples (-1: none)
+	uint8_t srcStage[16];  // the GX stage each came from (its indirect command, BP 0x10 + it): thpPrefixToTexture renumbers them
 	int nPairs;
 	int pairMap[kMaxPairs], pairCoord[kMaxPairs];
 	int rasRgbChan, rasAChan;  // colour channels the vertex colour's rgb and alpha carry (0, 1)
@@ -3484,6 +3485,7 @@ struct TevSetup {
 	int unitPair[PICA_MAX_TEX];
 	int16_t symErrOld, symErrNew;  // tevSymImprove's checks (-1: none): the translation's error, the compiled one's
 	bool symUsed;                  // the compiled one drawn
+	bool movieGate;                // thpPrefixToTexture: a movie with stages after it (Delfino Plaza's warp gates)
 };
 
 static void readTev(TevSetup& t) {
@@ -3493,6 +3495,7 @@ static void readTev(TevSetup& t) {
 	for (int p = 0; p < kMaxPairs; p++)
 		for (int i = 0; i < 4; i++) t.pairConst[p][i] = 255;
 	for (uint32_t s = 0; s < t.numStages; s++) {
+		t.srcStage[s] = uint8_t(s);
 		t.colorEnv[s] = rs.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
 		t.alphaEnv[s] = rs.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
 		t.order[s] = (rs.bp[BP_TREF + (s >> 1)] >> ((s & 1) * 12)) & 0x3FF;
@@ -4874,6 +4877,7 @@ static void thpPrefixToTexture(TevSetup& t) {
 		t.order[n] = o.order[s];
 		t.ksel[n] = o.ksel[s];
 		t.stagePair[n] = o.stagePair[s];
+		t.srcStage[n] = o.srcStage[s];
 		n++;
 	};
 	for (uint32_t s = 4; s < at; s++) put(s);
@@ -4882,9 +4886,11 @@ static void thpPrefixToTexture(TevSetup& t) {
 	t.order[n] = (o.order[2] & 0x3F) | 1u << 6 | 7u << 7;  // the Y plane's map and coordinate, no colour channel
 	t.ksel[n] = o.ksel[2];
 	t.stagePair[n] = o.stagePair[2];
+	t.srcStage[n] = o.srcStage[2];
 	n++;
 	for (uint32_t s = at; s < o.numStages; s++) put(s);
 	t.numStages = n;
+	t.movieGate = true;
 	t.pairFmt[o.stagePair[2]] = 6;  // a colour texture now (RGBA8 for the fallback's choices)
 }
 
@@ -5513,7 +5519,7 @@ static unsigned tevDump(const TevSetup& t, const PicaState& st, bool ok, PicaTex
 	if (const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7) {
 		fprintf(out, "[tevdump]   indirect: %u stages, iref %06x ss %06x %06x, cmd", numInd, rs.bp[0x27] & 0xFFFFFF,
 		        rs.bp[0x25] & 0xFFFFFF, rs.bp[0x26] & 0xFFFFFF);
-		for (uint32_t s = 0; s < t.numStages; s++) fprintf(out, " %06x", rs.bp[0x10 + s] & 0xFFFFFF);
+		for (uint32_t s = 0; s < t.numStages; s++) fprintf(out, " %06x", rs.bp[0x10 + t.srcStage[s]] & 0xFFFFFF);
 		fprintf(out, ", mtx");
 		for (int m = 0; m < 9; m++) fprintf(out, " %06x", rs.bp[0x06 + m] & 0xFFFFFF);
 		for (uint32_t i = 0; i < numInd; i++) {  // each indirect stage's texture
@@ -6832,10 +6838,12 @@ static bool planIndirect(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX],
 	const uint32_t numInd = (rs.bp[BP_GENMODE] >> 16) & 7;
 	if (!numInd) return false;
 	kind = isShadowMarioSetup(tev) ? IND_SHADOW_MARIO : tev.numStages == 1 && ucopy[0] ? IND_HEAT_HAZE : IND_WATER;
-	if (!s_indOn[kind]) return false;
+	// The warp gates' wobble (#138) whatever indirect_water says: a square of 4 vertices, cheap on the
+	// CPU path, where water's and the goop's many vertices are not.
+	if (!s_indOn[kind] && !(kind == IND_WATER && tev.movieGate)) return false;
 	bool any = false;
 	for (uint32_t s = 0; s < tev.numStages; s++) {
-		const uint32_t cmd = rs.bp[0x10 + s];
+		const uint32_t cmd = rs.bp[0x10 + tev.srcStage[s]];  // (#138: the gate's warp, on stages the movie's prefix moved)
 		const uint32_t bt = cmd & 3, fmt = (cmd >> 2) & 3, bias = (cmd >> 4) & 7, mid = (cmd >> 9) & 15;
 		const uint32_t sw = (cmd >> 13) & 7, tw = (cmd >> 16) & 7, fb = (cmd >> 20) & 1;
 		if (mid == 0) continue;  // no offset (wraps of the coordinate alone: not drawn)
