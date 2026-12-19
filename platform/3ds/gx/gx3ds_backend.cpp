@@ -1354,9 +1354,12 @@ static const uint32_t kReduceWait = 60;
 // count as close until their turn).
 static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDensNewPerFrame = 2;
 static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
-// Each draw is measured every kDensEvery frames only, the draws of a frame taking turns (by their
-// place in it) so each frame does as much: a texture shown close is at full size again within as
-// many frames (under a second). Every 4 frames cost the render thread 0.7-1.3 ms a frame; every 20,
+// Each draw is measured every kDensEvery frames only, the draws of a frame taking turns so each
+// frame does as much: a texture shown close is at full size again within as many frames (under a
+// second). A draw's turn comes from what it draws (its textures and counts, and which of the
+// frame's draws of those it is), not its place in the frame (#226): when the draws before it
+// changed in number (an animation, a particle, Mario asleep), the same draw moved to another
+// place, could miss its turn for good and the texture went smaller while shown close, then back. Every 4 frames cost the render thread 0.7-1.3 ms a frame; every 20,
 // 0.2-0.4 ms, about as many textures kept smaller (console, Pinna/Ricco/Bianco, 2026-12-19).
 static const uint32_t kDensEvery = 20;
 // The cache entry of each map's texture for the draw being set up (textureForMap; null for EFB
@@ -8518,9 +8521,19 @@ static void drawTriangles() {
 	}
 	IndUnit ind[PICA_MAX_TEX];
 	IndKind indKind = IND_WATER;
-	static uint32_t s_densFrame, s_densNth;  // the draw's place in its frame
-	if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densNth = 0;
-	if (s_texReduce == 3 && !debug && (s_densNth++ + s_rFrames) % kDensEvery == 0) {
+	static uint32_t s_densFrame;
+	static uint16_t s_densSeen[256], s_densSeenGen[256], s_densGenNow;  // draws of each key this frame
+	bool densTurn = false;
+	if (s_texReduce == 3 && !debug) {
+		if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densGenNow++;
+		uint32_t key = uint32_t(n) * 0x9E3779B1u ^ nidx * 0x85EBCA77u;
+		for (int u = 0; u < PICA_MAX_TEX; u++) key = (key ^ uint32_t(uintptr_t(utex[u]) >> 4)) * 0xC2B2AE35u;
+		key ^= key >> 15;
+		const uint32_t slot = key & 255;
+		if (s_densSeenGen[slot] != s_densGenNow) s_densSeenGen[slot] = s_densGenNow, s_densSeen[slot] = 0;
+		densTurn = (key + s_densSeen[slot]++ + s_rFrames) % kDensEvery == 0;
+	}
+	if (densTurn) {
 		const uint64_t t0 = perfTick();
 		RZONE(RZ_DENSITY);
 		densityNote(*tu, utex, ucopy, ucoord);
