@@ -6,6 +6,8 @@
 #include <3ds.h>
 #include "pad_3ds.h"
 #include "../platform/3ds/texprep/texprep.h"
+#include "../platform/3ds/mapprep/mapprep.h"
+#include "../platform/3ds/mapprep/mapgpu_3ds.h"
 #include <malloc.h>
 #include <new>
 #include <pthread.h>
@@ -174,6 +176,8 @@ static bool s_statusDraw = true;  // autorun.txt status_screen = off: the bottom
 // settings.txt (or autorun.txt) debug_input = on: the touch screen's, SELECT's and the launch holds'
 // debug and test modes (main). Off by default, so that a player's touch or held button changes nothing.
 static bool s_debugInput;
+extern "C" void SMS3DS_MapTouch(int down, int px, int py);  // mapview_3ds.cpp
+extern "C" void SMS3DS_MapInit(void);
 // Tapping FLUDD's tank on the bottom screen presses X (settings.txt touch_fludd; needs hud_screen = bottom).
 static bool s_touchFludd;
 // For the HUD (decomp patch 3ds-0054): FLUDD's X prompt is left out while tapping the tank is on.
@@ -411,8 +415,22 @@ extern "C" void SMS3DS_StageReady(void)
 	s_warmCullWas = GXPC_CullOff;
 	GXPC_CullOff = 1;
 }
+extern "C" void SMS3DS_MapMario(const float* p, int deg);  // mapview_3ds.cpp
+extern "C" void SMS3DS_MapFade(u32 rgb, int cover, u32 appRgb);  // mapview_3ds.cpp
+extern "C" void pica_set_bottom_skip(int on);                // pica_draw.c
+extern "C" int SMS3DS_ScreenFade(u32* rgb, u32* appRgb);               // decomp patch 3ds-0076
 extern "C" void SMS3DS_StageFrame(void)
 {
+	{  // Mario, for the bottom screen's map: only in free play (none in a stage's opening or a cutscene)
+		float p[3];
+		int deg;
+		if (read_scene().mar_state == 4 && mario_where(p, &deg)) SMS3DS_MapMario(p, deg);
+		// and the screen's fade, which the map follows (once shown, it stays through a pause, a save
+		// dialog or a cutscene, and fades as the top screen does)
+		u32 rgb = 0, appRgb = 0;
+		const int cover = SMS3DS_ScreenFade(&rgb, &appRgb);
+		SMS3DS_MapFade(rgb, cover, appRgb);
+	}
 	if (SMS3DS_DrawAll && s_warm == 2) SMS3DS_DrawAll--;
 	if (!s_warm) return;
 	const u64 now = svcGetSystemTick();
@@ -2233,6 +2251,32 @@ static void startup_present() {
 	gspWaitForVBlank();
 }
 
+// The first run's passes (the textures, then the maps) share one set of text screens, handed back to
+// the renderer once both are done: set up again straight after being handed back, the maps' stayed
+// black. HOME is off meanwhile (a press asked the pass to stop, and the game then started without it).
+alignas(StartupScreens) static unsigned char s_screensMem[sizeof(StartupScreens)];
+static StartupScreens* s_screens;
+static StartupScreens& startup_screens(char* logBuf, size_t logBufSize) {
+	if (!s_screens) {
+		s_screens = new (s_screensMem) StartupScreens;
+		devoptab_list[STD_ERR] = s_screens->err;  // (the log stays on the SD card: the consoles take stdout)
+		setvbuf(stderr, logBuf, _IOFBF, logBufSize);
+		aptSetHomeAllowed(false);
+	}
+	consoleSelect(&s_screens->bottom);
+	consoleClear();
+	consoleSelect(&s_screens->top);
+	consoleClear();
+	return *s_screens;
+}
+static void startup_screens_done(char* logBuf, size_t logBufSize) {
+	if (!s_screens) return;
+	s_screens->restore(logBuf, logBufSize);
+	s_screens->~StartupScreens();
+	s_screens = nullptr;
+	aptSetHomeAllowed(true);
+}
+
 // The disc image is missing or another game's: say so on both screens until START, then quit.
 static void startup_disc_error(const char* found) {
 	StartupScreens sc;
@@ -2319,8 +2363,7 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 		if (ok) return;
 		fprintf(stderr, "[3ds] ETC1 pack from another version: made again\n");
 	}
-	StartupScreens sc;
-	consoleSelect(&sc.top);
+	StartupScreens& sc = startup_screens(logBuf, logBufSize);
 	printf("\n  SMS-3DS: one-time texture preparation\n\n"
 	       "  The game's textures are being converted from\n"
 	       "  your disc image into a form the 3DS draws\n"
@@ -2329,8 +2372,8 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 	       "  This only happens once: you won't see this\n"
 	       "  screen again. The game starts by itself\n"
 	       "  when it's done.\n\n"
-	       "  Please don't turn off the console or take\n"
-	       "  out the SD card until then.\n");
+	       "  Please don't turn off the console, press\n"
+	       "  HOME or take out the SD card until then.\n");
 	consoleSelect(&sc.bottom);
 	printf("\n\n  Reading the disc image...\n");
 	startup_present();
@@ -2358,7 +2401,190 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 			startup_present();
 		}
 	}
-	sc.restore(logBuf, logBufSize);
+}
+
+// The bottom screen's maps (#89): drawn from the player's disc image the first time the game starts
+// without sdmc:/sms/maps/maps.pak (or with one of another version), after the texture pack, which they
+// draw their textures from. On the three cores, the drawing on the GPU; about 5 minutes on a New 3DS.
+// The map step's threads are made once and kept: making them per call took their stacks (256 KB
+// each, a map's drawing goes deeper than a texture's encode) from the heap thousands of times,
+// between the maps' own buffers, and left it in pieces too small for the next map.
+struct MapWorker {
+	Thread t = nullptr;
+	LightEvent go, done;
+	void (*fn)(void*) = nullptr;
+	void* arg = nullptr;
+	volatile bool quit = false;
+};
+static MapWorker s_mapWorkers[4];  // 0-2 share a map's work, 3 reads the next disc file ahead
+static void map_worker_main(void* p) {
+	MapWorker& w = *static_cast<MapWorker*>(p);
+	for (;;) {
+		LightEvent_Wait(&w.go);
+		if (w.quit) return;
+		w.fn(w.arg);
+		LightEvent_Signal(&w.done);
+	}
+}
+static bool map_workers_start(int n) {
+	const int cores[4] = {0, 2, 1, 1};
+	for (int i = 0; i < 4; i++) {
+		if (i < 3 && i >= n) continue;
+		MapWorker& w = s_mapWorkers[i];
+		LightEvent_Init(&w.go, RESET_ONESHOT);
+		LightEvent_Init(&w.done, RESET_ONESHOT);
+		w.quit = false;
+		w.t = threadCreate(map_worker_main, &w, i == 3 ? 64u << 10 : 256u << 10, i == 0 ? 0x31 : 0x30, cores[i], false);
+		if (!w.t && i == 3) w.t = threadCreate(map_worker_main, &w, 64u << 10, 0x30, 0, false);
+		if (!w.t) return false;
+	}
+	return true;
+}
+static void map_workers_stop() {
+	for (MapWorker& w : s_mapWorkers) {
+		if (!w.t) continue;
+		w.quit = true;
+		LightEvent_Signal(&w.go);
+		threadJoin(w.t, U64_MAX);
+		threadFree(w.t);
+		w.t = nullptr;
+	}
+}
+// The bottom screen during the maps (as the texture pass's): redrawn from the wait below, every 250 ms
+static PrintConsole* s_mapScreen;
+static void map_progress_draw() {
+	MapprepStats st{};
+	char name[32] = "";
+	mapprepLive(&st, name, sizeof name);
+	consoleSelect(s_mapScreen);
+	const unsigned pct = st.maps ? unsigned(st.mapsDone * 100u / st.maps) : 0;
+	char bar[33];
+	for (int i = 0; i < 32; i++) bar[i] = i < int(pct * 32 / 100) ? '#' : '.';
+	bar[32] = 0;
+	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
+	printf("\x1b[8;1H  Preparing maps: %3u%%\x1b[K\n\n   [%s]\x1b[K\n\n", pct, bar);
+	printf("  Maps: %u of %u\x1b[K\n", unsigned(st.mapsDone), unsigned(st.maps));
+	printf("  Time so far: %u:%02u\x1b[K\n\n", secs / 60, secs % 60);
+	printf("  %.36s\x1b[K\n", name);
+	gfxFlushBuffers();
+	gfxSwapBuffers();  // (no wait for the blank: the workers are waiting on this thread)
+}
+static void map_parallel(void (*fn)(void*), void* arg, int n) {
+	int used = 0;
+	for (int i = 0; i < n && i < 3; i++) {
+		MapWorker& w = s_mapWorkers[i];
+		if (!w.t) break;
+		w.fn = fn, w.arg = arg;
+		LightEvent_Signal(&w.go);
+		used++;
+	}
+	if (!used) fn(arg);
+	// stderr's 64 KB buffer is handed on by the main loop once a second, and there is none during the
+	// maps: here it is, across the steps (with the GPU no one step takes 10 s, and the log stayed
+	// in the buffer for minutes)
+	static u64 last = 0, lastFlush = 0;
+	if (!last) last = lastFlush = osGetTime();
+	for (int i = 0; i < used; i++) {
+		for (;;) {
+			if (!LightEvent_WaitTimeout(&s_mapWorkers[i].done, 250000000LL)) break;  // non-zero: timed out
+			if (!aptMainLoop()) mapprepStop();
+			if (s_mapScreen) map_progress_draw();
+			if (osGetTime() - last >= 10000) {
+				MapprepStats st{};
+				char name[32];
+				mapprepLive(&st, name, sizeof name);
+				fprintf(stderr, "[3ds] mapprep: %u of %u maps, at %s, %u s\n", unsigned(st.mapsDone), unsigned(st.maps), name, unsigned((osGetTime() - s_startupT0) / 1000));
+				flush_log();
+				last = lastFlush = osGetTime();
+			} else if (osGetTime() - lastFlush >= 1000) {
+				flush_log();
+				lastFlush = osGetTime();
+			}
+		}
+	}
+}
+static void* map_reader_start(void (*fn)(void*), void* arg) {
+	MapWorker& w = s_mapWorkers[3];
+	if (!w.t) return nullptr;
+	w.fn = fn, w.arg = arg;
+	LightEvent_Signal(&w.go);
+	return &w;
+}
+static void map_reader_join(void* p) { LightEvent_Wait(&static_cast<MapWorker*>(p)->done); }
+static void startup_map_pass(char* logBuf, size_t logBufSize) {
+	if (FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb")) {
+		MapprepPackHeader hd;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MAPP", 4) == 0 && hd.version == MAPPREP_PACK_VERSION;
+		fclose(f);
+		if (ok) return;
+		fprintf(stderr, "[3ds] mapprep: map pack from another version: made again\n");
+	}
+	const int threads = 3;
+	setenv("MAPPREP_GPU", "replace", 1);
+	mapprepSetGpuDraw(mapGpuDraw);
+	mapprepSetGpuHas(mapGpuHas);  // (textures in the texture pack drawn from it, compressed, not built here)
+	// (the GPU side's own: vertex buffer 1 MB, readback 2 MB, the strips handed back 0.8 MB, and the textures
+	// VRAM can't hold, read compressed from the texture pack, with their staging)
+	const size_t gpuLinear = 9u << 20;
+	const bool limit = threads >= 3 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80));
+	// The map area: the maps' buffers in memory set aside once, before the first, and given back whole by
+	// each map (from the heap between maps, they left it in pieces too small for the next: out of memory
+	// after about 60 maps with half the heap free). Most of the linear heap, which nothing uses before the
+	// game starts, and a block of the heap; the heap keeps the archive slots and a margin for small things.
+	const size_t linBytes = linearSpaceFree() > gpuLinear + (1u << 20) ? linearSpaceFree() - (512u << 10) - gpuLinear : 0;
+	void* lin = linBytes ? linearAlloc(linBytes) : nullptr;
+	if (lin) mapprepArenaAdd(lin, linBytes);
+	struct mallinfo mi = mallinfo();
+	const size_t heapLeft = size_t(__ctru_heap_size) - size_t(mi.arena) + size_t(mi.fordblks);
+	// (a map's own small allocations take about 3 MB of heap besides the slots)
+	const size_t keep = mapprepSharedBytes(DISC_PATH) + (8u << 20);
+	size_t heapBytes = heapLeft > keep + (8u << 20) ? heapLeft - keep : 0;
+	void* heapArea = nullptr;
+	while (heapBytes >= (8u << 20) && !(heapArea = malloc(heapBytes))) heapBytes -= 1u << 20;
+	if (heapArea) mapprepArenaAdd(heapArea, heapBytes);
+	fprintf(stderr, "[3ds] mapprep: map area %u MB of linear and %u MB of heap (%u MB kept for the archive slots and small things)\n",
+	        unsigned((lin ? linBytes : 0) >> 20), unsigned(heapArea ? heapBytes >> 20 : 0), unsigned(keep >> 20));
+	mi = mallinfo();
+	fprintf(stderr, "[3ds] mapprep: %d threads%s; heap in use %u MB of %u, linear free %u MB before\n", threads,
+	        threads >= 3 && !limit ? " (core 1 refused)" : "", unsigned(mi.uordblks >> 20), unsigned(__ctru_heap_size >> 20),
+	        unsigned(linearSpaceFree() >> 20));
+	flush_log();
+	s_startupT0 = osGetTime();
+	const bool workers = map_workers_start(threads);
+	if (workers) mapprepSetReader(map_reader_start, map_reader_join);
+	// Both screens say what is happening (as the texture pass's do); the log stays on the SD card: the text
+	// console takes stdout only, stderr and its buffer given back to the log
+	StartupScreens& sc = startup_screens(logBuf, logBufSize);
+	printf("\n  SMS-3DS: one-time map preparation\n\n"
+	       "  Maps of every stage for the bottom screen\n"
+	       "  are being drawn from your disc image and\n"
+	       "  saved on the SD card (sms/maps/maps.pak).\n\n"
+	       "  This only happens once: you won't see this\n"
+	       "  screen again. The game starts by itself\n"
+	       "  when it's done.\n\n"
+	       "  Please don't turn off the console, press\n"
+	       "  HOME or take out the SD card until then.\n");
+	s_mapScreen = &sc.bottom;
+	map_progress_draw();
+	MapprepStats st{};
+	const char* fail = mapprepRun(DISC_PATH, "sdmc:/sms/maps", threads, map_parallel, 0, &st);
+	s_mapScreen = nullptr;
+	mapprepSetReader(nullptr, nullptr);
+	map_workers_stop();
+	mapGpuEnd(), mapprepSetGpuDraw(nullptr), mapprepSetGpuHas(nullptr);  // (its citro3d session closed before the renderer's starts)
+	size_t areaTotal = 0, areaPeak = 0;
+	mapprepArenaInfo(&areaTotal, &areaPeak, nullptr);
+	mapprepArenaClear();
+	if (lin) linearFree(lin);
+	free(heapArea);
+	fprintf(stderr, "[3ds] mapprep: map area peak %u of %u MB\n", unsigned(areaPeak >> 20), unsigned(areaTotal >> 20));
+	if (!workers) fprintf(stderr, "[3ds] mapprep: a worker thread was refused\n");
+	mi = mallinfo();
+	fprintf(stderr, "[3ds] mapprep: %s: %u of %u maps, %u blocks, %u KB, in %u s (maps %u ms summed over the threads), "
+	        "%u left out (no room), heap arena %u MB (in use %u MB after), linear free %u MB after\n", fail ? fail : "pack made", unsigned(st.mapsDone), unsigned(st.maps), unsigned(st.blocks),
+	        unsigned(st.bytesWritten >> 10), unsigned((osGetTime() - s_startupT0) / 1000), unsigned(st.msMaps), unsigned(st.skipped), unsigned(mi.arena >> 20),
+	        unsigned(mi.uordblks >> 20), unsigned(linearSpaceFree() >> 20));
+	flush_log();
 }
 
 // The disc image: there, and this game (its first 6 bytes, the game ID).
@@ -2397,6 +2623,15 @@ int main()
 	settings_for_run();
 	startup_check_disc();
 	startup_texture_pass(logBuf, sizeof logBuf);
+	startup_map_pass(logBuf, sizeof logBuf);
+	startup_screens_done(logBuf, sizeof logBuf);
+	{  // the stage's map under the bottom screen's HUD (mapview_3ds.cpp); autorun map_view = off: none, the
+	   // HUD redrawn only where it changes, for timing what the map's full redraw costs
+		char v[8];
+		if (!(setting_value(SMS_DIR "/autorun.txt", "map_view", v, sizeof v) && strcmp(v, "off") == 0)) SMS3DS_MapInit();
+		else fprintf(stderr, "[map] off (autorun map_view)\n");
+		if (setting_value(SMS_DIR "/autorun.txt", "bottom_skip", v, sizeof v) && strcmp(v, "off") == 0) pica_set_bottom_skip(0);
+	}
 	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread). The
 	// bottom one shows the HUD (settings.txt hud_screen, bottom by default: the renderer
 	// draws it there, double-buffered in RGB565), or with hud_screen = top this status text.
@@ -2969,6 +3204,13 @@ int main()
 				__atomic_or_fetch(&pad3ds_touch_buttons, (uint32_t)P3DS_BUTTON_X, __ATOMIC_ACQ_REL);
 				fprintf(stderr, "[touch] FLUDD's tank at %d,%d: X\n", tp.px, tp.py);
 			}
+		}
+		// The bottom screen's map is dragged with the stylus (mapview_3ds.cpp; a touch on FLUDD's tank is the tank's)
+		{
+			touchPosition tp{};
+			const bool down = (held & KEY_TOUCH) && !s_debugInput;
+			if (down) hidTouchRead(&tp);
+			SMS3DS_MapTouch(down, tp.px, tp.py);
 		}
 		// The movie's skip button (#124): A, while it is drawn (its count moved in the last 200 ms).
 		{

@@ -11899,7 +11899,10 @@ extern "C" void GX3DS_SetHudRedraw(int always) {
 	s_hudRedrawAlways = always != 0;
 	pica_set_hud_cache(s_hudBottom && !s_hudRedrawAlways);
 }
-extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways; }
+// (and all of it while the stage's map is under it: the map moves under the HUD, mapview_3ds.cpp)
+extern "C" int SMS3DS_MapShown(void);
+// (with a map under the HUD: only in its own layer, pica_set_hud_layer; without the layer, whole each frame)
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways && (!SMS3DS_MapShown() || pica_hud_layer()); }
 // kStreamOpStageClear (GX3DS_StageClear): the game has freed the stage it leaves and has yet to load
 // the next. Everything the renderer kept for the stage left behind goes here, in one step: the
 // display-list cache, the batch's heap buffers and the resident vertex pages (after the render thread

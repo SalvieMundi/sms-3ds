@@ -1,0 +1,585 @@
+// The bottom screen's map (#89): the stage's map from sdmc:/sms/maps/maps.pak (made on the first run,
+// platform/3ds/mapprep), drawn under the HUD and following Mario, with a marker for him.
+//
+// The game thread reads the stage's map grid when the stage's archive is chosen (SMS3DS_MapStage, decomp
+// patch 3ds-0076): a few KB, the blocks' hashes. Only the blocks on screen and a ring around it are in
+// memory, in a fixed set of slots made at startup: the render thread asks for the ones it lacks and a
+// loader thread reads them from the pack (a block not read yet shows the edge colour for a frame or two).
+// The game's heap, nearly full during a stage's load, never holds a map's picture. The touch screen pans the map
+// (the main thread's input, SMS3DS_MapTouch); it eases back to Mario a few seconds after the stylus lifts.
+#include <3ds.h>
+#include <citro3d.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <atomic>
+#include <string>
+#include <vector>
+#include "../platform/3ds/mapprep/mapprep.h"
+#include "../platform/3ds/pica/pica_draw.h"
+
+namespace {
+
+constexpr int kB = MAPPREP_BLOCK;                    // a block's side, pixels
+constexpr uint32_t kEtcBytes = kB * kB / 2;          // an ETC1 block's bytes
+constexpr float kScreenW = 320.f, kScreenH = 240.f;
+// Where Mario sits on the screen: a little left of and below the middle, away from the HUD's counters
+// (top) and FLUDD's tank (right); the red coins' row (bottom left) only shows while they are collected
+constexpr float kMarioX = 140.f, kMarioY = 136.f;
+constexpr uint64_t kPanBackMs = 3000, kPanEaseMs = 500;  // the pan kept after the stylus lifts, then eased away
+// The map fades in once free play has begun and the blocks on screen are all read (or after kWaitMs, a
+// block the loader could not read left out). It stays from then on (a pause, a save dialog, a cutscene
+// keep it, Mario where he was), covered by the screen's own fade as the top screen is (SMS3DS_MapFade)
+constexpr float kFadeMs = 1000.f;
+constexpr uint64_t kWaitMs = 1500;
+
+struct Layer {
+	uint16_t w = 0, h = 0, nx = 0, ny = 0;
+	float x0 = 0, z0 = 0, upp = 1;
+	float yLo = -1e30f, yHi = 1e30f;  // Mario's heights it is shown for (layered stages)
+	std::vector<uint64_t> grid;       // nx * ny: a block's hash, or MAPPREP_SOLID | RGB
+	uint32_t edge = 0;                // 0xRRGGBB00: round a map smaller than the screen, its four corners' average
+};
+struct MapData {
+	std::string scene;
+	std::vector<Layer> layers;
+	uint64_t retiredAt = 0;  // (the render thread's)
+};
+
+// The pack's index, read once (the game thread's)
+FILE* s_pack;
+bool s_packTried;
+std::vector<MapprepMap> s_maps;
+std::vector<MapprepBlock> s_blocks;  // sorted by hash
+
+bool packOpen() {
+	if (s_packTried) return s_pack != nullptr;
+	s_packTried = true;
+	s_pack = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb");
+	if (!s_pack) {
+		fprintf(stderr, "[map] no map pack: the bottom screen shows the HUD alone\n");
+		return false;
+	}
+	setvbuf(s_pack, nullptr, _IOFBF, 32 << 10);
+	MapprepPackHeader hd;
+	bool ok = fread(&hd, sizeof hd, 1, s_pack) == 1 && memcmp(hd.magic, "MAPP", 4) == 0 && hd.version == MAPPREP_PACK_VERSION;
+	if (ok) {
+		s_maps.resize(hd.maps), s_blocks.resize(hd.blocks);
+		ok = fseek(s_pack, long(hd.mapsOffset), SEEK_SET) == 0 && fread(s_maps.data(), sizeof(MapprepMap), hd.maps, s_pack) == hd.maps &&
+		     fseek(s_pack, long(hd.blocksOffset), SEEK_SET) == 0 && fread(s_blocks.data(), sizeof(MapprepBlock), hd.blocks, s_pack) == hd.blocks;
+	}
+	if (!ok) {
+		fprintf(stderr, "[map] the map pack is unreadable or of another version\n");
+		fclose(s_pack), s_pack = nullptr;
+		s_maps.clear(), s_blocks.clear();
+		return false;
+	}
+	std::sort(s_blocks.begin(), s_blocks.end(), [](const MapprepBlock& a, const MapprepBlock& b) { return a.hash < b.hash; });
+	fprintf(stderr, "[map] map pack: %u maps, %u blocks\n", unsigned(s_maps.size()), unsigned(s_blocks.size()));
+	return true;
+}
+const MapprepMap* findMap(const char* name) {
+	for (const MapprepMap& m : s_maps)
+		if (strncmp(m.name, name, sizeof m.name) == 0) return &m;
+	return nullptr;
+}
+const MapprepBlock* findBlock(uint64_t hash) {
+	auto it = std::lower_bound(s_blocks.begin(), s_blocks.end(), hash, [](const MapprepBlock& b, uint64_t h) { return b.hash < h; });
+	return it != s_blocks.end() && it->hash == hash ? &*it : nullptr;
+}
+
+// One pixel of a map block (lx, ly from its top left), read from the pack: the 8 bytes of its 4x4 ETC1
+// block (the texture's rows bottom up, 8x8 tiles of 2x2 blocks) and decoded
+uint32_t blockPixel(uint64_t e, int lx, int ly) {
+	if (e & MAPPREP_SOLID) return uint32_t(e) & 0xFFFFFF;
+	const MapprepBlock* b = findBlock(e);
+	const int X = lx, Y = MAPPREP_BLOCK - 1 - ly;
+	const int k = ((Y / 8) * (MAPPREP_BLOCK / 8) + X / 8) * 4 + ((Y % 8) / 4) * 2 + (X % 8) / 4;
+	uint64_t w = 0;
+	if (!b || fseek(s_pack, long(b->offset + uint32_t(k) * 8), SEEK_SET) != 0 || fread(&w, 8, 1, s_pack) != 1) return 0;
+	const uint32_t hi = uint32_t(w >> 32), lo = uint32_t(w);
+	const int i = (X % 4) * 4 + (Y % 4), x = X % 4, y = Y % 4;
+	const bool second = (hi & 1) ? y >= 2 : x >= 2;
+	int c[3];
+	for (int ch = 0; ch < 3; ch++) {
+		const int sh = 27 - ch * 8;  // r, g, b at bits 27, 19, 11 (differential) / 28, 20, 12 and 24, 16, 8
+		if (hi & 2) {
+			const int base = int(hi >> sh) & 31, d = int(hi >> (sh - 3)) & 7;
+			const int v = second ? (base + (d >= 4 ? d - 8 : d)) & 31 : base;
+			c[ch] = (v << 3) | (v >> 2);
+		} else
+			c[ch] = int(hi >> (second ? sh - 3 : sh + 1) & 15) * 17;
+	}
+	static const int kT[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+	const int* t = kT[(hi >> (second ? 2 : 5)) & 7];
+	const int idx = int((lo >> (16 + i)) & 1) << 1 | int((lo >> i) & 1);
+	const int mod = idx == 0 ? t[0] : idx == 1 ? t[1] : idx == 2 ? -t[0] : -t[1];
+	uint32_t rgb = 0;
+	for (int ch = 0; ch < 3; ch++) rgb = rgb << 8 | uint32_t(std::min(255, std::max(0, c[ch] + mod)));
+	return rgb;
+}
+
+// A map entry's own grid and blocks into d (sameMap followed)
+bool loadLayer(const char* name, Layer& L) {
+	const MapprepMap* m = findMap(name);
+	for (int hops = 0; m && m->sameMap[0] && hops < 4; hops++) {
+		char same[sizeof m->sameMap + 1] = {};
+		memcpy(same, m->sameMap, sizeof m->sameMap);
+		m = findMap(same);
+	}
+	if (!m || !m->grid) return false;
+	L.w = m->w, L.h = m->h, L.nx = m->nx, L.ny = m->ny, L.x0 = m->x0, L.z0 = m->z0, L.upp = m->unitsPerPixel;
+	L.grid.resize(size_t(L.nx) * L.ny);
+	if (fseek(s_pack, long(m->grid), SEEK_SET) != 0 || fread(L.grid.data(), 8, L.grid.size(), s_pack) != L.grid.size()) return false;
+	int sum[3] = {};
+	for (int c = 0; c < 4; c++) {
+		const int px = (c & 1) ? L.w - 1 : 0, py = (c & 2) ? L.h - 1 : 0;
+		const uint32_t rgb = blockPixel(L.grid[size_t(py / MAPPREP_BLOCK) * L.nx + px / MAPPREP_BLOCK], px % MAPPREP_BLOCK, py % MAPPREP_BLOCK);
+		for (int ch = 0; ch < 3; ch++) sum[ch] += int(rgb >> (16 - ch * 8)) & 255;
+	}
+	L.edge = uint32_t(sum[0] / 4) << 24 | uint32_t(sum[1] / 4) << 16 | uint32_t(sum[2] / 4) << 8;
+	return true;
+}
+
+// Handed from the game thread to the render thread (kNone: the stage has no map)
+MapData* const kNone = reinterpret_cast<MapData*>(uintptr_t(1));
+std::atomic<MapData*> s_pending{nullptr};
+bool s_haveMap;  // (the game thread's: the stage it loaded has a map)
+// The render thread's
+MapData* s_shown;
+std::vector<MapData*> s_retired;
+
+// Mario, from the game thread each frame of free play (torn reads only misplace the marker for a frame).
+// Outside it (a stage's opening, a cutscene) the map is not drawn: the bottom screen is as it was without one.
+volatile float s_marioX, s_marioY, s_marioZ;
+volatile int s_marioDeg;
+volatile uint64_t s_marioAt;  // osGetTime of the last update
+volatile bool s_live;         // free play has begun in this stage (its opening shows no map)
+volatile uint32_t s_fadeRgb;  // the screen's fade: its colour, and how far it covers (0 to 255)
+volatile int s_fadeCover;
+volatile uint32_t s_appFade;  // the application's fader: its colour, bit 24 while it goes out
+float s_appCover;             // (render thread) the map's own fade toward it, 0 to 255
+uint64_t s_appAt;
+constexpr float kAppFadeMs = 333.f;  // its own cover jumps, so the map fades over this
+volatile int s_layer;         // the layer he stands in
+// The pan, from the main thread (screen pixels)
+volatile float s_panX, s_panY;
+volatile uint64_t s_panLift;  // when the stylus lifted (0: still down, or no pan)
+
+void freeMap(MapData* d) { delete d; }
+
+// The block slots: the screen spans at most 6 x 5 blocks, 10 x 9 with a ring of two around it, and a
+// layered stage's other level where Mario stands is read ahead as well (Pianta Village: both at once);
+// the rest keep blocks seen lately for panning back. Linear memory, made once at startup (kSlots * 2 KB).
+constexpr int kSlots = 192;
+constexpr int kPad = 2;  // blocks read ahead around the screen
+enum : int { kFree, kLoading, kReady };
+struct Slot {
+	C3D_Tex tex;
+	uint64_t hash = 0;
+	uint32_t usedFrame = 0;     // (the render thread's)
+	std::atomic<int> state{kFree};
+};
+Slot* s_slots;
+int s_slotCount;
+uint32_t s_frame;  // the render thread's frame count
+
+// Requests, render thread -> loader thread (one each way: a ring of slot numbers, the offset in the slot)
+uint32_t s_reqOffset[kSlots];
+int s_ring[kSlots + 1];
+std::atomic<uint32_t> s_head{0}, s_tail{0};
+LightEvent s_wake;
+bool s_asked;  // (the render thread's: a request queued this frame, the loader woken at its end)
+
+// The loader: what is queued taken at once and read in the pack's order, neighbouring blocks in one read
+// (a map's blocks were written in its order: the ones on screen together mostly lie side by side). Above
+// the threads beside it in priority: it waits on the SD card nearly all the time, and a block waiting for
+// the main thread's frame to end before its read is what showed the map tiling in.
+constexpr int kRunMax = 16;
+void loaderMain(void*) {
+	FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb");
+	if (f) setvbuf(f, nullptr, _IONBF, 0);
+	uint8_t* run = static_cast<uint8_t*>(malloc(kRunMax * kEtcBytes));
+	int take[kSlots];
+	uint32_t blocks = 0, reads = 0;
+	uint64_t busy = 0;
+	for (;;) {
+		LightEvent_Wait(&s_wake);
+		for (;;) {
+			const uint32_t t0 = s_tail.load(), h = s_head.load();
+			if (t0 == h) break;
+			int n = 0;
+			for (uint32_t t = t0; t != h; t++) take[n++] = s_ring[t % (kSlots + 1)];
+			std::sort(take, take + n, [](int x, int y) { return s_reqOffset[x] < s_reqOffset[y]; });
+			const uint64_t start = osGetTime();
+			for (int i = 0; i < n;) {
+				int k = 1;
+				while (i + k < n && k < kRunMax && s_reqOffset[take[i + k]] == s_reqOffset[take[i]] + uint32_t(k) * kEtcBytes) k++;
+				const uint32_t off = s_reqOffset[take[i]];
+				const bool ok = f && run && fseek(f, long(off), SEEK_SET) == 0 && fread(run, kEtcBytes, size_t(k), f) == size_t(k);
+				reads++;
+				for (int j = 0; j < k; j++) {
+					Slot& sl = s_slots[take[i + j]];
+					if (ok) memcpy(sl.tex.data, run + size_t(j) * kEtcBytes, kEtcBytes), C3D_TexFlush(&sl.tex);
+					else sl.hash = 0;
+					sl.state.store(ok ? kReady : kFree);
+				}
+				i += k;
+			}
+			blocks += uint32_t(n), busy += osGetTime() - start;
+			s_tail.store(h);
+			if (blocks >= 256) {
+				fprintf(stderr, "[map] blocks read: %u in %u reads, %u ms\n", unsigned(blocks), unsigned(reads), unsigned(busy));
+				blocks = reads = 0, busy = 0;
+			}
+		}
+	}
+}
+
+// The render thread: the block's texture if it is in, else asks for it (null until it is read)
+C3D_Tex* blockTex(uint64_t hash, bool draw) {
+	int lru = -1;
+	for (int i = 0; i < s_slotCount; i++) {
+		Slot& sl = s_slots[i];
+		if (sl.hash == hash && sl.state.load() != kFree) {
+			sl.usedFrame = s_frame;
+			return sl.state.load() == kReady && draw ? &sl.tex : nullptr;
+		}
+		// a slot the GPU may still read (drawn in the last two frames) or being read into is kept
+		if (sl.state.load() != kLoading && s_frame - sl.usedFrame > 2 && (lru < 0 || sl.usedFrame < s_slots[lru].usedFrame)) lru = i;
+	}
+	const MapprepBlock* b = lru >= 0 ? findBlock(hash) : nullptr;
+	if (!b || b->kind != 0 || b->bytes != kEtcBytes) return nullptr;
+	if (s_head.load() - s_tail.load() >= uint32_t(kSlots)) return nullptr;
+	Slot& sl = s_slots[lru];
+	sl.hash = hash, sl.usedFrame = s_frame, sl.state.store(kLoading);
+	s_reqOffset[lru] = b->offset;
+	const uint32_t h = s_head.load();
+	s_ring[h % (kSlots + 1)] = lru;
+	s_head.store(h + 1);
+	s_asked = true;
+	return nullptr;
+}
+
+void quad(C3D_Tex* t, float x, float y, float w, float h, uint32_t rgba) {
+	const float xy[12] = {x, y, x + w, y, x + w, y + h, x, y, x + w, y + h, x, y + h};
+	// (the block's top row at v = 0: the pack's blocks are encoded from the map's rows top first, as mapprep
+	// reads them back from the GPU's tiles)
+	const float uv[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
+	pica_bottom_tris(t, xy, t ? uv : nullptr, 2, rgba);
+}
+
+// The render thread's fade: the map's opacity, and when the blocks on screen were first wanted
+float s_alpha;
+uint64_t s_lastDraw, s_wantSince;
+// A layered stage's change of level: the level shown stays until the one Mario is in has its blocks on
+// screen (or kLayerWaitMs passed), then the two cross-fade over kCrossMs
+constexpr uint64_t kLayerWaitMs = 1000;
+constexpr float kCrossMs = 300.f;
+int s_drawLayer = -1, s_fromLayer;
+uint64_t s_crossAt, s_layerWantAt;
+
+// Where a layer is seen from: its pixel at the screen's top left, Mario's pixel, the blocks on screen
+struct View {
+	float ox, oy, mx, my;
+	int bx0, by0, bx1, by1;
+	uint32_t edge;  // round a map smaller than the screen: its four corners' average (Layer::edge)
+};
+View viewOf(const Layer& L, float panX, float panY) {
+	auto origin = [](float want, float size, float screen) {
+		if (size <= screen) return floorf((size - screen) * 0.5f);  // a small map: in the middle
+		return floorf(std::min(std::max(want, 0.f), size - screen));
+	};
+	View v;
+	v.mx = (s_marioX - L.x0) / L.upp, v.my = (s_marioZ - L.z0) / L.upp;
+	v.ox = origin(v.mx - kMarioX + panX, L.w, kScreenW), v.oy = origin(v.my - kMarioY + panY, L.h, kScreenH);
+	v.bx0 = std::max(0, int(floorf(v.ox / kB))), v.by0 = std::max(0, int(floorf(v.oy / kB)));
+	v.bx1 = std::min(int(L.nx) - 1, int(floorf((v.ox + kScreenW - 1) / kB)));
+	v.by1 = std::min(int(L.ny) - 1, int(floorf((v.oy + kScreenH - 1) / kB)));
+	v.edge = L.edge;
+	return v;
+}
+// The blocks on screen asked for (returns how many are not in yet), then the ring of pad around it
+int ask(const Layer& L, const View& v, int pad) {
+	int missing = 0;
+	for (int by = v.by0; by <= v.by1; by++)
+		for (int bx = v.bx0; bx <= v.bx1; bx++) {
+			const uint64_t e = L.grid[size_t(by) * L.nx + bx];
+			if (!(e & MAPPREP_SOLID) && !blockTex(e, true)) missing++;
+		}
+	for (int by = std::max(0, v.by0 - pad); by <= std::min(int(L.ny) - 1, v.by1 + pad); by++)
+		for (int bx = std::max(0, v.bx0 - pad); bx <= std::min(int(L.nx) - 1, v.bx1 + pad); bx++) {
+			if (by >= v.by0 && by <= v.by1 && bx >= v.bx0 && bx <= v.bx1) continue;
+			const uint64_t e = L.grid[size_t(by) * L.nx + bx];
+			if (!(e & MAPPREP_SOLID)) blockTex(e, false);
+		}
+	return missing;
+}
+void paint(const Layer& L, const View& v, uint32_t a) {
+	quad(nullptr, 0, 0, kScreenW, kScreenH, v.edge | a);
+	for (int by = v.by0; by <= v.by1; by++)
+		for (int bx = v.bx0; bx <= v.bx1; bx++) {
+			const uint64_t e = L.grid[size_t(by) * L.nx + bx];
+			const float x = float(bx * kB) - v.ox, y = float(by * kB) - v.oy;
+			if (e & MAPPREP_SOLID) quad(nullptr, x, y, kB, kB, uint32_t(e << 8) | a);
+			else if (C3D_Tex* t = blockTex(e, true)) quad(t, x, y, kB, kB, 0xFFFFFF00u | a);
+		}
+}
+
+// The render thread, each frame (pica_set_bottom_under): the map's state brought up to date (the
+// stage's map, its layer, the blocks it asks for, its fades), what it will paint kept in s_ps, and
+// whether that differs from the last frame's (1): unchanged, with the HUD unchanged too, the bottom
+// screen is neither drawn nor handed over again.
+struct PaintState {
+	bool on;          // something to paint
+	MapData* d;
+	int drawLayer, fromLayer;
+	float px, py, k;  // the pan; the crossfade (1: none)
+	uint32_t a;       // the map's alpha, 0 to 255
+	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
+};
+PaintState s_ps;
+int32_t s_sig[16];
+int prepare() {
+	s_ps.on = false;
+	if (MapData* p = s_pending.exchange(nullptr)) {
+		if (s_shown) s_shown->retiredAt = osGetTime(), s_retired.push_back(s_shown);
+		s_shown = p == kNone ? nullptr : p;
+		s_alpha = 0, s_wantSince = 0;  // a new stage's map: hidden until its blocks are in
+		s_drawLayer = -1, s_crossAt = s_layerWantAt = 0;
+		s_appCover = 0;
+	}
+	const uint64_t now = osGetTime();
+	for (size_t i = 0; i < s_retired.size();)
+		if (now - s_retired[i]->retiredAt > 500) freeMap(s_retired[i]), s_retired.erase(s_retired.begin() + long(i));
+		else i++;
+	MapData* d = s_shown;
+	const float dt = s_lastDraw ? float(std::min<uint64_t>(now - s_lastDraw, 100)) : 0.f;
+	s_lastDraw = now;
+	auto changed = [](const int32_t* sig) {
+		const bool c = memcmp(sig, s_sig, sizeof s_sig) != 0;
+		memcpy(s_sig, sig, sizeof s_sig);
+		return c ? 1 : 0;
+	};
+	const int32_t none[16] = {};
+	if (!d || d->layers.empty() || !s_slotCount) return changed(none);
+	if (!s_live) return changed(none);  // (the stage's opening)
+	s_frame++;
+	s_asked = false;
+	float pan = 1.f;
+	if (const uint64_t lift = s_panLift; lift && now > lift + kPanBackMs)
+		pan = now >= lift + kPanBackMs + kPanEaseMs ? 0.f : 1.f - float(now - lift - kPanBackMs) / kPanEaseMs;
+	const float px = s_panX * pan, py = s_panY * pan;
+	const int nl = int(d->layers.size());
+	const int want = s_layer >= 0 && s_layer < nl ? s_layer : 0;
+	if (s_drawLayer < 0 || s_drawLayer >= nl) s_drawLayer = want;
+	// the level shown first (its blocks are the screen's), then the one he is in, then any other his
+	// place lies in (read ahead: the level under or over him is in before he gets there)
+	const Layer& L = d->layers[size_t(s_drawLayer)];
+	const View v = viewOf(L, px, py);
+	const int missing = ask(L, v, kPad);
+	if (want != s_drawLayer && !s_crossAt) {
+		const Layer& W = d->layers[size_t(want)];
+		const int wantMissing = ask(W, viewOf(W, px, py), kPad);
+		if (!s_layerWantAt) s_layerWantAt = now;
+		if (!wantMissing || now - s_layerWantAt > kLayerWaitMs) s_fromLayer = s_drawLayer, s_drawLayer = want, s_crossAt = now, s_layerWantAt = 0;
+	} else if (want == s_drawLayer) {
+		s_layerWantAt = 0;
+	}
+	for (int i = 0; i < nl; i++) {
+		const Layer& O = d->layers[size_t(i)];
+		if (i == s_drawLayer || i == want || s_marioX < O.x0 || s_marioX > O.x0 + O.w * O.upp || s_marioZ < O.z0 || s_marioZ > O.z0 + O.h * O.upp) continue;
+		ask(O, viewOf(O, px, py), kPad);
+	}
+	if (s_asked) LightEvent_Signal(&s_wake);
+	if (!s_wantSince) s_wantSince = now;
+	if (s_alpha > 0 || !missing || now - s_wantSince > kWaitMs) s_alpha = std::min(1.f, s_alpha + std::max(dt, 1.f) / kFadeMs);
+	if (s_alpha <= 0) return changed(none);
+	const uint32_t a = uint32_t(s_alpha * 255.f + 0.5f);
+	// a change of level: the old one under the new, which comes in over it
+	float k = 1.f;
+	if (s_crossAt) {
+		k = float(now - s_crossAt) / kCrossMs;
+		if (k >= 1.f) k = 1.f, s_crossAt = 0;
+	}
+	// the screen's fade over it, as over the top screen (the HUD stays over both)
+	// (the application's fader, leaving an area or a wipe, covers at once: the map takes its colour
+	// and goes there over a third of a second; the shine get's fade is followed as it goes)
+	uint32_t fade = 0;
+	{
+		const uint64_t t = osGetTime();
+		const float step = s_appAt ? float(std::min<uint64_t>(t - s_appAt, 100)) * 255.f / kAppFadeMs : 0.f;
+		s_appAt = t;
+		const uint32_t app = s_appFade;
+		s_appCover = (app >> 24) ? std::min(255.f, s_appCover + step) : std::max(0.f, s_appCover - step);
+		const int appCover = int(s_appCover), cover = std::min(int(s_fadeCover), 255);
+		if (appCover > cover) fade = ((app & 0xFFFFFF) << 8) | uint32_t(appCover);
+		else if (cover > 0) fade = (s_fadeRgb << 8) | uint32_t(cover);
+	}
+	s_ps = {true, d, s_drawLayer, s_fromLayer, px, py, k, a, fade};
+	const View dv = viewOf(d->layers[size_t(s_drawLayer)], px, py);
+	const View fv = k < 1.f ? viewOf(d->layers[size_t(s_fromLayer)], px, py) : View{};
+	const int32_t sig[16] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
+	                         int32_t(fv.ox), int32_t(fv.oy), int32_t(floorf((dv.mx - dv.ox) * 2.f)), int32_t(floorf((dv.my - dv.oy) * 2.f)),
+	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge)};
+	return changed(sig);
+}
+
+// The render thread, when the bottom screen is drawn: what prepare kept, painted
+void paintNow() {
+	if (!s_ps.on) return;
+	MapData* const d = s_ps.d;
+	const float px = s_ps.px, py = s_ps.py, k = s_ps.k;
+	const uint32_t a = s_ps.a;
+	const Layer& D = d->layers[size_t(s_ps.drawLayer)];
+	const View dv = viewOf(D, px, py);
+	if (k < 1.f) {
+		const Layer& F = d->layers[size_t(s_ps.fromLayer)];
+		paint(F, viewOf(F, px, py), a);
+	}
+	paint(D, dv, uint32_t(float(a) * k + 0.5f));
+	// Mario: an arrow the way he faces (his angle 0 faces +z, down the map), white under red
+	const float sx = dv.mx - dv.ox, sy = dv.my - dv.oy, ang = float(s_marioDeg) * float(M_PI / 180.0);
+	const float dx = sinf(ang), dy = cosf(ang);
+	auto arrow = [&](float s, uint32_t rgba) {
+		const float tip = 8.f * s, back = 5.f * s, half = 6.f * s;
+		const float xy[6] = {sx + dx * tip, sy + dy * tip, sx - dx * back + dy * half, sy - dy * back - dx * half,
+		                     sx - dx * back - dy * half, sy - dy * back + dx * half};
+		pica_bottom_tris(nullptr, xy, nullptr, 1, rgba);
+	};
+	arrow(1.4f, 0xFFFFFF00u | a);
+	arrow(1.f, 0xE0201C00u | a);
+	if (s_ps.fade & 0xFF) quad(nullptr, 0, 0, kScreenW, kScreenH, s_ps.fade);
+}
+
+}  // namespace
+
+// The game thread, as a stage's scene archive is chosen ("dolpic9.szs"): its map read for the bottom screen
+extern "C" void SMS3DS_MapStage(const char* arcName) {
+	char scene[32] = {};
+	for (size_t i = 0; i + 1 < sizeof scene && arcName[i] && arcName[i] != '.'; i++) scene[i] = arcName[i];
+	MapData* d = nullptr;
+	if (s_slotCount && packOpen()) {
+		const uint64_t t0 = osGetTime();
+		d = new MapData;
+		d->scene = scene;
+		const float* heights = nullptr;
+		int n = 0;
+		if (mapprepLayers(scene, &heights, &n)) {
+			for (int i = 0; i < n; i++) {
+				char name[48];
+				snprintf(name, sizeof name, "%s-l%d", scene, i);
+				Layer L;
+				L.yLo = heights[i * 2], L.yHi = heights[i * 2 + 1];
+				if (loadLayer(name, L)) d->layers.push_back(std::move(L));
+			}
+		} else {
+			Layer L;
+			if (loadLayer(scene, L)) d->layers.push_back(std::move(L));
+		}
+		if (d->layers.empty()) {
+			fprintf(stderr, "[map] %s: no map in the pack\n", scene);
+			delete d, d = nullptr;
+		} else {
+			fprintf(stderr, "[map] %s: %u layer(s), %ux%u px, grid read in %u ms\n", scene, unsigned(d->layers.size()),
+			        unsigned(d->layers[0].w), unsigned(d->layers[0].h), unsigned(osGetTime() - t0));
+		}
+	}
+	s_haveMap = d != nullptr;
+	s_live = false;  // (until its free play begins)
+	s_layer = 0;  // (a pending change of layer left from the last stage is dropped at its next frame)
+	if (MapData* old = s_pending.exchange(d ? d : kNone); old && old != kNone) delete old;  // (never shown: no textures)
+}
+
+// The game thread, each stage frame: the screen's fade
+extern "C" void SMS3DS_MapFade(uint32_t rgb, int cover, uint32_t appRgb) { s_fadeRgb = rgb & 0xFFFFFF, s_fadeCover = cover, s_appFade = appRgb; }
+
+// The game thread, each frame of free play: where Mario is
+extern "C" void SMS3DS_MapMario(const float* p, int deg) {
+	s_marioX = p[0], s_marioY = p[1], s_marioZ = p[2], s_marioDeg = deg;
+	s_marioAt = osGetTime();
+	s_live = true;
+	// the layer: the narrowest height range he is in whose map covers where he stands (Delfino Plaza's two
+	// rooms share their heights and lie apart); the render thread reads s_shown, this the map it will show
+	MapData* d = s_pending.load();
+	if (!d || d == kNone) d = s_shown;  // (read without a lock: freed only half a second after it is replaced)
+	if (!d || d->layers.size() < 2) return;
+	// A level under the rest (Pianta Village's underside: a layer after the first, open below) is his from
+	// a little above where its picture is cut (-1,000): the walkways under the village climb past the cut.
+	constexpr float kUnderReach = 200.f;
+	int best = 0;
+	float bestSpan = 1e38f;
+	for (size_t i = 0; i < d->layers.size(); i++) {
+		const Layer& L = d->layers[i];
+		const bool inside = p[0] >= L.x0 && p[0] <= L.x0 + L.w * L.upp && p[2] >= L.z0 && p[2] <= L.z0 + L.h * L.upp;
+		const bool under = i > 0 && L.yLo < -1e29f && L.yHi < 1e29f;
+		const float top = under ? L.yHi + kUnderReach : L.yHi, span = L.yHi - L.yLo;
+		if (p[1] >= L.yLo && p[1] < top && inside && span < bestSpan) best = int(i), bestSpan = span;
+	}
+	// a change kept for a few frames before it is shown (a ledge's edge, a jump past a ceiling's rim)
+	static int want = -1, wantFrames;
+	if (best == s_layer) want = -1;
+	else if (best != want) want = best, wantFrames = 1;
+	else if (++wantFrames >= 4) s_layer = best, want = -1;
+}
+
+// The HUD redrawn whole each frame while a map is under it (gx3ds_backend.cpp, SMS3DS_HudRedrawChanges)
+extern "C" int SMS3DS_MapShown(void) { return s_haveMap; }
+
+// The main thread, each pass of its loop: the touch screen (down: the stylus is on it, at px, py).
+// A touch that starts on FLUDD's tank is the tank's (main.cpp), not a pan.
+extern "C" void SMS3DS_MapTouch(int down, int px, int py) {
+	static bool dragging, ignored;
+	static int lastX, lastY;
+	if (!down) {
+		if (dragging && (s_panX != 0 || s_panY != 0)) s_panLift = osGetTime();
+		dragging = ignored = false;
+		return;
+	}
+	if (!dragging && !ignored) {
+		if (px >= 224 && py >= 144) {
+			ignored = true;
+			return;
+		}
+		// a pan left to ease back that was not done yet starts from where it is shown
+		if (const uint64_t lift = s_panLift; lift) {
+			const uint64_t now = osGetTime();
+			const float k = now <= lift + kPanBackMs ? 1.f : now >= lift + kPanBackMs + kPanEaseMs ? 0.f : 1.f - float(now - lift - kPanBackMs) / kPanEaseMs;
+			s_panX = s_panX * k, s_panY = s_panY * k;
+		}
+		s_panLift = 0;
+		dragging = true, lastX = px, lastY = py;
+		return;
+	}
+	if (ignored) return;
+	s_panX = s_panX - float(px - lastX), s_panY = s_panY - float(py - lastY);
+	lastX = px, lastY = py;
+}
+
+// At startup: the map drawn under the HUD
+// At startup: the pack's index read, the block slots and their loader made, the map drawn under the HUD
+extern "C" void SMS3DS_MapInit(void) {
+	if (!packOpen()) return;
+	s_slots = new Slot[kSlots];
+	for (; s_slotCount < kSlots; s_slotCount++) {
+		C3D_TexInitParams p{};
+		p.width = kB, p.height = kB, p.maxLevel = 0, p.format = GPU_ETC1, p.type = GPU_TEX_2D, p.onVram = false;
+		C3D_Tex& t = s_slots[s_slotCount].tex;
+		if (!C3D_TexInitWithParams(&t, nullptr, p)) break;
+		C3D_TexSetFilter(&t, GPU_NEAREST, GPU_NEAREST);
+		C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	}
+	LightEvent_Init(&s_wake, RESET_ONESHOT);
+	// (beside the main thread, above it: see loaderMain)
+	if (!s_slotCount || !threadCreate(loaderMain, nullptr, 16u << 10, 0x18, -2, true)) {
+		fprintf(stderr, "[map] no block slots or loader: no map\n");
+		s_slotCount = 0;
+		return;
+	}
+	fprintf(stderr, "[map] %d block slots (%d KB)\n", s_slotCount, s_slotCount * int(kEtcBytes) >> 10);
+	pica_set_bottom_under(prepare, paintNow);
+	pica_set_hud_layer(1);  // (the HUD kept in its own layer over the map: redrawn only where it changes)
+}
