@@ -3889,7 +3889,22 @@ void pica_bottom_tris(void* tex, const float* xy, const float* uv, int n, uint32
 {
 	bottom_tris((C3D_Tex*)tex, xy, uv, n, rgba, 0);
 }
+static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int premul);
 static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uint32_t rgba, int premul)
+{
+	bottom_tris2(t, NULL, xy, uv, NULL, n, rgba, premul);
+}
+/* The map's goop (pica_bottom_tris2): t's colour, t1's red as the alpha (a one-byte map, as an EFB copy
+ * keeps it whatever its PICA format), times rgba; t1 at its own coordinates */
+void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba)
+{
+	bottom_tris2((C3D_Tex*)tex, (C3D_Tex*)tex1, xy, uv, uv1, n, rgba, 0);
+}
+void* pica_tex_c3d(PicaTex* t)
+{
+	return !t ? NULL : t->vram && t->vready ? &t->vtex : &t->tex;
+}
+static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int premul)
 {
 	if (!s_botOn || n <= 0) return;
 	PicaVtx* v;
@@ -3907,13 +3922,26 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 		v[i].z = -1.0f;
 		v[i].w = 1.0f;
 		if (uv) v[i].tc[0][0] = uv[i * 2], v[i].tc[0][1] = uv[i * 2 + 1];
+		if (uv1) v[i].tc[1][0] = uv1[i * 2], v[i].tc[1][1] = uv1[i * 2 + 1];
 		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
 		idx[i] = (uint16_t)i;
 	}
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
 	C3D_TexEnvColor(env, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
-	if (t) {
+	if (t && t1) {
+		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE1, GPU_CONSTANT, 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA, 0);
+		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+		/* the surface repeats across the map (its coordinates past 1): a copy of its settings wraps,
+		 * the renderer's own as the world's draws set them */
+		static C3D_Tex rep;
+		rep = *t;
+		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
+		C3D_TexBind(0, &rep);
+		C3D_TexBind(1, t1);
+	} else if (t) {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
 		C3D_TexBind(0, t);

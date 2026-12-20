@@ -374,6 +374,8 @@ extern float* gpMarioPos;
 extern s16* gpMarioAngleY;
 extern "C" int SMS3DS_MapSpots(float* xyz, u8* kind, int max);  // decomp patch 3ds-0079 (Item.cpp): the map's markers
 extern "C" void SMS3DS_MapMarkers(const float* xyz, const u8* kind, int n);  // mapview_3ds.cpp
+extern "C" int SMS3DS_MapGoop(float* geo, int* dims, const unsigned char** bytes, unsigned* degree, int max);
+extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const u8* const* bytes, const unsigned* degree, int n);  // mapview_3ds.cpp
 static bool mario_where(float* p, int* deg)
 {
 	if (!gpMarioPos || !probe_readable((uintptr_t)gpMarioPos, 12) || !gpMarioAngleY ||
@@ -431,6 +433,11 @@ extern "C" void SMS3DS_StageFrame(void)
 			static float spots[3 * 256];  // the marked objects (shines, coins, nozzles, fruit, eggs)
 			static u8 kinds[256];
 			SMS3DS_MapMarkers(spots, kinds, SMS3DS_MapSpots(spots, kinds, 256));
+			static float goopGeo[4 * 16];  // the flat goop layers (decomp patch 3ds-0080)
+			static int goopDims[6 * 16];
+			static const u8* goopBytes[3 * 16];
+			static unsigned goopDegree[16];
+			SMS3DS_MapGoopSet(goopGeo, goopDims, goopBytes, goopDegree, SMS3DS_MapGoop(goopGeo, goopDims, goopBytes, goopDegree, 16));
 		}
 		// and the screen's fade, which the map follows (once shown, it stays through a pause, a save
 		// dialog or a cutscene, and fades as the top screen does)
@@ -522,6 +529,7 @@ extern "C" void SMS3DS_StageClear(int stage, int scenario)
 	GX3DS_StageClear();
 	SMS3DS_AudioStageClear();
 	SMS3DS_ShineListClear();
+	SMS3DS_MapGoopSet(nullptr, nullptr, nullptr, nullptr, 0);  // (the goop layers go with the stage)
 	SMS3DS_MemReserveRetake();
 	const struct mallinfo m1 = mallinfo();
 	s_clearedArea = (stage & 0xFF) << 8 | (scenario & 0xFF);

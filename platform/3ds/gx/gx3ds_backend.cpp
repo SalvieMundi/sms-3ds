@@ -1994,6 +1994,23 @@ static EfbCopy* findEfbCopy(const void* p) {
 	return nullptr;
 }
 
+// The stage map's goop (mapview_3ds.cpp, on the render thread as it paints the bottom screen): the goop
+// map's copy texture, where the copy lies in it (s = st[1] + st[0] u, t = st[3] + st[2] v across the map,
+// v = 0 its first row), and the goop's surface texture (GX format, size) as this renderer holds them,
+// both as the stage's draws left them, and the frame the map was last copied in. 0 while either is not
+// there (not copied or not drawn yet).
+extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh,
+                                void** surfTex, void** mapTex, float* st, uint32_t* copied) {
+	EfbCopy* c = findEfbCopy(map);
+	if (!c || !c->tex) return 0;
+	auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
+	if (it == s_texCache.end() || !it->second.tex) return 0;
+	copyMap(c, st[0], st[1], st[2], st[3]);
+	*mapTex = pica_tex_c3d(c->tex), *surfTex = pica_tex_c3d(it->second.tex), *copied = c->copiedFrame;
+	c->usedFrame = s_rFrames, it->second.usedFrame = s_rFrames;  // (kept while the map shows them)
+	return *mapTex && *surfTex ? 1 : 0;
+}
+
 // A line about a copy destination, once per destination (a few of them).
 static void logCopyOnce(const void* d, const char* what, unsigned tw, unsigned th) {
 	static const void* s_said[16];

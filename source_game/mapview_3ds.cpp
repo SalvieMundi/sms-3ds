@@ -23,6 +23,9 @@
 
 #include "../platform/3ds/texprep/texprep.h"
 
+extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh, void** surfTex,
+                                void** mapTex, float* st, uint32_t* copied);
+
 namespace {
 
 constexpr int kB = MAPPREP_BLOCK;                    // a block's side, pixels
@@ -321,6 +324,21 @@ bool markersLoad() {
 	return true;
 }
 
+// The goop (decomp patch 3ds-0080, SMS3DS_MapGoop): the stage's flat goop layers, handed over by the game
+// thread each frame of play (SMS3DS_MapGoopSet). Drawn as the world draws them, from the renderer's own
+// textures (GX3DS_MapGoopTex): the goop's surface for its colour, the goop map's copy for its alpha.
+constexpr int kGoopMax = 16;
+constexpr float kGoopTile = 160.f;  // the goop's surface repeats once every this many pixels of the map
+struct GoopSrc {
+	float x0, z0, texel;
+	int lw, lh;
+	const void* map;
+	const void* surf;
+	uint32_t sfmt, sw, sh;
+};
+GoopSrc s_goopIn[kGoopMax];
+std::atomic<int> s_goopN{0};
+
 // The render thread's fade: the map's opacity, and when the blocks on screen were first wanted
 float s_alpha;
 uint64_t s_lastDraw, s_wantSince;
@@ -389,15 +407,23 @@ struct PaintState {
 	float px, py, k;  // the pan; the crossfade (1: none)
 	uint32_t a;       // the map's alpha, 0 to 255
 	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
-	int nSpot;        // the markers: their places on the screen and kinds
-	float spot[2 * kSpotsMax];
-	uint8_t spotKind[kSpotsMax];
+	// each map's own stack over its blocks, [0] the one faded from, [1] the one shown: its goop (a
+	// texture each, its place on the screen, its colour) and its markers (places on the screen and kinds)
+	struct Stack {
+		int nGoop;
+		void* goopSurf[kGoopMax];
+		void* goopMap[kGoopMax];
+		float goopXy[kGoopMax][4];  // its place on the screen
+		float goopSt[kGoopMax][4];  // where the copy lies in its texture (GX3DS_MapGoopTex)
+		int nSpot;
+		float spot[2 * kSpotsMax];
+		uint8_t spotKind[kSpotsMax];
+	} st[2];
 };
 PaintState s_ps;
-int32_t s_sig[17];
+int32_t s_sig[18];
 int prepare() {
 	s_ps.on = false;
-	int32_t shineSig = 0;
 	if (MapData* p = s_pending.exchange(nullptr)) {
 		if (s_shown) s_shown->retiredAt = osGetTime(), s_retired.push_back(s_shown);
 		s_shown = p == kNone ? nullptr : p;
@@ -417,7 +443,7 @@ int prepare() {
 		memcpy(s_sig, sig, sizeof s_sig);
 		return c ? 1 : 0;
 	};
-	const int32_t none[17] = {};
+	const int32_t none[18] = {};
 	if (!d || d->layers.empty() || !s_slotCount) return changed(none);
 	if (!s_live) return changed(none);  // (the stage's opening)
 	s_frame++;
@@ -472,29 +498,53 @@ int prepare() {
 		if (appCover > cover) fade = ((app & 0xFFFFFF) << 8) | uint32_t(appCover);
 		else if (cover > 0) fade = (s_fadeRgb << 8) | uint32_t(cover);
 	}
-	s_ps = {true, d, s_drawLayer, s_fromLayer, px, py, k, a, fade, 0, {}};
+	s_ps.on = true, s_ps.d = d, s_ps.drawLayer = s_drawLayer, s_ps.fromLayer = s_fromLayer;
+	s_ps.px = px, s_ps.py = py, s_ps.k = k, s_ps.a = a, s_ps.fade = fade;
+	s_ps.st[0].nGoop = s_ps.st[0].nSpot = s_ps.st[1].nGoop = s_ps.st[1].nSpot = 0;
 	const View dv = viewOf(d->layers[size_t(s_drawLayer)], px, py);
-	// the marked objects on this level's map and on the screen (with a marker's margin), where they show
-	{
-		const Layer& L = d->layers[size_t(s_drawLayer)];
+	const View fv = k < 1.f ? viewOf(d->layers[size_t(s_fromLayer)], px, py) : View{};
+	// each map's stack: [1] the level shown, and [0] the one faded from while the two cross (kept up to date
+	// only then: it is drawn only then)
+	int32_t shineSig = 0;
+	uint32_t goopSig = 0;  // the goop maps' latest copies (a new one: the screen drawn again)
+	for (int si = k < 1.f ? 0 : 1; si < 2; si++) {
+		const int li = si ? s_drawLayer : s_fromLayer;
+		const Layer& L = d->layers[size_t(li)];
+		const View& v = si ? dv : fv;
+		PaintState::Stack& S = s_ps.st[si];
+		// the goop over its ground (on screen)
+		const int ng = std::min(s_goopN.load(), kGoopMax);
+		for (int i = 0; i < ng; i++) {
+			const GoopSrc& g = s_goopIn[i];
+			const float x0 = (g.x0 - L.x0) / L.upp - v.ox, y0 = (g.z0 - L.z0) / L.upp - v.oy;
+			const float x1 = x0 + float(1 << g.lw) * g.texel / L.upp, y1 = y0 + float(1 << g.lh) * g.texel / L.upp;
+			if (x1 < 0 || y1 < 0 || x0 > kScreenW || y0 > kScreenH) continue;
+			if (!g.surf) continue;
+			uint32_t copied = 0;
+			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied)) continue;
+			goopSig = goopSig * 31u + copied;
+			S.goopXy[S.nGoop][0] = x0, S.goopXy[S.nGoop][1] = y0, S.goopXy[S.nGoop][2] = x1, S.goopXy[S.nGoop][3] = y1;
+			S.nGoop++;
+		}
+		// the marked objects on this level's map and on the screen (with a marker's margin), where they show
 		const int n = std::min(int(s_spotN), kSpotsMax);
-		uint32_t h = 2166136261u;
+		uint32_t h = 2166136261u ^ uint32_t(si);
 		for (int i = 0; i < n; i++) {
 			const float x = s_spotXyz[3 * i], y = s_spotXyz[3 * i + 1], z = s_spotXyz[3 * i + 2];
 			const uint8_t kind = s_spotKind[i] & 0x3F;
 			if (kind >= TEXPREP_MARK_COUNT || (!s_markOk && kind != TEXPREP_MARK_SHINE)) continue;
-			const float sx = (x - L.x0) / L.upp - dv.ox, sy = (z - L.z0) / L.upp - dv.oy;
+			if (y < L.yLo || y >= L.yHi) continue;  // (another level's)
+			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
 			if (sx < -kMarkM || sy < -kMarkM || sx > kScreenW + kMarkM || sy > kScreenH + kMarkM) continue;
-			s_ps.spot[2 * s_ps.nSpot] = floorf(sx), s_ps.spot[2 * s_ps.nSpot + 1] = floorf(sy), s_ps.spotKind[s_ps.nSpot] = s_spotKind[i];
+			S.spot[2 * S.nSpot] = floorf(sx), S.spot[2 * S.nSpot + 1] = floorf(sy), S.spotKind[S.nSpot] = s_spotKind[i];
 			h = (h ^ uint32_t(int32_t(sx))) * 16777619u, h = (h ^ uint32_t(int32_t(sy))) * 16777619u, h = (h ^ s_spotKind[i]) * 16777619u;
-			s_ps.nSpot++;
+			S.nSpot++;
 		}
-		shineSig = int32_t(h ^ uint32_t(s_ps.nSpot));
+		shineSig ^= int32_t(h ^ uint32_t(S.nSpot));
 	}
-	const View fv = k < 1.f ? viewOf(d->layers[size_t(s_fromLayer)], px, py) : View{};
-	const int32_t sig[17] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
+	const int32_t sig[18] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
 	                         int32_t(fv.ox), int32_t(fv.oy), int32_t(floorf((dv.mx - dv.ox) * 2.f)), int32_t(floorf((dv.my - dv.oy) * 2.f)),
-	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge), shineSig};
+	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge), shineSig, int32_t(goopSig)};
 	return changed(sig);
 }
 
@@ -506,12 +556,68 @@ void paintNow() {
 	const uint32_t a = s_ps.a;
 	const Layer& D = d->layers[size_t(s_ps.drawLayer)];
 	const View dv = viewOf(D, px, py);
+	// a map's stack: its blocks, its goop, its markers (shines last, on top: each its picture one texel to a
+	// pixel, or without the sheet a shine's drawn star, dark under yellow)
+	auto stack = [&](int si, const Layer& L, const View& v, uint32_t sa) {
+		paint(L, v, sa);
+		const PaintState::Stack& S = s_ps.st[si];
+		for (int i = 0; i < S.nGoop; i++) {
+			const float* r = S.goopXy[i];
+			const float* m = S.goopSt[i];
+			const float xy[12] = {r[0], r[1], r[2], r[1], r[2], r[3], r[0], r[1], r[2], r[3], r[0], r[3]};
+			// u across the goop map, v down it (0 its first row, its least z); the surface repeated over it,
+			// once every kGoopTile pixels of the map
+			const float u[6] = {0, 1, 1, 0, 1, 0}, v[6] = {0, 0, 1, 0, 1, 1};
+			const float ru = (r[2] - r[0]) / kGoopTile, rv = (r[3] - r[1]) / kGoopTile;
+			float uv[12], uv1[12];
+			for (int k = 0; k < 6; k++) {
+				uv[2 * k] = u[k] * ru, uv[2 * k + 1] = (1.f - v[k]) * rv;
+				uv1[2 * k] = m[1] + m[0] * u[k], uv1[2 * k + 1] = m[3] + m[2] * v[k];
+			}
+			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa);
+		}
+		for (int pass = 0; pass < 2; pass++)
+			for (int i = 0; i < S.nSpot; i++) {
+				const uint8_t kind = S.spotKind[i] & 0x3F;
+				if ((kind == TEXPREP_MARK_SHINE) != (pass == 1)) continue;
+				// covered from above (decomp patch 3ds-0079): two thirds, enclosed (a sewer) a quarter; never a
+				// shine or a red coin
+				const bool keep = kind == TEXPREP_MARK_SHINE || kind == TEXPREP_MARK_RED_COIN;
+				const uint32_t ma = keep ? sa : (S.spotKind[i] & 0x40) ? sa / 4 : (S.spotKind[i] & 0x80) ? sa * 2 / 3 : sa;
+				const float cx = S.spot[2 * i], cy = S.spot[2 * i + 1];
+				if (s_markOk && s_markRect[kind][2]) {
+					const uint8_t* r = s_markRect[kind];
+					const float x0 = cx - float(r[2] / 2), y0 = cy - float(r[3] / 2), x1 = x0 + r[2], y1 = y0 + r[3];
+					constexpr float W = TEXPREP_MARK_SHEET_W, H = TEXPREP_MARK_SHEET_H;
+					const float u0 = r[0] / W, u1 = (r[0] + r[2]) / W, v0 = 1.f - r[1] / H, v1 = 1.f - (r[1] + r[3]) / H;
+					const float xy[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
+					const float uv[12] = {u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1};
+					pica_bottom_tris(&s_markTex, xy, uv, 2, 0xFFFFFF00u | ma);
+					continue;
+				}
+				if (kind != TEXPREP_MARK_SHINE) continue;
+				auto star = [&](float r, uint32_t rgba) {
+					float xy[10 * 6];
+					for (int p = 0; p < 5; p++) {
+						const float ao = float(M_PI) * (-0.5f + 0.4f * float(p)), al = ao - float(M_PI) * 0.2f, ar = ao + float(M_PI) * 0.2f;
+						const float ri = r * 0.45f;
+						float* t = xy + p * 12;
+						t[0] = cx, t[1] = cy, t[2] = cx + cosf(al) * ri, t[3] = cy + sinf(al) * ri, t[4] = cx + cosf(ao) * r, t[5] = cy + sinf(ao) * r;
+						t[6] = cx, t[7] = cy, t[8] = cx + cosf(ao) * r, t[9] = cy + sinf(ao) * r, t[10] = cx + cosf(ar) * ri, t[11] = cy + sinf(ar) * ri;
+					}
+					pica_bottom_tris(nullptr, xy, nullptr, 10, rgba);
+				};
+				star(8.5f, 0x5A3A0000u | ma);
+				star(6.5f, 0xFFD23000u | ma);
+			}
+	};
+	// the level faded from (only while the two cross), then the one shown over it
 	if (k < 1.f) {
 		const Layer& F = d->layers[size_t(s_ps.fromLayer)];
-		paint(F, viewOf(F, px, py), a);
+		stack(0, F, viewOf(F, px, py), a);
 	}
-	paint(D, dv, uint32_t(float(a) * k + 0.5f));
-	// Mario: an arrow the way he faces (his angle 0 faces +z, down the map), white under red
+	stack(1, D, dv, uint32_t(float(a) * k + 0.5f));
+	// Mario over the map shown: an arrow the way he faces (his angle 0 faces +z, down the map), white under red
 	const float sx = dv.mx - dv.ox, sy = dv.my - dv.oy, ang = float(s_marioDeg) * float(M_PI / 180.0);
 	const float dx = sinf(ang), dy = cosf(ang);
 	auto arrow = [&](float s, uint32_t rgba) {
@@ -520,42 +626,6 @@ void paintNow() {
 		                     sx - dx * back - dy * half, sy - dy * back + dx * half};
 		pica_bottom_tris(nullptr, xy, nullptr, 1, rgba);
 	};
-	// the markers, shines last (on top), under Mario's arrow: each its picture one texel to a pixel, or
-	// without the sheet a shine's drawn star (dark under yellow)
-	for (int pass = 0; pass < 2; pass++)
-		for (int i = 0; i < s_ps.nSpot; i++) {
-			const uint8_t kind = s_ps.spotKind[i] & 0x3F;
-			if ((kind == TEXPREP_MARK_SHINE) != (pass == 1)) continue;
-			// covered from above (decomp patch 3ds-0079): two thirds, enclosed (a sewer) a quarter; never a
-			// shine or a red coin
-			const bool keep = kind == TEXPREP_MARK_SHINE || kind == TEXPREP_MARK_RED_COIN;
-			const uint32_t ma = keep ? a : (s_ps.spotKind[i] & 0x40) ? a / 4 : (s_ps.spotKind[i] & 0x80) ? a * 2 / 3 : a;
-			const float cx = s_ps.spot[2 * i], cy = s_ps.spot[2 * i + 1];
-			if (s_markOk && s_markRect[kind][2]) {
-				const uint8_t* r = s_markRect[kind];
-				const float x0 = cx - float(r[2] / 2), y0 = cy - float(r[3] / 2), x1 = x0 + r[2], y1 = y0 + r[3];
-				constexpr float W = TEXPREP_MARK_SHEET_W, H = TEXPREP_MARK_SHEET_H;
-				const float u0 = r[0] / W, u1 = (r[0] + r[2]) / W, v0 = 1.f - r[1] / H, v1 = 1.f - (r[1] + r[3]) / H;
-				const float xy[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
-				const float uv[12] = {u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1};
-				pica_bottom_tris(&s_markTex, xy, uv, 2, 0xFFFFFF00u | ma);
-				continue;
-			}
-			if (kind != TEXPREP_MARK_SHINE) continue;
-			auto star = [&](float r, uint32_t rgba) {
-				float xy[10 * 6];
-				for (int p = 0; p < 5; p++) {
-					const float ao = float(M_PI) * (-0.5f + 0.4f * float(p)), al = ao - float(M_PI) * 0.2f, ar = ao + float(M_PI) * 0.2f;
-					const float ri = r * 0.45f;
-					float* t = xy + p * 12;
-					t[0] = cx, t[1] = cy, t[2] = cx + cosf(al) * ri, t[3] = cy + sinf(al) * ri, t[4] = cx + cosf(ao) * r, t[5] = cy + sinf(ao) * r;
-					t[6] = cx, t[7] = cy, t[8] = cx + cosf(ao) * r, t[9] = cy + sinf(ao) * r, t[10] = cx + cosf(ar) * ri, t[11] = cy + sinf(ar) * ri;
-				}
-				pica_bottom_tris(nullptr, xy, nullptr, 10, rgba);
-			};
-			star(8.5f, 0x5A3A0000u | a);
-			star(6.5f, 0xFFD23000u | a);
-		}
 	arrow(1.4f, 0xFFFFFF00u | a);
 	arrow(1.f, 0xE0201C00u | a);
 	if (s_ps.fade & 0xFF) quad(nullptr, 0, 0, kScreenW, kScreenH, s_ps.fade);
@@ -608,6 +678,20 @@ extern "C" void SMS3DS_MapMarkers(const float* xyz, const uint8_t* kind, int n) 
 	n = std::min(std::max(n, 0), kSpotsMax);
 	for (int i = 0; i < n; i++) s_spotXyz[3 * i] = xyz[3 * i], s_spotXyz[3 * i + 1] = xyz[3 * i + 1], s_spotXyz[3 * i + 2] = xyz[3 * i + 2], s_spotKind[i] = kind[i];
 	s_spotN = n;
+}
+// The game thread, each frame of play (main.cpp, from SMS3DS_MapGoop); n 0 at a stage clear
+extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const uint8_t* const* bytes, const unsigned* degree, int n) {
+	(void)degree;
+	n = std::min(std::max(n, 0), kGoopMax);
+	if (n < s_goopN.load()) s_goopN.store(n);  // (shrinks first: the render thread reads only what is set)
+	for (int i = 0; i < n; i++) {
+		GoopSrc& g = s_goopIn[i];
+		g.x0 = geo[4 * i], g.z0 = geo[4 * i + 1], g.texel = geo[4 * i + 2];
+		g.lw = dims[6 * i], g.lh = dims[6 * i + 1];
+		g.map = bytes[3 * i], g.surf = bytes[3 * i + 2];
+		g.sfmt = uint32_t(dims[6 * i + 3]), g.sw = uint32_t(dims[6 * i + 4]), g.sh = uint32_t(dims[6 * i + 5]);
+	}
+	s_goopN.store(n);
 }
 extern "C" void SMS3DS_MapMario(const float* p, int deg) {
 	s_marioX = p[0], s_marioY = p[1], s_marioZ = p[2], s_marioDeg = deg;
