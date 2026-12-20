@@ -597,6 +597,7 @@ struct PaintState {
 		float mover[3 * kMoversMax];  // its origin on the screen, and its yaw (radians)
 		int moverSprite[kMoversMax];
 		uint32_t moverTint[kMoversMax];  // 0xRRGGBB00
+		float moverY[kMoversMax];        // its height: drawn lowest first, so a higher one passes over
 	} st[2];
 };
 PaintState s_ps;
@@ -756,6 +757,7 @@ int prepare() {
 			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
 			S.moverSprite[S.nMover] = L.moverSprite[i];
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
+			S.moverY[S.nMover] = y;
 			hm = (hm ^ tint) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(yaw * 4.f))) * 16777619u;
@@ -899,7 +901,11 @@ void paintNow() {
 			}
 			if (s_moverTexOk) {
 				const float TW = s_moverTex.width, TH = s_moverTex.height;
-				for (int i = 0; i < S.nMover; i++) {
+				int order[kMoversMax];
+				for (int i = 0; i < S.nMover; i++) order[i] = i;
+				std::sort(order, order + S.nMover, [&S](int p, int q) { return S.moverY[p] < S.moverY[q]; });
+				for (int oi = 0; oi < S.nMover; oi++) {
+					const int i = order[oi];
 					const Layer::Sprite& sp = L.sprites[size_t(S.moverSprite[i])];
 					if (sp.x + sp.w > TW || sp.y + sp.h > TH) continue;  // (past a 1024-texel sheet)
 					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], c = cosf(S.mover[3 * i + 2]), sn = sinf(S.mover[3 * i + 2]);
