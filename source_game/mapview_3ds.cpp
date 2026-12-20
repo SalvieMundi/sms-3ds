@@ -21,6 +21,8 @@
 #include "../platform/3ds/mapprep/mapprep.h"
 #include "../platform/3ds/pica/pica_draw.h"
 
+#include "../platform/3ds/texprep/texprep.h"
+
 namespace {
 
 constexpr int kB = MAPPREP_BLOCK;                    // a block's side, pixels
@@ -29,6 +31,8 @@ constexpr float kScreenW = 320.f, kScreenH = 240.f;
 // Where Mario sits on the screen: a little left of and below the middle, away from the HUD's counters
 // (top) and FLUDD's tank (right); the red coins' row (bottom left) only shows while they are collected
 constexpr float kMarioX = 140.f, kMarioY = 136.f;
+constexpr float kMarkM = 10.f;
+// (kMarkM: a marker drawn this far past the screen's edge, part of it showing)
 constexpr uint64_t kPanBackMs = 3000, kPanEaseMs = 500;  // the pan kept after the stylus lifts, then eased away
 // The map fades in once free play has begun and the blocks on screen are all read (or after kWaitMs, a
 // block the loader could not read left out). It stays from then on (a pause, a save dialog, a cutscene
@@ -165,6 +169,13 @@ float s_appCover;             // (render thread) the map's own fade toward it, 0
 uint64_t s_appAt;
 constexpr float kAppFadeMs = 333.f;  // its own cover jumps, so the map fades over this
 volatile int s_layer;         // the layer he stands in
+// The shines out in the stage, from the game thread each frame of free play (a torn read misplaces
+// a marker for a frame); prepare copies them for the paint
+// The marked objects (decomp patch 3ds-0079), as the game thread last gave them: places and kinds
+constexpr int kSpotsMax = 256;
+volatile float s_spotXyz[3 * kSpotsMax];
+volatile uint8_t s_spotKind[kSpotsMax];
+volatile int s_spotN;
 // The pan, from the main thread (screen pixels)
 volatile float s_panX, s_panY;
 volatile uint64_t s_panLift;  // when the stylus lifted (0: still down, or no pan)
@@ -272,6 +283,44 @@ void quad(C3D_Tex* t, float x, float y, float w, float h, uint32_t rgba) {
 	pica_bottom_tris(t, xy, t ? uv : nullptr, 2, rgba);
 }
 
+// The markers' pictures: sdmc:/sms/etc1/markers.bin (texprepMarkers: made from the disc at start-up,
+// main.cpp), one sheet in s_markTex, each kind's rectangle on it; read by SMS3DS_MapInit. Without it the
+// shines are drawn stars and nothing else is marked.
+C3D_Tex s_markTex;
+bool s_markOk;
+uint8_t s_markRect[TEXPREP_MARK_COUNT][4];
+
+bool markersLoad() {
+	FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_MARK_NAME, "rb");
+	if (!f) return false;
+	TexprepMarkHeader hd;
+	constexpr int W = TEXPREP_MARK_SHEET_W, H = TEXPREP_MARK_SHEET_H;
+	std::vector<uint8_t> px(size_t(W) * H * 4);
+	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MRKS", 4) == 0 && hd.version == TEXPREP_MARK_VERSION &&
+	                hd.count == TEXPREP_MARK_COUNT && fread(px.data(), 1, px.size(), f) == px.size();
+	fclose(f);
+	if (!ok) return false;
+	C3D_TexInitParams p{};
+	p.width = W, p.height = H, p.maxLevel = 0, p.format = GPU_RGBA8, p.type = GPU_TEX_2D, p.onVram = false;
+	if (!C3D_TexInitWithParams(&s_markTex, nullptr, p)) return false;
+	C3D_TexSetFilter(&s_markTex, GPU_NEAREST, GPU_NEAREST);  // (drawn one texel to a pixel)
+	C3D_TexSetWrap(&s_markTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	// into the PICA's 8x8 tiles, texels in Morton order, the sheet's top row first: v runs up the sheet
+	// (v = 1 its top row), as the coordinates below say
+	uint32_t* dst = (uint32_t*)s_markTex.data;
+	for (int y = 0; y < H; y++)
+		for (int x = 0; x < W; x++) {
+			const uint8_t* c = &px[(size_t(y) * W + x) * 4];
+			const int ty = y;
+			uint32_t m = 0;
+			for (int b = 0; b < 3; b++) m |= ((x >> b) & 1u) << (2 * b) | ((ty >> b) & 1u) << (2 * b + 1);
+			dst[(size_t(ty >> 3) * (W >> 3) + size_t(x >> 3)) * 64 + m] = uint32_t(c[0]) << 24 | uint32_t(c[1]) << 16 | uint32_t(c[2]) << 8 | c[3];
+		}
+	C3D_TexFlush(&s_markTex);
+	memcpy(s_markRect, hd.rect, sizeof s_markRect);
+	return true;
+}
+
 // The render thread's fade: the map's opacity, and when the blocks on screen were first wanted
 float s_alpha;
 uint64_t s_lastDraw, s_wantSince;
@@ -340,11 +389,15 @@ struct PaintState {
 	float px, py, k;  // the pan; the crossfade (1: none)
 	uint32_t a;       // the map's alpha, 0 to 255
 	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
+	int nSpot;        // the markers: their places on the screen and kinds
+	float spot[2 * kSpotsMax];
+	uint8_t spotKind[kSpotsMax];
 };
 PaintState s_ps;
-int32_t s_sig[16];
+int32_t s_sig[17];
 int prepare() {
 	s_ps.on = false;
+	int32_t shineSig = 0;
 	if (MapData* p = s_pending.exchange(nullptr)) {
 		if (s_shown) s_shown->retiredAt = osGetTime(), s_retired.push_back(s_shown);
 		s_shown = p == kNone ? nullptr : p;
@@ -364,7 +417,7 @@ int prepare() {
 		memcpy(s_sig, sig, sizeof s_sig);
 		return c ? 1 : 0;
 	};
-	const int32_t none[16] = {};
+	const int32_t none[17] = {};
 	if (!d || d->layers.empty() || !s_slotCount) return changed(none);
 	if (!s_live) return changed(none);  // (the stage's opening)
 	s_frame++;
@@ -419,12 +472,29 @@ int prepare() {
 		if (appCover > cover) fade = ((app & 0xFFFFFF) << 8) | uint32_t(appCover);
 		else if (cover > 0) fade = (s_fadeRgb << 8) | uint32_t(cover);
 	}
-	s_ps = {true, d, s_drawLayer, s_fromLayer, px, py, k, a, fade};
+	s_ps = {true, d, s_drawLayer, s_fromLayer, px, py, k, a, fade, 0, {}};
 	const View dv = viewOf(d->layers[size_t(s_drawLayer)], px, py);
+	// the marked objects on this level's map and on the screen (with a marker's margin), where they show
+	{
+		const Layer& L = d->layers[size_t(s_drawLayer)];
+		const int n = std::min(int(s_spotN), kSpotsMax);
+		uint32_t h = 2166136261u;
+		for (int i = 0; i < n; i++) {
+			const float x = s_spotXyz[3 * i], y = s_spotXyz[3 * i + 1], z = s_spotXyz[3 * i + 2];
+			const uint8_t kind = s_spotKind[i] & 0x3F;
+			if (kind >= TEXPREP_MARK_COUNT || (!s_markOk && kind != TEXPREP_MARK_SHINE)) continue;
+			const float sx = (x - L.x0) / L.upp - dv.ox, sy = (z - L.z0) / L.upp - dv.oy;
+			if (sx < -kMarkM || sy < -kMarkM || sx > kScreenW + kMarkM || sy > kScreenH + kMarkM) continue;
+			s_ps.spot[2 * s_ps.nSpot] = floorf(sx), s_ps.spot[2 * s_ps.nSpot + 1] = floorf(sy), s_ps.spotKind[s_ps.nSpot] = s_spotKind[i];
+			h = (h ^ uint32_t(int32_t(sx))) * 16777619u, h = (h ^ uint32_t(int32_t(sy))) * 16777619u, h = (h ^ s_spotKind[i]) * 16777619u;
+			s_ps.nSpot++;
+		}
+		shineSig = int32_t(h ^ uint32_t(s_ps.nSpot));
+	}
 	const View fv = k < 1.f ? viewOf(d->layers[size_t(s_fromLayer)], px, py) : View{};
-	const int32_t sig[16] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
+	const int32_t sig[17] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
 	                         int32_t(fv.ox), int32_t(fv.oy), int32_t(floorf((dv.mx - dv.ox) * 2.f)), int32_t(floorf((dv.my - dv.oy) * 2.f)),
-	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge)};
+	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge), shineSig};
 	return changed(sig);
 }
 
@@ -450,6 +520,42 @@ void paintNow() {
 		                     sx - dx * back - dy * half, sy - dy * back + dx * half};
 		pica_bottom_tris(nullptr, xy, nullptr, 1, rgba);
 	};
+	// the markers, shines last (on top), under Mario's arrow: each its picture one texel to a pixel, or
+	// without the sheet a shine's drawn star (dark under yellow)
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < s_ps.nSpot; i++) {
+			const uint8_t kind = s_ps.spotKind[i] & 0x3F;
+			if ((kind == TEXPREP_MARK_SHINE) != (pass == 1)) continue;
+			// covered from above (decomp patch 3ds-0079): two thirds, enclosed (a sewer) a quarter; never a
+			// shine or a red coin
+			const bool keep = kind == TEXPREP_MARK_SHINE || kind == TEXPREP_MARK_RED_COIN;
+			const uint32_t ma = keep ? a : (s_ps.spotKind[i] & 0x40) ? a / 4 : (s_ps.spotKind[i] & 0x80) ? a * 2 / 3 : a;
+			const float cx = s_ps.spot[2 * i], cy = s_ps.spot[2 * i + 1];
+			if (s_markOk && s_markRect[kind][2]) {
+				const uint8_t* r = s_markRect[kind];
+				const float x0 = cx - float(r[2] / 2), y0 = cy - float(r[3] / 2), x1 = x0 + r[2], y1 = y0 + r[3];
+				constexpr float W = TEXPREP_MARK_SHEET_W, H = TEXPREP_MARK_SHEET_H;
+				const float u0 = r[0] / W, u1 = (r[0] + r[2]) / W, v0 = 1.f - r[1] / H, v1 = 1.f - (r[1] + r[3]) / H;
+				const float xy[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
+				const float uv[12] = {u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1};
+				pica_bottom_tris(&s_markTex, xy, uv, 2, 0xFFFFFF00u | ma);
+				continue;
+			}
+			if (kind != TEXPREP_MARK_SHINE) continue;
+			auto star = [&](float r, uint32_t rgba) {
+				float xy[10 * 6];
+				for (int p = 0; p < 5; p++) {
+					const float ao = float(M_PI) * (-0.5f + 0.4f * float(p)), al = ao - float(M_PI) * 0.2f, ar = ao + float(M_PI) * 0.2f;
+					const float ri = r * 0.45f;
+					float* t = xy + p * 12;
+					t[0] = cx, t[1] = cy, t[2] = cx + cosf(al) * ri, t[3] = cy + sinf(al) * ri, t[4] = cx + cosf(ao) * r, t[5] = cy + sinf(ao) * r;
+					t[6] = cx, t[7] = cy, t[8] = cx + cosf(ao) * r, t[9] = cy + sinf(ao) * r, t[10] = cx + cosf(ar) * ri, t[11] = cy + sinf(ar) * ri;
+				}
+				pica_bottom_tris(nullptr, xy, nullptr, 10, rgba);
+			};
+			star(8.5f, 0x5A3A0000u | a);
+			star(6.5f, 0xFFD23000u | a);
+		}
 	arrow(1.4f, 0xFFFFFF00u | a);
 	arrow(1.f, 0xE0201C00u | a);
 	if (s_ps.fade & 0xFF) quad(nullptr, 0, 0, kScreenW, kScreenH, s_ps.fade);
@@ -498,6 +604,11 @@ extern "C" void SMS3DS_MapStage(const char* arcName) {
 extern "C" void SMS3DS_MapFade(uint32_t rgb, int cover, uint32_t appRgb) { s_fadeRgb = rgb & 0xFFFFFF, s_fadeCover = cover, s_appFade = appRgb; }
 
 // The game thread, each frame of free play: where Mario is
+extern "C" void SMS3DS_MapMarkers(const float* xyz, const uint8_t* kind, int n) {
+	n = std::min(std::max(n, 0), kSpotsMax);
+	for (int i = 0; i < n; i++) s_spotXyz[3 * i] = xyz[3 * i], s_spotXyz[3 * i + 1] = xyz[3 * i + 1], s_spotXyz[3 * i + 2] = xyz[3 * i + 2], s_spotKind[i] = kind[i];
+	s_spotN = n;
+}
 extern "C" void SMS3DS_MapMario(const float* p, int deg) {
 	s_marioX = p[0], s_marioY = p[1], s_marioZ = p[2], s_marioDeg = deg;
 	s_marioAt = osGetTime();
@@ -563,6 +674,8 @@ extern "C" void SMS3DS_MapTouch(int down, int px, int py) {
 // At startup: the pack's index read, the block slots and their loader made, the map drawn under the HUD
 extern "C" void SMS3DS_MapInit(void) {
 	if (!packOpen()) return;
+	s_markOk = markersLoad();
+	fprintf(stderr, "[map] markers: %s\n", s_markOk ? "read" : "none (sdmc:/sms/etc1/" TEXPREP_MARK_NAME ")");
 	s_slots = new Slot[kSlots];
 	for (; s_slotCount < kSlots; s_slotCount++) {
 		C3D_TexInitParams p{};

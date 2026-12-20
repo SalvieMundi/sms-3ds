@@ -1,0 +1,191 @@
+--- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-19 22:25:58.380309494 -0500
+@@ -1,5 +1,6 @@
+ #include <MoveBG/Item.hpp>
+ #include <MoveBG/ItemManager.hpp>
++#include <MoveBG/MapObjManager.hpp>
+ #include <Map/MapMirror.hpp>
+ #include <Map/Map.hpp>
+ #include <Map/MapData.hpp>
+@@ -981,8 +982,160 @@
+ 	mMActor = result;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0079): the bottom screen map's markers (source_game/mapview_3ds.cpp).
++// The scene loader keeps shines in no object manager, so each one adds itself here as it is set up;
++// the stage clear empties the list before the next stage's are made.
++static TShine* s_3dsShines[64];
++static int s_3dsShineN;
++// Marked objects made mid-stage: no manager lists them (SMS3DS_MapObjMade)
++static TLiveActor* s_3dsMade[256];
++static int s_3dsMadeN;
++// Whether each marked object is covered from above (1: a roof over it) or enclosed (2: the ground round
++// it covered too, as in a sewer): its marker is drawn fainter. The answers are kept by the object's address
++// (kCoverSlots, open addressing) until the stage clear, with where it was asked: most objects never move,
++// so the collision is asked again only of one that has, at most once every kCoverEvery frames, in turns.
++static const int kCoverSlots = 1024, kCoverEvery = 30;
++static const void* s_3dsCoverKey[kCoverSlots];
++static f32 s_3dsCoverAt[kCoverSlots][3];
++static u8 s_3dsCover[kCoverSlots];
++static u32 s_3dsCoverFrame;
++extern "C" void SMS3DS_ShineListClear(void)
++{
++	s_3dsShineN = 0;
++	s_3dsMadeN = 0;
++	for (int i = 0; i < kCoverSlots; i++)
++		s_3dsCoverKey[i] = nullptr;
++}
++// What is over height y at (x, z): the highest floor there, from far above (water surfaces seen through):
++// 0 nothing (more than a coin's height up), 1 something, 2 something low, under 1000 units up: a street
++// over a sewer, where a roof or a ledge beside a building is higher
++static int sms3dsCoveredAt(f32 x, f32 y, f32 z)
++{
++	const TBGCheckData* bg = nullptr;
++	const f32 top = gpMap ? gpMap->checkGroundIgnoreWaterSurface(x, 100000.0f, z, &bg) : -100000.0f;
++	return top <= y + 150.0f ? 0 : top < y + 1000.0f ? 2 : 1;
++}
++static int sms3dsCovered(const TLiveActor* s, int turn)
++{
++	u32 h = (u32(uintptr_t(s)) >> 4) & (kCoverSlots - 1);
++	for (int probe = 0; probe < 16; probe++, h = (h + 1) & (kCoverSlots - 1)) {
++		if (s_3dsCoverKey[h] && s_3dsCoverKey[h] != s)
++			continue;
++		const f32 x = s->mPosition.x, y = s->mPosition.y, z = s->mPosition.z;
++		const f32* at = s_3dsCoverAt[h];
++		const f32 dx = x - at[0], dy = y - at[1], dz = z - at[2];
++		const bool moved = dx * dx + dy * dy + dz * dz > 20.0f * 20.0f;
++		if (!s_3dsCoverKey[h] || (moved && (turn + int(s_3dsCoverFrame)) % kCoverEvery == 0)) {
++			// covered; and enclosed when the cover is low and 3 of 4 places round it (600 units off) are under
++			// a low cover too (beside a building those places are under its roof, high up: only covered)
++			int c = sms3dsCoveredAt(x, y, z);
++			if (c == 2) {
++				const int round = (sms3dsCoveredAt(x + 600.0f, y, z) == 2) + (sms3dsCoveredAt(x - 600.0f, y, z) == 2) +
++				                  (sms3dsCoveredAt(x, y, z + 600.0f) == 2) + (sms3dsCoveredAt(x, y, z - 600.0f) == 2);
++				c = round >= 3 ? 2 : 1;
++			}
++			s_3dsCoverKey[h] = s;
++			s_3dsCover[h] = u8(c);
++			s_3dsCoverAt[h][0] = x, s_3dsCoverAt[h][1] = y, s_3dsCoverAt[h][2] = z;
++		}
++		return s_3dsCover[h];
++	}
++	return 0;  // (the table full here: shown plain)
++}
++
++// The marker kind of a stage object, numbered as texprep.h's TexprepMark (0 shine, 1 coin, 2 blue coin,
++// 3 red coin, 4 Hover, 5 Rocket, 6 Turbo, 7 banana, 8 durian, 9 papaya, 10 pineapple, 11 coconut,
++// 12 egg), or -1 for none.
++extern "C" void* _ZTV5TCoin[];
++extern "C" void* _ZTV8TCoinRed[];
++extern "C" void* _ZTV9TCoinBlue[];
++extern "C" void* _ZTV9TEggYoshi[];
++extern "C" void* _ZTV11TItemNozzle[];
++extern "C" void* _ZTV10TNozzleBox[];
++static int sms3dsNozzleMark(const char* name)
++{
++	if (!name)
++		return -1;
++	if (strcmp(name, "normal_nozzle_item") == 0)
++		return 4;
++	if (strcmp(name, "rocket_nozzle_item") == 0)
++		return 5;
++	if (strcmp(name, "back_nozzle_item") == 0)
++		return 6;
++	return -1;
++}
++static int sms3dsMarkOf(THitActor* a)
++{
++	void* vt = *(void**)a;
++	if (vt == &_ZTV5TCoin[2])
++		return 1;
++	if (vt == &_ZTV9TCoinBlue[2])
++		return 2;
++	if (vt == &_ZTV8TCoinRed[2])
++		return 3;
++	if (vt == &_ZTV9TEggYoshi[2])
++		return 12;
++	if (vt == &_ZTV11TItemNozzle[2])
++		return sms3dsNozzleMark(static_cast<TMapObjBase*>(a)->getUnkF4());
++	if (vt == &_ZTV10TNozzleBox[2])
++		return sms3dsNozzleMark(static_cast<TNozzleBox*>(a)->mContainedNozzleName);
++	static const u32 kFruit[5][2] = {{0x40000394, 7}, {0x40000393, 8}, {0x40000391, 9}, {0x40000392, 10}, {0x40000390, 11}};
++	for (int i = 0; i < 5; i++)
++		if (a->isActorType(kFruit[i][0]))
++			return int(kFruit[i][1]);
++	return -1;
++}
++
++// Where the marked objects out in the stage are (x, y, z each) and their kinds, 0x80 added when covered
++// from above, 0x40 when enclosed: one dead (collected, eaten) or hidden (still to appear) has no marker. At most max.
++static void sms3dsSpot(const TLiveActor* s, int k, float* xyz, u8* kind, int* n, int max)
++{
++	if (*n >= max || k < 0 || s->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN))
++		return;
++	xyz[3 * *n] = s->mPosition.x, xyz[3 * *n + 1] = s->mPosition.y, xyz[3 * *n + 2] = s->mPosition.z;
++	const int c = sms3dsCovered(s, *n);
++	kind[*n] = u8(k | (c == 2 ? 0x40 : c == 1 ? 0x80 : 0));
++	(*n)++;
++}
++// Called for every object made by name (initAndRegister); keeps the marked ones no manager lists
++extern "C" void SMS3DS_MapObjMade(TMapObjBase* obj)
++{
++	if (s_3dsMadeN >= 256 || sms3dsMarkOf(obj) < 0)
++		return;
++	TObjManager* lists[2] = {gpItemManager, gpMapObjManager};
++	for (int l = 0; l < 2; l++)
++		for (int i = 0; lists[l] && i < lists[l]->getObjNum(); i++)
++			if (lists[l]->getObj(i) == obj)
++				return;
++	for (int i = 0; i < s_3dsMadeN; i++)
++		if (s_3dsMade[i] == obj)
++			return;
++	s_3dsMade[s_3dsMadeN++] = obj;
++}
++extern "C" int SMS3DS_MapSpots(float* xyz, u8* kind, int max)
++{
++	s_3dsCoverFrame++;
++	int n = 0;
++	for (int i = 0; i < s_3dsShineN; i++)
++		sms3dsSpot(s_3dsShines[i], 0, xyz, kind, &n, max);
++	TObjManager* lists[2] = {gpItemManager, gpMapObjManager};
++	for (int l = 0; l < 2; l++)
++		for (int i = 0; lists[l] && i < lists[l]->getObjNum(); i++)
++			if (THitActor* a = lists[l]->getObj(i))
++				sms3dsSpot(static_cast<TLiveActor*>(a), sms3dsMarkOf(a), xyz, kind, &n, max);
++	for (int i = 0; i < s_3dsMadeN; i++)
++		sms3dsSpot(s_3dsMade[i], sms3dsMarkOf(s_3dsMade[i]), xyz, kind, &n, max);
++	return n;
++}
++#endif
++
+ void TShine::initMapObj()
+ {
++#if defined(__3DS__)
++	if (s_3dsShineN < 64)
++		s_3dsShines[s_3dsShineN++] = this;
++#endif
+ 	TItem::initMapObj();
+ 	unk1A4 = 0;
+ 	unk1A8.set(1.0f, 1.0f, 1.0f);
+--- a/src/MoveBG/MapObjBase.cpp	2026-12-19 22:13:08.087842306 -0500
++++ b/src/MoveBG/MapObjBase.cpp	2026-12-19 22:13:08.124632445 -0500
+@@ -661,10 +661,18 @@
+ 	return false;
+ }
+ 
++#if defined(__3DS__)
++extern "C" void SMS3DS_MapObjMade(TMapObjBase* obj);  // Item.cpp: the map's markers
++#endif
++
+ void TMapObjBase::initAndRegister(const char* param_1)
+ {
+ 	unkF4 = param_1;
+ 	initMapObj();
++#if defined(__3DS__)
++	// Objects made mid-stage (coins from enemies, fruit from trees) join no manager's list, only a group
++	SMS3DS_MapObjMade(this);
++#endif
+ 	if (mMapObjData->unkC) {
+ 		TIdxGroupObj* group
+ 		    = JDrama::TNameRefGen::search<TIdxGroupObj>(mMapObjData->unkC);
