@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-19 23:33:52.880324712 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-19 23:46:09.051382622 -0500
 @@ -1,5 +1,6 @@
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
@@ -7,7 +7,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +982,173 @@
+@@ -981,8 +982,171 @@
  	mMActor = result;
  }
  
@@ -37,14 +37,13 @@
 +	for (int i = 0; i < kCoverSlots; i++)
 +		s_3dsCoverKey[i] = nullptr;
 +}
-+// What is over height y at (x, z): the highest floor there, from far above (water surfaces seen through):
-+// 0 nothing (more than a coin's height up), 1 something, 2 something low, under 1000 units up: a street
-+// over a sewer, where a roof or a ledge beside a building is higher
-+static int sms3dsCoveredAt(f32 x, f32 y, f32 z)
++// Whether anything is over height y at (x, z): the highest floor there, from far above (water surfaces
++// seen through), more than a coin's height up
++static bool sms3dsCoveredAt(f32 x, f32 y, f32 z)
 +{
 +	const TBGCheckData* bg = nullptr;
 +	const f32 top = gpMap ? gpMap->checkGroundIgnoreWaterSurface(x, 100000.0f, z, &bg) : -100000.0f;
-+	return top <= y + 150.0f ? 0 : top < y + 1000.0f ? 2 : 1;
++	return top > y + 150.0f;
 +}
 +// Whether (x, y, z) is under water: a water surface above it, the highest floor over it with water
 +// surfaces counted standing higher than without them
@@ -67,14 +66,13 @@
 +		const f32 dx = x - at[0], dy = y - at[1], dz = z - at[2];
 +		const bool moved = dx * dx + dy * dy + dz * dz > 20.0f * 20.0f;
 +		if (!s_3dsCoverKey[h] || (moved && (turn + int(s_3dsCoverFrame)) % kCoverEvery == 0)) {
-+			// covered; and enclosed when the cover is low and 3 of 4 places round it (600 units off) are under
-+			// a low cover too (beside a building those places are under its roof, high up: only covered)
-+			int c = sms3dsCoveredAt(x, y, z);
-+			if (c == 2) {
-+				const int round = (sms3dsCoveredAt(x + 600.0f, y, z) == 2) + (sms3dsCoveredAt(x - 600.0f, y, z) == 2) +
-+				                  (sms3dsCoveredAt(x, y, z + 600.0f) == 2) + (sms3dsCoveredAt(x, y, z - 600.0f) == 2);
-+				c = round >= 3 ? 2 : 1;
-+			}
++			// covered (1); and enclosed (2) when none of 4 places round it (600 units off) is open to the sky
++			// either: beside a building, under an awning or a ledge, one is; in a sewer each is under the sea
++			// bed, the street, a walkway or a building, whatever its height
++			int c = sms3dsCoveredAt(x, y, z) ? 1 : 0;
++			if (c && sms3dsCoveredAt(x + 600.0f, y, z) && sms3dsCoveredAt(x - 600.0f, y, z) && sms3dsCoveredAt(x, y, z + 600.0f) &&
++			    sms3dsCoveredAt(x, y, z - 600.0f))
++				c = 2;
 +			if (sms3dsUnderWaterAt(x, y, z))
 +				c |= 4;
 +			s_3dsCoverKey[h] = s;
