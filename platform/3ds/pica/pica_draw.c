@@ -639,6 +639,8 @@ static PicaTex* s_vlist[VRAM_MAX]; /* textures with a VRAM copy */
 static int s_nvlist;
 static uint32_t s_vramEvicted, s_vramAnimated, s_vramDisplaced, s_vramMoved;
 uint32_t pica_vram_moved(void) { return s_vramMoved; }
+static uint32_t s_vramNoRoom; /* textures that found no VRAM room (so far) */
+uint32_t pica_vram_no_room(void) { return s_vramNoRoom; }
 static int s_vramPlace = 1; /* 1: VRAM to the textures draws bind most (vram_place); 0: first come, first served */
 void pica_set_vram_placement(int byUse) { s_vramPlace = byUse; }
 uint32_t pica_vram_displaced(void) { return s_vramDisplaced; }
@@ -1112,6 +1114,7 @@ static void vram_try(PicaTex* t)
 	t->vskipNow = t->vskip;
 	void* p = vram_place(t);
 	if (!p) {
+		s_vramNoRoom++;
 		vm_make_room_for(t);
 		return;
 	}

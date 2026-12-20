@@ -1354,6 +1354,16 @@ static const uint32_t kReduceWait = 60;
 // count as close until their turn).
 static const uint32_t kReduceSmallerPerFrame = 2, kReduceLargerPerFrame = 8, kDensNewPerFrame = 2;
 static uint32_t s_reduceFrame, s_reduceSmaller, s_reduceLarger;
+// auto acts only once a texture of the stage found no VRAM room: until then every texture fits at full
+// size, so a smaller copy saves nothing and its switches only show (the title's file select). Once it
+// acts it stays on for the stage, and shrinks nothing for kReduceWait frames, as no draw was measured
+// before. The stage clear turns it off again.
+static uint32_t s_reduceNoRoomBase, s_reduceOnFrame;
+static bool s_reduceOn;
+static bool reduceActive() {
+	if (!s_reduceOn && pica_vram_no_room() != s_reduceNoRoomBase) s_reduceOn = true, s_reduceOnFrame = s_rFrames;
+	return s_reduceOn;
+}
 // Each draw is measured every kDensEvery frames only, the draws of a frame taking turns so each
 // frame does as much: a texture shown close is at full size again within as many frames (under a
 // second). A draw's turn comes from what it draws (its textures and counts, and which of the
@@ -2514,9 +2524,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	int wantLevel = 0;
 	if (s_texReduce == 3 && e.reducible) {
 		int lv = e.reduce;
-		while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
+		if (!reduceActive()) lv = 0;  // (a texture kept from a stage where it acted)
+		else while (lv > 0 && s_rFrames - e.closeFrame[lv - 1] <= kDensEvery) lv--;
 		// (Straight to the smallest its draws allow: each step is a VRAM copy.)
-		if (lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait)
+		if (s_reduceOn && lv == e.reduce && s_rFrames - e.uploadFrame > kReduceWait && s_rFrames - s_reduceOnFrame > kReduceWait)
 			while (lv < e.maxReduce && s_rFrames - e.nearFrame[lv] > kReduceWait) lv++;
 		if (e.tex && lv != e.reduce) {
 			if (s_reduceFrame != s_rFrames) s_reduceFrame = s_rFrames, s_reduceSmaller = s_reduceLarger = 0;
@@ -7985,8 +7996,9 @@ static void densityNote(const TevSetup& tev, PicaTex* const utex[PICA_MAX_TEX], 
 
 static void texReduceLog(double frames) {
 	if (s_texReduce != 3) return;
-	fprintf(stderr, "[perf]   texture_reduce auto, this window: %lu switched to smaller, %lu to larger, %lu reducible textures made (again) "
-	        "at full size\n", (unsigned long)s_reduceToSmaller, (unsigned long)s_reduceToLarger, (unsigned long)s_reduceFresh);
+	fprintf(stderr, "[perf]   texture_reduce auto (%s), this window: %lu switched to smaller, %lu to larger, %lu reducible textures made (again) "
+	        "at full size\n", s_reduceOn ? "acting: VRAM ran short this stage" : "idle: everything fit in VRAM so far",
+	        (unsigned long)s_reduceToSmaller, (unsigned long)s_reduceToLarger, (unsigned long)s_reduceFresh);
 	s_reduceToSmaller = s_reduceToLarger = s_reduceFresh = 0;
 	uint32_t n = 0, nRed = 0, nQuarter = 0;
 	for (const auto& kv : s_texCache) {
@@ -8535,7 +8547,7 @@ static void drawTriangles() {
 	static uint32_t s_densFrame;
 	static uint16_t s_densSeen[256], s_densSeenGen[256], s_densGenNow;  // draws of each key this frame
 	bool densTurn = false;
-	if (s_texReduce == 3 && !debug) {
+	if (s_texReduce == 3 && !debug && reduceActive()) {
 		if (s_densFrame != s_rFrames) s_densFrame = s_rFrames, s_densGenNow++;
 		uint32_t key = uint32_t(n) * 0x9E3779B1u ^ nidx * 0x85EBCA77u;
 		for (int u = 0; u < PICA_MAX_TEX; u++) key = (key ^ uint32_t(uintptr_t(utex[u]) >> 4)) * 0xC2B2AE35u;
@@ -9936,6 +9948,7 @@ static void renderStageClear() {
 	stageSweep(s_rFrames + 1, "the stage clear");
 	s_stageLate = s_rFrames + kStageLateFrames;  // what the next stage's loading made and left unused, as before
 	s_stageLateFrom = s_rFrames + 1;
+	s_reduceOn = false, s_reduceNoRoomBase = pica_vram_no_room();
 	s_stageClears.fetch_add(1, std::memory_order_release);
 }
 
