@@ -2566,6 +2566,7 @@ static int makeMap(int argc, char** argv) {
 		const View* model;
 		const View* bmt;
 		float scl[3], x, z, yaw;
+		float rx = 0, rz = 0;  // its placing's turn about x and z (its sprite drawn so; the yaw is the game's, live)
 	};
 	std::vector<Mover> movers;
 	mark("archive");
@@ -2886,8 +2887,11 @@ static int makeMap(int argc, char** argv) {
 			if (isMover(o.type, o.rail, o.key)) {
 				Mover mv;
 				mv.kind = b->first + (o.scl[0] != 1 || o.scl[1] != 1 || o.scl[2] != 1 ? "@" + std::to_string(o.scl[0]) : "");
+				// stood on edge or tipped by its placing (a spinning star board laid flat): drawn so
+				if (o.rot[0] != 0 || o.rot[2] != 0) mv.kind += "^" + std::to_string(int(o.rot[0])) + "," + std::to_string(int(o.rot[2]));
 				mv.model = b->second, mv.bmt = bmt;
 				memcpy(mv.scl, o.scl, sizeof mv.scl), mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = o.rot[1];
+				mv.rx = o.rot[0], mv.rz = o.rot[2];
 				movers.push_back(mv);
 				if (!getenv("MAPPREP_MOVERS_IN")) continue;
 			}
@@ -4741,7 +4745,10 @@ static int makeMap(int argc, char** argv) {
 		for (const Mover& mv : movers) {
 			if (sprites.count(mv.kind)) continue;
 			Model SM;
-			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], 0, 0, 0, 0, 0, 0), mv.bmt) || SM.tris.empty()) continue;
+			const float dg = 32768.f / 180.f;
+			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t(mv.rx * dg), 0, int16_t(mv.rz * dg), 0, 0, 0), mv.bmt) ||
+			    SM.tris.empty())
+				continue;
 			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f};
 			for (const Tri& t : SM.tris)
 				for (const Vert& v : t.v) a[0] = fminf(a[0], v.p[0]), a[1] = fminf(a[1], v.p[2]), z[0] = fmaxf(z[0], v.p[0]), z[1] = fmaxf(z[1], v.p[2]);
