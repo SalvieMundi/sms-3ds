@@ -335,9 +335,24 @@ struct GoopSrc {
 	const void* map;
 	const void* surf;
 	uint32_t sfmt, sw, sh;
+	int threshold;  // the goop's strength from which it shows (the game's polluted threshold)
 };
 GoopSrc s_goopIn[kGoopMax];
 std::atomic<int> s_goopN{0};
+// Whether goop shows at (x, z) on the map: its byte there (the game's own, read back from the GPU as it is
+// painted; the GameCube's 8x4 tiles, TPollutionPos::index) at its layer's threshold
+bool goopAt(float x, float z) {
+	const int n = std::min(s_goopN.load(), kGoopMax);
+	for (int i = 0; i < n; i++) {
+		const GoopSrc& g = s_goopIn[i];
+		if (!g.map || g.lw < 3) continue;
+		const int tx = int(floorf((x - g.x0) / g.texel)), tz = int(floorf((z - g.z0) / g.texel));
+		if (tx < 0 || tz < 0 || tx >= (1 << g.lw) || tz >= (1 << g.lh)) continue;
+		const size_t si = size_t(tz & 3) * 8 + (size_t(tx >> 3) + (size_t(tz >> 2) << (g.lw - 3))) * 32 + size_t(tx & 7);
+		if (static_cast<const uint8_t*>(g.map)[si] >= g.threshold) return true;
+	}
+	return false;
+}
 
 // The render thread's fade: the map's opacity, and when the blocks on screen were first wanted
 float s_alpha;
@@ -415,6 +430,7 @@ struct PaintState {
 		void* goopMap[kGoopMax];
 		float goopXy[kGoopMax][4];  // its place on the screen
 		float goopSt[kGoopMax][4];  // where the copy lies in its texture (GX3DS_MapGoopTex)
+		int goopThreshold[kGoopMax];
 		int nSpot;
 		float spot[2 * kSpotsMax];
 		uint8_t spotKind[kSpotsMax];
@@ -523,6 +539,7 @@ int prepare() {
 			uint32_t copied = 0;
 			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied)) continue;
 			goopSig = goopSig * 31u + copied;
+			S.goopThreshold[S.nGoop] = g.threshold;
 			S.goopXy[S.nGoop][0] = x0, S.goopXy[S.nGoop][1] = y0, S.goopXy[S.nGoop][2] = x1, S.goopXy[S.nGoop][3] = y1;
 			S.nGoop++;
 		}
@@ -536,8 +553,10 @@ int prepare() {
 			if (y < L.yLo || y >= L.yHi) continue;  // (another level's)
 			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
 			if (sx < -kMarkM || sy < -kMarkM || sx > kScreenW + kMarkM || sy > kScreenH + kMarkM) continue;
-			S.spot[2 * S.nSpot] = floorf(sx), S.spot[2 * S.nSpot + 1] = floorf(sy), S.spotKind[S.nSpot] = s_spotKind[i];
-			h = (h ^ uint32_t(int32_t(sx))) * 16777619u, h = (h ^ uint32_t(int32_t(sy))) * 16777619u, h = (h ^ s_spotKind[i]) * 16777619u;
+			// drawn on goop: as one covered (the goop maps are often pictures, the markers over them faint)
+			const uint8_t sk = (s_spotKind[i] & 0xC0) || !goopAt(x, z) ? s_spotKind[i] : uint8_t(s_spotKind[i] | 0x80);
+			S.spot[2 * S.nSpot] = floorf(sx), S.spot[2 * S.nSpot + 1] = floorf(sy), S.spotKind[S.nSpot] = sk;
+			h = (h ^ uint32_t(int32_t(sx))) * 16777619u, h = (h ^ uint32_t(int32_t(sy))) * 16777619u, h = (h ^ sk) * 16777619u;
 			S.nSpot++;
 		}
 		shineSig ^= int32_t(h ^ uint32_t(S.nSpot));
@@ -574,7 +593,7 @@ void paintNow() {
 				uv[2 * k] = u[k] * ru, uv[2 * k + 1] = (1.f - v[k]) * rv;
 				uv1[2 * k] = m[1] + m[0] * u[k], uv1[2 * k + 1] = m[3] + m[2] * v[k];
 			}
-			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa);
+			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa, S.goopThreshold[i]);
 		}
 		for (int pass = 0; pass < 2; pass++)
 			for (int i = 0; i < S.nSpot; i++) {
@@ -687,9 +706,9 @@ extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const uint8
 	for (int i = 0; i < n; i++) {
 		GoopSrc& g = s_goopIn[i];
 		g.x0 = geo[4 * i], g.z0 = geo[4 * i + 1], g.texel = geo[4 * i + 2];
-		g.lw = dims[6 * i], g.lh = dims[6 * i + 1];
+		g.lw = dims[7 * i], g.lh = dims[7 * i + 1], g.threshold = dims[7 * i + 6];
 		g.map = bytes[3 * i], g.surf = bytes[3 * i + 2];
-		g.sfmt = uint32_t(dims[6 * i + 3]), g.sw = uint32_t(dims[6 * i + 4]), g.sh = uint32_t(dims[6 * i + 5]);
+		g.sfmt = uint32_t(dims[7 * i + 3]), g.sw = uint32_t(dims[7 * i + 4]), g.sh = uint32_t(dims[7 * i + 5]);
 	}
 	s_goopN.store(n);
 }

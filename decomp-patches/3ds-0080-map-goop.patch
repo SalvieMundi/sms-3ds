@@ -1,6 +1,6 @@
 --- a/src/Map/PollutionManager.cpp	2026-12-19 22:40:40.495079890 -0500
-+++ b/src/Map/PollutionManager.cpp	2026-12-19 22:53:30.732725915 -0500
-@@ -239,3 +239,43 @@
++++ b/src/Map/PollutionManager.cpp	2026-12-19 23:05:51.785766612 -0500
+@@ -239,3 +239,45 @@
  {
  	gpPollution = this;
  }
@@ -8,7 +8,8 @@
 +#if defined(__3DS__)
 +// The stage map's goop (source_game/mapview_3ds.cpp): the flat goop layers (plane types 0 and 1: ground
 +// and water; the rest are walls), each its bounds (min x, min z, texel size, height offset), sizes (log2
-+// width, log2 height, type, and its surface texture's GX format, width and height), how much goop it holds,
++// width, log2 height, type, its surface texture's GX format, width and height, and the strength its goop
++// counts from), how much goop it holds,
 +// and its goop, height and surface bytes (goop and height one a texel, in the GameCube's 8x4 tiles; height
 +// = offset + byte * texel size, 255 none; surface null when it has none).
 +extern "C" int SMS3DS_MapGoop(float* geo, int* dims, const unsigned char** bytes, unsigned* degree, int max)
@@ -25,9 +26,9 @@
 +		if (!L || !L->mPollutionMap)
 +			continue;
 +		geo[4 * n] = L->mMinX, geo[4 * n + 1] = L->mMinZ, geo[4 * n + 2] = info->mTexelSize, geo[4 * n + 3] = info->mVerticalOffset;
-+		dims[6 * n] = info->mLog2Width, dims[6 * n + 1] = info->mLog2Height, dims[6 * n + 2] = info->mPollutionType;
++		dims[7 * n] = info->mLog2Width, dims[7 * n + 1] = info->mLog2Height, dims[7 * n + 2] = info->mPollutionType;
 +		bytes[3 * n] = L->mPollutionMap, bytes[3 * n + 1] = info->mHeightMap, bytes[3 * n + 2] = nullptr;
-+		dims[6 * n + 3] = dims[6 * n + 4] = dims[6 * n + 5] = 0;
++		dims[7 * n + 3] = dims[7 * n + 4] = dims[7 * n + 5] = 0;
 +		// the goop's surface: the layer model's first texture other than the goop map (its colour)
 +		if (J3DTexture* tx = L->getModelData()->getTexture())
 +			for (int t = 0; t < tx->getNum(); t++) {
@@ -35,10 +36,11 @@
 +				const u8* data = (const u8*)r + r->imageDataOffset;
 +				if (data == L->mPollutionMap || r->format <= 2)  // (the map, and one-channel ones: I4, I8, IA4)
 +					continue;
-+				bytes[3 * n + 2] = data, dims[6 * n + 3] = r->format, dims[6 * n + 4] = r->width, dims[6 * n + 5] = r->height;
++				bytes[3 * n + 2] = data, dims[7 * n + 3] = r->format, dims[7 * n + 4] = r->width, dims[7 * n + 5] = r->height;
 +				break;
 +			}
 +		degree[n] = L->getPollutionDegree();
++		dims[7 * n + 6] = L->mPollutedThreshold;  // (the goop shows from this strength on, as the game counts it)
 +		n++;
 +	}
 +	return n;
