@@ -413,7 +413,7 @@ bool goopAt(float x, float z) {
 // in alpha, repeating; laid twice over the water (two layers crossing, scrolling), through its mask, each
 // at kWaterAlpha of the map's strength. s_waterFull: the mask of a block that is water all over.
 constexpr int kWaterPats = TEXPREP_WATER_COUNT;
-constexpr uint32_t kWaterAlpha = 64;  // of 256 (3/8 read as too bright)
+constexpr uint32_t kWaterAlpha = 54;  // of 256 (3/8 read as too bright, 1/4 a little strong)
 constexpr float kWaterTile = 96.f;  // the pattern repeats once every this many pixels of the map
 C3D_Tex s_waterPat[kWaterPats];
 bool s_waterPatOk;

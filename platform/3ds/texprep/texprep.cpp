@@ -1009,6 +1009,24 @@ const char* texprepWater(const char* iso, const char* dir) {
 	waterStretch(warp, 1.3f), waterStretch(noise, 1.4f);
 	pat[0].resize(size_t(S) * S);
 	for (size_t i = 0; i < pat[0].size(); i++) pat[0][i] = uint8_t((warp[i] * 2u + noise[i]) / 3u);
+	// and the shimmer: short bright glints scattered over it (the sparkle on the game's water), each its
+	// own place, length, tilt and brightness, from a fixed seed (the same file each time); a bright pixel
+	// with a soft one above and below, fading at its ends; wrapping, so it tiles
+	uint32_t seed = 0x5EA5u;
+	auto rnd = [&seed](int n) { seed = seed * 1103515245u + 12345u; return int((seed >> 16) % uint32_t(n)); };
+	for (int g = 0; g < 11; g++) {
+		const int gx = rnd(S), gy = rnd(S), len = 3 + rnd(8), peak = 230 + rnd(26);
+		const float tilt = float(rnd(5) - 2) * 0.12f;
+		for (int t = 0; t < len; t++) {
+			const float edge = std::min(t + 1, len - t) / 2.f;  // (dimmer at the ends)
+			const int bright = int(float(peak) * std::min(1.f, 0.65f + 0.3f * edge));
+			const int x = (gx + t) % S, yc = gy + int(floorf(tilt * float(t) + .5f));
+			for (int dy = -1; dy <= 1; dy++) {
+				uint8_t& v = pat[0][size_t((yc + dy + S) % S) * S + x];
+				v = std::max<uint8_t>(v, uint8_t(dy ? bright * 3 / 4 : bright));
+			}
+		}
+	}
 	std::vector<uint8_t> out(size_t(S) * S * 4 * TEXPREP_WATER_COUNT, 255);
 	for (int m = 0; m < TEXPREP_WATER_COUNT; m++)
 		for (size_t i = 0; i < size_t(S) * S; i++) out[(size_t(m) * S * S + i) * 4 + 3] = pat[m][i];

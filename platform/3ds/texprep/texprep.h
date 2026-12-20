@@ -137,7 +137,7 @@ const char* texprepMarkers(const char* iso, const char* dir);
 #define TEXPREP_WATER_COUNT 1
 #define TEXPREP_WATER_SIDE 64
 #define TEXPREP_WATER_NAME "water.bin"
-#define TEXPREP_WATER_VERSION 3
+#define TEXPREP_WATER_VERSION 6
 struct TexprepWaterHeader {
 	char magic[4];  // "WTRS"
 	uint32_t version, count;
