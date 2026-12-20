@@ -241,11 +241,12 @@ volatile int s_layer;         // the layer he stands in
 // The shines out in the stage, from the game thread each frame of free play (a torn read misplaces
 // a marker for a frame); prepare copies them for the paint
 // The marked objects (decomp patch 3ds-0079), as the game thread last gave them: places and kinds
-// The movers where they are now (the game thread's, SMS3DS_MapMoversLive): 5 each, x y z, yaw in degrees
-// (-1000: not shown) and tint (0xRRGGBB in the float's bits), in the stage's list's order (its layers' movers
-// one after another)
+// The movers where they are now (the game thread's, SMS3DS_MapMoversLive): 6 each, x y z, yaw in degrees
+// (-1000: not shown), tint (0xRRGGBB in the float's bits) and size against the placed one, in the stage's
+// list's order (its layers' movers one after another)
+constexpr int kMoverF = 6;
 constexpr int kMoversMax = 128;
-volatile float s_moverLive[5 * kMoversMax];
+volatile float s_moverLive[kMoverF * kMoversMax];
 volatile int s_moverN;
 // The render thread's: the sheet of the layer whose movers were last drawn, as a texture
 C3D_Tex s_moverTex;
@@ -596,6 +597,7 @@ struct PaintState {
 		uint8_t spotKind[kSpotsMax];
 		int nMover;
 		float mover[3 * kMoversMax];  // its origin on the screen, and its yaw (radians)
+		float moverScale[kMoversMax];  // its size against its sprite's
 		int moverSprite[kMoversMax];
 		uint32_t moverTint[kMoversMax];  // 0xRRGGBB00
 		float moverY[kMoversMax];        // its top's height: drawn lowest first, so a higher one passes over (a
@@ -743,23 +745,26 @@ int prepare() {
 		for (size_t i = 0; i < L.moverSprite.size(); i++) {
 			const int g = L.moverBase + int(i);
 			if (g >= nm) break;
-			const float yaw = s_moverLive[5 * g + 3];
+			const float yaw = s_moverLive[kMoverF * g + 3];
 			if (yaw <= -999.f) continue;
-			const float x = s_moverLive[5 * g], y = s_moverLive[5 * g + 1], z = s_moverLive[5 * g + 2];
+			const float x = s_moverLive[kMoverF * g], y = s_moverLive[kMoverF * g + 1], z = s_moverLive[kMoverF * g + 2];
 			uint32_t tint;
 			{
-				const float t = s_moverLive[5 * g + 4];
+				const float t = s_moverLive[kMoverF * g + 4];
 				memcpy(&tint, &t, 4);
 			}
 			if (y < L.yLo || y >= L.yHi) continue;
 			const Layer::Sprite& sp = L.sprites[size_t(L.moverSprite[i])];
-			const float reach = float(sp.w + sp.h);
+			const float reach = float(sp.w + sp.h) * 4.f;
 			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
 			if (sx < -reach || sy < -reach || sx > kScreenW + reach || sy > kScreenH + reach) continue;
 			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
 			S.moverSprite[S.nMover] = L.moverSprite[i];
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
-			S.moverY[S.nMover] = y + sp.top;
+			const float scale = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 5])));
+			S.moverScale[S.nMover] = scale;
+			hm = (hm ^ uint32_t(int32_t(scale * 64.f))) * 16777619u;
+			S.moverY[S.nMover] = y + sp.top * scale;
 			hm = (hm ^ tint) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(yaw * 4.f))) * 16777619u;
@@ -910,7 +915,8 @@ void paintNow() {
 					const int i = order[oi];
 					const Layer::Sprite& sp = L.sprites[size_t(S.moverSprite[i])];
 					if (sp.x + sp.w > TW || sp.y + sp.h > TH) continue;  // (past a 1024-texel sheet)
-					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], c = cosf(S.mover[3 * i + 2]), sn = sinf(S.mover[3 * i + 2]);
+					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], m = S.moverScale[i];
+					const float c = cosf(S.mover[3 * i + 2]) * m, sn = sinf(S.mover[3 * i + 2]) * m;
 					const float lx[4] = {-sp.ox, sp.w - sp.ox, sp.w - sp.ox, -sp.ox}, lz[4] = {-sp.oy, -sp.oy, sp.h - sp.oy, sp.h - sp.oy};
 					float qx[4], qy[4], qu[4], qv[4];
 					for (int k = 0; k < 4; k++) {
@@ -1011,7 +1017,7 @@ extern "C" int SMS3DS_MapMoverPlaces(float* xz, int max) {
 extern "C" void SMS3DS_MapMoversLive(const float* live, int n) {
 	n = std::min(std::max(n, 0), kMoversMax);
 	if (n < s_moverN) s_moverN = n;
-	for (int i = 0; i < 5 * n; i++) s_moverLive[i] = live[i];
+	for (int i = 0; i < kMoverF * n; i++) s_moverLive[i] = live[i];
 	s_moverN = n;
 }
 // The game thread, each frame of play (main.cpp, from SMS3DS_MapGoop); n 0 at a stage clear

@@ -1,15 +1,16 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-20 00:49:24.372719355 -0500
-@@ -1,5 +1,8 @@
++++ b/src/MoveBG/Item.cpp	2026-12-20 00:57:29.866685695 -0500
+@@ -1,5 +1,9 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
 +#include <MoveBG/MapObjManager.hpp>
 +#include <MoveBG/MapObjRailBlock.hpp>
++#include <MoveBG/MapObjTree.hpp>
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +984,249 @@
+@@ -981,8 +985,254 @@
  	mMActor = result;
  }
  
@@ -103,11 +104,12 @@
 +}
 +
 +// The game thread, each frame of free play (main.cpp): placed (x, z pairs, n of them) the map's movers as
-+// its pack has them; out (5 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
-+// hidden) and its tint (0xRRGGBB in the float's bits; white for none). Matched again whenever n changes (the
++// its pack has them; out (6 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
++// hidden), its tint (0xRRGGBB in the float's bits; white for none) and its size against its placing's. Matched again whenever n changes (the
 +// map read after the first frame).
 +extern "C" void* _ZTV10TRollBlock[];
 +extern "C" void* _ZTV10TWoodBlock[];
++extern "C" void* _ZTV16TMapObjTreeScale[];
 +extern "C" int SMS3DS_MapMovers(const float* placed, int n, float* out)
 +{
 +	if (n > kMoversMax)
@@ -141,15 +143,19 @@
 +	}
 +	for (int i = 0; i < n; i++) {
 +		const TMapObjBase* o = s_3dsMover[i];
-+		float* r = out + 5 * i;
-+		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN)) {
++		float* r = out + 6 * i;
++		const void* vt = o ? *(void* const*)o : nullptr;
++		// (a tree in goop: small, its shapes hidden, until the goop is washed off and it grows back)
++		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN) ||
++		    (vt == &_ZTV16TMapObjTreeScale[2] && o->mState == TMapObjTreeScale::STATE_SMALL)) {
 +			r[3] = -1000.0f;
 +			continue;
 +		}
 +		r[0] = o->mPosition.x, r[1] = o->mPosition.y, r[2] = o->mPosition.z;
 +		r[3] = o->mRotation.y;
 +		u32 tint = 0xFFFFFF;
-+		const void* vt = *(void* const*)o;
++		// its size against its placing's (a tree growing back; the sprite is drawn at the placed size)
++		r[5] = o->mInitialScaling.x > 0.0f ? o->mScaling.x / o->mInitialScaling.x : 1.0f;
 +		// a spinning board turns about its model's own z (TRollBlock::calcRootMatrix); stood on edge by its
 +		// placing (x 90) that axis points down, and its spin turns it about the vertical, the other way
 +		if (vt == &_ZTV10TRollBlock[2] && o->mInitialRotation.x > 45.0f && o->mInitialRotation.x < 135.0f)
