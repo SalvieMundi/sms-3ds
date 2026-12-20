@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-20 00:57:29.866685695 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-20 01:30:31.452316606 -0500
 @@ -1,5 +1,9 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
@@ -10,7 +10,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +985,254 @@
+@@ -981,8 +985,278 @@
  	mMActor = result;
  }
  
@@ -104,8 +104,9 @@
 +}
 +
 +// The game thread, each frame of free play (main.cpp): placed (x, z pairs, n of them) the map's movers as
-+// its pack has them; out (6 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
-+// hidden), its tint (0xRRGGBB in the float's bits; white for none) and its size against its placing's. Matched again whenever n changes (the
++// its pack has them; out (7 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
++// hidden), its tint (0xRRGGBB in the float's bits; white for none) and its size against its placing's, along
++// its own x and then its own z. Matched again whenever n changes (the
 +// map read after the first frame).
 +extern "C" void* _ZTV10TRollBlock[];
 +extern "C" void* _ZTV10TWoodBlock[];
@@ -119,6 +120,18 @@
 +		int found = 0;
 +		for (int i = 0; i < n; i++) {
 +			s_3dsMover[i] = nullptr;
++			// a Sand Bird body block (x NaN): the z-th block the bird made, in order
++			if (placed[2 * i] != placed[2 * i]) {
++				for (int k = 0, nth = int(placed[2 * i + 1]); k < s_3dsSeenN; k++) {
++					const TMapObjData* md = s_3dsSeen[k]->getMapObjData();
++					if (md && md->unk0 && strcmp(md->unk0, "SandBirdBlock") == 0 && nth-- == 0) {
++						s_3dsMover[i] = s_3dsSeen[k];
++						break;
++					}
++				}
++				found += s_3dsMover[i] != nullptr;
++				continue;
++			}
 +			f32 best = 30.0f * 30.0f;
 +			// the managers' objects first (map objects; items: 1-ups, chili peppers); then, for one none of
 +			// them has, every map object made this stage (trees join no manager; but a mover's parts and
@@ -143,7 +156,7 @@
 +	}
 +	for (int i = 0; i < n; i++) {
 +		const TMapObjBase* o = s_3dsMover[i];
-+		float* r = out + 6 * i;
++		float* r = out + 7 * i;
 +		const void* vt = o ? *(void* const*)o : nullptr;
 +		// (a tree in goop: small, its shapes hidden, until the goop is washed off and it grows back)
 +		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN) ||
@@ -156,6 +169,17 @@
 +		u32 tint = 0xFFFFFF;
 +		// its size against its placing's (a tree growing back; the sprite is drawn at the placed size)
 +		r[5] = o->mInitialScaling.x > 0.0f ? o->mScaling.x / o->mInitialScaling.x : 1.0f;
++		r[6] = r[5];
++		// a Sand Bird body block: turned and sized by the bird's animated joint, whose matrix TJointCoin::control
++		// puts on its model (its own rotation and scaling stay put); stretched more one way than the other, so
++		// its sizes along its own x and z, and its turn about the vertical, from the matrix's columns (a turn
++		// about y puts x on (cos, 0, -sin)). The pack draws it at size 1.
++		if (o->mMActor && o->getMapObjData() && o->getMapObjData()->unk0 && strcmp(o->getMapObjData()->unk0, "SandBirdBlock") == 0) {
++			MtxPtr m = const_cast<TMapObjBase*>(o)->getModel()->getAnmMtx(0);
++			r[5] = sqrtf(m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]);
++			r[6] = sqrtf(m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]);
++			r[3] = atan2f(-m[2][0], m[0][0]) * (180.0f / 3.14159265f);
++		}
 +		// a spinning board turns about its model's own z (TRollBlock::calcRootMatrix); stood on edge by its
 +		// placing (x 90) that axis points down, and its spin turns it about the vertical, the other way
 +		if (vt == &_ZTV10TRollBlock[2] && o->mInitialRotation.x > 45.0f && o->mInitialRotation.x < 135.0f)

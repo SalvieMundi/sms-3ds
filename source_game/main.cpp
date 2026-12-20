@@ -441,7 +441,7 @@ extern "C" void SMS3DS_StageFrame(void)
 			static const u8* goopBytes[3 * 16];
 			static unsigned goopDegree[16];
 			SMS3DS_MapGoopSet(goopGeo, goopDims, goopBytes, goopDegree, SMS3DS_MapGoop(goopGeo, goopDims, goopBytes, goopDegree, 16));
-			static float moverXz[2 * 128], moverLive[6 * 128];  // the moving objects the map draws
+			static float moverXz[2 * 128], moverLive[7 * 128];  // the moving objects the map draws
 			const int nm = SMS3DS_MapMoverPlaces(moverXz, 128);
 			SMS3DS_MapMoversLive(moverLive, SMS3DS_MapMovers(moverXz, nm, moverLive));
 		}

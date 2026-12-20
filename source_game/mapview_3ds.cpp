@@ -173,6 +173,7 @@ bool loadLayer(const char* name, Layer& L) {
 		const std::string text(all.begin() + long(sheet), all.end());
 		std::vector<std::string> kinds;
 		size_t at = 0;
+		int birdBlocks = 0;
 		while (at < text.size()) {
 			size_t end = text.find('\n', at);
 			if (end == std::string::npos) end = text.size();
@@ -185,6 +186,10 @@ bool loadLayer(const char* name, Layer& L) {
 				kinds.push_back(kind);
 				L.sprites.push_back({uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h), a, b, top});
 			} else if (sscanf(ln.c_str(), "placed %63s %f %f %f", kind, &a, &b, &c) == 4) {
+				// the Sand Bird's body blocks start nowhere near their joints' rest places: matched by their
+				// order instead (the game makes them in joint order, the pack lists them so), told by an x
+				// of NaN and the block's number for z
+				if (strcmp(kind, "sandbirdblock") == 0) a = NAN, b = float(birdBlocks++);
 				for (size_t k = 0; k < kinds.size(); k++)
 					if (kinds[k] == kind) {
 						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
@@ -241,10 +246,11 @@ volatile int s_layer;         // the layer he stands in
 // The shines out in the stage, from the game thread each frame of free play (a torn read misplaces
 // a marker for a frame); prepare copies them for the paint
 // The marked objects (decomp patch 3ds-0079), as the game thread last gave them: places and kinds
-// The movers where they are now (the game thread's, SMS3DS_MapMoversLive): 6 each, x y z, yaw in degrees
-// (-1000: not shown), tint (0xRRGGBB in the float's bits) and size against the placed one, in the stage's
+// The movers where they are now (the game thread's, SMS3DS_MapMoversLive): 7 each, x y z, yaw in degrees
+// (-1000: not shown), tint (0xRRGGBB in the float's bits) and size against the placed one along its own x, then
+// its own z, in the stage's
 // list's order (its layers' movers one after another)
-constexpr int kMoverF = 6;
+constexpr int kMoverF = 7;  // x, y, z, yaw, tint, size across (its x), size down (its z)
 constexpr int kMoversMax = 128;
 volatile float s_moverLive[kMoverF * kMoversMax];
 volatile int s_moverN;
@@ -597,7 +603,7 @@ struct PaintState {
 		uint8_t spotKind[kSpotsMax];
 		int nMover;
 		float mover[3 * kMoversMax];  // its origin on the screen, and its yaw (radians)
-		float moverScale[kMoversMax];  // its size against its sprite's
+		float moverScale[2 * kMoversMax];  // its size against its sprite's, along its own x and z (a stretched block)
 		int moverSprite[kMoversMax];
 		uint32_t moverTint[kMoversMax];  // 0xRRGGBB00
 		float moverY[kMoversMax];        // its top's height: drawn lowest first, so a higher one passes over (a
@@ -762,8 +768,10 @@ int prepare() {
 			S.moverSprite[S.nMover] = L.moverSprite[i];
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
 			const float scale = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 5])));
-			S.moverScale[S.nMover] = scale;
+			const float scaleZ = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 6])));
+			S.moverScale[2 * S.nMover] = scale, S.moverScale[2 * S.nMover + 1] = scaleZ;
 			hm = (hm ^ uint32_t(int32_t(scale * 64.f))) * 16777619u;
+			hm = (hm ^ uint32_t(int32_t(scaleZ * 64.f))) * 16777619u;
 			S.moverY[S.nMover] = y + sp.top * scale;
 			hm = (hm ^ tint) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
@@ -915,12 +923,13 @@ void paintNow() {
 					const int i = order[oi];
 					const Layer::Sprite& sp = L.sprites[size_t(S.moverSprite[i])];
 					if (sp.x + sp.w > TW || sp.y + sp.h > TH) continue;  // (past a 1024-texel sheet)
-					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], m = S.moverScale[i];
-					const float c = cosf(S.mover[3 * i + 2]) * m, sn = sinf(S.mover[3 * i + 2]) * m;
+					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], mx = S.moverScale[2 * i], mz = S.moverScale[2 * i + 1];
+					const float c = cosf(S.mover[3 * i + 2]), sn = sinf(S.mover[3 * i + 2]);
 					const float lx[4] = {-sp.ox, sp.w - sp.ox, sp.w - sp.ox, -sp.ox}, lz[4] = {-sp.oy, -sp.oy, sp.h - sp.oy, sp.h - sp.oy};
 					float qx[4], qy[4], qu[4], qv[4];
 					for (int k = 0; k < 4; k++) {
-						qx[k] = cx + lx[k] * c + lz[k] * sn, qy[k] = cy - lx[k] * sn + lz[k] * c;
+						const float ax = lx[k] * mx, az = lz[k] * mz;
+						qx[k] = cx + ax * c + az * sn, qy[k] = cy - ax * sn + az * c;
 						qu[k] = (sp.x + lx[k] + sp.ox) / TW, qv[k] = 1.f - (sp.y + lz[k] + sp.oy) / TH;
 					}
 					const int o[6] = {0, 1, 2, 0, 2, 3};

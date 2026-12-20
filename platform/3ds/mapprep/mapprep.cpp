@@ -1852,9 +1852,24 @@ static void builtInObjTable() {
 }
 
 // ---------------------------------------------------------------- scene.bin placements
+// A model's joint names, by joint index (JNT1's name table)
+static std::vector<std::string> jointNames(const View& file) {
+	std::vector<std::string> out;
+	auto sec = j3dSections(file);
+	const uint8_t* jnt = sec["JNT1"];
+	if (!jnt) return out;
+	const uint32_t nj = be16(jnt + 8);
+	const uint8_t* tab = jnt + be32(jnt + 0x14);
+	const uint32_t n = be16(tab);
+	for (uint32_t i = 0; i < nj && i < n; i++) out.emplace_back((const char*)(tab + be16(tab + 4 + i * 4 + 2)));
+	return out;
+}
 struct Placed {
 	std::string type, key, rail;  // rail: the path a rail object follows ("(null)" or empty: none)
 	float pos[3], rot[3], scl[3];
+	// a wooden or Yoshi-egg block's colour, its model's TEVREG0 tint (TWoodBlock::load): red, green and blue as
+	// the last three s32 of the object's data (after a float of the lift's); 0xFFFFFF: none
+	uint32_t tint = 0xFFFFFF;
 };
 // What the map marks with icons or leaves out: pickups, characters, enemies, effects.
 // Objects that move around (not only spin or sway in place): left out of the map picture and drawn by
@@ -1982,6 +1997,10 @@ static void scanScene(const View& d, std::vector<Placed>& out) {
 					if (k == 3) p.key.assign((const char*)&d[r + 2], l);
 					if (k == 4) p.rail.assign((const char*)&d[r + 2], l);
 					r += 2 + l;
+				}
+				if ((type == "WoodBlock" || type == "YoshiBlock") && r + 12 <= nodeEnd) {
+					const uint8_t* c = &d[nodeEnd - 12];
+					p.tint = uint32_t(be32(c) & 0xFF) << 16 | uint32_t(be32(c + 4) & 0xFF) << 8 | (be32(c + 8) & 0xFF);
 				}
 				bool sane = true;
 				for (int k = 0; k < 3; k++) sane &= fabsf(p.pos[k]) < 1e6f && p.scl[k] > 0.001f && p.scl[k] < 1000.f;
@@ -2866,7 +2885,34 @@ static int makeMap(int argc, char** argv) {
 		auto lowerFind = [&](const std::string& lp) -> const View* { auto f = lower.find(lp); return f == lower.end() ? nullptr : f->second; };
 		const View* stageBmt = lowerFind("/mapobj/" + stagePrefix + ".bmt");
 		for (const Placed& o : objs) {
-			if (getenv("MAPPREP_ALLOBJS")) fprintf(stderr, "  placed %s/%s%s rail '%s' at %.0f %.0f %.0f rot %.0f %.0f %.0f scale %.2f %.2f %.2f\n", o.type.c_str(), o.key.c_str(), skipType(o.type) ? " (skipped)" : "", o.rail.c_str(), o.pos[0], o.pos[1], o.pos[2], o.rot[0], o.rot[1], o.rot[2], o.scl[0], o.scl[1], o.scl[2]);
+			if (getenv("MAPPREP_ALLOBJS")) fprintf(stderr, "  placed %s/%s%s rail '%s' at %.0f %.0f %.0f rot %.0f %.0f %.0f scale %.2f %.2f %.2f tint %06x\n", o.type.c_str(), o.key.c_str(), skipType(o.type) ? " (skipped)" : "", o.rail.c_str(), o.pos[0], o.pos[1], o.pos[2], o.rot[0], o.rot[1], o.rot[2], o.scl[0], o.scl[1], o.scl[2], o.tint);
+			// (by the user's choice) the Sand Bird's body: the game makes a sand block at each of the bird model's
+			// joints whose name has no "none" and names no coin (TSandBird::makeObjFromJointName), so each is a
+			// mover, placed at its joint in the bird's rest pose
+			if (o.type == "SandBird") {
+				const View* bm = lowerFind("/mapobj/sandbird.bmd");
+				const View* blk = lowerFind("/mapobj/sandbirdblock.bmd");
+				int blocks = 0;
+				if (bm && blk) {
+					const float dg = 32768.f / 180.f;
+					const Mtx root = srt(o.scl[0], o.scl[1], o.scl[2], int16_t(o.rot[0] * dg), int16_t(o.rot[1] * dg), int16_t(o.rot[2] * dg), o.pos[0], o.pos[1], o.pos[2]);
+					Model scratch;
+					std::vector<Mtx> joints;
+					const std::vector<std::string> names = jointNames(*bm);
+					if (loadModel(*bm, scratch, root, stageBmt, nullptr, &joints))
+						for (size_t j = 0; j < joints.size() && j < names.size(); j++) {
+							const std::string& nm = names[j];
+							if (nm.find("none") != std::string::npos || nm.find("coin") != std::string::npos || nm.find("dust") != std::string::npos) continue;
+							Mover mv;
+							mv.kind = "sandbirdblock", mv.model = blk, mv.bmt = stageBmt;
+							mv.scl[0] = mv.scl[1] = mv.scl[2] = 1;
+							mv.x = joints[j].m[0][3], mv.z = joints[j].m[2][3], mv.yaw = o.rot[1];
+							movers.push_back(mv), blocks++;
+						}
+				}
+				fprintf(stderr, "sand bird: %d blocks (%s, %s)\n", blocks, bm ? "bird" : "no bird model", blk ? "block" : "no block model");
+				continue;
+			}
 			if ((skipType(o.type) && !isMover(o.type, o.rail, o.key)) || getenv("MAPPREP_NOOBJ")) continue;
 			// the roulette arena's red peppers sit out on the void, where the map shows nothing else
 			if (o.type == "ResetFruit" && strcmp(argv[2], "delfinoBoss") == 0) continue;
@@ -2906,8 +2952,14 @@ static int makeMap(int argc, char** argv) {
 			}
 			g_modelName = b->first;
 			std::vector<Mtx> joints;
+			const size_t triFirst = M.tris.size();
 			if (loadModel(*b->second, M, root, bmt, nullptr, &joints)) {
 				drawn++;
+				// its colour, as the game tints the model (a green block stays green on the map)
+				if (o.tint != 0xFFFFFF)
+					for (size_t i = triFirst; i < M.tris.size(); i++)
+						for (int k = 0; k < 3; k++)
+							M.tris[i].mat[k] = uint8_t((M.tris[i].mat[k] * ((o.tint >> (16 - 8 * k)) & 0xFF) + 127) / 255);
 				if (o.type == "FerrisWheel") {
 					// its gondolas (TFerrisWheel::initMapObj): one per joint after the wheel's root, each riding
 					// its joint round the wheel, so movers
@@ -3030,6 +3082,14 @@ static int makeMap(int argc, char** argv) {
 					fprintf(stderr, "framed on its objects: x %.0f..%.0f, z %.0f..%.0f\n", lo[0], hi[0], lo[2], hi[2]);
 				}
 			}
+		}
+		// (by the user's choice) the Sand Bird's course: Mario rides the bird far out over the sea from the round
+		// platform the map would frame alone. The bird's route is in its code, not the scene file: the frame is
+		// a fixed box around every place Mario was seen riding it (Azahar runs, 2026-12-20: x 5596..12659,
+		// z -5019..4000) and the clouds it flies among (x -6900..7700, z -7000..4000), with room to spare.
+		if (strcmp(argv[2], "mam_ex1") == 0) {
+			lo[0] = fminf(lo[0], -8000.f), hi[0] = fmaxf(hi[0], 14000.f), lo[2] = fminf(lo[2], -8000.f), hi[2] = fmaxf(hi[2], 6000.f);
+			fprintf(stderr, "framed on the bird's flight: x %.0f..%.0f, z %.0f..%.0f\n", lo[0], hi[0], lo[2], hi[2]);
 		}
 		const float pad = 0.04f * fmaxf(hi[0] - lo[0], hi[2] - lo[2]);
 		lo[0] -= pad, hi[0] += pad, lo[2] -= pad, hi[2] += pad;
