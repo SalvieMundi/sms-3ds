@@ -55,6 +55,7 @@ struct Layer {
 	struct Sprite {
 		uint16_t x, y, w, h;
 		float ox, oy;  // the object's origin in the sprite
+		float top;     // its highest point over its origin (world units)
 	};
 	std::vector<uint8_t> moverSheet;  // RGBA8, rows top first
 	uint16_t moverW = 0, moverH = 0;
@@ -179,10 +180,10 @@ bool loadLayer(const char* name, Layer& L) {
 			at = end + 1;
 			char kind[64];
 			int x, y, w, h;
-			float a, b, c;
-			if (sscanf(ln.c_str(), "sprite %63s %d %d %d %d %f %f", kind, &x, &y, &w, &h, &a, &b) == 7) {
+			float a, b, c, top = 0;
+			if (sscanf(ln.c_str(), "sprite %63s %d %d %d %d %f %f %f", kind, &x, &y, &w, &h, &a, &b, &top) >= 7) {
 				kinds.push_back(kind);
-				L.sprites.push_back({uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h), a, b});
+				L.sprites.push_back({uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h), a, b, top});
 			} else if (sscanf(ln.c_str(), "placed %63s %f %f %f", kind, &a, &b, &c) == 4) {
 				for (size_t k = 0; k < kinds.size(); k++)
 					if (kinds[k] == kind) {
@@ -597,7 +598,8 @@ struct PaintState {
 		float mover[3 * kMoversMax];  // its origin on the screen, and its yaw (radians)
 		int moverSprite[kMoversMax];
 		uint32_t moverTint[kMoversMax];  // 0xRRGGBB00
-		float moverY[kMoversMax];        // its height: drawn lowest first, so a higher one passes over
+		float moverY[kMoversMax];        // its top's height: drawn lowest first, so a higher one passes over (a
+		                                 // platform under a tree's crown, a pepper on a platform)
 	} st[2];
 };
 PaintState s_ps;
@@ -757,7 +759,7 @@ int prepare() {
 			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
 			S.moverSprite[S.nMover] = L.moverSprite[i];
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
-			S.moverY[S.nMover] = y;
+			S.moverY[S.nMover] = y + sp.top;
 			hm = (hm ^ tint) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(yaw * 4.f))) * 16777619u;

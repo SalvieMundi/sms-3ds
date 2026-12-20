@@ -1900,9 +1900,15 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 		return true;
 	// the Yoshi-egg blocks move, turn, change colour and vanish; sand blocks erode away and come back
 	static const char* const movers[] = {"LeafBoat", "MuddyBoat", "Viking", "RideCloud", "BiaTurnBridge", "RiccoLog", "NormalLift", "RollBlock", "Lift",
-	                                     "YoshiBlock", "SandBlock"};
+	                                     "YoshiBlock", "SandBlock",
+	                                     // (by the user's choice) not moving, but drawn as sprites so a mover can pass
+	                                     // under them (a tree's crown over a platform) or they come and go: trees, 1-ups,
+	                                     // nails, the blocks broken by a ground pound or the Rocket Nozzle
+	                                     "Palm", "BananaTree", "MapObjTree", "Mushroom1up", "MapObjNail", "SuperHipDropBlock"};
 	for (const char* k : movers)
 		if (t.find(k) != std::string::npos) return true;
+	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
+	if (t == "ResetFruit" && key == "RedPepper") return true;
 	return false;
 }
 static bool skipType(const std::string& t) {
@@ -1925,7 +1931,10 @@ static bool skipType(const std::string& t) {
 	                                   // episode to episode, so no map shows them
 	                                   "WoodBox",
 	                                   // Gelato's grey sand castle (by the user's eye: not for the map)
-	                                   "SandCastle"};
+	                                   "SandCastle",
+	                                   // marked on the map (markers), so left out of its picture: nozzle boxes, fruits
+	                                   // (a chili pepper is a mover), Yoshi eggs
+	                                   "NozzleBox", "ResetFruit", "EggYoshi"};
 	for (const char* k : skip)
 		if (t.find(k) != std::string::npos) return true;
 	return false;
@@ -2858,7 +2867,7 @@ static int makeMap(int argc, char** argv) {
 		const View* stageBmt = lowerFind("/mapobj/" + stagePrefix + ".bmt");
 		for (const Placed& o : objs) {
 			if (getenv("MAPPREP_ALLOBJS")) fprintf(stderr, "  placed %s/%s%s rail '%s' at %.0f %.0f %.0f rot %.0f %.0f %.0f scale %.2f %.2f %.2f\n", o.type.c_str(), o.key.c_str(), skipType(o.type) ? " (skipped)" : "", o.rail.c_str(), o.pos[0], o.pos[1], o.pos[2], o.rot[0], o.rot[1], o.rot[2], o.scl[0], o.scl[1], o.scl[2]);
-			if (skipType(o.type) || getenv("MAPPREP_NOOBJ")) continue;
+			if ((skipType(o.type) && !isMover(o.type, o.rail, o.key)) || getenv("MAPPREP_NOOBJ")) continue;
 			// the roulette arena's red peppers sit out on the void, where the map shows nothing else
 			if (o.type == "ResetFruit" && strcmp(argv[2], "delfinoBoss") == 0) continue;
 			if (const char* only = getenv("MAPPREP_ONLYOBJ"))
@@ -4737,6 +4746,7 @@ static int makeMap(int argc, char** argv) {
 		struct Sprite {
 			Image img;
 			float px, pz;  // the origin's pixel in the sprite
+			float top = 0;  // its highest point over its origin (world units): the map sorts movers by it
 			int sx = 0, sy = 0;
 		};
 		std::map<std::string, Sprite> sprites;
@@ -4749,10 +4759,12 @@ static int makeMap(int argc, char** argv) {
 			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t(mv.rx * dg), 0, int16_t(mv.rz * dg), 0, 0, 0), mv.bmt) ||
 			    SM.tris.empty())
 				continue;
-			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f};
+			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f}, top = -1e30f;
 			for (const Tri& t : SM.tris)
-				for (const Vert& v : t.v) a[0] = fminf(a[0], v.p[0]), a[1] = fminf(a[1], v.p[2]), z[0] = fmaxf(z[0], v.p[0]), z[1] = fmaxf(z[1], v.p[2]);
+				for (const Vert& v : t.v)
+					a[0] = fminf(a[0], v.p[0]), a[1] = fminf(a[1], v.p[2]), z[0] = fmaxf(z[0], v.p[0]), z[1] = fmaxf(z[1], v.p[2]), top = fmaxf(top, v.p[1]);
 			Sprite sp;
+			sp.top = top;
 			sp.img.w = int((z[0] - a[0]) * scale) + 2, sp.img.h = int((z[1] - a[1]) * scale) + 2;
 			sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
 			sp.img.top.assign(size_t(sp.img.w) * sp.img.h, -1e30f);
@@ -4766,18 +4778,30 @@ static int makeMap(int argc, char** argv) {
 		// the sheet: sprites side by side
 		Image sheet;
 		sheet.w = 0, sheet.h = 0;
-		for (auto& [k, sp] : sprites) sp.sx = sheet.w, sheet.w += sp.img.w + 1, sheet.h = std::max(sheet.h, sp.img.h);
+		// (in rows no wider than the 3DS's largest texture, 1024: tallest first, each row as tall as its first)
+		{
+			std::vector<Sprite*> order;
+			for (auto& [k, sp] : sprites) order.push_back(&sp);
+			std::stable_sort(order.begin(), order.end(), [](const Sprite* p, const Sprite* q) { return p->img.h > q->img.h; });
+			int x = 0, y = 0, rowH = 0;
+			for (Sprite* sp : order) {
+				if (x && x + sp->img.w > 1024) y += rowH + 1, x = 0, rowH = 0;
+				sp->sx = x, sp->sy = y, x += sp->img.w + 1, rowH = std::max(rowH, sp->img.h);
+				sheet.w = std::max(sheet.w, x), sheet.h = std::max(sheet.h, y + sp->img.h);
+			}
+		}
 		sheet.rgba.assign(size_t(sheet.w) * sheet.h * 4, 0);
 		for (auto& [k, sp] : sprites)
 			for (int y = 0; y < sp.img.h; y++)
-				memcpy(&sheet.rgba[(size_t(y) * sheet.w + sp.sx) * 4], &sp.img.rgba[size_t(y) * sp.img.w * 4], size_t(sp.img.w) * 4);
+				memcpy(&sheet.rgba[(size_t(sp.sy + y) * sheet.w + sp.sx) * 4], &sp.img.rgba[size_t(y) * sp.img.w * 4], size_t(sp.img.w) * 4);
 		const std::string base = std::string(argv[3]).substr(0, std::string(argv[3]).rfind('.'));
 		std::string manifest;
 		{
 			char ln[256];
-			manifest += "# sprite: kind x y w h originX originY (pixels in the sheet)\n";
+			manifest += "# sprite: kind x y w h originX originY (pixels in the sheet) top (world units over the origin)\n";
 			for (auto& [k, sp] : sprites)
-				snprintf(ln, sizeof ln, "sprite %s %d %d %d %d %.1f %.1f\n", k.c_str(), sp.sx, sp.sy, sp.img.w, sp.img.h, sp.px, sp.pz), manifest += ln;
+				snprintf(ln, sizeof ln, "sprite %s %d %d %d %d %.1f %.1f %.0f\n", k.c_str(), sp.sx, sp.sy, sp.img.w, sp.img.h, sp.px, sp.pz, sp.top),
+				    manifest += ln;
 			manifest += "# placed: kind worldX worldZ yawDegrees (the game uses live positions)\n";
 			for (const Mover& mv : movers) snprintf(ln, sizeof ln, "placed %s %.0f %.0f %.0f\n", mv.kind.c_str(), mv.x, mv.z, mv.yaw), manifest += ln;
 		}

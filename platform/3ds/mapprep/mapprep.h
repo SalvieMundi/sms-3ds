@@ -11,7 +11,7 @@
 //   A map: its grid, one uint64 per block, row by row: a block's hash, or MAPPREP_SOLID | its colour
 //   (0xRRGGBB) when it is one colour all over; then the water's: a hash, or 0 (dry) / 1 (all water).
 #define MAPPREP_PACK_NAME "maps.pak"
-#define MAPPREP_PACK_VERSION 4  // (2: the GPU-drawn maps, block hashes with their top bit clear; 3: Ricco Harbor's episodes regrouped; 4: movers drawn with their placed x and z turns)
+#define MAPPREP_PACK_VERSION 5  // (2: the GPU-drawn maps, block hashes with their top bit clear; 3: Ricco Harbor's episodes regrouped; 4: movers drawn with their placed x and z turns; 5: trees and more as movers, marked objects left out, sprites' tops)
 #define MAPPREP_SOLID 0x8000000000000000ull
 #define MAPPREP_BLOCK 64
 struct MapprepPackHeader {

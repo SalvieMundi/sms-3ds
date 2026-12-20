@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-20 00:20:22.119733123 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-20 00:49:24.372719355 -0500
 @@ -1,5 +1,8 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
@@ -9,7 +9,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +984,234 @@
+@@ -981,8 +984,249 @@
  	mMActor = result;
  }
  
@@ -37,9 +37,19 @@
 +static const int kMoversMax = 128;
 +static TMapObjBase* s_3dsMover[kMoversMax];
 +static int s_3dsMoverN = -1;  // (-1: not matched yet)
++// every map object made this stage (TMapObjBase::initMapObj), the trees with them: no manager lists those
++static const int kSeenMax = 2048;
++static TMapObjBase* s_3dsSeen[kSeenMax];
++static int s_3dsSeenN;
++extern "C" void SMS3DS_MapObjSeen(TMapObjBase* obj)
++{
++	if (s_3dsSeenN < kSeenMax)
++		s_3dsSeen[s_3dsSeenN++] = obj;
++}
 +extern "C" void SMS3DS_ShineListClear(void)
 +{
 +	s_3dsMoverN = -1;
++	s_3dsSeenN = 0;
 +	s_3dsShineN = 0;
 +	s_3dsMadeN = 0;
 +	for (int i = 0; i < kCoverSlots; i++)
@@ -108,8 +118,13 @@
 +		for (int i = 0; i < n; i++) {
 +			s_3dsMover[i] = nullptr;
 +			f32 best = 30.0f * 30.0f;
-+			for (int k = 0; gpMapObjManager && k < gpMapObjManager->getObjNum(); k++) {
-+				TMapObjBase* o = static_cast<TMapObjBase*>(gpMapObjManager->getObj(k));
++			// the managers' objects first (map objects; items: 1-ups, chili peppers); then, for one none of
++			// them has, every map object made this stage (trees join no manager; but a mover's parts and
++			// copies, unmanaged, can start where it does)
++			TObjManager* lists[2] = {gpMapObjManager, gpItemManager};
++			for (int pass = 0; pass < 3 && !s_3dsMover[i]; pass++)
++			for (int k = 0; pass < 2 ? lists[pass] && k < lists[pass]->getObjNum() : k < s_3dsSeenN; k++) {
++				TMapObjBase* o = pass < 2 ? static_cast<TMapObjBase*>(lists[pass]->getObj(k)) : s_3dsSeen[k];
 +				const JGeometry::TVec3<f32>& p = o->getInitialPosition();
 +				const f32 dx = p.x - placed[2 * i], dz = p.z - placed[2 * i + 1], d = dx * dx + dz * dz;
 +				if (d >= best)
@@ -265,3 +280,22 @@
  	if (mMapObjData->unkC) {
  		TIdxGroupObj* group
  		    = JDrama::TNameRefGen::search<TIdxGroupObj>(mMapObjData->unkC);
+--- a/src/MoveBG/MapObjInit.cpp	2026-12-20 00:47:09.186216798 -0500
++++ b/src/MoveBG/MapObjInit.cpp	2026-12-20 00:47:23.889051318 -0500
+@@ -11250,8 +11250,16 @@
+ 		unkE8 = 2;
+ }
+ 
++#if defined(__3DS__)
++extern "C" void SMS3DS_MapObjSeen(TMapObjBase* obj);  // Item.cpp: the map's movers
++#endif
++
+ void TMapObjBase::initMapObj()
+ {
++#if defined(__3DS__)
++	// every map object, managed or not (trees join no manager): the map's movers are found among them
++	SMS3DS_MapObjSeen(this);
++#endif
+ 	mInitialPosition = getPosition();
+ 	mInitialRotation = getRotation();
+ 	mInitialScaling  = mScaling;
