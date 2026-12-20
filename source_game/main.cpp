@@ -507,10 +507,12 @@ extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pag
                                   uint32_t* fallbackBytes);
 extern "C" uint32_t SMS3DS_SmallRegionKB(void);  // smallheap_3ds.cpp
 static void SMS3DS_MemReserveRetake(void);  // below: the out-of-heap reserve
+extern "C" void SMS3DS_AudioStageClear(void);  // audio_3ds.cpp: its ADPCM checkpoints (#216)
 extern "C" void SMS3DS_StageClear(int stage, int scenario)
 {
 	const struct mallinfo m0 = mallinfo();
 	GX3DS_StageClear();
+	SMS3DS_AudioStageClear();
 	SMS3DS_MemReserveRetake();
 	const struct mallinfo m1 = mallinfo();
 	s_clearedArea = (stage & 0xFF) << 8 | (scenario & 0xFF);

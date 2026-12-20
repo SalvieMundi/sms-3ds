@@ -39,6 +39,7 @@ void GX3DS_GetStats(uint32_t out[7]);
 int SMS3DS_AudioInit(int mode, int cycleSeconds);
 void SMS3DS_AudioSetUpdateInterval(int subframes);
 void SMS3DS_AudioExit(void);
+void SMS3DS_AudioStageClear(void);
 void port_audio_hw_setup(void* voices, uint32_t nvoices, const uint32_t* adpcm_filter);
 int port_audio_hw_render(int16_t* outA, int16_t* outB, int n, uint16_t master);
 int port_audio_out_open(void);
@@ -174,7 +175,7 @@ const u32 kYoung = 2048;       // samples: a voice heard this soon after its sta
                                // free, takes the quietest voice's channel; later ones wait for one
 const float kQuieter = 0.8f;   // ... if that voice is at most this loud, relative to the new one
 const int kRefillEvery = 4;    // DSP frames between top-ups of the buffers (sooner when nearly dry)
-const u32 kSeekExact = 4096;   // samples decoded and dropped at most to restart a voice exactly
+const u32 kSeekNear = 4096;    // samples decoded and dropped by a restart counted as near (the log)
 
 // What the audio thread wants of one voice channel (a snapshot entry).
 struct Want {
@@ -215,6 +216,8 @@ struct Feed {
 	u8 next;           // the next buffer to fill
 	u32 idx;           // the next source sample to decode
 	s32 h1, h2;        // ADPCM history
+	s8 ck;             // its wave's checkpoints (s_ck), or -1
+	bool fromLoop;     // decoding on from the loop start's stored history (a wrap or a seek there)
 	const u8* wave;    // ARAM at the wave's base
 	u32 waveBytes;     // ARAM from there to its end
 	s16* mem;          // kBufs * kBufCap samples, linear memory
@@ -436,6 +439,78 @@ void afc_frame(Feed& f, u32 fbytes, s16* out, u32 j, u32 end)
 	f.h2 = (s16)(hist >> 16);
 }
 
+// --- ADPCM checkpoints (#216): the decoder's history every kCkEvery samples of a wave, so that a voice
+// taken up partway through (seek) decodes at most kCkEvery samples, not from the wave's or loop's start.
+// ADPCM is decoded the same way every time, so a checkpoint is exact. Two paths reach a sample: from
+// the wave's start, and (past the loop start's frame) from the loop start's stored history; checkpoints
+// before the loop start's frame come from the first, the rest from the second, as seek uses them.
+// Filled by any decode of the wave, and ahead of need for long waves the audio thread follows without
+// a channel (warm requests, a little each DSP frame). All on the feeding thread; emptied by a stage
+// clear (ARAM's sounds change with the stage).
+const u32 kCkEvery = 4096;  // samples (a multiple of 16: a frame's start)
+const int kCkWaves = 64, kCkPer = 256;
+const u32 kWarmPerFrame = 1024;  // samples a DSP frame decoded ahead for warm requests
+struct CkWave {
+	u32 base, loopStart, endPos, used;
+	u16 type;
+	s16 yn1, yn2;
+	u8 looping, live, warmed;
+	s16 h[kCkPer][2];
+	u8 ok[kCkPer];
+};
+CkWave s_ck[kCkWaves];
+u32 s_ckUse;
+volatile u32 s_ckClears;  // stage clears asked for (SMS3DS_AudioStageClear)
+u32 s_ckClearsDone;
+volatile u32 s_ckHits, s_ckWarmed;
+
+bool afc_type(u16 type) { return type == 9 || type == 5; }
+// The first sample of the loop start's frame: checkpoints from there on are on the loop's path.
+u32 ck_loop_frame(const Want& w) { return w.looping && w.loopStart < w.endPos ? w.loopStart & ~15u : w.endPos; }
+
+int ck_find(const Want& w, bool make)
+{
+	if (!afc_type(w.type) || w.endPos <= 2 * kCkEvery) return -1;  // short waves seek quickly anyway
+	int lru = 0;
+	for (int i = 0; i < kCkWaves; i++) {
+		CkWave& c = s_ck[i];
+		if (c.live && c.base == w.base && c.type == w.type && c.loopStart == w.loopStart && c.endPos == w.endPos &&
+		    c.looping == (u8)w.looping && c.yn1 == w.yn1 && c.yn2 == w.yn2) {
+			c.used = ++s_ckUse;
+			return i;
+		}
+		if (!c.live || (s_ck[lru].live && c.used < s_ck[lru].used)) lru = i;
+	}
+	if (!make) return -1;
+	CkWave& c = s_ck[lru];
+	c.live = 1;
+	c.warmed = 0;
+	c.base = w.base, c.type = w.type, c.loopStart = w.loopStart, c.endPos = w.endPos;
+	c.looping = (u8)w.looping, c.yn1 = w.yn1, c.yn2 = w.yn2;
+	c.used = ++s_ckUse;
+	memset(c.ok, 0, sizeof c.ok);
+	return lru;
+}
+
+// At a frame's start: the history there is a checkpoint when it falls on one and is on its path.
+inline void ck_note(Feed& f)
+{
+	const u32 i = f.idx / kCkEvery;
+	if (f.idx % kCkEvery || i >= (u32)kCkPer) return;
+	CkWave& c = s_ck[(int)f.ck];
+	if (c.ok[i] || (f.idx >= ck_loop_frame(f.on)) != f.fromLoop) return;
+	c.h[i][0] = (s16)f.h1;
+	c.h[i][1] = (s16)f.h2;
+	c.ok[i] = 1;
+}
+
+// Warm requests: long waves the audio thread follows without a channel, from it to the feeding thread.
+const u32 kWarmRing = 32;
+Want s_warmReq[kWarmRing];
+volatile u32 s_warmHead, s_warmTail;  // written by the audio thread, by the feeding thread
+Feed s_warmJob;                       // the wave being decoded ahead (its on.gen: 1 while one is)
+s16 s_warmOut[kWarmPerFrame];
+
 // Up to n samples of the channel's wave into out: the samples dsp_mixer.cpp's pull gives, a frame
 // at a time. Fewer at a one-shot's end.
 int decode(Feed& f, s16* out, int n)
@@ -456,6 +531,7 @@ int decode(Feed& f, s16* out, int n)
 				f.idx &= ~15u;
 				f.h1 = w.yn1;
 				f.h2 = w.yn2;
+				f.fromLoop = true;
 				s16 skip[16];
 				if (w.loopStart & 15) afc_frame(f, w.type, skip, 0, w.loopStart & 15);
 			}
@@ -463,6 +539,7 @@ int decode(Feed& f, s16* out, int n)
 		}
 		if (afc) {
 			const u32 first = f.idx & ~15u, j = f.idx & 15;
+			if (j == 0 && f.ck >= 0) ck_note(f);
 			u32 end = 16;
 			if (end - j > (u32)(n - k)) end = j + (n - k);
 			if (first + end > w.endPos) end = w.endPos - first;
@@ -480,10 +557,13 @@ int decode(Feed& f, s16* out, int n)
 	return k;
 }
 
-// Decodes and drops samples up to pos, for a voice that was followed without a channel: exactly
-// when it is at most kSeekExact samples on from a known state (the wave's start, or its loop start
-// with the stored history), else from the frame holding pos with no history. That settles within a
-// few samples, while the voice fades in from silence.
+// Decodes and drops samples up to pos, for a voice that was followed without a channel, always from a
+// known state: the wave's start, or its loop start with the stored history. Starting from the frame
+// holding pos with no history does not settle: some of ADPCM's predictor pairs (2, -1) carry the
+// error on as a growing offset, so the voice played clipped, a loud low rumble, until its loop
+// wrapped and the stored history set it right. That was the "blowing" noise after a conversation
+// at Delfino Airstrip (#216): its wind loop, quiet during the talk, taken up again mid-wave. The
+// longer decode cost 2.4-2.8 ms there (Azahar, about 39000 samples), once per voice taken up.
 void seek(Feed& f, u32 pos)
 {
 	const Want& w = f.on;
@@ -491,28 +571,86 @@ void seek(Feed& f, u32 pos)
 	const bool afc = w.type == 9 || w.type == 5;
 	u32 from = 0;
 	s32 h1 = 0, h2 = 0;
+	bool fromLoop = false;
 	if (w.looping && w.loopStart < w.endPos && pos >= w.loopStart) {
 		from = afc ? w.loopStart & ~15u : w.loopStart;
+		fromLoop = true;
 		if (afc) {
 			h1 = w.yn1;
 			h2 = w.yn2;
 		}
 	}
-	if (pos - from > kSeekExact) {
-		from = afc ? pos & ~15u : pos;
-		h1 = h2 = 0;
-		s_approxSeeks++;
-	} else {
-		s_exactSeeks++;
+	if (f.ck >= 0) {  // the nearest checkpoint at or before pos on the same path
+		const CkWave& c = s_ck[(int)f.ck];
+		const u32 limit = fromLoop ? 0xFFFFFFFFu : ck_loop_frame(w);
+		u32 i = pos / kCkEvery;
+		if (i >= (u32)kCkPer) i = kCkPer - 1;
+		for (; i * kCkEvery > from; i--) {
+			if (c.ok[i] && i * kCkEvery < limit) {
+				from = i * kCkEvery, h1 = c.h[i][0], h2 = c.h[i][1];
+				s_ckHits++;
+				break;
+			}
+		}
 	}
+	if (pos - from > kSeekNear) s_approxSeeks++;
+	else s_exactSeeks++;
 	f.idx = from;
 	f.h1 = h1;
 	f.h2 = h2;
+	f.fromLoop = fromLoop;
 	static s16 scratch[256];
 	while (f.idx < pos && !f.ended) {
 		const u32 k = pos - f.idx;
 		decode(f, scratch, k > 256 ? 256 : (int)k);
 	}
+}
+
+// A DSP frame's share of decoding ahead (feeding thread): the wave's start to its loop start's frame,
+// then the loop from its stored history, each filling checkpoints as it goes.
+int decode(Feed& f, s16* out, int n);
+void warm_frame()
+{
+	if (s_ckClears != s_ckClearsDone) {
+		s_ckClearsDone = s_ckClears;
+		for (int i = 0; i < kCkWaves; i++) s_ck[i].live = 0;
+		for (int c = 0; c < kHwChans; c++) s_feed[c].ck = -1;
+		s_warmJob.on.gen = 0;
+		__atomic_store_n(&s_warmTail, __atomic_load_n(&s_warmHead, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+		return;
+	}
+	Feed& j = s_warmJob;
+	while (!j.on.gen) {
+		const u32 t = s_warmTail;
+		if (t == __atomic_load_n(&s_warmHead, __ATOMIC_ACQUIRE)) return;
+		const Want w = s_warmReq[t % kWarmRing];
+		__atomic_store_n(&s_warmTail, t + 1, __ATOMIC_RELEASE);
+		const int ck = ck_find(w, true);
+		if (ck < 0 || s_ck[ck].warmed || w.base >= kAramSize) continue;
+		j = Feed{};
+		j.on = w;
+		j.on.gen = 1;
+		j.ck = (s8)ck;
+		j.wave = s_aram + w.base;
+		j.waveBytes = kAramSize - w.base;
+	}
+	if (!s_ck[(int)j.ck].live) {  // (its slot was taken for another wave)
+		j.on.gen = 0;
+		return;
+	}
+	const u32 loopFrame = ck_loop_frame(j.on);
+	const u32 stop = j.fromLoop ? j.on.endPos : loopFrame;
+	u32 n = stop - j.idx;
+	if (n > kWarmPerFrame) n = kWarmPerFrame;
+	if (n) decode(j, s_warmOut, (int)n);
+	if (j.idx < stop && !j.ended) return;
+	if (!j.fromLoop && loopFrame < j.on.endPos) {  // on to the loop's path
+		j.idx = loopFrame, j.h1 = j.on.yn1, j.h2 = j.on.yn2, j.fromLoop = true;
+		return;
+	}
+	s_ck[(int)j.ck].warmed = 1;
+	s_ckWarmed++;
+	j.on.gen = 0;
 }
 
 void set_mix(int c, float l, float r)
@@ -536,6 +674,8 @@ void start_chan(int c, const Want& w)
 	f.queuedAny = false;
 	f.idx = 0;
 	f.h1 = f.h2 = 0;
+	f.fromLoop = false;
+	f.ck = (s8)ck_find(w, true);
 	f.wave = w.base < kAramSize ? s_aram + w.base : s_aram;
 	f.waveBytes = w.base < kAramSize ? kAramSize - w.base : 0;
 	if (w.startPos) seek(f, w.startPos);
@@ -714,6 +854,7 @@ void feed_frame(u32 n)
 	const u32 t1 = ticks();
 	const bool due = n % kRefillEvery == 0;
 	for (int c = 0; c < kHwChans; c++) refill(c, due);
+	warm_frame();
 	const u32 t2 = ticks();
 	flush_pending();
 	const u32 t3 = ticks();
@@ -842,6 +983,16 @@ void start_voice(Voice& v, Slot& s, int play)
 	if (playable(v.sourceType) && (play == kDsp || play == kSilent)) {
 		v.resetVpb = 0;  // the DSP clears it
 		s.how = play == kDsp ? kQuiet : kUnheard;
+		if (play == kDsp && afc_type(v.sourceType) && v.endPosition > 2 * kCkEvery) {  // its checkpoints made ahead
+			const u32 h = s_warmHead;
+			if (h - __atomic_load_n(&s_warmTail, __ATOMIC_ACQUIRE) < kWarmRing) {
+				Want& w = s_warmReq[h % kWarmRing];
+				memset(&w, 0, sizeof w);
+				w.base = v.base, w.type = v.sourceType, w.looping = v.looping != 0;
+				w.loopStart = v.loopStart, w.endPos = v.endPosition, w.yn1 = v.loopYN1, w.yn2 = v.loopYN2;
+				__atomic_store_n(&s_warmHead, h + 1, __ATOMIC_RELEASE);
+			}
+		}
 		return;
 	}
 	// The software mixer: everything when it is the way to play, otherwise streams and
@@ -1053,8 +1204,8 @@ void report(bool cycleEnd)
 		        cycleEnd ? " (audio_cycle: next way)" : "");
 		fprintf(stderr,
 		        "[audio]   voices: %lu started, on DSP channels %.1f on average (%.1f at zero volume) and %lu at most, "
-		        "%.1f followed without one at zero volume (%lu channel starts, %lu of them restarts: %lu exact, %lu from "
-		        "a frame; %lu channels taken from a voice at zero volume, %lu from a quieter voice heard, %lu given up after "
+		        "%.1f followed without one at zero volume (%lu channel starts, %lu of them restarts: %lu near, %lu decoded "
+		        "from further back; %lu channels taken from a voice at zero volume, %lu from a quieter voice heard, %lu given up after "
 		        "40 ms at zero volume, %lu heard with none free), %.1f in the software mixer (streams, oscillators; %.1f "
 		        "at zero volume, %.1f sound effects), %.1f unheard (%.1f at zero volume) | %lu buffers decoded, %lu ran dry | snapshots: %lu waits, "
 		        "%lu skips, %lu pauses for a stalled audio thread | AI blocks: %lu ran dry, %lu found no room | DSP "
@@ -1075,6 +1226,8 @@ void report(bool cycleEnd)
 		        (unsigned long)(now.holds - a.holds), (unsigned long)(now.sinkDry - a.sinkDry),
 		        (unsigned long)(now.sinkFull - a.sinkFull), (unsigned long)(now.dspFrames - a.dspFrames),
 		        (unsigned long)(now.dropped - a.dropped));
+		fprintf(stderr, "[audio]   ADPCM checkpoints (#216): %lu restarts started from one, %lu long waves decoded ahead (so far)\n",
+		        (unsigned long)s_ckHits, (unsigned long)s_ckWarmed);
 		fprintf(stderr, "[audio]   the game's sound code: %lu calls a frame (each passes the audio lock's hooks)\n",
 		        (unsigned long)((now.hookCalls - a.hookCalls) / frames));
 		if (s_parallel) {
@@ -1925,3 +2078,7 @@ extern "C" void SMS3DS_AudioBenchFull(int on)
 {
 	s_benchFull = on;
 }
+
+// The stage clear (main.cpp): the stage's sounds in ARAM are about to change, so the ADPCM checkpoints
+// go (emptied by the feeding thread at its next frame).
+extern "C" void SMS3DS_AudioStageClear(void) { s_ckClears = s_ckClears + 1; }
