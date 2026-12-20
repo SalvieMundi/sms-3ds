@@ -920,3 +920,108 @@ const char* texprepMarkers(const char* iso, const char* dir) {
 	}
 	return nullptr;
 }
+
+// ---- The map's water: the pattern it lays over the water ----
+namespace {
+struct WaterSource {
+	const char* disc;
+	const char* inner;
+	const char* tex;
+};
+// Two sources, a soft sea warp and a fine puddle noise; the patterns are made from them (below).
+constexpr int kWaterSourceCount = 2;
+const WaterSource kWaterSources[kWaterSourceCount] = {
+    {"/data/scene/option.szs", "map/map/seaindirect.bmd", "B_indYURAYURA_s"},
+    {"/data/scene/monte3.szs", "map/mirror/puddle_ind00.bmd", "H_mizutamari_noise_i4"},
+};
+
+// Spread a pattern over 0..255 (the sea warp spans only about 40..91), then shape it by gamma.
+void waterStretch(std::vector<uint8_t>& a, float gamma) {
+	const uint8_t lo = *std::min_element(a.begin(), a.end()), hi = *std::max_element(a.begin(), a.end());
+	const float span = hi > lo ? float(hi - lo) : 1.f;
+	for (uint8_t& v : a) v = uint8_t(255.f * powf(float(v - lo) / span, gamma) + .5f);
+}
+// A box average of radius r, wrapping: calms the puddle noise's grain.
+std::vector<uint8_t> waterBlur(const std::vector<uint8_t>& a, int r) {
+	constexpr int S = TEXPREP_WATER_SIDE;
+	std::vector<uint8_t> o(a.size());
+	for (int y = 0; y < S; y++)
+		for (int x = 0; x < S; x++) {
+			uint32_t sum = 0, n = 0;
+			for (int j = -r; j <= r; j++)
+				for (int i = -r; i <= r; i++, n++) sum += a[size_t((y + j + S) % S) * S + (x + i + S) % S];
+			o[size_t(y) * S + x] = uint8_t(sum / n);
+		}
+	return o;
+}
+}  // namespace
+
+const char* texprepWater(const char* iso, const char* dir) {
+	FILE* f = fopen(iso, "rb");
+	if (!f) return "the disc image could not be opened";
+	std::vector<DiscFile> files;
+	if (!discFiles(f, files)) {
+		fclose(f);
+		return "the disc image's file table could not be read";
+	}
+	TexprepWaterHeader hd{};
+	memcpy(hd.magic, "WTRS", 4);
+	hd.version = TEXPREP_WATER_VERSION, hd.count = TEXPREP_WATER_COUNT;
+	constexpr uint32_t S = TEXPREP_WATER_SIDE;
+	std::vector<uint8_t> src[kWaterSourceCount];
+	for (int m = 0; m < kWaterSourceCount; m++) {
+		const WaterSource& s = kWaterSources[m];
+		std::vector<uint8_t> arc;
+		for (const DiscFile& df : files) {
+			if (!sameName(df.path.c_str(), s.disc)) continue;
+			std::vector<uint8_t> raw(df.size);
+			if (readAt(f, df.off, raw.data(), df.size) && !(memcmp(raw.data(), "Yaz0", 4) == 0 ? yaz0(raw.data(), raw.size(), arc) : (arc = raw, true)))
+				arc.clear();
+			break;
+		}
+		size_t size = 0;
+		const uint8_t* file = arc.empty() ? nullptr : rarcFile(arc.data(), arc.size(), s.inner, &size);
+		std::vector<uint8_t> rgba;
+		uint32_t w = 0, h = 0;
+		if (!file || !markModelTex(file, size, s.tex, rgba, &w, &h) || !w || !h) continue;
+		// S x S, tiled (a smaller one repeated, a larger one averaged): white, its brightness (and alpha) as the
+		// pattern's strength
+		src[m].assign(size_t(S) * S, 0);
+		uint8_t* o = src[m].data();
+		const uint32_t fx = w > S ? w / S : 1, fy = h > S ? h / S : 1;
+		for (uint32_t y = 0; y < S; y++)
+			for (uint32_t x = 0; x < S; x++) {
+				uint32_t sum = 0;
+				for (uint32_t j = 0; j < fy; j++)
+					for (uint32_t i = 0; i < fx; i++) {
+						const uint32_t sx = (w > S ? x * fx + i : x % w), sy = (h > S ? y * fy + j : y % h);
+						const uint8_t* c = &rgba[(size_t(sy) * w + sx) * 4];
+						sum += std::max(c[0], std::max(c[1], c[2])) * uint32_t(c[3]) / 255u;
+					}
+				o[size_t(y) * S + x] = uint8_t(sum / (fx * fy));
+			}
+	}
+	fclose(f);
+	if (src[0].empty() || src[1].empty()) return "the water textures were not found on the disc image";
+	// The pattern: the warp stretched (its broad patches, made visible), 2/3, with the noise smoothed (a
+	// fine shimmer inside them, without its grain), 1/3
+	std::vector<uint8_t> warp = src[0], noise = waterBlur(src[1], 2), pat[TEXPREP_WATER_COUNT];
+	waterStretch(warp, 1.3f), waterStretch(noise, 1.4f);
+	pat[0].resize(size_t(S) * S);
+	for (size_t i = 0; i < pat[0].size(); i++) pat[0][i] = uint8_t((warp[i] * 2u + noise[i]) / 3u);
+	std::vector<uint8_t> out(size_t(S) * S * 4 * TEXPREP_WATER_COUNT, 255);
+	for (int m = 0; m < TEXPREP_WATER_COUNT; m++)
+		for (size_t i = 0; i < size_t(S) * S; i++) out[(size_t(m) * S * S + i) * 4 + 3] = pat[m][i];
+	mkdir(dir, 0777);
+	const std::string path = std::string(dir) + "/" TEXPREP_WATER_NAME, tmp = path + ".tmp";
+	FILE* o = fopen(tmp.c_str(), "wb");
+	if (!o) return "the water patterns could not be made on the output folder";
+	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(out.data(), 1, out.size(), o) == out.size();
+	ok = fclose(o) == 0 && ok;
+	remove(path.c_str());  // (FAT's rename does not replace a file)
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+		remove(tmp.c_str());
+		return "the water patterns could not be written";
+	}
+	return nullptr;
+}

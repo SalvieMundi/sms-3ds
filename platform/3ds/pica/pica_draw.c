@@ -3896,10 +3896,11 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 }
 /* The map's goop (pica_bottom_tris2): t's colour times rgba's, where t1's red (a one-byte map, as an EFB
  * copy keeps it whatever its PICA format) reaches threshold at rgba's alpha, else nothing; t1 at its own
- * coordinates */
-static uint8_t s_bot2Threshold;
+ * coordinates. Threshold below 0 (the water): t1's red a plain mask, times t's alpha and rgba's. */
+static uint8_t s_bot2Threshold, s_bot2Soft;
 void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold)
 {
+	s_bot2Soft = threshold < 0; /* (no threshold: tex1 as a plain mask, times tex's alpha) */
 	s_bot2Threshold = (uint8_t)(threshold < 0 ? 0 : threshold > 255 ? 255 : threshold);
 	bottom_tris2((C3D_Tex*)tex, (C3D_Tex*)tex1, xy, uv, uv1, n, rgba, 0);
 }
@@ -3933,7 +3934,27 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 	C3D_TexEnvInit(env);
 	C3D_TexEnvColor(env, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
 	int stages = 1;
-	if (t && t1) {
+	if (t && t1 && s_bot2Soft) {
+		/* soft: t's colour times rgba's, alpha t's alpha x t1's red x rgba's */
+		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE1, 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, 0);
+		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+		C3D_TexEnvInit(e1);
+		C3D_TexEnvColor(e1, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
+		C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_RGB, GPU_REPLACE);
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_MODULATE);
+		static C3D_Tex rep;
+		rep = *t;
+		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
+		C3D_TexBind(0, &rep);
+		C3D_TexBind(1, t1);
+		stages = 2;
+	} else if (t && t1) {
 		/* a hard edge: (red - threshold) x 4 x 4 (full 16 steps past it), then times the alpha asked */
 		C3D_TexEnvColor(env, 0x00FFFFFFu | ((uint32_t)s_bot2Threshold << 24));
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);

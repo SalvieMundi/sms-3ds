@@ -218,8 +218,9 @@ void pica_bottom_pass(int mode);
 void pica_set_bottom_under(int (*prepare)(void), void (*paint)(void)); /* prepare: 1 when it differs from the last frame */
 void pica_set_bottom_skip(int on); /* an unchanged bottom screen not drawn again (default on) */
 void pica_bottom_tris(void* tex /* C3D_Tex* */, const float* xy, const float* uv, int n, uint32_t rgba);
-/* Two textures (the map's goop): tex's colour times rgba's, where tex1's red reaches threshold at rgba's
- * alpha and else nothing, each at its own coordinates */
+/* Two textures (the map's goop and water), each at its own coordinates: tex's colour times rgba's, where
+ * tex1's red reaches threshold at rgba's alpha and else nothing; threshold below 0: tex1's red a plain mask,
+ * times tex's alpha and rgba's (tex repeating) */
 void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold);
 /* The citro3d texture a draw would sample for t (its VRAM copy once there) */
 void* pica_tex_c3d(PicaTex* t);

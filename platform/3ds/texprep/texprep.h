@@ -130,3 +130,16 @@ struct TexprepMarkHeader {
 };
 // Makes dir/TEXPREP_MARK_NAME from the disc image (a few of its archives): null, or why not.
 const char* texprepMarkers(const char* iso, const char* dir);
+
+// The map's water patterns (#89): dir/water.bin, a header then TEXPREP_WATER_COUNT patterns of
+// TEXPREP_WATER_SIDE squared RGBA8 (white, the pattern in alpha, rows top first), from the disc's water
+// and ripple textures; the bottom screen lays one over the water.
+#define TEXPREP_WATER_COUNT 1
+#define TEXPREP_WATER_SIDE 64
+#define TEXPREP_WATER_NAME "water.bin"
+#define TEXPREP_WATER_VERSION 3
+struct TexprepWaterHeader {
+	char magic[4];  // "WTRS"
+	uint32_t version, count;
+};
+const char* texprepWater(const char* iso, const char* dir);

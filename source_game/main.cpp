@@ -2383,6 +2383,19 @@ static void startup_markers() {
 	const char* fail = texprepMarkers(DISC_PATH, "sdmc:/sms/etc1");
 	fprintf(stderr, "[3ds] map markers: %s, in %u ms\n", fail ? fail : "made", unsigned(osGetTime() - t0));
 }
+// The map's water patterns beside them (texprepWater), the same way
+static void startup_water() {
+	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_WATER_NAME, "rb")) {
+		TexprepWaterHeader hd;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 &&
+		                hd.version == TEXPREP_WATER_VERSION && hd.count == TEXPREP_WATER_COUNT;
+		fclose(f);
+		if (ok) return;
+	}
+	const u64 t0 = osGetTime();
+	const char* fail = texprepWater(DISC_PATH, "sdmc:/sms/etc1");
+	fprintf(stderr, "[3ds] map water patterns: %s, in %u ms\n", fail ? fail : "made", unsigned(osGetTime() - t0));
+}
 
 // etc1_textures (on) reads the game's compressed textures from sdmc:/sms/etc1/etc1.pak, made from
 // the player's disc image: by the CIA tool on the PC, or here the first time the game starts
@@ -2660,6 +2673,7 @@ int main()
 	startup_check_disc();
 	startup_texture_pass(logBuf, sizeof logBuf);
 	startup_markers();
+	startup_water();
 	startup_map_pass(logBuf, sizeof logBuf);
 	startup_screens_done(logBuf, sizeof logBuf);
 	{  // the stage's map under the bottom screen's HUD (mapview_3ds.cpp); autorun map_view = off: none, the

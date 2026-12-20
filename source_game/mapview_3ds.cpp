@@ -48,6 +48,7 @@ struct Layer {
 	float x0 = 0, z0 = 0, upp = 1;
 	float yLo = -1e30f, yHi = 1e30f;  // Mario's heights it is shown for (layered stages)
 	std::vector<uint64_t> grid;       // nx * ny: a block's hash, or MAPPREP_SOLID | RGB
+	std::vector<uint64_t> water;      // nx * ny: its water mask's hash, or 0 (dry) / 1 (all water); empty: no water
 	uint32_t edge = 0;                // 0xRRGGBB00: round a map smaller than the screen, its four corners' average
 };
 struct MapData {
@@ -132,6 +133,22 @@ uint32_t blockPixel(uint64_t e, int lx, int ly) {
 // A map entry's own grid and blocks into d (sameMap followed)
 bool loadLayer(const char* name, Layer& L) {
 	const MapprepMap* m = findMap(name);
+	// its water: its own (after its map entries), or sameWater's ("none": none)
+	{
+		const MapprepMap* w = m;
+		for (int hops = 0; w && w->sameWater[0] && hops < 4; hops++) {
+			char same[sizeof w->sameWater + 1] = {};
+			memcpy(same, w->sameWater, sizeof w->sameWater);
+			w = strcmp(same, "none") == 0 ? nullptr : findMap(same);
+		}
+		L.water.clear();
+		if (w && w->grid) {
+			L.water.resize(size_t(w->nx) * w->ny);
+			if (fseek(s_pack, long(w->grid + uint32_t(L.water.size()) * 8), SEEK_SET) != 0 ||
+			    fread(L.water.data(), 8, L.water.size(), s_pack) != L.water.size())
+				L.water.clear();
+		}
+	}
 	for (int hops = 0; m && m->sameMap[0] && hops < 4; hops++) {
 		char same[sizeof m->sameMap + 1] = {};
 		memcpy(same, m->sameMap, sizeof m->sameMap);
@@ -140,6 +157,7 @@ bool loadLayer(const char* name, Layer& L) {
 	if (!m || !m->grid) return false;
 	L.w = m->w, L.h = m->h, L.nx = m->nx, L.ny = m->ny, L.x0 = m->x0, L.z0 = m->z0, L.upp = m->unitsPerPixel;
 	L.grid.resize(size_t(L.nx) * L.ny);
+	if (L.water.size() != L.grid.size()) L.water.clear();  // (a water grid of another size: none)
 	if (fseek(s_pack, long(m->grid), SEEK_SET) != 0 || fread(L.grid.data(), 8, L.grid.size(), s_pack) != L.grid.size()) return false;
 	int sum[3] = {};
 	for (int c = 0; c < 4; c++) {
@@ -189,6 +207,9 @@ void freeMap(MapData* d) { delete d; }
 // layered stage's other level where Mario stands is read ahead as well (Pianta Village: both at once);
 // the rest keep blocks seen lately for panning back. Linear memory, made once at startup (kSlots * 2 KB).
 constexpr int kSlots = 192;
+constexpr int kWSlots = 96;                          // the water masks' (32 x 32 of 4-bit grey: 512 bytes)
+constexpr uint32_t kWaterBytes = (kB / 2) * (kB / 2) / 2;
+constexpr int kRing = kSlots + kWSlots + 1;
 constexpr int kPad = 2;  // blocks read ahead around the screen
 enum : int { kFree, kLoading, kReady };
 struct Slot {
@@ -199,11 +220,13 @@ struct Slot {
 };
 Slot* s_slots;
 int s_slotCount;
+Slot* s_wslots;  // (requests for them: kSlots + their index)
+int s_wslotCount;
 uint32_t s_frame;  // the render thread's frame count
 
 // Requests, render thread -> loader thread (one each way: a ring of slot numbers, the offset in the slot)
-uint32_t s_reqOffset[kSlots];
-int s_ring[kSlots + 1];
+uint32_t s_reqOffset[kSlots + kWSlots];
+int s_ring[kRing];
 std::atomic<uint32_t> s_head{0}, s_tail{0};
 LightEvent s_wake;
 bool s_asked;  // (the render thread's: a request queued this frame, the loader woken at its end)
@@ -217,7 +240,7 @@ void loaderMain(void*) {
 	FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb");
 	if (f) setvbuf(f, nullptr, _IONBF, 0);
 	uint8_t* run = static_cast<uint8_t*>(malloc(kRunMax * kEtcBytes));
-	int take[kSlots];
+	int take[kSlots + kWSlots];
 	uint32_t blocks = 0, reads = 0;
 	uint64_t busy = 0;
 	for (;;) {
@@ -226,7 +249,35 @@ void loaderMain(void*) {
 			const uint32_t t0 = s_tail.load(), h = s_head.load();
 			if (t0 == h) break;
 			int n = 0;
-			for (uint32_t t = t0; t != h; t++) take[n++] = s_ring[t % (kSlots + 1)];
+			int nw = 0, wtake[kWSlots];
+			for (uint32_t t = t0; t != h; t++) {
+				const int r = s_ring[t % kRing];
+				if (r >= kSlots) wtake[nw++] = r - kSlots;
+				else take[n++] = r;
+			}
+			// the water masks: each read on its own, into the PICA's 4-bit texture (8x8 tiles, Morton order,
+			// the even texel in the low nibble), rows top first
+			for (int i = 0; i < nw; i++) {
+				Slot& sl = s_wslots[wtake[i]];
+				uint8_t m[kWaterBytes];
+				const bool ok = f && fseek(f, long(s_reqOffset[kSlots + wtake[i]]), SEEK_SET) == 0 && fread(m, kWaterBytes, 1, f) == 1;
+				if (ok) {
+					uint8_t* dst = static_cast<uint8_t*>(sl.tex.data);
+					memset(dst, 0, kWaterBytes);
+					constexpr int S = kB / 2;
+					for (int y = 0; y < S; y++)
+						for (int x = 0; x < S; x++) {
+							const uint32_t v = (m[(size_t(y) * S + size_t(x)) / 2] >> ((x & 1) * 4)) & 15u;
+							uint32_t mo = 0;
+							for (int b = 0; b < 3; b++) mo |= ((uint32_t(x) >> b) & 1u) << (2 * b) | ((uint32_t(y) >> b) & 1u) << (2 * b + 1);
+							const size_t ti = (size_t(y >> 3) * (S >> 3) + size_t(x >> 3)) * 64 + mo;
+							dst[ti / 2] |= uint8_t(v << ((ti & 1) * 4));
+						}
+					C3D_TexFlush(&sl.tex);
+				} else
+					sl.hash = 0;
+				sl.state.store(ok ? kReady : kFree);
+			}
 			std::sort(take, take + n, [](int x, int y) { return s_reqOffset[x] < s_reqOffset[y]; });
 			const uint64_t start = osGetTime();
 			for (int i = 0; i < n;) {
@@ -253,26 +304,30 @@ void loaderMain(void*) {
 	}
 }
 
-// The render thread: the block's texture if it is in, else asks for it (null until it is read)
-C3D_Tex* blockTex(uint64_t hash, bool draw) {
+// The render thread: the block's texture if it is in, else asks for it (null until it is read): a map
+// block (water false: ETC1) or a water mask (true: 4-bit grey)
+C3D_Tex* blockTex(uint64_t hash, bool draw, bool water = false) {
+	Slot* const slots = water ? s_wslots : s_slots;
+	const int count = water ? s_wslotCount : s_slotCount;
 	int lru = -1;
-	for (int i = 0; i < s_slotCount; i++) {
-		Slot& sl = s_slots[i];
+	for (int i = 0; i < count; i++) {
+		Slot& sl = slots[i];
 		if (sl.hash == hash && sl.state.load() != kFree) {
 			sl.usedFrame = s_frame;
 			return sl.state.load() == kReady && draw ? &sl.tex : nullptr;
 		}
 		// a slot the GPU may still read (drawn in the last two frames) or being read into is kept
-		if (sl.state.load() != kLoading && s_frame - sl.usedFrame > 2 && (lru < 0 || sl.usedFrame < s_slots[lru].usedFrame)) lru = i;
+		if (sl.state.load() != kLoading && s_frame - sl.usedFrame > 2 && (lru < 0 || sl.usedFrame < slots[lru].usedFrame)) lru = i;
 	}
 	const MapprepBlock* b = lru >= 0 ? findBlock(hash) : nullptr;
-	if (!b || b->kind != 0 || b->bytes != kEtcBytes) return nullptr;
-	if (s_head.load() - s_tail.load() >= uint32_t(kSlots)) return nullptr;
-	Slot& sl = s_slots[lru];
+	if (!b || b->kind != (water ? 1 : 0) || b->bytes != (water ? kWaterBytes : kEtcBytes)) return nullptr;
+	if (s_head.load() - s_tail.load() >= uint32_t(kRing - 1)) return nullptr;
+	Slot& sl = slots[lru];
 	sl.hash = hash, sl.usedFrame = s_frame, sl.state.store(kLoading);
-	s_reqOffset[lru] = b->offset;
+	const int req = water ? kSlots + lru : lru;
+	s_reqOffset[req] = b->offset;
 	const uint32_t h = s_head.load();
-	s_ring[h % (kSlots + 1)] = lru;
+	s_ring[h % kRing] = req;
 	s_head.store(h + 1);
 	s_asked = true;
 	return nullptr;
@@ -354,6 +409,51 @@ bool goopAt(float x, float z) {
 	return false;
 }
 
+// The water's patterns: sdmc:/sms/etc1/water.bin (texprepWater, made at start-up), white with the pattern
+// in alpha, repeating; laid twice over the water (two layers crossing, scrolling), through its mask, each
+// at kWaterAlpha of the map's strength. s_waterFull: the mask of a block that is water all over.
+constexpr int kWaterPats = TEXPREP_WATER_COUNT;
+constexpr uint32_t kWaterAlpha = 64;  // of 256 (3/8 read as too bright)
+constexpr float kWaterTile = 96.f;  // the pattern repeats once every this many pixels of the map
+C3D_Tex s_waterPat[kWaterPats];
+bool s_waterPatOk;
+C3D_Tex s_waterFull;
+
+bool waterLoad() {
+	FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_WATER_NAME, "rb");
+	if (!f) return false;
+	TexprepWaterHeader hd;
+	constexpr int S = TEXPREP_WATER_SIDE;
+	std::vector<uint8_t> px(size_t(S) * S * 4 * kWaterPats);
+	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 && hd.version == TEXPREP_WATER_VERSION &&
+	                hd.count == kWaterPats && fread(px.data(), 1, px.size(), f) == px.size();
+	fclose(f);
+	if (!ok) return false;
+	for (int k = 0; k < kWaterPats; k++) {
+		C3D_TexInitParams p{};
+		p.width = S, p.height = S, p.maxLevel = 0, p.format = GPU_RGBA8, p.type = GPU_TEX_2D, p.onVram = false;
+		if (!C3D_TexInitWithParams(&s_waterPat[k], nullptr, p)) return false;
+		C3D_TexSetFilter(&s_waterPat[k], GPU_LINEAR, GPU_LINEAR);
+		C3D_TexSetWrap(&s_waterPat[k], GPU_REPEAT, GPU_REPEAT);
+		uint32_t* dst = (uint32_t*)s_waterPat[k].data;
+		const uint8_t* src = &px[size_t(k) * S * S * 4];
+		for (int y = 0; y < S; y++)
+			for (int x = 0; x < S; x++) {
+				const uint8_t* c = &src[(size_t(y) * S + x) * 4];
+				uint32_t m = 0;
+				for (int b = 0; b < 3; b++) m |= ((uint32_t(x) >> b) & 1u) << (2 * b) | ((uint32_t(y) >> b) & 1u) << (2 * b + 1);
+				dst[(size_t(y >> 3) * (S >> 3) + size_t(x >> 3)) * 64 + m] = uint32_t(c[0]) << 24 | uint32_t(c[1]) << 16 | uint32_t(c[2]) << 8 | c[3];
+			}
+		C3D_TexFlush(&s_waterPat[k]);
+	}
+	C3D_TexInitParams p{};
+	p.width = 8, p.height = 8, p.maxLevel = 0, p.format = GPU_L4, p.type = GPU_TEX_2D, p.onVram = false;
+	if (!C3D_TexInitWithParams(&s_waterFull, nullptr, p)) return false;
+	memset(s_waterFull.data, 0xFF, 32);
+	C3D_TexFlush(&s_waterFull);
+	return true;
+}
+
 // The render thread's fade: the map's opacity, and when the blocks on screen were first wanted
 float s_alpha;
 uint64_t s_lastDraw, s_wantSince;
@@ -422,6 +522,8 @@ struct PaintState {
 	float px, py, k;  // the pan; the crossfade (1: none)
 	uint32_t a;       // the map's alpha, 0 to 255
 	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
+	int waterPat;     // the water's pattern (-1: none)
+	uint64_t waterMs; // its time (its scroll)
 	// each map's own stack over its blocks, [0] the one faded from, [1] the one shown: its goop (a
 	// texture each, its place on the screen, its colour) and its markers (places on the screen and kinds)
 	struct Stack {
@@ -516,6 +618,8 @@ int prepare() {
 	}
 	s_ps.on = true, s_ps.d = d, s_ps.drawLayer = s_drawLayer, s_ps.fromLayer = s_fromLayer;
 	s_ps.px = px, s_ps.py = py, s_ps.k = k, s_ps.a = a, s_ps.fade = fade;
+	s_ps.waterMs = now, s_ps.waterPat = s_waterPatOk ? 0 : -1;
+	bool anyWater = false;
 	s_ps.st[0].nGoop = s_ps.st[0].nSpot = s_ps.st[1].nGoop = s_ps.st[1].nSpot = 0;
 	const View dv = viewOf(d->layers[size_t(s_drawLayer)], px, py);
 	const View fv = k < 1.f ? viewOf(d->layers[size_t(s_fromLayer)], px, py) : View{};
@@ -543,12 +647,20 @@ int prepare() {
 			S.goopXy[S.nGoop][0] = x0, S.goopXy[S.nGoop][1] = y0, S.goopXy[S.nGoop][2] = x1, S.goopXy[S.nGoop][3] = y1;
 			S.nGoop++;
 		}
+		// its water on screen: the masks asked for (read ahead as the map's blocks are not: they are small)
+		if (s_waterPatOk && !L.water.empty())
+			for (int by = v.by0; by <= v.by1; by++)
+				for (int bx = v.bx0; bx <= v.bx1; bx++) {
+					const uint64_t e = L.water[size_t(by) * L.nx + bx];
+					if (e) anyWater = true;
+					if (e > 1) blockTex(e, false, true);
+				}
 		// the marked objects on this level's map and on the screen (with a marker's margin), where they show
 		const int n = std::min(int(s_spotN), kSpotsMax);
 		uint32_t h = 2166136261u ^ uint32_t(si);
 		for (int i = 0; i < n; i++) {
 			const float x = s_spotXyz[3 * i], y = s_spotXyz[3 * i + 1], z = s_spotXyz[3 * i + 2];
-			const uint8_t kind = s_spotKind[i] & 0x3F;
+			const uint8_t kind = s_spotKind[i] & 0x1F;
 			if (kind >= TEXPREP_MARK_COUNT || (!s_markOk && kind != TEXPREP_MARK_SHINE)) continue;
 			if (y < L.yLo || y >= L.yHi) continue;  // (another level's)
 			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
@@ -561,9 +673,10 @@ int prepare() {
 		}
 		shineSig ^= int32_t(h ^ uint32_t(S.nSpot));
 	}
+	if (s_asked) LightEvent_Signal(&s_wake), s_asked = false;  // (the water masks asked for above)
 	const int32_t sig[18] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
 	                         int32_t(fv.ox), int32_t(fv.oy), int32_t(floorf((dv.mx - dv.ox) * 2.f)), int32_t(floorf((dv.my - dv.oy) * 2.f)),
-	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge), shineSig, int32_t(goopSig)};
+	                         s_marioDeg, int32_t(a), int32_t(float(a) * k + 0.5f), int32_t(fade), missing, int32_t(dv.edge), shineSig, int32_t(goopSig ^ (anyWater ? uint32_t(now) : 0u))};
 	return changed(sig);
 }
 
@@ -595,10 +708,13 @@ void paintNow() {
 			}
 			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa, S.goopThreshold[i]);
 		}
+		// the markers: those under water (decomp patch 3ds-0079) before the water, so it washes over them,
+		// the rest after; shines last of each
+		auto markers = [&](bool under) {
 		for (int pass = 0; pass < 2; pass++)
 			for (int i = 0; i < S.nSpot; i++) {
-				const uint8_t kind = S.spotKind[i] & 0x3F;
-				if ((kind == TEXPREP_MARK_SHINE) != (pass == 1)) continue;
+				const uint8_t kind = S.spotKind[i] & 0x1F;
+				if ((kind == TEXPREP_MARK_SHINE) != (pass == 1) || bool(S.spotKind[i] & 0x20) != under) continue;
 				// covered from above (decomp patch 3ds-0079): two thirds, enclosed (a sewer) a quarter; never a
 				// shine or a red coin
 				const bool keep = kind == TEXPREP_MARK_SHINE || kind == TEXPREP_MARK_RED_COIN;
@@ -629,6 +745,38 @@ void paintNow() {
 				star(8.5f, 0x5A3A0000u | ma);
 				star(6.5f, 0xFFD23000u | ma);
 			}
+		};
+		markers(true);
+		// the water: the pattern, two layers crossing as they scroll, through each block's mask (soft at its
+		// half resolution); a block all water through the full mask
+		if (s_waterPatOk && !L.water.empty() && s_ps.waterPat >= 0) {
+			C3D_Tex* pat = &s_waterPat[s_ps.waterPat];
+			const float t = float(s_ps.waterMs % 600000) / 1000.f;
+			for (int by = v.by0; by <= v.by1; by++)
+				for (int bx = v.bx0; bx <= v.bx1; bx++) {
+					const uint64_t e = L.water[size_t(by) * L.nx + bx];
+					if (!e) continue;
+					C3D_Tex* m = e == 1 ? &s_waterFull : blockTex(e, true, true);
+					if (!m) continue;
+					const float x = float(bx * kB) - v.ox, y = float(by * kB) - v.oy;
+					const float xy[12] = {x, y, x + kB, y, x + kB, y + kB, x, y, x + kB, y + kB, x, y + kB};
+					// (the mask: v = 1 its top row, written top first)
+					const float um[6] = {0, 1, 1, 0, 1, 0}, vm[6] = {1, 1, 0, 1, 0, 0};
+					for (int layer = 0; layer < 2; layer++) {
+						// (in the map's pixels, so the pattern runs on across blocks; each layer its own way)
+						const float sc = layer ? 1.f / (kWaterTile * 1.37f) : 1.f / kWaterTile;
+						const float du = layer ? -t * 0.042f : t * 0.034f, dv = layer ? t * 0.026f : t * 0.022f;
+						float uv[12], uv1[12];
+						for (int k = 0; k < 6; k++) {
+							const float px = float(bx * kB) + um[k] * kB, py = float(by * kB) + (1.f - vm[k]) * kB;
+							uv[2 * k] = px * sc + du, uv[2 * k + 1] = -py * sc + dv;
+							uv1[2 * k] = um[k], uv1[2 * k + 1] = vm[k];
+						}
+						pica_bottom_tris2(pat, m, xy, uv, uv1, 2, 0xFFFFFF00u | (sa * kWaterAlpha >> 8), -1);
+					}
+				}
+		}
+		markers(false);
 	};
 	// the level faded from (only while the two cross), then the one shown over it
 	if (k < 1.f) {
@@ -779,6 +927,17 @@ extern "C" void SMS3DS_MapInit(void) {
 	if (!packOpen()) return;
 	s_markOk = markersLoad();
 	fprintf(stderr, "[map] markers: %s\n", s_markOk ? "read" : "none (sdmc:/sms/etc1/" TEXPREP_MARK_NAME ")");
+	s_waterPatOk = waterLoad();
+	fprintf(stderr, "[map] water patterns: %s\n", s_waterPatOk ? "read" : "none (sdmc:/sms/etc1/" TEXPREP_WATER_NAME ")");
+	s_wslots = new Slot[kWSlots];
+	for (; s_waterPatOk && s_wslotCount < kWSlots; s_wslotCount++) {
+		C3D_TexInitParams p{};
+		p.width = kB / 2, p.height = kB / 2, p.maxLevel = 0, p.format = GPU_L4, p.type = GPU_TEX_2D, p.onVram = false;
+		C3D_Tex& t = s_wslots[s_wslotCount].tex;
+		if (!C3D_TexInitWithParams(&t, nullptr, p)) break;
+		C3D_TexSetFilter(&t, GPU_LINEAR, GPU_LINEAR);
+		C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	}
 	s_slots = new Slot[kSlots];
 	for (; s_slotCount < kSlots; s_slotCount++) {
 		C3D_TexInitParams p{};

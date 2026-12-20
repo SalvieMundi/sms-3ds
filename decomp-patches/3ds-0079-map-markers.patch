@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-19 23:07:42.211912907 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-19 23:33:52.880324712 -0500
 @@ -1,5 +1,6 @@
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
@@ -7,7 +7,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +982,160 @@
+@@ -981,8 +982,173 @@
  	mMActor = result;
  }
  
@@ -21,7 +21,8 @@
 +static TLiveActor* s_3dsMade[256];
 +static int s_3dsMadeN;
 +// Whether each marked object is covered from above (1: a roof over it) or enclosed (2: the ground round
-+// it covered too, as in a sewer): its marker is drawn fainter. The answers are kept by the object's address
++// it covered too, as in a sewer): its marker is drawn fainter; and whether it is under water (4): its
++// marker is drawn under the map's water. The answers are kept by the object's address
 +// (kCoverSlots, open addressing) until the stage clear, with where it was asked: most objects never move,
 +// so the collision is asked again only of one that has, at most once every kCoverEvery frames, in turns.
 +static const int kCoverSlots = 1024, kCoverEvery = 30;
@@ -45,6 +46,16 @@
 +	const f32 top = gpMap ? gpMap->checkGroundIgnoreWaterSurface(x, 100000.0f, z, &bg) : -100000.0f;
 +	return top <= y + 150.0f ? 0 : top < y + 1000.0f ? 2 : 1;
 +}
++// Whether (x, y, z) is under water: a water surface above it, the highest floor over it with water
++// surfaces counted standing higher than without them
++static bool sms3dsUnderWaterAt(f32 x, f32 y, f32 z)
++{
++	if (!gpMap)
++		return false;
++	const TBGCheckData* bg = nullptr;
++	const f32 with = gpMap->checkGround(x, y + 3000.0f, z, &bg), without = gpMap->checkGroundIgnoreWaterSurface(x, y + 3000.0f, z, &bg);
++	return with > without + 1.0f && with > y;
++}
 +static int sms3dsCovered(const TLiveActor* s, int turn)
 +{
 +	u32 h = (u32(uintptr_t(s)) >> 4) & (kCoverSlots - 1);
@@ -64,6 +75,8 @@
 +				                  (sms3dsCoveredAt(x, y, z + 600.0f) == 2) + (sms3dsCoveredAt(x, y, z - 600.0f) == 2);
 +				c = round >= 3 ? 2 : 1;
 +			}
++			if (sms3dsUnderWaterAt(x, y, z))
++				c |= 4;
 +			s_3dsCoverKey[h] = s;
 +			s_3dsCover[h] = u8(c);
 +			s_3dsCoverAt[h][0] = x, s_3dsCoverAt[h][1] = y, s_3dsCoverAt[h][2] = z;
@@ -124,7 +137,7 @@
 +		return;
 +	xyz[3 * *n] = s->mPosition.x, xyz[3 * *n + 1] = s->mPosition.y, xyz[3 * *n + 2] = s->mPosition.z;
 +	const int c = sms3dsCovered(s, *n);
-+	kind[*n] = u8(k | (c == 2 ? 0x40 : c == 1 ? 0x80 : 0));
++	kind[*n] = u8(k | ((c & 3) == 2 ? 0x40 : (c & 3) == 1 ? 0x80 : 0) | (c & 4 ? 0x20 : 0));
 +	(*n)++;
 +}
 +// Called for every object made by name (initAndRegister); keeps the marked ones no manager lists
