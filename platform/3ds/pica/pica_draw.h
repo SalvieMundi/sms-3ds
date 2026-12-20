@@ -418,6 +418,8 @@ void pica_set_render_size(int w, int h);
 void pica_render_scale(float* kx, float* ky);
 /* Textures moved out of VRAM to make one stretch for a larger one drawn often (so far). */
 uint32_t pica_vram_moved(void);
+/* Textures that found no room in VRAM when they wanted a copy there (so far). */
+uint32_t pica_vram_no_room(void);
 /* The texture's VRAM copy without its first `skip` levels (drawn at that size; 0: all of it); the
  * copy is made again when this changes, the texture drawn from FCRAM meanwhile. */
 void pica_tex_set_vram_skip(PicaTex* t, int skip);

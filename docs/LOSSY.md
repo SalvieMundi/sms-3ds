@@ -19,7 +19,10 @@ copy is the half or quarter one while every draw of the texture shows it at 2.4 
 4.8 or more (quarter) texels of the full texture per screen pixel for 60 frames in a row. Each draw
 is measured every 20 frames, the draws taking turns, so the texture goes back to a larger copy within
 20 frames (under a second) once a draw shows it under 2 (or 4) texels a pixel. Mipmapped
-textures likewise leave out their largest levels while they are drawn that far away. The game's own
+textures likewise leave out their largest levels while they are drawn that far away. It acts only once a
+texture of the stage has found no room in VRAM: until then everything fits at full size and a
+smaller copy would save nothing, so nothing is measured or switched (the title's file select stays
+at full size). Once it acts it stays on until the next stage. The game's own
 data and behaviour do not change; only the texels the GPU samples do.
 
 **Why it should not show:** at 2 texels a pixel the GPU already skips every other texel of the full
