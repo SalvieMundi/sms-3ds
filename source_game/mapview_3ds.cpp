@@ -50,6 +50,19 @@ struct Layer {
 	std::vector<uint64_t> grid;       // nx * ny: a block's hash, or MAPPREP_SOLID | RGB
 	std::vector<uint64_t> water;      // nx * ny: its water mask's hash, or 0 (dry) / 1 (all water); empty: no water
 	uint32_t edge = 0;                // 0xRRGGBB00: round a map smaller than the screen, its four corners' average
+	// its movers (the pack's sheet, mapprep): each kind's sprite, drawn at the map's scale and unturned, and
+	// where the scene places each mover; moverBase: its first in the stage's list (SMS3DS_MapMoverPlaces)
+	struct Sprite {
+		uint16_t x, y, w, h;
+		float ox, oy;  // the object's origin in the sprite
+	};
+	std::vector<uint8_t> moverSheet;  // RGBA8, rows top first
+	uint16_t moverW = 0, moverH = 0;
+	std::vector<Sprite> sprites;
+	std::vector<int> moverSprite;
+	std::vector<float> moverXz;
+	int moverBase = 0;
+	uint32_t serial = 0;  // (its own: the movers' texture follows it)
 };
 struct MapData {
 	std::string scene;
@@ -149,10 +162,44 @@ bool loadLayer(const char* name, Layer& L) {
 				L.water.clear();
 		}
 	}
+	static uint32_t serial;
+	L.serial = ++serial;
+	auto movers = [&L](const MapprepMap* e) {
+		if (!e->movers || !e->moversBytes || !L.sprites.empty()) return;
+		const size_t sheet = size_t(e->moversW) * e->moversH * 4;
+		std::vector<uint8_t> all(e->moversBytes);
+		if (sheet > all.size() || fseek(s_pack, long(e->movers), SEEK_SET) != 0 || fread(all.data(), 1, all.size(), s_pack) != all.size()) return;
+		const std::string text(all.begin() + long(sheet), all.end());
+		std::vector<std::string> kinds;
+		size_t at = 0;
+		while (at < text.size()) {
+			size_t end = text.find('\n', at);
+			if (end == std::string::npos) end = text.size();
+			const std::string ln = text.substr(at, end - at);
+			at = end + 1;
+			char kind[64];
+			int x, y, w, h;
+			float a, b, c;
+			if (sscanf(ln.c_str(), "sprite %63s %d %d %d %d %f %f", kind, &x, &y, &w, &h, &a, &b) == 7) {
+				kinds.push_back(kind);
+				L.sprites.push_back({uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h), a, b});
+			} else if (sscanf(ln.c_str(), "placed %63s %f %f %f", kind, &a, &b, &c) == 4) {
+				for (size_t k = 0; k < kinds.size(); k++)
+					if (kinds[k] == kind) {
+						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
+						break;
+					}
+			}
+		}
+		all.resize(sheet);
+		L.moverSheet.swap(all), L.moverW = e->moversW, L.moverH = e->moversH;
+	};
+	if (m) movers(m);
 	for (int hops = 0; m && m->sameMap[0] && hops < 4; hops++) {
 		char same[sizeof m->sameMap + 1] = {};
 		memcpy(same, m->sameMap, sizeof m->sameMap);
 		m = findMap(same);
+		if (m) movers(m);
 	}
 	if (!m || !m->grid) return false;
 	L.w = m->w, L.h = m->h, L.nx = m->nx, L.ny = m->ny, L.x0 = m->x0, L.z0 = m->z0, L.upp = m->unitsPerPixel;
@@ -193,6 +240,16 @@ volatile int s_layer;         // the layer he stands in
 // The shines out in the stage, from the game thread each frame of free play (a torn read misplaces
 // a marker for a frame); prepare copies them for the paint
 // The marked objects (decomp patch 3ds-0079), as the game thread last gave them: places and kinds
+// The movers where they are now (the game thread's, SMS3DS_MapMoversLive): 5 each, x y z, yaw in degrees
+// (-1000: not shown) and tint (0xRRGGBB in the float's bits), in the stage's list's order (its layers' movers
+// one after another)
+constexpr int kMoversMax = 128;
+volatile float s_moverLive[5 * kMoversMax];
+volatile int s_moverN;
+// The render thread's: the sheet of the layer whose movers were last drawn, as a texture
+C3D_Tex s_moverTex;
+uint32_t s_moverTexFor;  // its layer's serial (0: none)
+bool s_moverTexOk;
 constexpr int kSpotsMax = 256;
 volatile float s_spotXyz[3 * kSpotsMax];
 volatile uint8_t s_spotKind[kSpotsMax];
@@ -536,6 +593,10 @@ struct PaintState {
 		int nSpot;
 		float spot[2 * kSpotsMax];
 		uint8_t spotKind[kSpotsMax];
+		int nMover;
+		float mover[3 * kMoversMax];  // its origin on the screen, and its yaw (radians)
+		int moverSprite[kMoversMax];
+		uint32_t moverTint[kMoversMax];  // 0xRRGGBB00
 	} st[2];
 };
 PaintState s_ps;
@@ -672,6 +733,35 @@ int prepare() {
 			S.nSpot++;
 		}
 		shineSig ^= int32_t(h ^ uint32_t(S.nSpot));
+		// its movers on the screen (with their sprite's reach), where they are now
+		S.nMover = 0;
+		const int nm = std::min(int(s_moverN), kMoversMax);
+		uint32_t hm = 2166136261u ^ uint32_t(si + 7);
+		for (size_t i = 0; i < L.moverSprite.size(); i++) {
+			const int g = L.moverBase + int(i);
+			if (g >= nm) break;
+			const float yaw = s_moverLive[5 * g + 3];
+			if (yaw <= -999.f) continue;
+			const float x = s_moverLive[5 * g], y = s_moverLive[5 * g + 1], z = s_moverLive[5 * g + 2];
+			uint32_t tint;
+			{
+				const float t = s_moverLive[5 * g + 4];
+				memcpy(&tint, &t, 4);
+			}
+			if (y < L.yLo || y >= L.yHi) continue;
+			const Layer::Sprite& sp = L.sprites[size_t(L.moverSprite[i])];
+			const float reach = float(sp.w + sp.h);
+			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
+			if (sx < -reach || sy < -reach || sx > kScreenW + reach || sy > kScreenH + reach) continue;
+			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
+			S.moverSprite[S.nMover] = L.moverSprite[i];
+			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
+			hm = (hm ^ tint) * 16777619u;
+			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
+			hm = (hm ^ uint32_t(int32_t(yaw * 4.f))) * 16777619u;
+			S.nMover++;
+		}
+		shineSig ^= int32_t(hm ^ uint32_t(S.nMover << 8));
 	}
 	if (s_asked) LightEvent_Signal(&s_wake), s_asked = false;  // (the water masks asked for above)
 	const int32_t sig[18] = {1, int32_t(uintptr_t(d)), s_drawLayer, k < 1.f ? s_fromLayer : -1, int32_t(dv.ox), int32_t(dv.oy),
@@ -776,6 +866,56 @@ void paintNow() {
 					}
 				}
 		}
+		// the movers: each its sprite turned by its yaw about its origin (as the game turns its model: a
+		// sprite pixel (lx, lz) from the origin lies at lx cos + lz sin, -lx sin + lz cos)
+		if (S.nMover && !L.moverSheet.empty()) {
+			if (s_moverTexFor != L.serial) {
+				if (s_moverTexOk) C3D_TexDelete(&s_moverTex), s_moverTexOk = false;
+				s_moverTexFor = L.serial;
+				int tw = 8, th = 8;
+				while (tw < L.moverW && tw < 1024) tw <<= 1;
+				while (th < L.moverH && th < 1024) th <<= 1;
+				C3D_TexInitParams p{};
+				p.width = uint16_t(tw), p.height = uint16_t(th), p.maxLevel = 0, p.format = GPU_RGBA8, p.type = GPU_TEX_2D, p.onVram = false;
+				if (C3D_TexInitWithParams(&s_moverTex, nullptr, p)) {
+					C3D_TexSetFilter(&s_moverTex, GPU_LINEAR, GPU_LINEAR);
+					C3D_TexSetWrap(&s_moverTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+					uint32_t* dst = (uint32_t*)s_moverTex.data;
+					memset(dst, 0, size_t(tw) * th * 4);
+					const int w = std::min<int>(L.moverW, tw), h = std::min<int>(L.moverH, th);
+					for (int y = 0; y < h; y++)
+						for (int x = 0; x < w; x++) {
+							const uint8_t* c = &L.moverSheet[(size_t(y) * L.moverW + x) * 4];
+							uint32_t m = 0;
+							for (int b = 0; b < 3; b++) m |= ((x >> b) & 1u) << (2 * b) | ((y >> b) & 1u) << (2 * b + 1);
+							dst[(size_t(y >> 3) * size_t(tw >> 3) + size_t(x >> 3)) * 64 + m] =
+							    uint32_t(c[0]) << 24 | uint32_t(c[1]) << 16 | uint32_t(c[2]) << 8 | c[3];
+						}
+					C3D_TexFlush(&s_moverTex);
+					s_moverTexOk = true;
+					fprintf(stderr, "[map] movers' sheet %ux%u (texture %dx%d), %u kinds, %u placed\n", unsigned(L.moverW), unsigned(L.moverH), tw, th,
+					        unsigned(L.sprites.size()), unsigned(L.moverSprite.size()));
+				}
+			}
+			if (s_moverTexOk) {
+				const float TW = s_moverTex.width, TH = s_moverTex.height;
+				for (int i = 0; i < S.nMover; i++) {
+					const Layer::Sprite& sp = L.sprites[size_t(S.moverSprite[i])];
+					if (sp.x + sp.w > TW || sp.y + sp.h > TH) continue;  // (past a 1024-texel sheet)
+					const float cx = S.mover[3 * i], cy = S.mover[3 * i + 1], c = cosf(S.mover[3 * i + 2]), sn = sinf(S.mover[3 * i + 2]);
+					const float lx[4] = {-sp.ox, sp.w - sp.ox, sp.w - sp.ox, -sp.ox}, lz[4] = {-sp.oy, -sp.oy, sp.h - sp.oy, sp.h - sp.oy};
+					float qx[4], qy[4], qu[4], qv[4];
+					for (int k = 0; k < 4; k++) {
+						qx[k] = cx + lx[k] * c + lz[k] * sn, qy[k] = cy - lx[k] * sn + lz[k] * c;
+						qu[k] = (sp.x + lx[k] + sp.ox) / TW, qv[k] = 1.f - (sp.y + lz[k] + sp.oy) / TH;
+					}
+					const int o[6] = {0, 1, 2, 0, 2, 3};
+					float xy[12], uv[12];
+					for (int k = 0; k < 6; k++) xy[2 * k] = qx[o[k]], xy[2 * k + 1] = qy[o[k]], uv[2 * k] = qu[o[k]], uv[2 * k + 1] = qv[o[k]];
+					pica_bottom_tris(&s_moverTex, xy, uv, 2, S.moverTint[i] | sa);
+				}
+			}
+		}
 		markers(false);
 	};
 	// the level faded from (only while the two cross), then the one shown over it
@@ -845,6 +985,26 @@ extern "C" void SMS3DS_MapMarkers(const float* xyz, const uint8_t* kind, int n) 
 	n = std::min(std::max(n, 0), kSpotsMax);
 	for (int i = 0; i < n; i++) s_spotXyz[3 * i] = xyz[3 * i], s_spotXyz[3 * i + 1] = xyz[3 * i + 1], s_spotXyz[3 * i + 2] = xyz[3 * i + 2], s_spotKind[i] = kind[i];
 	s_spotN = n;
+}
+// The game thread, each frame of free play: the stage's movers as its pack places them (x, z pairs), its
+// layers' one after another; 0 before its map is read
+extern "C" int SMS3DS_MapMoverPlaces(float* xz, int max) {
+	MapData* d = s_pending.load();
+	if (!d || d == kNone) d = s_shown;  // (as SMS3DS_MapMario reads it)
+	if (!d) return 0;
+	int n = 0;
+	for (Layer& L : d->layers) {
+		L.moverBase = n;
+		for (size_t i = 0; i < L.moverSprite.size() && n < max; i++, n++) xz[2 * n] = L.moverXz[2 * i], xz[2 * n + 1] = L.moverXz[2 * i + 1];
+	}
+	return n;
+}
+// The game thread, each frame of free play (from decomp patch 3ds-0079's SMS3DS_MapMovers); n 0 at a stage clear
+extern "C" void SMS3DS_MapMoversLive(const float* live, int n) {
+	n = std::min(std::max(n, 0), kMoversMax);
+	if (n < s_moverN) s_moverN = n;
+	for (int i = 0; i < 5 * n; i++) s_moverLive[i] = live[i];
+	s_moverN = n;
 }
 // The game thread, each frame of play (main.cpp, from SMS3DS_MapGoop); n 0 at a stage clear
 extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const uint8_t* const* bytes, const unsigned* degree, int n) {

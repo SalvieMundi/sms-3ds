@@ -1,13 +1,15 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-19 23:46:09.051382622 -0500
-@@ -1,5 +1,6 @@
++++ b/src/MoveBG/Item.cpp	2026-12-20 00:20:22.119733123 -0500
+@@ -1,5 +1,8 @@
++#include <stdio.h>
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
 +#include <MoveBG/MapObjManager.hpp>
++#include <MoveBG/MapObjRailBlock.hpp>
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +982,171 @@
+@@ -981,8 +984,234 @@
  	mMActor = result;
  }
  
@@ -30,8 +32,14 @@
 +static f32 s_3dsCoverAt[kCoverSlots][3];
 +static u8 s_3dsCover[kCoverSlots];
 +static u32 s_3dsCoverFrame;
++// The map's movers (#89): for each mover the map's pack places (where the scene file puts it), the live
++// object that started there, found by its initial position once a stage and kept until the stage clear
++static const int kMoversMax = 128;
++static TMapObjBase* s_3dsMover[kMoversMax];
++static int s_3dsMoverN = -1;  // (-1: not matched yet)
 +extern "C" void SMS3DS_ShineListClear(void)
 +{
++	s_3dsMoverN = -1;
 +	s_3dsShineN = 0;
 +	s_3dsMadeN = 0;
 +	for (int i = 0; i < kCoverSlots; i++)
@@ -82,6 +90,63 @@
 +		return s_3dsCover[h];
 +	}
 +	return 0;  // (the table full here: shown plain)
++}
++
++// The game thread, each frame of free play (main.cpp): placed (x, z pairs, n of them) the map's movers as
++// its pack has them; out (5 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
++// hidden) and its tint (0xRRGGBB in the float's bits; white for none). Matched again whenever n changes (the
++// map read after the first frame).
++extern "C" void* _ZTV10TRollBlock[];
++extern "C" void* _ZTV10TWoodBlock[];
++extern "C" int SMS3DS_MapMovers(const float* placed, int n, float* out)
++{
++	if (n > kMoversMax)
++		n = kMoversMax;
++	if (n != s_3dsMoverN) {
++		s_3dsMoverN = n;
++		int found = 0;
++		for (int i = 0; i < n; i++) {
++			s_3dsMover[i] = nullptr;
++			f32 best = 30.0f * 30.0f;
++			for (int k = 0; gpMapObjManager && k < gpMapObjManager->getObjNum(); k++) {
++				TMapObjBase* o = static_cast<TMapObjBase*>(gpMapObjManager->getObj(k));
++				const JGeometry::TVec3<f32>& p = o->getInitialPosition();
++				const f32 dx = p.x - placed[2 * i], dz = p.z - placed[2 * i + 1], d = dx * dx + dz * dz;
++				if (d >= best)
++					continue;
++				bool taken = false;
++				for (int j = 0; j < i && !taken; j++)
++					taken = s_3dsMover[j] == o;
++				if (!taken)
++					best = d, s_3dsMover[i] = o;
++			}
++			found += s_3dsMover[i] != nullptr;
++		}
++		fprintf(stderr, "[map] movers: %d of %d found\n", found, n);
++	}
++	for (int i = 0; i < n; i++) {
++		const TMapObjBase* o = s_3dsMover[i];
++		float* r = out + 5 * i;
++		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN)) {
++			r[3] = -1000.0f;
++			continue;
++		}
++		r[0] = o->mPosition.x, r[1] = o->mPosition.y, r[2] = o->mPosition.z;
++		r[3] = o->mRotation.y;
++		u32 tint = 0xFFFFFF;
++		const void* vt = *(void* const*)o;
++		// a spinning board turns about its model's own z (TRollBlock::calcRootMatrix); stood on edge by its
++		// placing (x 90) that axis points down, and its spin turns it about the vertical, the other way
++		if (vt == &_ZTV10TRollBlock[2] && o->mInitialRotation.x > 45.0f && o->mInitialRotation.x < 135.0f)
++			r[3] -= static_cast<const TRollBlock*>(o)->unk138;
++		// a wooden block: its colour, its model's tint (TWoodBlock::load), darkened as it fades away
++		if (vt == &_ZTV10TWoodBlock[2]) {
++			const GXColorS10& c = static_cast<const TWoodBlock*>(o)->unk164;
++			tint = u32(c.r & 0xFF) << 16 | u32(c.g & 0xFF) << 8 | u32(c.b & 0xFF);
++		}
++		__builtin_memcpy(&r[4], &tint, 4);
++	}
++	return n;
 +}
 +
 +// The marker kind of a stage object, numbered as texprep.h's TexprepMark (0 shine, 1 coin, 2 blue coin,
