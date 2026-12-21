@@ -566,13 +566,30 @@ int ask(const Layer& L, const View& v, int pad) {
 	return missing;
 }
 void paint(const Layer& L, const View& v, uint32_t a) {
-	quad(nullptr, 0, 0, kScreenW, kScreenH, v.edge | a);
+	// the background only round the blocks drawn, and in a block not read in yet: under them it doubled up
+	// while the map faded in (two layers at a third each cover more than a third), so a level crossing in
+	// came in with its blocks ahead of the colour round them
+	const float gx0 = float(v.bx0 * kB) - v.ox, gy0 = float(v.by0 * kB) - v.oy;
+	const float gx1 = float((v.bx1 + 1) * kB) - v.ox, gy1 = float((v.by1 + 1) * kB) - v.oy;
+	if (v.bx1 < v.bx0 || v.by1 < v.by0) {
+		quad(nullptr, 0, 0, kScreenW, kScreenH, v.edge | a);
+	} else {
+		const float W = kScreenW, H = kScreenH;
+		if (gy0 > 0) quad(nullptr, 0, 0, W, gy0, v.edge | a);
+		if (gy1 < H) quad(nullptr, 0, gy1, W, H - gy1, v.edge | a);
+		const float my0 = std::max(0.f, gy0), my1 = std::min(H, gy1);
+		if (my1 > my0) {
+			if (gx0 > 0) quad(nullptr, 0, my0, gx0, my1 - my0, v.edge | a);
+			if (gx1 < W) quad(nullptr, gx1, my0, W - gx1, my1 - my0, v.edge | a);
+		}
+	}
 	for (int by = v.by0; by <= v.by1; by++)
 		for (int bx = v.bx0; bx <= v.bx1; bx++) {
 			const uint64_t e = L.grid[size_t(by) * L.nx + bx];
 			const float x = float(bx * kB) - v.ox, y = float(by * kB) - v.oy;
 			if (e & MAPPREP_SOLID) quad(nullptr, x, y, kB, kB, uint32_t(e << 8) | a);
 			else if (C3D_Tex* t = blockTex(e, true)) quad(t, x, y, kB, kB, 0xFFFFFF00u | a);
+			else quad(nullptr, x, y, kB, kB, v.edge | a);
 		}
 }
 
