@@ -471,6 +471,7 @@ struct Tri {
 	int tag = -1;               // debug: index in Model::tags (model and material), for MAPPREP_PICK
 	bool hidden = false;        // left out of the map (see the map model's loading)
 	bool seeThrough = false;    // drawn see-through over the map at the end (a stage's seeThrough setting)
+	bool over = false;          // drawn whole over the map's water at the end, after its colour (the sea's goop)
 	bool flatShade = false;     // one vertex colour for the whole material (the lake bed; MAPPREP_FLATSHADE)
 	float planar = 0;           // > 0: the texture laid straight down, one repeat per this many world units
 	uint8_t flatVc[4] = {255, 255, 255, 255};
@@ -1864,6 +1865,92 @@ static std::vector<std::string> jointNames(const View& file) {
 	for (uint32_t i = 0; i < nj && i < n; i++) out.emplace_back((const char*)(tab + be16(tab + 4 + i * 4 + 2)));
 	return out;
 }
+// The sea's goop (Ricco Harbor's and Noki Bay's, a model of its own): its triangles replaced by two over its
+// extent with a texture made from its two pictures: the mask (wider than tall: where the goop lies, in its
+// alpha, laid over the extent) and the goop's surface (the largest square one), repeated every kSeaGoopTile
+// world units.
+static const float kPackUnitsPerPixel = 17.f;  // (MAPPREP_UPP's: Petey's arena fits the bottom screen)
+static void bakeSeaGoop(Model& M, size_t first, size_t texFirst) {
+	// the goop's surface repeated twice as far apart as the map's live goop (mapview's kGoopTile, 160 pixels),
+	// by the user's eye: its texture holds finer swirls than the live goop's, so at the same repeat it looks far
+	// busier. MAPPREP_SEAGOOP_TILE (world units): another repeat, for comparing
+	const float kSeaGoopTile = getenv("MAPPREP_SEAGOOP_TILE") ? float(atof(getenv("MAPPREP_SEAGOOP_TILE"))) : 2.f * 160.f * kPackUnitsPerPixel;
+	float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+	int mask = -1, surf = -1;
+	for (size_t i = first; i < M.tris.size(); i++) {
+		const Tri& t = M.tris[i];
+		for (const Vert& v : t.v)
+			for (int q = 0; q < 3; q++) lo[q] = fminf(lo[q], v.p[q]), hi[q] = fmaxf(hi[q], v.p[q]);
+	}
+	for (size_t i = texFirst; i < M.texs.size(); i++) {  // (the model's own: loaded last)
+		const Tex& t = M.texs[i];
+		if (t.w == 2 * t.h) mask = int(i);
+		if (t.w == t.h && (surf < 0 || t.w > M.texs[size_t(surf)].w)) surf = int(i);
+	}
+	if (mask < 0 || surf < 0 || hi[0] <= lo[0] || hi[2] <= lo[2]) {
+		fprintf(stderr, "sea goop: its pictures not found, left as it is\n");
+		return;
+	}
+	const Tex& mt = M.texs[size_t(mask)];
+	const Tex& st = M.texs[size_t(surf)];
+	if (!mt.src || !st.src || !mt.w || !st.w) {
+		fprintf(stderr, "sea goop: its pictures not found, left as it is\n");
+		return;
+	}
+	// (decoded here at full size: the tool keeps only a texture's smaller levels decoded)
+	std::vector<uint8_t> mrgba(size_t(mt.w) * mt.h * 4), srgba(size_t(st.w) * st.h * 4);
+	gx::decodeTexture(mt.src, mt.fmt, mt.w, mt.h, mt.pal, mt.palFmt, mrgba.data());
+	gx::decodeTexture(st.src, st.fmt, st.w, st.h, st.pal, st.palFmt, srgba.data());
+	Tex out;
+	out.w = 1024, out.h = 512, out.fmt = 6, out.wrapS = out.wrapT = false;
+	out.rgba.resize(size_t(out.w) * out.h * 4);
+	for (uint32_t y = 0; y < out.h; y++)
+		for (uint32_t x = 0; x < out.w; x++) {
+			const float u = (x + 0.5f) / out.w, v = (y + 0.5f) / out.h;
+			const float wx = lo[0] + u * (hi[0] - lo[0]), wz = lo[2] + v * (hi[2] - lo[2]);
+			// the mask read between its pixels (bilinear), so the alpha test's cut gives round edges, not its squares
+			const float fx = fmaxf(0.f, u * mt.w - 0.5f), fy = fmaxf(0.f, v * mt.h - 0.5f);
+			const uint32_t mx = std::min(mt.w - 1, uint32_t(fx)), my = std::min(mt.h - 1, uint32_t(fy));
+			const uint32_t mx1 = std::min(mt.w - 1, mx + 1), my1 = std::min(mt.h - 1, my + 1);
+			const float ax = fx - float(mx), ay = fy - float(my);
+			auto ma = [&](uint32_t x, uint32_t y) { return float(mrgba[(size_t(y) * mt.w + x) * 4 + 3]); };
+			const float alpha = (ma(mx, my) * (1 - ax) + ma(mx1, my) * ax) * (1 - ay) + (ma(mx, my1) * (1 - ax) + ma(mx1, my1) * ax) * ay;
+			float sx = fmodf(wx / kSeaGoopTile, 1.f), sz = fmodf(wz / kSeaGoopTile, 1.f);
+			if (sx < 0) sx += 1.f;
+			if (sz < 0) sz += 1.f;
+			const uint32_t tx = std::min(st.w - 1, uint32_t(sx * st.w)), ty = std::min(st.h - 1, uint32_t(sz * st.h));
+			uint8_t* o = &out.rgba[(size_t(y) * out.w + x) * 4];
+			const uint8_t* c = &srgba[(size_t(ty) * st.w + tx) * 4];
+			o[0] = c[0], o[1] = c[1], o[2] = c[2], o[3] = uint8_t(alpha + 0.5f);
+		}
+	out.decoded = true;
+	makeMips(out);  // (its smaller levels for the map's scale, as decodeTex gives a texture)
+	const int ti = int(M.texs.size());
+	M.texs.push_back(std::move(out));
+	Tri base = M.tris[first];
+	M.tris.resize(first);
+	base.tex = ti, base.blend = false, base.alphaTest = true, base.planar = 0, base.twoSided = true;
+	base.tev = -1, base.seeThrough = false, base.flatShade = false;  // (drawn plainly: its own picture, no combiner of the model's)
+	base.hidden = true, base.over = true;  // (over the water's colour, which would otherwise paint the sea over it)
+	for (int k = 0; k < 4; k++) base.mat[k] = 255;
+	// in cells of at most 500 units: the map leaves out triangles longer than its limit (the sea's own)
+	const float y = hi[1];
+	const int nx = std::max(1, int(ceilf((hi[0] - lo[0]) / 500.f))), nz = std::max(1, int(ceilf((hi[2] - lo[2]) / 500.f)));
+	auto corner = [&](int i, int j, Vert& v) {
+		const float u = float(i) / nx, w = float(j) / nz;
+		v.p[0] = lo[0] + u * (hi[0] - lo[0]), v.p[1] = y, v.p[2] = lo[2] + w * (hi[2] - lo[2]);
+		v.c[0] = v.c[1] = v.c[2] = v.c[3] = 255;
+		v.uv[0] = u, v.uv[1] = w;
+	};
+	for (int j = 0; j < nz; j++)
+		for (int i = 0; i < nx; i++) {
+			Tri a = base, b = base;
+			corner(i, j, a.v[0]), corner(i + 1, j, a.v[1]), corner(i + 1, j + 1, a.v[2]);
+			corner(i, j, b.v[0]), corner(i + 1, j + 1, b.v[1]), corner(i, j + 1, b.v[2]);
+			M.tris.push_back(a), M.tris.push_back(b);
+		}
+	fprintf(stderr, "sea goop: baked over x %.0f..%.0f, z %.0f..%.0f\n", lo[0], hi[0], lo[2], hi[2]);
+}
 struct Placed {
 	std::string type, key, rail;  // rail: the path a rail object follows ("(null)" or empty: none)
 	float pos[3], rot[3], scl[3];
@@ -1917,13 +2004,16 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 	static const char* const movers[] = {"LeafBoat", "MuddyBoat", "Viking", "RideCloud", "BiaTurnBridge", "RiccoLog", "NormalLift", "RollBlock", "Lift",
 	                                     "YoshiBlock", "SandBlock",
 	                                     // (by the user's choice) not moving, but drawn as sprites so a mover can pass
-	                                     // under them (a tree's crown over a platform) or they come and go: trees, 1-ups,
-	                                     // nails, the blocks broken by a ground pound or the Rocket Nozzle
-	                                     "Palm", "BananaTree", "MapObjTree", "Mushroom1up", "MapObjNail", "SuperHipDropBlock"};
+	                                     // under them (a tree's crown over a platform) or they come and go: trees, nails,
+	                                     // the blocks broken by a ground pound or the Rocket Nozzle, and the crates that
+	                                     // break (which stand where changes from episode to episode)
+	                                     "Palm", "BananaTree", "MapObjTree", "MapObjNail", "SuperHipDropBlock", "WoodBox"};
 	for (const char* k : movers)
 		if (t.find(k) != std::string::npos) return true;
 	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
 	if (t == "ResetFruit" && key == "RedPepper") return true;
+	// (by the user's choice) Ricco Harbor's stack of coloured cargo boxes at the end of the pier: a sprite
+	if (key == "container") return true;
 	return false;
 }
 static bool skipType(const std::string& t) {
@@ -1945,6 +2035,8 @@ static bool skipType(const std::string& t) {
 	                                   // breakable crates (Plaza's box room, and elsewhere): which stand where changes from
 	                                   // episode to episode, so no map shows them
 	                                   "WoodBox",
+	                                   // (by the user's choice) 1-ups: neither in the map picture nor drawn as movers
+	                                   "Mushroom1up",
 	                                   // Gelato's grey sand castle (by the user's eye: not for the map)
 	                                   "SandCastle",
 	                                   // marked on the map (markers), so left out of its picture: nozzle boxes, fruits
@@ -2074,10 +2166,11 @@ static const struct { const char *scene, *map, *water; } kSameAs[] = {
 	{"mare1", nullptr, nullptr},  // (its own water: its map differs from mare0's)
 	{"mare2", "mare1", "mare1"},
 	{"mare3", "mare1", nullptr},
-	{"mare4", "mare1", "mare3"},
-	{"mare5", "mare1", "mare3"},
-	{"mare6", "mare0", "mare0"},
-	{"mare7", "mare1", "mare3"},
+	// (mare4 on: no sea goop, which mare0 to mare3 have; within 2% of each other, measured again 2026-12-21)
+	{"mare4", nullptr, "mare3"},
+	{"mare5", "mare4", "mare3"},
+	{"mare6", "mare4", "mare0"},
+	{"mare7", "mare4", "mare3"},
 	{"mareBoss", "mareUndersea", "none"},  // the same cave, less its hole (user: use the undersea map for both)
 	{"mareUndersea", nullptr, "none"},
 	{"mare_ex0", nullptr, "none"},
@@ -2111,11 +2204,12 @@ static const struct { const char *scene, *map, *water; } kSameAs[] = {
 	{"pinnaParco7", "pinnaParco0", "pinnaParco0"},
 	{"ricco1", nullptr, "ricco0"},    // (the cage over the harbour)
 	{"ricco2", nullptr, "ricco0"},    // (a cage and a boat in the middle, the plaza's pattern by the helipad)
-	{"ricco3", "ricco2", "ricco0"},
-	{"ricco4", "ricco2", "ricco0"},
-	{"ricco5", nullptr, "ricco0"},
-	{"ricco6", "ricco2", "ricco0"},
-	{"ricco7", "ricco2", "ricco0"},
+	// (measured again 2026-12-21, with each episode's sea goop drawn: ricco3 and ricco4 have their own)
+	{"ricco3", nullptr, "ricco0"},
+	{"ricco4", nullptr, "ricco0"},
+	{"ricco5", "ricco0", "ricco0"},
+	{"ricco6", "ricco0", "ricco0"},
+	{"ricco7", "ricco0", "ricco0"},
 	{"ricco8", "ricco0", "ricco0"},
 	{"rico_ex0", nullptr, "none"},
 	{"rico_ex1", nullptr, "none"},
@@ -2278,7 +2372,6 @@ struct MapPack {
 		return std::string();
 	}
 };
-static const float kPackUnitsPerPixel = 17.f;  // (MAPPREP_UPP's: Petey's arena fits the bottom screen)
 static std::atomic<bool> g_stop{false};
 static std::atomic<uint32_t> g_skipped{0};  // maps left out for want of memory
 // The map being made by this thread, filled in as it goes and given to the pack at its end
@@ -2889,6 +2982,21 @@ static int makeMap(int argc, char** argv) {
 			// (by the user's choice) the Sand Bird's body: the game makes a sand block at each of the bird model's
 			// joints whose name has no "none" and names no coin (TSandBird::makeObjFromJointName), so each is a
 			// mover, placed at its joint in the bird's rest pose
+			// (by the user's choice) FLUDD lying on the Airstrip: not in the map picture, nor a mover
+			if (o.key == "watergun_item") continue;
+			// (by the user's choice) the big windmill's four platforms (TBigWindmill::load makes them, at nowhere
+			// in particular; its control carries them round): movers, matched by order in the game
+			if (o.type == "BigWindmill") {
+				if (const View* blk = lowerFind("/mapobj/bigwindmillblock.bmd"))
+					for (int i = 0; i < 4; i++) {
+						Mover mv;
+						mv.kind = "bigwindmillblock", mv.model = blk, mv.bmt = stageBmt;
+						mv.scl[0] = mv.scl[1] = mv.scl[2] = 1;
+						mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = 0;
+						movers.push_back(mv);
+					}
+				else fprintf(stderr, "big windmill: no platform model\n");
+			}
 			if (o.type == "SandBird") {
 				const View* bm = lowerFind("/mapobj/sandbird.bmd");
 				const View* blk = lowerFind("/mapobj/sandbirdblock.bmd");
@@ -2930,6 +3038,11 @@ static int makeMap(int argc, char** argv) {
 				for (char& c : t) c = char(tolower(c));
 				b = bmds.find(t);
 			}
+			// (by the user's choice) the sea's goop that is part of the stage, not goop that can be washed off (Ricco
+			// Harbor's and Noki Bay's: it hurts on touch and stays): its model is in the stage's map folder, which
+			// the search above leaves out (the map's own models)
+			if (b == bmds.end() && k.find("seapollution") != std::string::npos)
+				if (const View* sp = lowerFind("/map/map/" + k + ".bmd")) b = bmds.emplace(k, sp).first;
 			if (b == bmds.end()) {
 				missing++, missed[o.key.empty() ? o.type : o.key]++;
 				continue;
@@ -2952,9 +3065,14 @@ static int makeMap(int argc, char** argv) {
 			}
 			g_modelName = b->first;
 			std::vector<Mtx> joints;
-			const size_t triFirst = M.tris.size();
+			const size_t triFirst = M.tris.size(), texFirst = M.texs.size();
 			if (loadModel(*b->second, M, root, bmt, nullptr, &joints)) {
 				drawn++;
+				// (by the user's choice) the sea's goop: its model lays a mask (a picture of where the goop lies, its
+				// alpha) flat over its extent, through a texture setting the map leaves alone, so nearly all of it
+				// failed its alpha test. Baked here as one flat picture over that extent: the goop's surface (the
+				// model's own colour texture, repeated) where the mask holds goop, at the model's top.
+				if (k.find("seapollution") != std::string::npos && M.tris.size() > triFirst) bakeSeaGoop(M, triFirst, texFirst);
 				// its colour, as the game tints the model (a green block stays green on the map)
 				if (o.tint != 0xFFFFFF)
 					for (size_t i = triFirst; i < M.tris.size(); i++)
@@ -3425,7 +3543,7 @@ static int makeMap(int argc, char** argv) {
 		for (const Tri& t : M.tris) {
 			for (const Vert& v : t.v) mix(v.p, sizeof v.p), mix(v.c, sizeof v.c), mix(v.uv, sizeof v.uv);
 			mixv(t.tex), mix(t.mat, 4), mixv(t.blend), mixv(t.alphaTest), mixv(t.bType), mixv(t.bSrc), mixv(t.bDst);
-			mixv(t.twoSided), mixv(t.tag), mixv(t.hidden), mixv(t.seeThrough), mixv(t.flatShade), mixv(t.planar);
+			mixv(t.twoSided), mixv(t.tag), mixv(t.hidden), mixv(t.seeThrough), mixv(t.over), mixv(t.flatShade), mixv(t.planar);
 			mix(t.flatVc, 4), mixv(t.tev);
 		}
 		for (const Tex& t : M.texs)
@@ -4151,7 +4269,7 @@ static int makeMap(int argc, char** argv) {
 	mark("T-wground");
 	if (!pngs) BigVec<int16_t>().swap(img.tag);
 	bool anySeeThrough = false;  // (the see-through piece below compares heights: the height map stays for it)
-	for (const Tri& t : M.tris) anySeeThrough |= t.seeThrough;
+	for (const Tri& t : M.tris) anySeeThrough |= t.seeThrough || t.over;
 	Mask<1> floorAt;  // where a floor was drawn, once the heights are given back
 	// The water mask, on or off (the bottom screen's ripples go where it is on, at full strength), in three
 	// kinds of stage: under water (the Noki caves), no mask at all, or it would be the whole map; in a void
@@ -4606,9 +4724,13 @@ static int makeMap(int argc, char** argv) {
 		        surfTris, wet, g_waterTint, g_waterFull);
 	}
 	mark("water_mask");
-	{	// the see-through piece: drawn alone, then laid over the finished map where it is the higher surface
+	// the see-through piece, then what lies whole over the water (the sea's goop): each drawn alone, then laid
+	// over the finished map where it is the higher surface
+	for (int pass = 0; pass < 2; pass++) {
+		auto picked = [pass](const Tri& t) { return pass == 0 ? t.seeThrough : t.over; };
+		const float keep = pass == 0 ? g_seeThroughKeep : 1.f;
 		bool any = false;
-		for (const Tri& t : M.tris) any |= t.seeThrough;
+		for (const Tri& t : M.tris) any |= picked(t);
 		if (any) {
 			Image layer;
 			layer.w = img.w, layer.h = img.h;
@@ -4616,17 +4738,18 @@ static int makeMap(int argc, char** argv) {
 			layer.top.assign(size_t(img.w) * img.h, -1e30f);
 			layer.tag.assign(size_t(img.w) * img.h, -1);
 			std::vector<uint8_t> wasHidden(M.tris.size());
-			for (size_t k = 0; k < M.tris.size(); k++) wasHidden[k] = M.tris[k].hidden, M.tris[k].hidden = !M.tris[k].seeThrough;
+			for (size_t k = 0; k < M.tris.size(); k++) wasHidden[k] = M.tris[k].hidden, M.tris[k].hidden = !picked(M.tris[k]);
 			rasterStrips(M, layer, lo[0], lo[2], scale, false);
 			for (size_t k = 0; k < M.tris.size(); k++) M.tris[k].hidden = wasHidden[k] != 0;
 			size_t n = 0;
 			for (size_t i = 0; i < layer.top.size(); i++) {
 				if (layer.top[i] < -1e29f || layer.top[i] <= img.top[i]) continue;
+				if (pass == 1 && (i >= waterMask.size() || !waterMask[i])) continue;  // (the sea's goop: on the sea only, not boats or piers)
 				for (int k = 0; k < 3; k++)
-					img.rgba[i * 4 + k] = uint8_t(layer.rgba[i * 4 + k] * g_seeThroughKeep + img.rgba[i * 4 + k] * (1 - g_seeThroughKeep) + 0.5f);
+					img.rgba[i * 4 + k] = uint8_t(layer.rgba[i * 4 + k] * keep + img.rgba[i * 4 + k] * (1 - keep) + 0.5f);
 				img.rgba[i * 4 + 3] = 255, n++;
 			}
-			fprintf(stderr, "see-through: %zu pixels at %.0f%%\n", n, 100 * g_seeThroughKeep);
+			fprintf(stderr, "%s: %zu pixels at %.0f%%\n", pass == 0 ? "see-through" : "over the water", n, 100 * keep);
 		}
 	}
 	fprintf(stderr, "bounds x %.0f..%.0f, y %.0f..%.0f, z %.0f..%.0f -> %dx%d\n", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], img.w, img.h);

@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-20 01:30:31.452316606 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-21 16:17:27.747372459 -0500
 @@ -1,5 +1,9 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
@@ -10,7 +10,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +985,278 @@
+@@ -981,8 +985,282 @@
  	mMActor = result;
  }
  
@@ -120,11 +120,15 @@
 +		int found = 0;
 +		for (int i = 0; i < n; i++) {
 +			s_3dsMover[i] = nullptr;
-+			// a Sand Bird body block (x NaN): the z-th block the bird made, in order
++			// a part a mover made for itself (x NaN): z / 1000 its group (0 the Sand Bird's body blocks, 1 the
++			// big windmill's platforms), the rest its number: that many of its group's made before it
 +			if (placed[2 * i] != placed[2 * i]) {
-+				for (int k = 0, nth = int(placed[2 * i + 1]); k < s_3dsSeenN; k++) {
++				static const char* const kGroups[] = {"SandBirdBlock", "bigWindmillBlock"};
++				const int code = int(placed[2 * i + 1]), group = code / 1000;
++				const char* const name = group < 2 ? kGroups[group] : "";
++				for (int k = 0, nth = code % 1000; k < s_3dsSeenN; k++) {
 +					const TMapObjData* md = s_3dsSeen[k]->getMapObjData();
-+					if (md && md->unk0 && strcmp(md->unk0, "SandBirdBlock") == 0 && nth-- == 0) {
++					if (md && md->unk0 && strcmp(md->unk0, name) == 0 && nth-- == 0) {
 +						s_3dsMover[i] = s_3dsSeen[k];
 +						break;
 +					}

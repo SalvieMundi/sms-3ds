@@ -2000,13 +2000,14 @@ static EfbCopy* findEfbCopy(const void* p) {
 // both as the stage's draws left them, and the frame the map was last copied in. 0 while either is not
 // there (not copied or not drawn yet).
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh,
-                                void** surfTex, void** mapTex, float* st, uint32_t* copied) {
+                                void** surfTex, void** mapTex, float* st, uint32_t* copied, int* chan) {
 	EfbCopy* c = findEfbCopy(map);
 	if (!c || !c->tex) return 0;
 	auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
 	if (it == s_texCache.end() || !it->second.tex) return 0;
 	copyMap(c, st[0], st[1], st[2], st[3]);
 	*mapTex = pica_tex_c3d(c->tex), *surfTex = pica_tex_c3d(it->second.tex), *copied = c->copiedFrame;
+	*chan = pica_tex_map_chan(c->tex);  // (goop_pack: two maps of a size share a texture, a channel each)
 	c->usedFrame = s_rFrames, it->second.usedFrame = s_rFrames;  // (kept while the map shows them)
 	return *mapTex && *surfTex ? 1 : 0;
 }

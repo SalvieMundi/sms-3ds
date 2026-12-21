@@ -24,7 +24,7 @@
 #include "../platform/3ds/texprep/texprep.h"
 
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh, void** surfTex,
-                                void** mapTex, float* st, uint32_t* copied);
+                                void** mapTex, float* st, uint32_t* copied, int* chan);
 
 namespace {
 
@@ -173,7 +173,7 @@ bool loadLayer(const char* name, Layer& L) {
 		const std::string text(all.begin() + long(sheet), all.end());
 		std::vector<std::string> kinds;
 		size_t at = 0;
-		int birdBlocks = 0;
+		int birdBlocks = 0, windmillBlocks = 0;
 		while (at < text.size()) {
 			size_t end = text.find('\n', at);
 			if (end == std::string::npos) end = text.size();
@@ -186,10 +186,12 @@ bool loadLayer(const char* name, Layer& L) {
 				kinds.push_back(kind);
 				L.sprites.push_back({uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h), a, b, top});
 			} else if (sscanf(ln.c_str(), "placed %63s %f %f %f", kind, &a, &b, &c) == 4) {
-				// the Sand Bird's body blocks start nowhere near their joints' rest places: matched by their
-				// order instead (the game makes them in joint order, the pack lists them so), told by an x
-				// of NaN and the block's number for z
+				// parts a mover makes for itself start nowhere near where the pack puts them (the Sand Bird's
+				// body blocks; the big windmill's platforms): matched by their order instead (the game makes
+				// them in order, the pack lists them so), told by an x of NaN; z: the group's number x 1000
+				// plus the part's (decomp patch 3ds-0079 names the groups)
 				if (strcmp(kind, "sandbirdblock") == 0) a = NAN, b = float(birdBlocks++);
+				else if (strcmp(kind, "bigwindmillblock") == 0) a = NAN, b = float(1000 + windmillBlocks++);
 				for (size_t k = 0; k < kinds.size(); k++)
 					if (kinds[k] == kind) {
 						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
@@ -615,6 +617,7 @@ struct PaintState {
 		float goopXy[kGoopMax][4];  // its place on the screen
 		float goopSt[kGoopMax][4];  // where the copy lies in its texture (GX3DS_MapGoopTex)
 		int goopThreshold[kGoopMax];
+		int goopChan[kGoopMax];  // the channel its map's copy keeps it in (goop_pack: Ricco Harbor's two share one)
 		int nSpot;
 		float spot[2 * kSpotsMax];
 		uint8_t spotKind[kSpotsMax];
@@ -730,7 +733,7 @@ int prepare() {
 			if (x1 < 0 || y1 < 0 || x0 > kScreenW || y0 > kScreenH) continue;
 			if (!g.surf) continue;
 			uint32_t copied = 0;
-			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied)) continue;
+			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied, &S.goopChan[S.nGoop])) continue;
 			goopSig = goopSig * 31u + copied;
 			S.goopThreshold[S.nGoop] = g.threshold;
 			S.goopXy[S.nGoop][0] = x0, S.goopXy[S.nGoop][1] = y0, S.goopXy[S.nGoop][2] = x1, S.goopXy[S.nGoop][3] = y1;
@@ -830,6 +833,7 @@ void paintNow() {
 				uv[2 * k] = u[k] * ru, uv[2 * k + 1] = (1.f - v[k]) * rv;
 				uv1[2 * k] = m[1] + m[0] * u[k], uv1[2 * k + 1] = m[3] + m[2] * v[k];
 			}
+			pica_bottom_map_chan(S.goopChan[i]);
 			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa, S.goopThreshold[i]);
 		}
 		// the markers: those under water (decomp patch 3ds-0079) before the water, so it washes over them,

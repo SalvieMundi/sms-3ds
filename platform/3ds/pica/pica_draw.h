@@ -224,6 +224,11 @@ void pica_bottom_tris(void* tex /* C3D_Tex* */, const float* xy, const float* uv
 void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold);
 /* The citro3d texture a draw would sample for t (its VRAM copy once there) */
 void* pica_tex_c3d(PicaTex* t);
+/* The channel a one-byte map's copy keeps its value in (0 red .. 3 alpha): its own in a texture it shares
+ * with maps of its size (goop_pack), else red. */
+int pica_tex_map_chan(PicaTex* t);
+/* The channel of tex1 the next pica_bottom_tris2 reads its map from (0 red .. 3 alpha); back to red after it. */
+void pica_bottom_map_chan(int chan);
 /* A rectangle (GX pixels) for pica_bottom_pass's save and restore modes; 0 when the cache cannot hold it. */
 int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1);
 /* 1 once after the bottom screen's picture was cleared for a frame without the HUD (then 0 again). */
