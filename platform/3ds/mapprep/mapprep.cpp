@@ -228,6 +228,29 @@ struct HeightBuf {
 };
 
 // ---------------------------------------------------------------- disc, Yaz0, RARC
+// Where a file lies in the disc image
+static bool discLocate(const char* iso, const std::string& want, uint32_t& off, uint32_t& size) {
+	FILE* f = fopen(iso, "rb");
+	if (!f) return false;
+	uint8_t head[0x440];
+	bool ok = fread(head, 1, sizeof head, f) == sizeof head;
+	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
+	std::vector<uint8_t> fst(fstSize);
+	ok = ok && fseek(f, fstOff, SEEK_SET) == 0 && fread(fst.data(), 1, fstSize, f) == fstSize;
+	fclose(f);
+	if (!ok) return false;
+	const uint32_t n = be32(&fst[8]);
+	const size_t strtab = size_t(n) * 12;
+	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
+	for (uint32_t i = 1; i < n; i++) {
+		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
+		const std::string path = stack.back().second + "/" + (const char*)&fst[strtab + (be32(&fst[i * 12]) & 0xFFFFFF)];
+		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
+		if (fst[i * 12]) stack.push_back({b, path});
+		else if (path == want) return off = a, size = b, true;
+	}
+	return false;
+}
 static bool discRead(const char* iso, const std::string& want, std::vector<uint8_t>& out) {
 	FILE* f = fopen(iso, "rb");
 	if (!f) return false;
@@ -310,6 +333,41 @@ static bool yaz0(const std::vector<uint8_t>& d, std::vector<uint8_t>& out) {
 		}
 	}
 	return out.size() == size;
+}
+
+// Yaz0 that stops and goes on: where the packed stream was left (a stage file unpacked only as far as a
+// movers-only episode needs it, finished when it needs more)
+struct Yaz0Pos {
+	size_t in = 16, out = 0, size = 0;
+	uint8_t code = 0;
+	int bit = 8;
+};
+// Unpacks from d (avail bytes of it read so far, all of it: last) into out until `until` bytes are out
+static bool yaz0Run(const uint8_t* d, size_t avail, bool last, uint8_t* out, Yaz0Pos& z, size_t until) {
+	until = std::min(until, z.size);
+	while (z.out < until) {
+		if (z.bit == 8) {
+			if (z.in >= avail) break;
+			z.code = d[z.in++], z.bit = 0;
+		}
+		if (z.code & (0x80 >> z.bit)) {
+			if (z.in >= avail) break;
+			out[z.out++] = d[z.in++];
+		} else {
+			if (z.in + 2 > avail) break;
+			const uint8_t b1 = d[z.in], b2 = d[z.in + 1];
+			if (!(b1 >> 4) && z.in + 3 > avail) break;
+			z.in += 2;
+			const size_t dist = (size_t(b1 & 0xF) << 8 | b2) + 1;
+			size_t len = b1 >> 4;
+			len = len ? len + 2 : size_t(d[z.in++]) + 0x12;
+			if (dist > z.out) return false;
+			len = std::min(len, z.size - z.out);
+			for (size_t k = 0; k < len; k++, z.out++) out[z.out] = out[z.out - dist];
+		}
+		z.bit++;
+	}
+	return !last || z.out >= until || z.in < avail;
 }
 
 // A file inside the stage's archive, read where it lies (the archive stays for the whole map: copies of
@@ -2426,11 +2484,26 @@ struct Archive {
 	std::vector<uint8_t> arc;  // (made the disc's largest size once: reading one takes no memory)
 	std::vector<uint8_t>* szs = nullptr;  // the packed file as read, one buffer for both slots (one read at a time)
 	bool ok = false;
+	// (pack mode) a stage whose every map is a listed episode's, sharing another's pictures: unpacked only to
+	// the end of its object list (2-15% of it), the rest when one needs its models (partial: not yet)
+	bool prefix = false, partial = false;
+	uint32_t discOff = 0, discSize = 0;
+	Yaz0Pos z;
 };
 // Pack mode: what a map made keeps for the episodes that share its pictures (a kSameAs entry, or the same
 // recipe). They make only their movers, which need the map's frame, its highest surfaces (kHideCovered) and
 // Pianta Village's canopy, all the source's: shared pictures mean the same geometry.
+struct KeptSprite {  // a mover's sprite, as drawn, and what it was drawn from (Mover's signature)
+	int w = 0, h = 0;
+	std::vector<uint8_t> rgba;
+	float px = 0, pz = 0, top = 0;
+	uint64_t sig = 0;
+};
 struct KeptMap {
+	size_t bytes = 0;
+	// the movers' sprites, by kind: an episode sharing the map takes those whose mover is drawn the same, so it
+	// reads no models (most of its stage file) unless it has movers of its own
+	std::map<std::string, KeptSprite> sprites;
 	float lo0, lo2;
 	int w, h;
 	std::vector<int16_t> top4;  // the highest surface, a value each 4x4 pixels (the lowest of the sixteen), or empty
@@ -2446,12 +2519,12 @@ static size_t s_keptBytes = 0;
 static std::map<std::string, int> s_making;  // the maps being made now (a sharer waits for its source)
 static void keptPut(const std::string& name, std::shared_ptr<KeptMap> k) {
 	std::lock_guard<std::mutex> g(s_keptLock);
-	const size_t bytes = k->top4.size() * 2 + k->canopy.rgba.size() + 256;
+	const size_t bytes = k->bytes = k->top4.size() * 2 + k->canopy.rgba.size() + 256;
 	// (2 MB at most: the console's small heap, which the maps' own work needs; sharers follow their source in the
 	// jobs' order, so only the last few maps are needed)
 	while (s_keptBytes + bytes > (2u << 20) && !s_keptOrder.empty()) {
 		auto it = s_kept.find(s_keptOrder.front());
-		if (it != s_kept.end()) s_keptBytes -= it->second->top4.size() * 2 + it->second->canopy.rgba.size() + 256, s_kept.erase(it);
+		if (it != s_kept.end()) s_keptBytes -= it->second->bytes, s_kept.erase(it);
 		s_keptOrder.erase(s_keptOrder.begin());
 	}
 	s_kept[name] = std::move(k), s_keptOrder.push_back(name), s_keptBytes += bytes;
@@ -2465,6 +2538,22 @@ static std::shared_ptr<KeptMap> keptGet(const std::string& name) {
 		s_keptCv.wait(g);
 	}
 }
+static bool keptSprite(const std::string& name, const std::string& key, uint64_t sig, KeptSprite& out) {
+	std::lock_guard<std::mutex> g(s_keptLock);
+	auto it = s_kept.find(name);
+	if (it == s_kept.end()) return false;
+	auto sp = it->second->sprites.find(key);
+	if (sp == it->second->sprites.end() || sp->second.sig != sig) return false;
+	return out = sp->second, true;
+}
+static void keptAddSprite(const std::string& name, const std::string& key, KeptSprite&& sp) {
+	std::lock_guard<std::mutex> g(s_keptLock);
+	auto it = s_kept.find(name);
+	if (it == s_kept.end() || it->second->sprites.count(key)) return;
+	const size_t b = sp.rgba.size() + key.size() + 64;
+	it->second->bytes += b, s_keptBytes += b;
+	it->second->sprites.emplace(key, std::move(sp));
+}
 static void keptMaking(const std::string& name, bool on) {
 	std::lock_guard<std::mutex> g(s_keptLock);
 	if (on) s_making[name]++;
@@ -2472,9 +2561,75 @@ static void keptMaking(const std::string& name, bool on) {
 	if (!on) s_keptCv.notify_all();
 }
 static Archive* g_ready = nullptr;  // the archive of the stage whose maps are being made, when read ahead
+// (pack mode) reads the rest of g_ready's stage file, unpacked only as far as its object list
+static thread_local std::function<void(size_t)> g_needArchive;  // (to that many bytes unpacked)
+// A listed episode's stage file, read and unpacked only to the end of its object list (the archive's
+// directory first, then scene.bin), in pieces of 512 KB (each read on the 3DS's SD card costs ~9 ms however
+// small: in pieces of 64 KB, 16 MB took 16 s; whole files read at 5.7 MB/s)
+static bool readPrefix(Archive& r) {
+	std::vector<uint8_t>& d = *r.szs;
+	r.partial = false;
+	if (!discLocate(r.iso, "/data/scene/" + r.scene + ".szs", r.discOff, r.discSize) || r.discSize < 16) return false;
+	FILE* f = fopen(r.iso, "rb");
+	if (!f) return false;
+	d.resize(r.discSize);
+	size_t got = 0;
+	auto readMore = [&](size_t n) {
+		n = std::min(n, size_t(r.discSize) - got);
+		if (n && (fseek(f, long(r.discOff + got), SEEK_SET) != 0 || fread(&d[got], 1, n, f) != n)) return false;
+		return got += n, true;
+	};
+	bool ok = readMore(512u << 10) && got >= 16 && memcmp(d.data(), "Yaz0", 4) == 0;
+	if (ok) r.arc.resize(be32(&d[4])), r.z = Yaz0Pos{}, r.z.size = r.arc.size();
+	auto unpackTo = [&](size_t until) {
+		until = std::min(until, r.z.size);
+		while (ok && r.z.out < until) {
+			const size_t before = r.z.out;
+			ok = yaz0Run(d.data(), got, got == r.discSize, r.arc.data(), r.z, until);
+			if (ok && r.z.out < until && !(got < r.discSize && readMore(512u << 10))) ok = r.z.out > before;
+		}
+	};
+	unpackTo(0x40);  // (the RARC header: where its files' data starts, after the directory)
+	if (ok && r.z.size >= 0x40) {
+		unpackTo(size_t(be32(&r.arc[0xC])) + 0x20);
+		std::map<std::string, View> files;
+		if (ok) rarc(r.arc, files);
+		auto sc = files.find("/map/scene.bin");
+		if (ok && sc != files.end()) unpackTo(size_t(sc->second.data() - r.arc.data()) + sc->second.size());
+		else unpackTo(r.z.size);
+	}
+	fclose(f);
+	r.partial = ok && r.z.out < r.z.size;
+	return ok;
+}
+// More of a stage file unpacked only in part (readPrefix): to `until` bytes (all: SIZE_MAX), read on from where
+// its unpacking stopped
+static void finishArchive(Archive& r, size_t until) {
+	until = std::min(until, r.z.size);
+	if (!r.partial || r.z.out >= until) return;
+	std::vector<uint8_t>& d = *r.szs;
+	d.resize(r.discSize);
+	FILE* f = fopen(r.iso, "rb");
+	size_t got = r.z.in;
+	bool ok = f != nullptr;
+	while (ok && r.z.out < until) {
+		const size_t n = std::min(size_t(1u << 20), size_t(r.discSize) - got);
+		if (n) ok = fseek(f, long(r.discOff + got), SEEK_SET) == 0 && fread(&d[got], 1, n, f) == n, got += n;
+		const size_t before = r.z.out;
+		ok = ok && yaz0Run(d.data(), got, got == r.discSize, r.arc.data(), r.z, until) && (r.z.out > before || n);
+	}
+	if (f) fclose(f);
+	r.partial = r.z.out < r.z.size, r.ok = r.ok && ok;
+}
 static void readArchive(void* a) {
 	Archive& r = *(Archive*)a;
-	r.ok = discRead(r.iso, "/data/scene/" + r.scene + ".szs", *r.szs) && yaz0(*r.szs, r.arc);
+	if (r.prefix) {
+		r.ok = readPrefix(r);
+		return;
+	}
+	r.partial = false;
+	r.ok = discRead(r.iso, "/data/scene/" + r.scene + ".szs", *r.szs);
+	r.ok = r.ok && yaz0(*r.szs, r.arc);
 }
 size_t mapprepSharedBytes(const char* iso) {
 	size_t szs, arc;
@@ -2712,6 +2867,9 @@ static int makeMap(int argc, char** argv) {
 	mark("disc+yaz0");
 	std::map<std::string, View> files;
 	rarc(*arcp, files);
+	// (pack mode) the rest of the stage file, when it was unpacked only as far as its object list
+	Archive* const ownArc = arcp == &arc ? nullptr : g_ready;
+	std::function<void(size_t)> needAll = [&](size_t n) { if (ownArc && ownArc->partial && g_needArchive) g_needArchive(n); };
 	std::vector<uint8_t>().swap(szs);  // (the files are read in the archive, which stays)
 	if (getenv("MAPPREP_SCENE")) {  // debug: walk scene.bin, print each node's type, name and first floats
 		auto it = files.find("/map/scene.bin");
@@ -2816,7 +2974,7 @@ static int makeMap(int argc, char** argv) {
 		if (haveCanopy) k->canopy = canopy, k->canopyX = canopyX, k->canopyZ = canopyZ, k->haveCanopy = true;
 		keptPut(argv[3], std::move(k));
 	};
-	auto moversPart = [&](const float* lo, Image& img, const float scale, const bool pngs, const KeptMap* from) {
+	auto moversPart = [&](const float* lo, Image& img, const float scale, const bool pngs, const KeptMap* from, const std::string& keptName) {
 	if (movers.empty() && !from) { Image none; keep(lo, img, none, 0, 0, false); }
 	// the movers: each kind drawn alone, unrotated, at the map's scale, into one sheet; a manifest gives
 	// each sprite's place in the sheet and the pixel where the object's origin is
@@ -2879,6 +3037,7 @@ static int makeMap(int argc, char** argv) {
 			int sx = 0, sy = 0;
 		};
 		std::map<std::string, Sprite> sprites;
+		std::map<std::string, uint64_t> sigs;  // each mover sprite's signature: kept with it for the episodes after
 		const float keepCeil = g_ceil, keepFloor = g_floor;
 		g_ceil = 1e30f, g_floor = -1e30f;
 		for (const Mover& mv : movers)
@@ -2887,6 +3046,37 @@ static int makeMap(int argc, char** argv) {
 			// it turns into, at size 1: the game gives the block's size)
 			const std::string key = !side ? mv.kind : mv.flips ? mv.kind + "~under" : mv.kind + "~block";
 			if (sprites.count(key)) continue;
+			// what the sprite is drawn from: its model's and material table's sizes (the stage files of episodes
+			// sharing a map hold the same models), its size, tilt and side, the map's scale
+			uint64_t sig = 1469598103934665603ull;
+			{
+				auto mix = [&](const void* p, size_t n) { for (size_t q = 0; q < n; q++) sig = (sig ^ ((const uint8_t*)p)[q]) * 1099511628211ull; };
+				const bool blk = side && !mv.flips;
+				const uint64_t sizes[3] = {blk ? mv.block->size() : mv.model->size(), mv.bmt ? mv.bmt->size() : 0, uint64_t(side) | uint64_t(mv.flips) << 1 | uint64_t(mv.over) << 2};
+				mix(sizes, sizeof sizes), mix(mv.scl, sizeof mv.scl), mix(&mv.rx, sizeof mv.rx), mix(&mv.rz, sizeof mv.rz), mix(&scale, sizeof scale);
+			}
+			{	// kept from the map this one shares (or an episode before that shared it): no model read
+				const bool withOver = !side && mv.over;
+				KeptSprite a, b;
+				if (keptSprite(keptName, key, sig, a) && (!withOver || keptSprite(keptName, key + "~over", sig, b))) {
+					auto put = [&](const std::string& k, KeptSprite& ks) {
+						Sprite sp;
+						sp.img.w = ks.w, sp.img.h = ks.h, sp.px = ks.px, sp.pz = ks.pz, sp.top = ks.top;
+						sp.img.rgba.assign(ks.rgba.size(), 0);
+						if (!ks.rgba.empty()) memcpy(sp.img.rgba.data(), ks.rgba.data(), ks.rgba.size());
+						sprites[k] = std::move(sp), sigs[k] = sig;
+					};
+					put(key, a);
+					if (withOver) put(key + "~over", b);
+					continue;
+				}
+			}
+			{	// (its model and material table: the stage file unpacked that far, when only its object list was)
+				size_t upto = 0;
+				for (const View* v : {side && !mv.flips ? mv.block : mv.model, mv.bmt})
+					if (v) upto = std::max(upto, size_t(v->data() - arcp->data()) + v->size());
+				needAll(upto);
+			}
 			Model SM;
 			const float dg = 32768.f / 180.f;
 			const bool blk = side && !mv.flips;
@@ -2920,11 +3110,19 @@ static int makeMap(int argc, char** argv) {
 					if (white) q[0] = q[1] = q[2] = 255;
 					else q[3] = 0;
 				}
-				sprites[key + "~over"] = std::move(ov);
+				sprites[key + "~over"] = std::move(ov), sigs[key + "~over"] = sig;
 			}
-			sprites[key] = std::move(sp);
+			sprites[key] = std::move(sp), sigs[key] = sig;
 		}
 		g_ceil = keepCeil, g_floor = keepFloor;
+		if (g_pack)
+			for (auto& [k, sg] : sigs) {
+				const Sprite& sp = sprites[k];
+				KeptSprite ks;
+				ks.w = sp.img.w, ks.h = sp.img.h, ks.px = sp.px, ks.pz = sp.pz, ks.top = sp.top, ks.sig = sg;
+				ks.rgba.assign(sp.img.rgba.data(), sp.img.rgba.data() + sp.img.rgba.size());
+				keptAddSprite(keptName, k, std::move(ks));
+			}
 		// the canopy in tiles of 32 pixels, only those with leaves in them: whole, it was the sheet's tallest
 		// sprite (54x401 at the pack's scale) and made the sheet too tall for its texture
 		std::vector<std::pair<float, float>> canopyAt;  // each tile's first pixel, in the world
@@ -3406,6 +3604,7 @@ static int makeMap(int argc, char** argv) {
 				else fprintf(stderr, "big windmill: no platform model\n");
 			}
 			if (o.type == "SandBird") {
+				needAll(SIZE_MAX);
 				const View* bm = lowerFind("/mapobj/sandbird.bmd");
 				const View* blk = lowerFind("/mapobj/sandbirdblock.bmd");
 				int blocks = 0;
@@ -3517,6 +3716,7 @@ static int makeMap(int argc, char** argv) {
 			// (an episode sharing a listed map: its drawn objects are that map's, only the ferris wheel's
 			// gondolas are movers made from a drawn one)
 			if (!shareMap.empty() && o.type != "FerrisWheel") continue;
+			needAll(SIZE_MAX);
 			g_modelName = b->first;
 			std::vector<Mtx> joints;
 			const size_t triFirst = M.tris.size(), texFirst = M.texs.size();
@@ -3591,7 +3791,7 @@ static int makeMap(int argc, char** argv) {
 			const float klo[3] = {k->lo0, 0, k->lo2};
 			Image kimg;
 			kimg.w = k->w, kimg.h = k->h;
-			moversPart(klo, kimg, scale, false, k.get());
+			moversPart(klo, kimg, scale, false, k.get(), shareMap);
 		} else
 			fprintf(stderr, "uses %s's map, which kept nothing: no movers\n", sameMap);
 		packName(g_rec.sameMap, sameMap), packName(g_rec.sameWater, sameWater), g_pack->map(g_rec);
@@ -4031,7 +4231,7 @@ static int makeMap(int argc, char** argv) {
 					const float klo[3] = {k->lo0, 0, k->lo2};
 					Image kimg;
 					kimg.w = k->w, kimg.h = k->h;
-					moversPart(klo, kimg, scale, pngs, k.get());
+					moversPart(klo, kimg, scale, pngs, k.get(), same);
 					packName(g_rec.sameMap, same), packName(g_rec.sameWater, sameW);
 					if (!g_grid.empty()) g_rec.grid = g_pack->blob(g_grid.data(), g_grid.size() * 8);
 					g_pack->map(g_rec);
@@ -5407,7 +5607,7 @@ static int makeMap(int argc, char** argv) {
 	}
 
 
-	moversPart(lo, img, scale, pngs, nullptr);
+	moversPart(lo, img, scale, pngs, nullptr, argv[3]);
 	if (g_pack) {  // (the movers' sheet and the grid are apart: a thread's blobs can meet another's between)
 		if (!g_grid.empty()) g_rec.grid = g_pack->blob(g_grid.data(), g_grid.size() * 8);
 		g_pack->map(g_rec);
@@ -5477,6 +5677,7 @@ static void printStepTimes(const char* what) {
 struct RunCtx {
 	const char* iso;
 	std::vector<Job> jobs;
+	std::set<std::string> prefix;  // the stage files every map of which is a listed episode's (Archive::prefix)
 	std::atomic<size_t> next{0};
 };
 static void runWork(void* arg) {
@@ -5492,11 +5693,14 @@ static void runWork(void* arg) {
 	for (size_t j; !g_stop && (j = c.next++) < c.jobs.size();) {
 		const Job& jb = c.jobs[j];
 		if (cur < 0 || slot[cur].scene != jb.scene) {
-			if (pending >= 0 && slot[pending].scene == jb.scene) s_readerJoin(reader), reader = nullptr, cur = pending, pending = -1;
+			if (pending >= 0 && slot[pending].scene == jb.scene) {
+				if (reader) s_readerJoin(reader);
+				reader = nullptr, cur = pending, pending = -1;
+			}
 			else {  // (no reader, or it read another: this one now, here)
 				if (reader) s_readerJoin(reader), reader = nullptr, pending = -1;
 				cur = cur < 0 ? 0 : cur ^ 1;
-				slot[cur].iso = c.iso, slot[cur].scene = jb.scene, slot[cur].ok = false;
+				slot[cur].iso = c.iso, slot[cur].scene = jb.scene, slot[cur].ok = false, slot[cur].prefix = c.prefix.count(jb.scene) > 0;
 				readArchive(&slot[cur]);
 			}
 		}
@@ -5504,7 +5708,7 @@ static void runWork(void* arg) {
 			for (size_t k = j + 1; k < c.jobs.size(); k++)
 				if (c.jobs[k].scene != jb.scene) {
 					const int o = cur ^ 1;
-					slot[o].iso = c.iso, slot[o].scene = c.jobs[k].scene, slot[o].ok = false;
+					slot[o].iso = c.iso, slot[o].scene = c.jobs[k].scene, slot[o].ok = false, slot[o].prefix = c.prefix.count(c.jobs[k].scene) > 0;
 					if ((reader = s_readerStart(readArchive, &slot[o]))) pending = o;
 					break;
 				}
@@ -5517,7 +5721,13 @@ static void runWork(void* arg) {
 		char* av[] = {a0.data(), a1.data(), a2.data(), label.data(), a4.data(), nullptr};
 		const auto t = std::chrono::steady_clock::now();
 		if (getenv("MAPPREP_BIGLOG")) { std::lock_guard<std::mutex> g(s_bigLogLock); s_bigPeak = s_bigNow, s_otherPeak = 0; }
+		// (the rest of this stage's file, if a map needs it: the reader done first, as it reads into the same buffer)
+		g_needArchive = [&](size_t n) {
+			if (reader) s_readerJoin(reader), reader = nullptr;
+			finishArchive(slot[cur], n);
+		};
 		makeMap(5, av);
+		g_needArchive = nullptr;
 		keptMaking(label, false);
 		if (getenv("MAPPREP_BIGLOG")) fprintf(stderr, "map peak %s big %zu MB, other %zu MB, archive %zu KB\n", label.c_str(), s_bigPeak >> 20, s_otherPeak >> 20, slot[cur].arc.size() >> 10);
 		g_ready = nullptr;
@@ -5572,6 +5782,18 @@ const char* mapprepRun(const char* iso, const char* dir, int threads, MapprepPar
 		}
 		for (size_t i = 0; i < sharerScenes.size(); i++) if (!placed[i]) add(sharerScenes[i]);
 		c.jobs.swap(out);
+		// the stage files only listed episodes are made from: unpacked only to their object lists, as their
+		// movers' sprites mostly come from the map they share (finished if one needs its models)
+		if (!getenv("MAPPREP_ALL") && !getenv("MAPPREP_NOPREFIX")) {
+			std::map<std::string, bool> all;
+			for (const Job& jb : c.jobs) {
+				auto it = all.emplace(jb.scene, true).first;
+				bool listed = false;  // (its map and its water both another's: it makes only its movers)
+				for (const auto& e : kSameAs) listed = listed || ((label(jb) == e.scene || jb.scene == e.scene) && e.map && e.water);
+				it->second = it->second && listed;
+			}
+			for (auto& [sc, yes] : all) if (yes) c.prefix.insert(sc);
+		}
 		// (a map is being made from when it is first in the jobs' order, so its sharers wait for it)
 		for (const Job& jb : c.jobs) keptMaking(label(jb), true);
 	}
