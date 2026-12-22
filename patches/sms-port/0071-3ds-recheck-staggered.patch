@@ -1,0 +1,79 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -2092,6 +2092,16 @@
+     kRecheckFrames = textures ? textures : 1;
+     kDlRecheckFrames = lists ? lists : 1;
+ }
++// 3DS port: the frame a periodic check of what `key` names counts as done in. The lists, their
++// compiled shapes and the native path's lists of a stage are mostly first checked in one frame, so
++// their rechecks all came due together every kDlRecheckFrames frames: about 5 MB hashed in that frame,
++// a 25-30 ms stall of the GX thread every 30 frames (Noki Bay). Each is put back onto a frame of its
++// own within the period (from its address), so the same hashing is spread over the frames; its
++// rechecks stay kDlRecheckFrames apart (its first one comes sooner).
++static inline uint32_t recheckStamp(const void* key) {
++    const uint32_t phase = (uint32_t(uintptr_t(key) >> 4) * 2654435761u) % kDlRecheckFrames;
++    return g_displayFrames - (g_displayFrames + phase) % kDlRecheckFrames;
++}
+ #else
+ enum { kDlRecheckFrames = 30 };
+ #endif
+@@ -2533,7 +2543,7 @@
+                               GXPC_HASH(data, size) == e.hash;
+         if (!listSame || !dlRefill(e)) return DL_FAIL(6);
+         e.checkedClock = clock;
+-        e.checkedFrame = g_displayFrames;
++        e.checkedFrame = recheckStamp(&e);
+         return true;
+     }
+     const bool listSame = GXPC_HASH(data, size) == e.hash;
+@@ -2556,7 +2566,7 @@
+     }
+     if (copy) return true;
+     e.checkedClock = clock;
+-    e.checkedFrame = g_displayFrames;
++    e.checkedFrame = recheckStamp(&e);
+     return true;
+ }
+ 
+@@ -2967,7 +2977,7 @@
+         s_dlElem[i] = 0;
+     }
+     e.checkedClock = writeClock();
+-    e.checkedFrame = g_displayFrames;
++    e.checkedFrame = recheckStamp(&e);
+ #if defined(__3DS__)
+     if (copy) {  // recorded from a copy: never checked against game memory (see dlReusable)
+         e.checkedClock = 0;
+@@ -3155,12 +3165,12 @@
+         return false;
+     }
+     c.clock = clock;
+-    c.frame = g_displayFrames;
++    c.frame = recheckStamp(&c);
+     return true;
+ }
+ static void natListTake(const uint8_t* p, uint32_t n, NatListCheck& c) {
+     c.clock = writeClock();
+-    c.frame = g_displayFrames;
++    c.frame = recheckStamp(&c);
+     c.hash = GXPC_HASH(p, n);
+ }
+ 
+@@ -3791,7 +3801,7 @@
+     k->beGen = s_beGen;
+     k->beDef = s_defaultArrayBE;
+     k->clock = clock;
+-    k->frame = g_displayFrames;
++    k->frame = recheckStamp(k);
+     k->ncp = uint16_t(s.cp.size());
+     k->nxf = uint16_t(s.xf.size());
+     k->cp = reinterpret_cast<std::pair<uint8_t, uint32_t>*>(mem + oCp);
+@@ -3853,7 +3863,7 @@
+         const uint32_t clock = writeClock();  // (before the hash: a write during it is seen next time)
+         if (natPkgSum(k) != k->sum) return s_pkgOwnFault = true, false;
+         k->clock = clock;
+-        k->frame = g_displayFrames;
++        k->frame = recheckStamp(k);
+     } else if (!GXPC_J3DNoCheck) {
+         for (uint32_t i = 0; i < k->nranges; i++)
+             if (!unwrittenSince(k->ranges[i].p, k->ranges[i].n, k->clock)) return s_pkgOwnFault = true, false;
