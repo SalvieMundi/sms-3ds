@@ -6147,15 +6147,28 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 	// answer. With it, the chunks' box (ulo, uhi below) holds the runs' box: its nearest w no farther
 	// and its sides no shorter, so a runs' box clearly behind the eye or at least s_tinyPx (by a margin)
 	// gives the chunks' box the same answer: drawn. Anything else goes through the chunks.
+	// The planes the chunks are tested against: only those the runs' box crosses. A plane the runs'
+	// box is wholly inside leaves out no chunk, as each chunk's box holds some of the runs' vertices;
+	// testing the chunks against all five cost 2-4 ms of the render thread a frame (New 3DS).
+	int planes[5] = {0, 1, 2, 3, 4}, nplanes = 5;
 	if (r_bbox && r_bbox[0] <= r_bbox[3]) {
 		const float* b = r_bbox;
 		const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]), cz = 0.5f * (b[2] + b[5]);
 		const float ex = 0.5f * (b[3] - b[0]), ey = 0.5f * (b[4] - b[1]), ez = 0.5f * (b[5] - b[2]);
 		bool inside = true;
-		for (int e = 0; e < 5 && inside; e++) {
+		nplanes = 0;
+		for (int e = 0; e < 5; e++) {
 			const float d = E[e][0] * cx + E[e][1] * cy + E[e][2] * cz + E[e][3];
 			const float r = A[e][0] * ex + A[e][1] * ey + A[e][2] * ez;
-			inside = d - r > 1e-4f * (fabsf(d) + r);  // (not finite: false)
+			if (d + r < 0.f) {
+				// Every vertex of the runs past one plane: none of their triangles reaches the screen.
+				s_ccIdx[0] += nidx;
+				s_ccIdx[1] += nidx;
+				s_ccBatches[0]++;
+				s_ccBatches[1]++;
+				return 0;
+			}
+			if (!(d - r > 1e-4f * (fabsf(d) + r))) inside = false, planes[nplanes++] = e;  // (not finite: tested)
 		}
 		bool keep = inside && !tiny;
 		if (inside && tiny) {
@@ -6192,8 +6205,9 @@ static uint32_t chunkCull(uint32_t nidx, uint32_t pm) {
 				const float* b = sp.box + 6 * c;
 				const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]), cz = 0.5f * (b[2] + b[5]);
 				const float ex = 0.5f * (b[3] - b[0]), ey = 0.5f * (b[4] - b[1]), ez = 0.5f * (b[5] - b[2]);
-				for (int e = 0; e < 5 && !off; e++) {
+				for (int pi = 0; pi < nplanes && !off; pi++) {
 					// the box's largest value of the plane's expression: below 0, every point is past it
+					const int e = planes[pi];
 					const float d = E[e][0] * cx + E[e][1] * cy + E[e][2] * cz + E[e][3];
 					const float r = A[e][0] * ex + A[e][1] * ey + A[e][2] * ez;
 					off = d + r < 0.f;  // (not finite: false)
