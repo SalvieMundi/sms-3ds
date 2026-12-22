@@ -406,6 +406,8 @@ extern "C" uint32_t GXPC_DlCalls, GXPC_DlHits, GXPC_DlVerts, GXPC_DlRecords, GXP
 extern "C" uint32_t GXPC_J3DStats[16];  // native J3D (patch 0035, gx_fifo.cpp)
 extern "C" uint32_t GXPC_J3DPkgStats[4];  // its compiled shapes (patch 0037): drawn from, made, not compilable, kept
 extern "C" uint32_t GXPC_GuardStats[8];   // fixed-number guards firing (#101, gx_fifo.cpp)
+extern "C" uint32_t GXPC_RecheckCaught[2];  // #249: list / compiled-shape rechecks that caught a change (gx_fifo.cpp)
+static uint32_t s_texRecheckCaught;         // #249: texture rechecks that caught a change (texGet)
 static uint32_t s_texEvicts;              // textures evicted for the budget (evictTextures, #101)
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
@@ -757,6 +759,11 @@ static void perfFrameEnd() {
 				        "recorded again) %.2f | hash-always flags set %.2f | list cache full %.2f | byte order changed "
 				        "%.2f | textures evicted %.2f\n",
 				        gd[0], gd[1], gd[2], gd[3], gd[4], gd[5], gd[6], gd[7], gd[8]);
+				fprintf(stderr,
+				        "[perf]   rechecks that found a change no write stamp reported, so far (#249): textures %lu, "
+				        "display lists %lu, compiled shapes %lu\n",
+				        (unsigned long)s_texRecheckCaught, (unsigned long)GXPC_RecheckCaught[0],
+				        (unsigned long)GXPC_RecheckCaught[1]);
 			}
 			static uint64_t t0[8], h0;
 			double t[8], tall = 0;
@@ -2581,6 +2588,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// settle's next check whether the data has changed since).
 	const bool rewritten = e.tex && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
 	                       !unwrittenSince(ptr, bytes, e.hashedClock) && s_rFrames - e.uploadFrame < 60;
+	// #249: hashed only because its periodic recheck came due (the write stamps said unchanged)
+	const bool recheckOnly = e.tex && !e.settle && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
+	                         unwrittenSince(ptr, bytes, e.hashedClock) && !reduceChange;
 	e.hashedClock = writeClock();
 	e.hashedFrame = s_rFrames;
 	const uint64_t dh = rewritten ? 0 : hashBytes(ptr, bytes);
@@ -2596,6 +2606,9 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.settle = false;
 		return e.tex;
 	}
+	if (recheckOnly && dh != e.dataHash && s_texRecheckCaught++ < 20)  // #249: a write the stamps missed
+		fprintf(stderr, "[recheck] texture at %p (%ux%u, format %u, %lu bytes) changed with no write stamp, frame %lu\n",
+		        ptr, unsigned(w), unsigned(h), unsigned(fmt), (unsigned long)bytes, (unsigned long)s_rFrames);
 	e.settle = e.tex != nullptr;
 
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);

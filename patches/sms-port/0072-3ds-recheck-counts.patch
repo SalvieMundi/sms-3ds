@@ -1,0 +1,62 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -23,6 +23,10 @@
+ // byte-order changes.
+ extern "C" uint32_t GXPC_GuardStats[8];
+ uint32_t GXPC_GuardStats[8];
++// 3DS port (#249): periodic rechecks that found a change no write stamp reported, so far: 0 display
++// lists (and the native path's lists), 1 compiled shapes. The first few are logged ([recheck]).
++extern "C" uint32_t GXPC_RecheckCaught[2];
++uint32_t GXPC_RecheckCaught[2];
+ 
+ #if defined(__3DS__)
+ // 3DS port: draw-sync callbacks (writeBP) for the renderer's [perf] lines.
+@@ -2102,6 +2106,12 @@
+     const uint32_t phase = (uint32_t(uintptr_t(key) >> 4) * 2654435761u) % kDlRecheckFrames;
+     return g_displayFrames - (g_displayFrames + phase) % kDlRecheckFrames;
+ }
++static void recheckCaught(int kind, const void* p, uint32_t n) {
++    if (GXPC_RecheckCaught[kind]++ < 10)
++        fprintf(stderr, "[recheck] %s at %p (%lu bytes) changed with no write stamp, frame %lu\n",
++                kind ? "compiled shape's data" : "display list or its arrays", p, (unsigned long)n,
++                (unsigned long)g_displayFrames);
++}
+ #else
+ enum { kDlRecheckFrames = 30 };
+ #endif
+@@ -2561,7 +2571,10 @@
+ #if defined(__3DS__)
+         if (listSame && !copy && !e.pinned && !e.stateOnly && GXPC_DlRefillOn) e.arrayMiss = true;
+ #endif
+-        if (unwritten && !e.hashAlways) e.hashAlways = true, GXPC_GuardStats[5]++;  // changed behind the write stamps' back
++        if (unwritten && !e.hashAlways) {
++            e.hashAlways = true, GXPC_GuardStats[5]++;  // changed behind the write stamps' back
++            recheckCaught(0, data, size);
++        }
+         return DL_FAIL(6);
+     }
+     if (copy) return true;
+@@ -3161,7 +3174,7 @@
+     if (unwritten && g_displayFrames - c.frame < kDlRecheckFrames) return true;
+     const uint32_t clock = writeClock();
+     if (GXPC_HASH(p, n) != c.hash) {
+-        if (unwritten && !c.hashAlways) c.hashAlways = true, GXPC_GuardStats[5]++;
++        if (unwritten && !c.hashAlways) c.hashAlways = true, GXPC_GuardStats[5]++, recheckCaught(0, p, n);
+         return false;
+     }
+     c.clock = clock;
+@@ -3861,7 +3874,13 @@
+         // 3DS port (#170): its periodic recheck, by its bytes (writes the write stamps do not see):
+         // the same, it is kept and its clock starts again; changed, it is made again.
+         const uint32_t clock = writeClock();  // (before the hash: a write during it is seen next time)
+-        if (natPkgSum(k) != k->sum) return s_pkgOwnFault = true, false;
++        if (natPkgSum(k) != k->sum) {
++            bool unwritten = true;  // (#249: a change the write stamps missed, or one they saw)
++            for (uint32_t i = 0; unwritten && i < k->nranges; i++)
++                unwritten = unwrittenSince(k->ranges[i].p, k->ranges[i].n, k->clock);
++            if (unwritten && k->nranges) recheckCaught(1, k->ranges[0].p, k->ranges[0].n);
++            return s_pkgOwnFault = true, false;
++        }
+         k->clock = clock;
+         k->frame = recheckStamp(k);
+     } else if (!GXPC_J3DNoCheck) {
