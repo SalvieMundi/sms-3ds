@@ -1,16 +1,17 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-21 16:17:27.747372459 -0500
-@@ -1,5 +1,9 @@
++++ b/src/MoveBG/Item.cpp	2026-12-21 19:38:05.300489384 -0500
+@@ -1,5 +1,10 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
 +#include <MoveBG/MapObjManager.hpp>
 +#include <MoveBG/MapObjRailBlock.hpp>
 +#include <MoveBG/MapObjTree.hpp>
++#include <MoveBG/MapObjTown.hpp>
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +985,282 @@
+@@ -981,8 +986,289 @@
  	mMActor = result;
  }
  
@@ -110,6 +111,7 @@
 +// map read after the first frame).
 +extern "C" void* _ZTV10TRollBlock[];
 +extern "C" void* _ZTV10TWoodBlock[];
++extern "C" void* _ZTV8TManhole[];
 +extern "C" void* _ZTV16TMapObjTreeScale[];
 +extern "C" int SMS3DS_MapMovers(const float* placed, int n, float* out)
 +{
@@ -192,6 +194,12 @@
 +		if (vt == &_ZTV10TWoodBlock[2]) {
 +			const GXColorS10& c = static_cast<const TWoodBlock*>(o)->unk164;
 +			tint = u32(c.r & 0xFF) << 16 | u32(c.g & 0xFF) << 8 | u32(c.b & 0xFF);
++		}
++		// a manhole turned over (its lid's animation, TManhole::animationFinished: it lands upside down at frame 45
++		// and rests at 79, lands the right way up again at 125): bit 24, so the map draws its underside's sprite
++		if (vt == &_ZTV8TManhole[2] && o->mMActor) {
++			J3DFrameCtrl* fc = const_cast<TMapObjBase*>(o)->getMActor()->getFrameCtrl(ANM_TYPE_BCK);
++			if (fc && fc->getFrame() >= 45.0f && fc->getFrame() < 125.0f) tint |= 0x1000000;
 +		}
 +		__builtin_memcpy(&r[4], &tint, 4);
 +	}

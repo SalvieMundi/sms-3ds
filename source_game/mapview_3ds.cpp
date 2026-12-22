@@ -61,6 +61,7 @@ struct Layer {
 	uint16_t moverW = 0, moverH = 0;
 	std::vector<Sprite> sprites;
 	std::vector<int> moverSprite;
+	std::vector<int> moverUnder;  // its underside's sprite (a manhole, turned over in play: "<kind>~under"), or -1
 	std::vector<float> moverXz;
 	int moverBase = 0;
 	uint32_t serial = 0;  // (its own: the movers' texture follows it)
@@ -195,6 +196,11 @@ bool loadLayer(const char* name, Layer& L) {
 				for (size_t k = 0; k < kinds.size(); k++)
 					if (kinds[k] == kind) {
 						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
+						int under = -1;
+						const std::string uk = std::string(kind) + "~under";
+						for (size_t u = 0; u < kinds.size(); u++)
+							if (kinds[u] == uk) under = int(u);
+						L.moverUnder.push_back(under);
 						break;
 					}
 			}
@@ -780,12 +786,14 @@ int prepare() {
 				memcpy(&tint, &t, 4);
 			}
 			if (y < L.yLo || y >= L.yHi) continue;
-			const Layer::Sprite& sp = L.sprites[size_t(L.moverSprite[i])];
+			// turned over (a manhole; decomp patch 3ds-0079 sets the tint's bit 24): its underside's sprite
+			const int spi = (tint & 0x1000000u) && i < L.moverUnder.size() && L.moverUnder[i] >= 0 ? L.moverUnder[i] : L.moverSprite[i];
+			const Layer::Sprite& sp = L.sprites[size_t(spi)];
 			const float reach = float(sp.w + sp.h) * 4.f;
 			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
 			if (sx < -reach || sy < -reach || sx > kScreenW + reach || sy > kScreenH + reach) continue;
 			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
-			S.moverSprite[S.nMover] = L.moverSprite[i];
+			S.moverSprite[S.nMover] = spi;
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
 			const float scale = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 5])));
 			const float scaleZ = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 6])));

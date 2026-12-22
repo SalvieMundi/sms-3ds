@@ -2007,7 +2007,10 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 	                                     // under them (a tree's crown over a platform) or they come and go: trees, nails,
 	                                     // the blocks broken by a ground pound or the Rocket Nozzle, and the crates that
 	                                     // break (which stand where changes from episode to episode)
-	                                     "Palm", "BananaTree", "MapObjTree", "MapObjNail", "SuperHipDropBlock", "WoodBox"};
+	                                     "Palm", "BananaTree", "MapObjTree", "MapObjNail", "SuperHipDropBlock", "WoodBox",
+	                                     // manholes: flipped over by a ground pound, so drawn live with a picture of
+	                                     // each side (see the sprites' "~under")
+	                                     "Manhole"};
 	for (const char* k : movers)
 		if (t.find(k) != std::string::npos) return true;
 	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
@@ -2688,6 +2691,9 @@ static int makeMap(int argc, char** argv) {
 		const View* bmt;
 		float scl[3], x, z, yaw;
 		float rx = 0, rz = 0;  // its placing's turn about x and z (its sprite drawn so; the yaw is the game's, live)
+		bool flips = false;    // turned over in play (a manhole): a second sprite of its underside, "<kind>~under"
+		bool hideCovered = false;  // left out where the stage covers it from above (kHideCovered)
+		float y = 0;               // its placed height
 	};
 	std::vector<Mover> movers;
 	mark("archive");
@@ -3060,6 +3066,14 @@ static int makeMap(int argc, char** argv) {
 				mv.model = b->second, mv.bmt = bmt;
 				memcpy(mv.scl, o.scl, sizeof mv.scl), mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = o.rot[1];
 				mv.rx = o.rot[0], mv.rz = o.rot[2];
+				mv.flips = o.type == "Manhole";
+				mv.y = o.pos[1];
+				{	// (by the user's choice) kinds left out of the map where the stage covers them: they cannot be
+					// seen from above, and drawing them costs the map for nothing. Not every mover: a platform rides
+					// in and out of cover
+					static const char* const kHideCovered[] = {"Manhole"};
+					for (const char* hk : kHideCovered) mv.hideCovered |= o.type == hk;
+				}
 				movers.push_back(mv);
 				if (!getenv("MAPPREP_MOVERS_IN")) continue;
 			}
@@ -4499,7 +4513,7 @@ static int makeMap(int argc, char** argv) {
 				}
 			if (dropped) fprintf(stderr, "water: %zu hole pixels away from the sea left dry\n", dropped);
 		}
-		if (!pngs && !anySeeThrough) HeightBuf().swap(img.top);
+		if (!pngs && !anySeeThrough && movers.empty()) HeightBuf().swap(img.top);  // (movers: kHideCovered reads it)
 		// How far each pixel is from the shallows (dry ground, or water not yet deep): the deep colour comes in
 		// only gradually over that distance, a haze from the rock shores rather than a line where the floor
 		// drops. Two-pass chamfer distance, in pixels.
@@ -4923,6 +4937,18 @@ static int makeMap(int argc, char** argv) {
 	// the movers: each kind drawn alone, unrotated, at the map's scale, into one sheet; a manifest gives
 	// each sprite's place in the sheet and the pixel where the object's origin is
 	if (!movers.empty()) {
+		{	// kHideCovered's kinds where the map's highest surface stands well over them (a manhole under a building
+			// or a bridge): left out, the map shows that surface there
+			size_t hid = 0;
+			std::vector<Mover> kept;
+			for (const Mover& mv : movers) {
+				const int px = int((mv.x - lo[0]) * scale), py = int((mv.z - lo[2]) * scale);
+				const bool in = mv.hideCovered && px >= 0 && py >= 0 && px < img.w && py < img.h && !img.top.empty();
+				if (in && img.top[size_t(py) * img.w + px] > mv.y + 100.f) { hid++; continue; }
+				kept.push_back(mv);
+			}
+			if (hid) fprintf(stderr, "movers: %zu left out under cover\n", hid), movers.swap(kept);
+		}
 		// the map is written by now: in the pack its buffers are freed before the sprites are drawn (only the
 		// preview below reads them, and the pack has none)
 		if (!pngs) BigVec<uint8_t>().swap(img.rgba), HeightBuf().swap(img.top), BigVec<int16_t>().swap(img.tag);
@@ -4935,11 +4961,15 @@ static int makeMap(int argc, char** argv) {
 		std::map<std::string, Sprite> sprites;
 		const float keepCeil = g_ceil, keepFloor = g_floor;
 		g_ceil = 1e30f, g_floor = -1e30f;
-		for (const Mover& mv : movers) {
-			if (sprites.count(mv.kind)) continue;
+		for (const Mover& mv : movers)
+		for (int side = 0; side < (mv.flips ? 2 : 1); side++) {
+			// (side 1: its underside, the model turned over about its x, for a mover the game flips)
+			const std::string key = side ? mv.kind + "~under" : mv.kind;
+			if (sprites.count(key)) continue;
 			Model SM;
 			const float dg = 32768.f / 180.f;
-			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t(mv.rx * dg), 0, int16_t(mv.rz * dg), 0, 0, 0), mv.bmt) ||
+			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t((mv.rx + (side ? 180.f : 0.f)) * dg), 0, int16_t(mv.rz * dg), 0, 0, 0),
+			               mv.bmt) ||
 			    SM.tris.empty())
 				continue;
 			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f}, top = -1e30f;
@@ -4955,7 +4985,7 @@ static int makeMap(int argc, char** argv) {
 			raster(SM, sp.img, a[0], a[1], scale, false, true);
 			raster(SM, sp.img, a[0], a[1], scale, true);
 			sp.px = -a[0] * scale, sp.pz = -a[1] * scale;
-			sprites[mv.kind] = std::move(sp);
+			sprites[key] = std::move(sp);
 		}
 		g_ceil = keepCeil, g_floor = keepFloor;
 		// the sheet: sprites side by side
