@@ -1,0 +1,49 @@
+--- a/src/Strategic/liveactor.cpp	2026-12-22 11:39:04.612953365 -0500
++++ b/src/Strategic/liveactor.cpp	2026-12-22 12:14:13.946435090 -0500
+@@ -1,4 +1,12 @@
+ #include <Strategic/LiveActor.hpp>
++#if defined(__3DS__)
++#include <Player/MarioAccess.hpp>
++// 3DS port (#195, settings.txt cull_move, lossy): culled actors far from Mario move every other
++// frame with a doubled step (main.cpp, SMS3DS_CullMove: 0 move, 1 not this frame, 2 doubled).
++extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
++                                int moving_collision);
++static bool s_cullMoveDouble;
++#endif
+ #include <Strategic/ObjModel.hpp>
+ #include <Strategic/question.hpp>
+ #include <Strategic/Spine.hpp>
+@@ -331,6 +339,12 @@
+ 	mAngularVelocity.zero();
+ 
+ 	control();
++#if defined(__3DS__)
++	if (s_cullMoveDouble) {  // (this frame's step for two: the next frame it does not move)
++		mLinearVelocity *= 2.0f;
++		mAngularVelocity *= 2.0f;
++	}
++#endif
+ 	calcRideMomentum();
+ 	bind();
+ 
+@@ -398,8 +412,20 @@
+ 	if (mLiveFlag & (LIVE_FLAG_UNK200 | LIVE_FLAG_DEAD))
+ 		return;
+ 
++#if defined(__3DS__)
++	if (cue & CUE_MOVE) {
++		const int how = SMS3DS_CullMove(this, &mPosition.x, gpMarioPos ? &gpMarioPos->x : nullptr, mLiveFlag,
++		                                mEntryRadius, mMapCollisionManager != nullptr || hasMapCollision());
++		if (how != 1) {
++			s_cullMoveDouble = how == 2;
++			moveObject();
++			s_cullMoveDouble = false;
++		}
++	}
++#else
+ 	if (cue & CUE_MOVE)
+ 		moveObject();
++#endif
+ 
+ 	if (cue & CUE_CALC_ANIM)
+ 		updateAnmSound();

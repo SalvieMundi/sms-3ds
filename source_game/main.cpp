@@ -426,8 +426,90 @@ extern "C" void SMS3DS_MapMario(const float* p, int deg);  // mapview_3ds.cpp
 extern "C" void SMS3DS_MapFade(u32 rgb, int cover, u32 appRgb);  // mapview_3ds.cpp
 extern "C" void pica_set_bottom_skip(int on);                // pica_draw.c
 extern "C" int SMS3DS_ScreenFade(u32* rgb, u32* appRgb);               // decomp patch 3ds-0076
+// settings.txt cull_move (#195, lossy, off by default while it is tried): an actor the game has
+// culled (off screen, so neither posed nor drawn) and more than cull_move_dist units from Mario
+// moves every other frame, with a doubled step (decomp patch 3ds-0082), in free play only. Each
+// actor alternates by its own moves (cull_turn). Its own timers and states advance once for two frames.
+static bool s_cullMove;
+static float s_cullMoveDist2 = 3000.f * 3000.f;
+// settings.txt far_move (#195 D14, lossy, off by default while it is tried): the same for actors on
+// screen (not culled) more than far_move_dist units from Mario.
+static bool s_farMove;
+static float s_farMoveDist2 = 3000.f * 3000.f;
+static u32 s_farSeen[4], s_farSkipped;  // (visible actors past 1000, 2000, 3000, 5000 units)
+static u32 s_cullFrame;
+static bool s_cullFreePlay;  // (free play only: in an intro or a cutscene the camera is not near Mario)
+// Each actor's own turn: the one it took at its last move (1 doubled: the next is left out). By its
+// own moves, not the frame's parity: an actor moved only every other frame (some are) would else get
+// the same turn each time and stop (a goop ball frozen in mid-air, Bianco Hills' intro, 22 Dec).
+static struct { const void* actor; u8 doubled; } s_cullTurn[2048];
+static int cull_turn(const void* actor)
+{
+	const uint32_t h = uint32_t(uintptr_t(actor) >> 4);
+	for (uint32_t i = 0; i < 8; i++) {
+		auto& e = s_cullTurn[(h + i) & 2047];
+		if (e.actor == actor || !e.actor) {
+			e.actor = actor;
+			e.doubled = !e.doubled;
+			return e.doubled ? 2 : 1;
+		}
+	}
+	auto& e = s_cullTurn[h & 2047];  // (full here: this slot taken over)
+	e.actor = actor, e.doubled = 1;
+	return 2;
+}
+static u32 s_cullSeen, s_cullNever, s_cullCulled, s_cullSkipped, s_cullDoubled, s_cullFrames;
+// liveFlag: the actor's live flags (0x4 culled, 0x100 the game checks it for culling). radius: its
+// entry radius; the distance is to its edge (a boss or a big platform is near where any of it is).
+// moving_collision: it carries collision something can stand on (its own collision manager, or a map
+// object's hasMapCollision: Bowser's bath and platforms, a lift): always every frame, or what rides it jumps with it (22 Dec, Bowser's fight).
+extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
+                               int moving_collision)
+{
+	s_cullSeen++;
+	if (!(liveFlag & 0x100)) s_cullNever++;
+	// radius 0: no size to judge its edge by, and some such actors are big (Bowser's bath, which keeps
+	// its collision in a list of its own that neither check sees: Mario fell through it, 22 Dec).
+	if (!mario || !s_cullFreePlay || moving_collision || radius <= 0.f) return 0;
+	const float dx = pos[0] - mario[0], dy = pos[1] - mario[1], dz = pos[2] - mario[2];
+	float d2 = dx * dx + dy * dy + dz * dz;
+	{  // (to the edge: the distance less the radius, none if within it)
+		const float d = __builtin_sqrtf(d2) - radius;
+		d2 = d > 0.f ? d * d : 0.f;
+	}
+	if (!(liveFlag & 0x4)) {  // on screen (or never culled)
+		s_farSeen[0] += d2 > 1000.f * 1000.f, s_farSeen[1] += d2 > 2000.f * 2000.f;
+		s_farSeen[2] += d2 > 3000.f * 3000.f, s_farSeen[3] += d2 > 5000.f * 5000.f;
+		if (!s_farMove || d2 < s_farMoveDist2) return 0;
+		const int how = cull_turn(actor);
+		if (how == 1) s_farSkipped++;
+		return how;
+	}
+	s_cullCulled++;
+	if (!s_cullMove || d2 < s_cullMoveDist2) return 0;
+	const int how = cull_turn(actor);
+	if (how == 1) return s_cullSkipped++, 1;
+	return s_cullDoubled++, 2;
+}
+
 extern "C" void SMS3DS_StageFrame(void)
 {
+	if (++s_cullFrames >= 300) {
+		fprintf(stderr, "[3ds] cull_move: %.1f actor moves a frame (%.1f never culled), %.1f culled, %.1f left out, %.1f doubled\n",
+		        double(s_cullSeen) / s_cullFrames, double(s_cullNever) / s_cullFrames, double(s_cullCulled) / s_cullFrames, double(s_cullSkipped) / s_cullFrames,
+		        double(s_cullDoubled) / s_cullFrames);
+		fprintf(stderr, "[3ds] far_move: on screen past 1000/2000/3000/5000 units from Mario: %.1f/%.1f/%.1f/%.1f a frame, %.1f left out\n",
+		        double(s_farSeen[0]) / s_cullFrames, double(s_farSeen[1]) / s_cullFrames, double(s_farSeen[2]) / s_cullFrames,
+		        double(s_farSeen[3]) / s_cullFrames, double(s_farSkipped) / s_cullFrames);
+		s_farSeen[0] = s_farSeen[1] = s_farSeen[2] = s_farSeen[3] = s_farSkipped = 0;
+		s_cullSeen = s_cullNever = s_cullCulled = s_cullSkipped = s_cullDoubled = s_cullFrames = 0;
+	}
+	s_cullFrame++;
+	{
+		const bool free = read_scene().mar_state == 4;
+		if (free != s_cullFreePlay) memset(s_cullTurn, 0, sizeof s_cullTurn);  // (stage changes pass through)
+		s_cullFreePlay = free;
+	}
 	{  // Mario, for the bottom screen's map: only in free play (none in a stage's opening or a cutscene)
 		float p[3];
 		int deg;
@@ -1328,7 +1410,7 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "audio_update_interval", "debug_input", "draw_state_check",
+	"audio_cycle", "audio_thread", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
@@ -1627,6 +1709,16 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] animated objects within %.1f pixels of their middle (about %.0f across) left out (tiny_skinned, lossy)\n",
 			        double(tinySkinPx), double(2.f * tinySkinPx));
 		else fprintf(stderr, "[3ds] tiny animated objects: all drawn (tiny_skinned = 0)\n");
+		s_cullMove = setting_value(kSettingsPath, "cull_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		if (setting_value(kSettingsPath, "cull_move_dist", v, sizeof v)) s_cullMoveDist2 = float(atof(v)) * float(atof(v));
+		s_farMove = setting_value(kSettingsPath, "far_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		if (setting_value(kSettingsPath, "far_move_dist", v, sizeof v)) s_farMoveDist2 = float(atof(v)) * float(atof(v));
+		if (s_farMove)
+			fprintf(stderr, "[3ds] actors on screen over %.0f units from Mario move every other frame, a doubled step (far_move, lossy)\n",
+			        double(__builtin_sqrtf(s_farMoveDist2)));
+		if (s_cullMove)
+			fprintf(stderr, "[3ds] culled actors over %.0f units from Mario move every other frame, a doubled step (cull_move, lossy)\n",
+			        double(__builtin_sqrtf(s_cullMoveDist2)));
 		SMS3DS_GrassLists = !setting_value(kSettingsPath, "grass_matrices", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (docs/LOSSY.md)
 		fprintf(stderr, SMS3DS_GrassLists ? "[3ds] grass blades kept as lists, moved by matrices (grass_matrices, lossy)\n"
 		                                  : "[3ds] grass blades sent vertex by vertex (grass_matrices = off)\n");
@@ -3364,3 +3456,4 @@ int main()
 	flush_log();
 	_exit(0);
 }
+
