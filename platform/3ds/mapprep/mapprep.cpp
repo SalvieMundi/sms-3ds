@@ -2624,6 +2624,9 @@ static int makeMap(int argc, char** argv) {
 	// Pianta Village's daytime episodes: made for their movers, the pictures left to the one they share)
 	// (only its movers made: below, once they are known, from what the source map kept)
 	const bool shareListed = g_pack && !getenv("MAPPREP_ALL") && sameMap && sameWater;
+	// the map whose pictures this episode uses, when it makes only its movers: a listed one, or (below) one
+	// whose map comes from the same bytes
+	std::string shareMap = shareListed ? sameMap : "", shareWater = shareListed ? sameWater : "";
 	uint32_t g_waterTint = 0;
 	float g_waterFull = 3000.f, g_waterDeepAt = 6000.f, g_waterHaze = 0.08f;
 	uint32_t g_waterDeep = 0, g_voidTop = 0, g_voidLower = 0;
@@ -2789,10 +2792,300 @@ static int makeMap(int argc, char** argv) {
 		float y = 0;               // its placed height
 	};
 	std::vector<Mover> movers;
+	// The movers (below): a lambda, as an episode sharing an earlier map's pictures makes only them, at the recipe,
+	// with that map's frame and what it kept (from); a map made whole keeps that for them (keep)
+	auto keep = [&](const float* lo, const Image& img, const Image& canopy, float canopyX, float canopyZ, bool haveCanopy) {
+		if (!g_pack) return;
+		auto k = std::make_shared<KeptMap>();
+		k->lo0 = lo[0], k->lo2 = lo[2], k->w = img.w, k->h = img.h;
+		bool covers = false;
+		for (const Mover& mv : movers) covers = covers || mv.hideCovered;
+		if (covers && !img.top.empty()) {
+			const int w4 = (img.w + 3) / 4, h4 = (img.h + 3) / 4;
+			k->top4.assign(size_t(w4) * h4, 0);
+			for (int y = 0; y < h4; y++)
+				for (int x = 0; x < w4; x++) {
+					float m = 1e30f;
+					for (int q = 0; q < 16; q++) {
+						const int xx = std::min(img.w - 1, x * 4 + (q & 3)), yy = std::min(img.h - 1, y * 4 + (q >> 2));
+						m = std::min(m, float(img.top[size_t(yy) * img.w + xx]));
+					}
+					k->top4[size_t(y) * w4 + x] = int16_t(std::max(-32768.f, std::min(32767.f, m)));
+				}
+		}
+		if (haveCanopy) k->canopy = canopy, k->canopyX = canopyX, k->canopyZ = canopyZ, k->haveCanopy = true;
+		keptPut(argv[3], std::move(k));
+	};
+	auto moversPart = [&](const float* lo, Image& img, const float scale, const bool pngs, const KeptMap* from) {
+	if (movers.empty() && !from) { Image none; keep(lo, img, none, 0, 0, false); }
+	// the movers: each kind drawn alone, unrotated, at the map's scale, into one sheet; a manifest gives
+	// each sprite's place in the sheet and the pixel where the object's origin is
+	if (!movers.empty()) {
+		{	// kHideCovered's kinds where the map's highest surface stands well over them (a manhole under a building
+			// or a bridge): left out, the map shows that surface there
+			size_t hid = 0;
+			std::vector<Mover> kept;
+			for (const Mover& mv : movers) {
+				const int px = int((mv.x - lo[0]) * scale), py = int((mv.z - lo[2]) * scale);
+				const bool in = mv.hideCovered && px >= 0 && py >= 0 && px < img.w && py < img.h;
+				const int w4 = (img.w + 3) / 4;
+				const float over = !in ? -1e30f : from ? (from->top4.empty() ? -1e30f : float(from->top4[size_t(py / 4) * w4 + px / 4]))
+				                         : img.top.empty() ? -1e30f : float(img.top[size_t(py) * img.w + px]);
+				if (over > mv.y + 100.f) { hid++; continue; }
+				kept.push_back(mv);
+			}
+			if (hid) fprintf(stderr, "movers: %zu left out under cover\n", hid), movers.swap(kept);
+		}
+		// (by the user's choice) a canopy: the map's own pixels that stand well over a mover's path, cut out as a
+		// sprite the game draws over the movers, so the level covers them as it does from above. Pianta Village's
+		// palm leaves over the hanging bridge: the boards' height runs from 0 to -750 along the bridge
+		// (THangingBridge::loadAfter), the leaves stand well over it
+		Image canopy;
+		float canopyX = 0, canopyZ = 0;
+		bool haveCanopy = false;
+		if (from) canopy = from->canopy, canopyX = from->canopyX, canopyZ = from->canopyZ, haveCanopy = from->haveCanopy;
+		if (!img.top.empty() && g_floor < -1e29f && g_ceil > 1e29f && strncmp(argv[2], "monte", 5) == 0)
+			for (const Mover& mv : movers)
+				if (mv.kind == "hangingbridgeboard") {
+					const float zA = 11356.f, zB = 17743.f, half = 450.f;
+					const int x0 = std::max(0, int((-half - lo[0]) * scale)), x1 = std::min(img.w, int((half - lo[0]) * scale) + 1);
+					const int y0 = std::max(0, int((zA - 200.f - lo[2]) * scale)), y1 = std::min(img.h, int((zB + 200.f - lo[2]) * scale) + 1);
+					if (x1 <= x0 || y1 <= y0) break;
+					canopy.w = x1 - x0, canopy.h = y1 - y0;
+					canopy.rgba.assign(size_t(canopy.w) * canopy.h * 4, 0);
+					size_t n = 0;
+					for (int y = y0; y < y1; y++) {
+						const float z = lo[2] + (y + 0.5f) / scale, t = std::max(0.f, std::min(1.f, (z - zA) / (zB - zA)));
+						const float deck = -750.f * t;
+						for (int x = x0; x < x1; x++) {
+							const size_t i = size_t(y) * img.w + x;
+							if (img.top[i] < deck + 150.f) continue;
+							uint8_t* o = &canopy.rgba[(size_t(y - y0) * canopy.w + (x - x0)) * 4];
+							memcpy(o, &img.rgba[i * 4], 3), o[3] = 255, n++;
+						}
+					}
+					canopyX = lo[0] + x0 / scale, canopyZ = lo[2] + y0 / scale, haveCanopy = n > 0;
+					fprintf(stderr, "canopy over the hanging bridge: %dx%d px, %zu covering\n", canopy.w, canopy.h, n);
+					break;
+				}
+		if (!from) keep(lo, img, canopy, canopyX, canopyZ, haveCanopy);
+		// the map is written by now: in the pack its buffers are freed before the sprites are drawn (only the
+		// preview below reads them, and the pack has none)
+		if (!pngs) BigVec<uint8_t>().swap(img.rgba), HeightBuf().swap(img.top), BigVec<int16_t>().swap(img.tag);
+		struct Sprite {
+			Image img;
+			float px, pz;  // the origin's pixel in the sprite
+			float top = 0;  // its highest point over its origin (world units): the map sorts movers by it
+			int sx = 0, sy = 0;
+		};
+		std::map<std::string, Sprite> sprites;
+		const float keepCeil = g_ceil, keepFloor = g_floor;
+		g_ceil = 1e30f, g_floor = -1e30f;
+		for (const Mover& mv : movers)
+		for (int side = 0; side < (mv.flips || mv.block ? 2 : 1); side++) {
+			// (side 1: its underside, the model turned over about its x, for a mover the game flips; or the block
+			// it turns into, at size 1: the game gives the block's size)
+			const std::string key = !side ? mv.kind : mv.flips ? mv.kind + "~under" : mv.kind + "~block";
+			if (sprites.count(key)) continue;
+			Model SM;
+			const float dg = 32768.f / 180.f;
+			const bool blk = side && !mv.flips;
+			if (!loadModel(blk ? *mv.block : *mv.model, SM, blk ? srt(1, 1, 1, 0, 0, 0, 0, 0, 0) : srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t((mv.rx + (side ? 180.f : 0.f)) * dg), 0, int16_t(mv.rz * dg), 0, 0, 0),
+			               mv.bmt) ||
+			    SM.tris.empty())
+				continue;
+			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f}, top = -1e30f;
+			for (const Tri& t : SM.tris)
+				for (const Vert& v : t.v)
+					a[0] = fminf(a[0], v.p[0]), a[1] = fminf(a[1], v.p[2]), z[0] = fmaxf(z[0], v.p[0]), z[1] = fmaxf(z[1], v.p[2]), top = fmaxf(top, v.p[1]);
+			Sprite sp;
+			sp.top = top;
+			sp.img.w = int((z[0] - a[0]) * scale) + 2, sp.img.h = int((z[1] - a[1]) * scale) + 2;
+			sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
+			sp.img.top.assign(size_t(sp.img.w) * sp.img.h, -1e30f);
+			raster(SM, sp.img, a[0], a[1], scale, false);
+			raster(SM, sp.img, a[0], a[1], scale, false, true);
+			raster(SM, sp.img, a[0], a[1], scale, true);
+			sp.px = -a[0] * scale, sp.pz = -a[1] * scale;
+			if (!side && mv.over) {
+				// (an egg block's material: its tint where its texture is darker than the tint, else white (a TEV
+				// compare); its texture is white but for quarter discs. The map tints a sprite by multiplying, so
+				// the block in two: the sprite all white, tinted live (the spots), and its white parts over it)
+				Sprite ov = sp;
+				for (size_t i = 0; i < size_t(sp.img.w) * sp.img.h; i++) {
+					uint8_t* p = &sp.img.rgba[i * 4];
+					uint8_t* q = &ov.img.rgba[i * 4];
+					const bool white = p[3] && p[0] + p[1] + p[2] > 3 * 150;
+					if (p[3]) p[0] = p[1] = p[2] = 255;
+					if (white) q[0] = q[1] = q[2] = 255;
+					else q[3] = 0;
+				}
+				sprites[key + "~over"] = std::move(ov);
+			}
+			sprites[key] = std::move(sp);
+		}
+		g_ceil = keepCeil, g_floor = keepFloor;
+		// the canopy in tiles of 32 pixels, only those with leaves in them: whole, it was the sheet's tallest
+		// sprite (54x401 at the pack's scale) and made the sheet too tall for its texture
+		std::vector<std::pair<float, float>> canopyAt;  // each tile's first pixel, in the world
+		if (haveCanopy) {
+			const int T = 32;
+			for (int ty = 0; ty < canopy.h; ty += T)
+				for (int tx = 0; tx < canopy.w; tx += T) {
+					Sprite sp;
+					sp.img.w = std::min(T, canopy.w - tx), sp.img.h = std::min(T, canopy.h - ty);
+					sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
+					bool any = false;
+					for (int y = 0; y < sp.img.h; y++)
+						for (int x = 0; x < sp.img.w; x++) {
+							const uint8_t* c = &canopy.rgba[(size_t(ty + y) * canopy.w + tx + x) * 4];
+							memcpy(&sp.img.rgba[(size_t(y) * sp.img.w + x) * 4], c, 4), any = any || c[3];
+						}
+					if (!any) continue;
+					// (its origin its first pixel; drawn over every mover: the game sorts by top)
+					sp.px = 0, sp.pz = 0, sp.top = 100000.f;
+					sprites["canopy" + std::to_string(canopyAt.size())] = std::move(sp);
+					canopyAt.push_back({canopyX + tx / scale, canopyZ + ty / scale});
+				}
+		}
+		// the sheet: sprites side by side
+		Image sheet;
+		sheet.w = 0, sheet.h = 0;
+		// (in rows, tallest first, each row as tall as its first; the rows' width the one of 128..1024 whose
+		// sheet needs the smallest texture: the game makes it in linear memory, rounded up to powers of two,
+		// and a 2 MB one found no room)
+		{
+			std::vector<Sprite*> order;
+			for (auto& [k, sp] : sprites) order.push_back(&sp);
+			std::stable_sort(order.begin(), order.end(), [](const Sprite* p, const Sprite* q) { return p->img.h > q->img.h; });
+			auto lay = [&](int rowW, bool place, int& w, int& h) {
+				int x = 0, y = 0, rowH = 0;
+				w = 0, h = 0;
+				for (Sprite* sp : order) {
+					if (x && x + sp->img.w > rowW) y += rowH + 1, x = 0, rowH = 0;
+					if (place) sp->sx = x, sp->sy = y;
+					x += sp->img.w + 1, rowH = std::max(rowH, sp->img.h);
+					w = std::max(w, x), h = std::max(h, y + sp->img.h);
+				}
+			};
+			auto pow2 = [](int v) { int p = 8; while (p < v && p < 1024) p <<= 1; return p; };
+			int bestW = 1024;
+			long bestArea = -1;
+			for (int rowW : {128, 256, 512, 1024}) {
+				int w, h;
+				lay(rowW, false, w, h);
+				const long area = w > 1024 || h > 1024 ? (1L << 40) : long(pow2(w)) * pow2(h);
+				if (bestArea < 0 || area < bestArea) bestArea = area, bestW = rowW;
+			}
+			lay(bestW, true, sheet.w, sheet.h);
+		}
+		sheet.rgba.assign(size_t(sheet.w) * sheet.h * 4, 0);
+		for (auto& [k, sp] : sprites)
+			for (int y = 0; y < sp.img.h; y++)
+				memcpy(&sheet.rgba[(size_t(sp.sy + y) * sheet.w + sp.sx) * 4], &sp.img.rgba[size_t(y) * sp.img.w * 4], size_t(sp.img.w) * 4);
+		const std::string base = std::string(argv[3]).substr(0, std::string(argv[3]).rfind('.'));
+		std::string manifest;
+		{
+			char ln[256];
+			manifest += "# sprite: kind x y w h originX originY (pixels in the sheet) top (world units over the origin)\n";
+			for (auto& [k, sp] : sprites)
+				snprintf(ln, sizeof ln, "sprite %s %d %d %d %d %.1f %.1f %.0f\n", k.c_str(), sp.sx, sp.sy, sp.img.w, sp.img.h, sp.px, sp.pz, sp.top),
+				    manifest += ln;
+			manifest += "# placed: kind worldX worldZ yawDegrees (the game uses live positions)\n";
+			for (const Mover& mv : movers) snprintf(ln, sizeof ln, "placed %s %.0f %.0f %.0f\n", mv.kind.c_str(), mv.x, mv.z, mv.yaw), manifest += ln;
+			for (size_t k = 0; k < canopyAt.size(); k++)
+				snprintf(ln, sizeof ln, "placed canopy%zu %.1f %.1f 0\n", k, canopyAt[k].first, canopyAt[k].second), manifest += ln;
+		}
+		if (g_pack) {  // (the sheet, then its manifest right after it)
+			g_rec.movers = g_pack->blob(sheet.rgba.data(), sheet.rgba.size());
+			g_pack->blob(manifest.data(), manifest.size());
+			g_rec.moversBytes = uint32_t(sheet.rgba.size() + manifest.size()), g_rec.moversW = uint16_t(sheet.w), g_rec.moversH = uint16_t(sheet.h);
+		} else {
+			writePng((base + "-movers.png").c_str(), sheet);
+			if (FILE* mf = fopen((base + "-movers.txt").c_str(), "w")) fputs(manifest.c_str(), mf), fclose(mf);
+		}
+		// a preview: the sprites drawn onto the map at their placed positions and yaw, as the game would
+		if (pngs) {
+		Image prev = img;
+		for (const Mover& mv : movers) {
+			auto it = sprites.find(mv.kind);
+			if (it == sprites.end()) continue;
+			const Sprite& sp = it->second;
+			const float cx = (mv.x - lo[0]) * scale, cz = (mv.z - lo[2]) * scale;
+			const float th = mv.yaw * float(M_PI) / 180.f, c = cosf(th), sn = sinf(th);
+			const int r = int(sqrtf(float(sp.img.w * sp.img.w + sp.img.h * sp.img.h))) + 1;
+			for (int dy = -r; dy <= r; dy++)
+				for (int dx = -r; dx <= r; dx++) {
+					const int ox = int(cx) + dx, oy = int(cz) + dy;
+					if (ox < 0 || oy < 0 || ox >= prev.w || oy >= prev.h) continue;
+					// back into the sprite: rotate the offset by -yaw (about Y: x' = x cos + z sin, z' = -x sin + z cos)
+					const float fx = dx + 0.5f + cx - int(cx), fz = dy + 0.5f + cz - int(cz);
+					const float lx = fx * c - fz * sn, lz = fx * sn + fz * c;
+					const int sx = int(floorf(lx + sp.px)), sy = int(floorf(lz + sp.pz));
+					if (sx < 0 || sy < 0 || sx >= sp.img.w || sy >= sp.img.h) continue;
+					const uint8_t* q = &sp.img.rgba[(size_t(sy) * sp.img.w + sx) * 4];
+					if (q[3] < 128) continue;
+					memcpy(&prev.rgba[(size_t(oy) * prev.w + ox) * 4], q, 4);
+				}
+		}
+		writePng((base + "-preview.png").c_str(), prev);
+		}
+		fprintf(stderr, "movers: %zu placed, %zu kinds\n", movers.size(), sprites.size());
+	}
+	};
 	mark("archive");
+	// Pack mode: the bytes the map is drawn from, hashed before anything is read: the map's own files, each
+	// object drawn into it (not the movers, not what the map leaves out) with its place and its model's files,
+	// the stage's settings. An episode with the same bytes draws the same map, so it makes only its movers
+	// (the recipe below, after reading, still finds maps the same from different bytes).
+	if (g_pack && shareMap.empty() && !getenv("MAPPREP_ALL")) {
+		uint64_t h = 1469598103934665603ull ^ 0x6561726c79ull;
+		auto mix = [&](const void* d, size_t n) {
+			const uint8_t* q = (const uint8_t*)d;
+			for (; n >= 8; n -= 8, q += 8) {
+				uint64_t w;
+				memcpy(&w, q, 8);
+				h = (h ^ w) * 1099511628211ull, h ^= h >> 29;
+			}
+			for (; n; n--, q++) h = (h ^ *q) * 1099511628211ull;
+		};
+		auto mixs = [&](const std::string& str) { mix(str.c_str(), str.size() + 1); };
+		auto mixv = [&](auto v) { mix(&v, sizeof v); };
+		mixs("mapprep early recipe 1"), mixs(g_layerArg ? g_layerArg : "-");
+		for (float v : {g_ceil, g_floor, g_face, g_waterFull, g_waterDeepAt, g_waterHaze, g_seeThroughKeep, g_outsideAbove,
+		                g_caveDark, g_fade, g_lodBias})
+			mixv(v);
+		for (uint32_t v : {g_waterTint, g_waterDeep, g_voidTop, g_voidLower, g_outsideCol}) mixv(v);
+		mixv(g_outsideBlack), mixv(g_outsideSky), mixs(g_seeThrough ? g_seeThrough : "-"), mixs(g_hide ? g_hide : "-");
+		for (int i = 0; i < g_nLayers * 2; i++) mixv(g_layers[i]);
+		// (every file of the map's folder and its collision; the objects' models by their keys)
+		std::unordered_map<std::string, std::vector<const View*>> byKey;
+		for (auto& [path, data] : files) {
+			if (path.compare(0, 9, "/map/map/") == 0 || path == "/map/map.col") mixs(path), mix(data.data(), data.size());
+			std::string b = path.substr(path.rfind('/') + 1);
+			const size_t dot = b.rfind('.');
+			if (dot != std::string::npos) b.resize(dot);
+			for (char& c : b) c = char(tolower(c));
+			byKey[b].push_back(&data);
+		}
+		std::vector<Placed> objs;
+		auto sc = files.find("/map/scene.bin");
+		if (sc != files.end()) scanScene(sc->second, objs);
+		for (const Placed& o : objs) {
+			if (skipType(o.type) || isMover(o.type, o.rail, o.key)) continue;
+			mixs(o.type), mixs(o.key), mixs(o.rail), mix(o.pos, sizeof o.pos), mix(o.rot, sizeof o.rot), mix(o.scl, sizeof o.scl), mixv(o.tint);
+			std::string lk = o.key;
+			for (char& c : lk) c = char(tolower(c));
+			auto it = byKey.find(lk);
+			if (it != byKey.end())
+				for (const View* v : it->second) mix(v->data(), v->size());
+		}
+		const std::string same = g_pack->recipe(h, argv[3]);
+		if (!same.empty()) shareMap = shareWater = same;
+	}
 	Model M;
 	for (auto& [path, data] : files)
-		if (path.size() > 8 && path.find("/map/map/") != std::string::npos && path.compare(path.size() - 8, 8, "/map.bmd") == 0) {
+		if (shareMap.empty() && path.size() > 8 && path.find("/map/map/") != std::string::npos && path.compare(path.size() - 8, 8, "/map.bmd") == 0) {
 			g_modelName = path;
 			if (!loadModel(data, M, ident())) fprintf(stderr, "%s: not a model I can read\n", path.c_str());
 			else fprintf(stderr, "%s: %zu triangles, %zu textures\n", path.c_str(), M.tris.size(), M.texs.size());
@@ -3007,7 +3300,7 @@ static int makeMap(int argc, char** argv) {
 			fprintf(stderr, "%s: %zu triangles, height %.0f..%.0f\n", path.c_str(), M.tris.size() - before, ylo, yhi);
 		}
 	}
-	if (M.tris.empty()) return 1;
+	if (M.tris.empty() && shareMap.empty()) return 1;
 	// the placed objects (scene.bin): each one's model, found by its key, at its place
 	{
 		std::map<std::string, const View*> bmds;  // lower-case file name without .bmd
@@ -3221,6 +3514,9 @@ static int makeMap(int argc, char** argv) {
 					}
 				if (!getenv("MAPPREP_MOVERS_IN")) continue;
 			}
+			// (an episode sharing a listed map: its drawn objects are that map's, only the ferris wheel's
+			// gondolas are movers made from a drawn one)
+			if (!shareMap.empty() && o.type != "FerrisWheel") continue;
 			g_modelName = b->first;
 			std::vector<Mtx> joints;
 			const size_t triFirst = M.tris.size(), texFirst = M.texs.size();
@@ -3285,6 +3581,21 @@ static int makeMap(int argc, char** argv) {
 			for (auto& [k, c] : missed)
 				if (n++ < 40) fprintf(stderr, "  no model: %s x%d\n", k.c_str(), c);
 		}
+	}
+	if (!shareMap.empty()) {  // (its movers known: made from what that map kept, nothing else read)
+		const char* sameMap = shareMap.c_str();
+		const char* sameWater = shareWater.c_str();
+		const float scale = 1.f / kPackUnitsPerPixel;
+		if (auto k = keptGet(sameMap)) {
+			fprintf(stderr, "uses %s's map: only its movers made\n", sameMap);
+			const float klo[3] = {k->lo0, 0, k->lo2};
+			Image kimg;
+			kimg.w = k->w, kimg.h = k->h;
+			moversPart(klo, kimg, scale, false, k.get());
+		} else
+			fprintf(stderr, "uses %s's map, which kept nothing: no movers\n", sameMap);
+		packName(g_rec.sameMap, sameMap), packName(g_rec.sameWater, sameWater), g_pack->map(g_rec);
+		return 0;
 	}
 	float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
 	BigVec<std::array<float, 9>> colTris;  // the collision's triangles: where the map is shown
@@ -3671,247 +3982,6 @@ static int makeMap(int argc, char** argv) {
 	const char* tilesDir = getenv("MAPPREP_TILES");
 	const bool pngs = (!tilesDir && !g_pack) || getenv("MAPPREP_PNG");
 	std::string recipePath;
-	// The movers (below): a lambda, as an episode sharing an earlier map's pictures makes only them, at the recipe,
-	// with that map's frame and what it kept (from); a map made whole keeps that for them (keep)
-	auto keep = [&](const Image& canopy, float canopyX, float canopyZ, bool haveCanopy) {
-		if (!g_pack) return;
-		auto k = std::make_shared<KeptMap>();
-		k->lo0 = lo[0], k->lo2 = lo[2], k->w = img.w, k->h = img.h;
-		bool covers = false;
-		for (const Mover& mv : movers) covers = covers || mv.hideCovered;
-		if (covers && !img.top.empty()) {
-			const int w4 = (img.w + 3) / 4, h4 = (img.h + 3) / 4;
-			k->top4.assign(size_t(w4) * h4, 0);
-			for (int y = 0; y < h4; y++)
-				for (int x = 0; x < w4; x++) {
-					float m = 1e30f;
-					for (int q = 0; q < 16; q++) {
-						const int xx = std::min(img.w - 1, x * 4 + (q & 3)), yy = std::min(img.h - 1, y * 4 + (q >> 2));
-						m = std::min(m, float(img.top[size_t(yy) * img.w + xx]));
-					}
-					k->top4[size_t(y) * w4 + x] = int16_t(std::max(-32768.f, std::min(32767.f, m)));
-				}
-		}
-		if (haveCanopy) k->canopy = canopy, k->canopyX = canopyX, k->canopyZ = canopyZ, k->haveCanopy = true;
-		keptPut(argv[3], std::move(k));
-	};
-	auto moversPart = [&](const float* lo, Image& img, const KeptMap* from) {
-	if (movers.empty() && !from) { Image none; keep(none, 0, 0, false); }
-	// the movers: each kind drawn alone, unrotated, at the map's scale, into one sheet; a manifest gives
-	// each sprite's place in the sheet and the pixel where the object's origin is
-	if (!movers.empty()) {
-		{	// kHideCovered's kinds where the map's highest surface stands well over them (a manhole under a building
-			// or a bridge): left out, the map shows that surface there
-			size_t hid = 0;
-			std::vector<Mover> kept;
-			for (const Mover& mv : movers) {
-				const int px = int((mv.x - lo[0]) * scale), py = int((mv.z - lo[2]) * scale);
-				const bool in = mv.hideCovered && px >= 0 && py >= 0 && px < img.w && py < img.h;
-				const int w4 = (img.w + 3) / 4;
-				const float over = !in ? -1e30f : from ? (from->top4.empty() ? -1e30f : float(from->top4[size_t(py / 4) * w4 + px / 4]))
-				                         : img.top.empty() ? -1e30f : float(img.top[size_t(py) * img.w + px]);
-				if (over > mv.y + 100.f) { hid++; continue; }
-				kept.push_back(mv);
-			}
-			if (hid) fprintf(stderr, "movers: %zu left out under cover\n", hid), movers.swap(kept);
-		}
-		// (by the user's choice) a canopy: the map's own pixels that stand well over a mover's path, cut out as a
-		// sprite the game draws over the movers, so the level covers them as it does from above. Pianta Village's
-		// palm leaves over the hanging bridge: the boards' height runs from 0 to -750 along the bridge
-		// (THangingBridge::loadAfter), the leaves stand well over it
-		Image canopy;
-		float canopyX = 0, canopyZ = 0;
-		bool haveCanopy = false;
-		if (from) canopy = from->canopy, canopyX = from->canopyX, canopyZ = from->canopyZ, haveCanopy = from->haveCanopy;
-		if (!img.top.empty() && g_floor < -1e29f && g_ceil > 1e29f && strncmp(argv[2], "monte", 5) == 0)
-			for (const Mover& mv : movers)
-				if (mv.kind == "hangingbridgeboard") {
-					const float zA = 11356.f, zB = 17743.f, half = 450.f;
-					const int x0 = std::max(0, int((-half - lo[0]) * scale)), x1 = std::min(img.w, int((half - lo[0]) * scale) + 1);
-					const int y0 = std::max(0, int((zA - 200.f - lo[2]) * scale)), y1 = std::min(img.h, int((zB + 200.f - lo[2]) * scale) + 1);
-					if (x1 <= x0 || y1 <= y0) break;
-					canopy.w = x1 - x0, canopy.h = y1 - y0;
-					canopy.rgba.assign(size_t(canopy.w) * canopy.h * 4, 0);
-					size_t n = 0;
-					for (int y = y0; y < y1; y++) {
-						const float z = lo[2] + (y + 0.5f) / scale, t = std::max(0.f, std::min(1.f, (z - zA) / (zB - zA)));
-						const float deck = -750.f * t;
-						for (int x = x0; x < x1; x++) {
-							const size_t i = size_t(y) * img.w + x;
-							if (img.top[i] < deck + 150.f) continue;
-							uint8_t* o = &canopy.rgba[(size_t(y - y0) * canopy.w + (x - x0)) * 4];
-							memcpy(o, &img.rgba[i * 4], 3), o[3] = 255, n++;
-						}
-					}
-					canopyX = lo[0] + x0 / scale, canopyZ = lo[2] + y0 / scale, haveCanopy = n > 0;
-					fprintf(stderr, "canopy over the hanging bridge: %dx%d px, %zu covering\n", canopy.w, canopy.h, n);
-					break;
-				}
-		if (!from) keep(canopy, canopyX, canopyZ, haveCanopy);
-		// the map is written by now: in the pack its buffers are freed before the sprites are drawn (only the
-		// preview below reads them, and the pack has none)
-		if (!pngs) BigVec<uint8_t>().swap(img.rgba), HeightBuf().swap(img.top), BigVec<int16_t>().swap(img.tag);
-		struct Sprite {
-			Image img;
-			float px, pz;  // the origin's pixel in the sprite
-			float top = 0;  // its highest point over its origin (world units): the map sorts movers by it
-			int sx = 0, sy = 0;
-		};
-		std::map<std::string, Sprite> sprites;
-		const float keepCeil = g_ceil, keepFloor = g_floor;
-		g_ceil = 1e30f, g_floor = -1e30f;
-		for (const Mover& mv : movers)
-		for (int side = 0; side < (mv.flips || mv.block ? 2 : 1); side++) {
-			// (side 1: its underside, the model turned over about its x, for a mover the game flips; or the block
-			// it turns into, at size 1: the game gives the block's size)
-			const std::string key = !side ? mv.kind : mv.flips ? mv.kind + "~under" : mv.kind + "~block";
-			if (sprites.count(key)) continue;
-			Model SM;
-			const float dg = 32768.f / 180.f;
-			const bool blk = side && !mv.flips;
-			if (!loadModel(blk ? *mv.block : *mv.model, SM, blk ? srt(1, 1, 1, 0, 0, 0, 0, 0, 0) : srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t((mv.rx + (side ? 180.f : 0.f)) * dg), 0, int16_t(mv.rz * dg), 0, 0, 0),
-			               mv.bmt) ||
-			    SM.tris.empty())
-				continue;
-			float a[2] = {1e30f, 1e30f}, z[2] = {-1e30f, -1e30f}, top = -1e30f;
-			for (const Tri& t : SM.tris)
-				for (const Vert& v : t.v)
-					a[0] = fminf(a[0], v.p[0]), a[1] = fminf(a[1], v.p[2]), z[0] = fmaxf(z[0], v.p[0]), z[1] = fmaxf(z[1], v.p[2]), top = fmaxf(top, v.p[1]);
-			Sprite sp;
-			sp.top = top;
-			sp.img.w = int((z[0] - a[0]) * scale) + 2, sp.img.h = int((z[1] - a[1]) * scale) + 2;
-			sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
-			sp.img.top.assign(size_t(sp.img.w) * sp.img.h, -1e30f);
-			raster(SM, sp.img, a[0], a[1], scale, false);
-			raster(SM, sp.img, a[0], a[1], scale, false, true);
-			raster(SM, sp.img, a[0], a[1], scale, true);
-			sp.px = -a[0] * scale, sp.pz = -a[1] * scale;
-			if (!side && mv.over) {
-				// (an egg block's material: its tint where its texture is darker than the tint, else white (a TEV
-				// compare); its texture is white but for quarter discs. The map tints a sprite by multiplying, so
-				// the block in two: the sprite all white, tinted live (the spots), and its white parts over it)
-				Sprite ov = sp;
-				for (size_t i = 0; i < size_t(sp.img.w) * sp.img.h; i++) {
-					uint8_t* p = &sp.img.rgba[i * 4];
-					uint8_t* q = &ov.img.rgba[i * 4];
-					const bool white = p[3] && p[0] + p[1] + p[2] > 3 * 150;
-					if (p[3]) p[0] = p[1] = p[2] = 255;
-					if (white) q[0] = q[1] = q[2] = 255;
-					else q[3] = 0;
-				}
-				sprites[key + "~over"] = std::move(ov);
-			}
-			sprites[key] = std::move(sp);
-		}
-		g_ceil = keepCeil, g_floor = keepFloor;
-		// the canopy in tiles of 32 pixels, only those with leaves in them: whole, it was the sheet's tallest
-		// sprite (54x401 at the pack's scale) and made the sheet too tall for its texture
-		std::vector<std::pair<float, float>> canopyAt;  // each tile's first pixel, in the world
-		if (haveCanopy) {
-			const int T = 32;
-			for (int ty = 0; ty < canopy.h; ty += T)
-				for (int tx = 0; tx < canopy.w; tx += T) {
-					Sprite sp;
-					sp.img.w = std::min(T, canopy.w - tx), sp.img.h = std::min(T, canopy.h - ty);
-					sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
-					bool any = false;
-					for (int y = 0; y < sp.img.h; y++)
-						for (int x = 0; x < sp.img.w; x++) {
-							const uint8_t* c = &canopy.rgba[(size_t(ty + y) * canopy.w + tx + x) * 4];
-							memcpy(&sp.img.rgba[(size_t(y) * sp.img.w + x) * 4], c, 4), any = any || c[3];
-						}
-					if (!any) continue;
-					// (its origin its first pixel; drawn over every mover: the game sorts by top)
-					sp.px = 0, sp.pz = 0, sp.top = 100000.f;
-					sprites["canopy" + std::to_string(canopyAt.size())] = std::move(sp);
-					canopyAt.push_back({canopyX + tx / scale, canopyZ + ty / scale});
-				}
-		}
-		// the sheet: sprites side by side
-		Image sheet;
-		sheet.w = 0, sheet.h = 0;
-		// (in rows, tallest first, each row as tall as its first; the rows' width the one of 128..1024 whose
-		// sheet needs the smallest texture: the game makes it in linear memory, rounded up to powers of two,
-		// and a 2 MB one found no room)
-		{
-			std::vector<Sprite*> order;
-			for (auto& [k, sp] : sprites) order.push_back(&sp);
-			std::stable_sort(order.begin(), order.end(), [](const Sprite* p, const Sprite* q) { return p->img.h > q->img.h; });
-			auto lay = [&](int rowW, bool place, int& w, int& h) {
-				int x = 0, y = 0, rowH = 0;
-				w = 0, h = 0;
-				for (Sprite* sp : order) {
-					if (x && x + sp->img.w > rowW) y += rowH + 1, x = 0, rowH = 0;
-					if (place) sp->sx = x, sp->sy = y;
-					x += sp->img.w + 1, rowH = std::max(rowH, sp->img.h);
-					w = std::max(w, x), h = std::max(h, y + sp->img.h);
-				}
-			};
-			auto pow2 = [](int v) { int p = 8; while (p < v && p < 1024) p <<= 1; return p; };
-			int bestW = 1024;
-			long bestArea = -1;
-			for (int rowW : {128, 256, 512, 1024}) {
-				int w, h;
-				lay(rowW, false, w, h);
-				const long area = w > 1024 || h > 1024 ? (1L << 40) : long(pow2(w)) * pow2(h);
-				if (bestArea < 0 || area < bestArea) bestArea = area, bestW = rowW;
-			}
-			lay(bestW, true, sheet.w, sheet.h);
-		}
-		sheet.rgba.assign(size_t(sheet.w) * sheet.h * 4, 0);
-		for (auto& [k, sp] : sprites)
-			for (int y = 0; y < sp.img.h; y++)
-				memcpy(&sheet.rgba[(size_t(sp.sy + y) * sheet.w + sp.sx) * 4], &sp.img.rgba[size_t(y) * sp.img.w * 4], size_t(sp.img.w) * 4);
-		const std::string base = std::string(argv[3]).substr(0, std::string(argv[3]).rfind('.'));
-		std::string manifest;
-		{
-			char ln[256];
-			manifest += "# sprite: kind x y w h originX originY (pixels in the sheet) top (world units over the origin)\n";
-			for (auto& [k, sp] : sprites)
-				snprintf(ln, sizeof ln, "sprite %s %d %d %d %d %.1f %.1f %.0f\n", k.c_str(), sp.sx, sp.sy, sp.img.w, sp.img.h, sp.px, sp.pz, sp.top),
-				    manifest += ln;
-			manifest += "# placed: kind worldX worldZ yawDegrees (the game uses live positions)\n";
-			for (const Mover& mv : movers) snprintf(ln, sizeof ln, "placed %s %.0f %.0f %.0f\n", mv.kind.c_str(), mv.x, mv.z, mv.yaw), manifest += ln;
-			for (size_t k = 0; k < canopyAt.size(); k++)
-				snprintf(ln, sizeof ln, "placed canopy%zu %.1f %.1f 0\n", k, canopyAt[k].first, canopyAt[k].second), manifest += ln;
-		}
-		if (g_pack) {  // (the sheet, then its manifest right after it)
-			g_rec.movers = g_pack->blob(sheet.rgba.data(), sheet.rgba.size());
-			g_pack->blob(manifest.data(), manifest.size());
-			g_rec.moversBytes = uint32_t(sheet.rgba.size() + manifest.size()), g_rec.moversW = uint16_t(sheet.w), g_rec.moversH = uint16_t(sheet.h);
-		} else {
-			writePng((base + "-movers.png").c_str(), sheet);
-			if (FILE* mf = fopen((base + "-movers.txt").c_str(), "w")) fputs(manifest.c_str(), mf), fclose(mf);
-		}
-		// a preview: the sprites drawn onto the map at their placed positions and yaw, as the game would
-		if (pngs) {
-		Image prev = img;
-		for (const Mover& mv : movers) {
-			auto it = sprites.find(mv.kind);
-			if (it == sprites.end()) continue;
-			const Sprite& sp = it->second;
-			const float cx = (mv.x - lo[0]) * scale, cz = (mv.z - lo[2]) * scale;
-			const float th = mv.yaw * float(M_PI) / 180.f, c = cosf(th), sn = sinf(th);
-			const int r = int(sqrtf(float(sp.img.w * sp.img.w + sp.img.h * sp.img.h))) + 1;
-			for (int dy = -r; dy <= r; dy++)
-				for (int dx = -r; dx <= r; dx++) {
-					const int ox = int(cx) + dx, oy = int(cz) + dy;
-					if (ox < 0 || oy < 0 || ox >= prev.w || oy >= prev.h) continue;
-					// back into the sprite: rotate the offset by -yaw (about Y: x' = x cos + z sin, z' = -x sin + z cos)
-					const float fx = dx + 0.5f + cx - int(cx), fz = dy + 0.5f + cz - int(cz);
-					const float lx = fx * c - fz * sn, lz = fx * sn + fz * c;
-					const int sx = int(floorf(lx + sp.px)), sy = int(floorf(lz + sp.pz));
-					if (sx < 0 || sy < 0 || sx >= sp.img.w || sy >= sp.img.h) continue;
-					const uint8_t* q = &sp.img.rgba[(size_t(sy) * sp.img.w + sx) * 4];
-					if (q[3] < 128) continue;
-					memcpy(&prev.rgba[(size_t(oy) * prev.w + ox) * 4], q, 4);
-				}
-		}
-		writePng((base + "-preview.png").c_str(), prev);
-		}
-		fprintf(stderr, "movers: %zu placed, %zu kinds\n", movers.size(), sprites.size());
-	}
-	};
 	if (tilesDir || g_pack) {
 		uint64_t h = 1469598103934665603ull;
 		auto mix = [&](const void* d, size_t n) {  // (8 bytes a multiply, not one: megabytes of model and textures a map)
@@ -3961,7 +4031,7 @@ static int makeMap(int argc, char** argv) {
 					const float klo[3] = {k->lo0, 0, k->lo2};
 					Image kimg;
 					kimg.w = k->w, kimg.h = k->h;
-					moversPart(klo, kimg, k.get());
+					moversPart(klo, kimg, scale, pngs, k.get());
 					packName(g_rec.sameMap, same), packName(g_rec.sameWater, sameW);
 					if (!g_grid.empty()) g_rec.grid = g_pack->blob(g_grid.data(), g_grid.size() * 8);
 					g_pack->map(g_rec);
@@ -5337,7 +5407,7 @@ static int makeMap(int argc, char** argv) {
 	}
 
 
-	moversPart(lo, img, nullptr);
+	moversPart(lo, img, scale, pngs, nullptr);
 	if (g_pack) {  // (the movers' sheet and the grid are apart: a thread's blobs can meet another's between)
 		if (!g_grid.empty()) g_rec.grid = g_pack->blob(g_grid.data(), g_grid.size() * 8);
 		g_pack->map(g_rec);
