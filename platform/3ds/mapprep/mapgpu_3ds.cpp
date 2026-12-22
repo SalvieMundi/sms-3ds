@@ -28,7 +28,20 @@ DVLB_s* s_dvlb = nullptr;
 shaderProgram_s s_prog;
 int s_uProj = -1;
 C3D_RenderTarget* s_tgt = nullptr;
-MapGpuVert* s_vbo = nullptr;
+// A vertex as the GPU reads it: MapGpuVert's, with the triangle's material (the materials pass's colour)
+// after its colour. A tile's vertices are copied once, for the materials pass, and the colour pass draws the
+// same ones again, its loader reading the colour and passing over the material (the other way round for
+// the materials pass): copied once for both, they cost 8.8 s of the console's pack, copied twice
+struct GpuVert {
+	float x, y, z, u, v;
+	uint8_t c[4], t[4];
+};
+GpuVert* s_vbo = nullptr;
+void loaderFor(bool tagPass) {  // (a padding entry, 0xC: four bytes passed over)
+	C3D_BufInfo* bi = C3D_GetBufInfo();
+	BufInfo_Init(bi);
+	BufInfo_Add(bi, s_vbo, sizeof(GpuVert), 4, tagPass ? 0x2C10 : 0xC210);
+}
 uint32_t *s_outC = nullptr, *s_outZ = nullptr;  // a tile's colour and depth, read back (linear)
 // How the read tile lies against the map (found on the first tile against the CPU's drawing): bit 0 x
 // mirrored, bit 1 y mirrored, bit 2 x and y swapped; and whether v runs up the texture (t = 1 - v)
@@ -112,7 +125,7 @@ bool up() {
 	shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
 	s_uProj = shaderInstanceGetUniformLocation(s_prog.vertexShader, "projection");
 	s_tgt = C3D_RenderTargetCreate(kTile, kTile, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-	s_vbo = (MapGpuVert*)linearAlloc(kVboBytes);
+	s_vbo = (GpuVert*)linearAlloc(kVboBytes);
 	s_outC = (uint32_t*)linearAlloc(size_t(kTile) * kTile * 4);
 	s_outZ = (uint32_t*)linearAlloc(size_t(kTile) * kTile * 4);
 	s_tileRgba = (uint8_t*)linearAlloc(size_t(kTile) * kStrip * 4);
@@ -131,9 +144,7 @@ bool up() {
 	AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);          // x, y, height
 	AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);          // u, v
 	AttrInfo_AddLoader(ai, 2, GPU_UNSIGNED_BYTE, 4);  // colour
-	C3D_BufInfo* bi = C3D_GetBufInfo();
-	BufInfo_Init(bi);
-	BufInfo_Add(bi, s_vbo, sizeof(MapGpuVert), 3, 0x210);
+	loaderFor(false);
 	C3D_CullFace(GPU_CULL_NONE);  // (which faces show is the CPU's choice, made before)
 	C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);  // the highest surface: as raster's "height < top: skip"
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -398,6 +409,11 @@ struct Drawer {
 		else C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
 		C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
 	}
+	// the materials pass's draws (batch, first vertex, count), for the colour pass of the same tile
+	struct Range { uint32_t b, start, count; };
+	std::vector<Range> rec;
+	bool recOk = false, recFlip = false;
+	int recX = -1, recY = -1;
 	// Draws the tile at (x0, y0) and waits for it; tagPass: the materials in place of the colours
 	void draw(int x0, int y0, bool tagPass = false) {
 		C3D_FrameBegin(0);
@@ -415,6 +431,16 @@ struct Drawer {
 		const float fx0 = float(x0), fy0 = float(y0), fx1 = float(x0 + kTile), fy1 = float(y0 + kTile);
 		const double tp = nowMs();
 		double waited = 0;
+		loaderFor(tagPass);
+		const bool replay = !tagPass && recOk && recX == x0 && recY == y0 && recFlip == flipV;
+		if (replay)  // (this tile's vertices as the materials pass left them: its draws again, in colour)
+			for (const Range& r : rec) {
+				bind(J->batches[r.b], false);
+				C3D_DrawArrays(GPU_TRIANGLES, int(r.start), int(r.count));
+			}
+		recOk = false, rec.clear();
+		bool full = false;
+		if (!replay) {
 		// (with bins: this tile's triangles alone, the batches stepped through as their triangles come)
 		const uint32_t* bt = nullptr;
 		const uint32_t* btEnd = nullptr;
@@ -428,8 +454,9 @@ struct Drawer {
 			uint32_t start = used;
 			auto flush = [&]() {
 				if (used > start) {
-					GSPGPU_FlushDataCache(s_vbo + start, (used - start) * sizeof(MapGpuVert));
+					GSPGPU_FlushDataCache(s_vbo + start, (used - start) * sizeof(GpuVert));
 					C3D_DrawArrays(GPU_TRIANGLES, int(start), int(used - start));
+					if (tagPass) rec.push_back({b, start, used - start});
 				}
 				start = used;
 			};
@@ -446,8 +473,9 @@ struct Drawer {
 					if (mxx < fx0 || mnx > fx1 || mxy < fy0 || mny > fy1) continue;
 				}
 				if (!bound) bind(B, tagPass), bound = true;  // (this batch's state, once it has a triangle in the tile)
-				if (used + 3 > kVboBytes / sizeof(MapGpuVert)) {  // the buffer full: draw it, wait, go on into it afresh
+				if (used + 3 > kVboBytes / sizeof(GpuVert)) {  // the buffer full: draw it, wait, go on into it afresh
 					flush();
+					full = true;  // (what is in it then is not the whole tile: the colour pass copies again)
 					const double tw = nowMs();
 					C3D_FrameEnd(0);
 					C3D_FrameBegin(0);
@@ -458,15 +486,17 @@ struct Drawer {
 				}
 				const uint16_t tag = tagPass ? J->triTag[k / 3] : 0;
 				for (int i = 0; i < 3; i++) {
-					MapGpuVert& o = s_vbo[used + i];
-					o = v[i];
-					if (flipV) o.v = 1.f - v[i].v;
-					if (tagPass) o.c[0] = uint8_t(tag), o.c[1] = uint8_t(tag >> 8), o.c[2] = 0;
+					GpuVert& o = s_vbo[used + i];
+					o.x = v[i].x, o.y = v[i].y, o.z = v[i].z, o.u = v[i].u, o.v = flipV ? 1.f - v[i].v : v[i].v;
+					memcpy(o.c, v[i].c, 4);
+					o.t[0] = uint8_t(tag), o.t[1] = uint8_t(tag >> 8), o.t[2] = 0, o.t[3] = v[i].c[3];
 				}
 				used += 3;
 			}
 			flush();
 		}
+		}
+		if (tagPass && !full) recOk = true, recX = x0, recY = y0, recFlip = flipV;
 		tm->prep += uint32_t(nowMs() - tp - waited);
 		const double td = nowMs();
 		C3D_FrameEnd(0);
