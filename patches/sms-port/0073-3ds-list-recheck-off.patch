@@ -1,0 +1,23 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -2092,9 +2092,11 @@
+ // Lists are compared by hash at least this often (texture data: kRecheckFrames).
+ #if defined(__3DS__)
+ uint32_t kRecheckFrames = 8, kDlRecheckFrames = 30;  // 3DS port: see gx_internal.h
++// 3DS port (#248): lists 0, display lists and compiled shapes are never hashed again for writes no
++// write stamp reported (none was ever caught, #249's counters); textures 0 is every frame, as before.
+ extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists) {
+     kRecheckFrames = textures ? textures : 1;
+-    kDlRecheckFrames = lists ? lists : 1;
++    kDlRecheckFrames = lists ? lists : 0xFFFFFFFFu;
+ }
+ // 3DS port: the frame a periodic check of what `key` names counts as done in. The lists, their
+ // compiled shapes and the native path's lists of a stage are mostly first checked in one frame, so
+@@ -2103,6 +2105,7 @@
+ // own within the period (from its address), so the same hashing is spread over the frames; its
+ // rechecks stay kDlRecheckFrames apart (its first one comes sooner).
+ static inline uint32_t recheckStamp(const void* key) {
++    if (kDlRecheckFrames == 0xFFFFFFFFu) return g_displayFrames;  // (never rechecked)
+     const uint32_t phase = (uint32_t(uintptr_t(key) >> 4) * 2654435761u) % kDlRecheckFrames;
+     return g_displayFrames - (g_displayFrames + phase) % kDlRecheckFrames;
+ }
