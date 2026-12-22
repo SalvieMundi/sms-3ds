@@ -61,6 +61,7 @@ struct Layer {
 	uint16_t moverW = 0, moverH = 0;
 	std::vector<Sprite> sprites;
 	std::vector<int> moverSprite;
+	std::vector<uint8_t> moverStatic;  // a canopy (the map's own pixels over a mover's path): drawn where placed, over all
 	std::vector<int> moverUnder;  // its underside's sprite (a manhole, turned over in play: "<kind>~under"), or -1
 	std::vector<float> moverXz;
 	int moverBase = 0;
@@ -174,7 +175,7 @@ bool loadLayer(const char* name, Layer& L) {
 		const std::string text(all.begin() + long(sheet), all.end());
 		std::vector<std::string> kinds;
 		size_t at = 0;
-		int birdBlocks = 0, windmillBlocks = 0;
+		int birdBlocks = 0, windmillBlocks = 0, bridgeBoards = 0;
 		while (at < text.size()) {
 			size_t end = text.find('\n', at);
 			if (end == std::string::npos) end = text.size();
@@ -191,8 +192,11 @@ bool loadLayer(const char* name, Layer& L) {
 				// body blocks; the big windmill's platforms): matched by their order instead (the game makes
 				// them in order, the pack lists them so), told by an x of NaN; z: the group's number x 1000
 				// plus the part's (decomp patch 3ds-0079 names the groups)
-				if (strcmp(kind, "sandbirdblock") == 0) a = NAN, b = float(birdBlocks++);
+				// (a NaN x from the pack: its group and number given there, as the turning fences' on every level)
+				if (a != a) {}
+				else if (strcmp(kind, "sandbirdblock") == 0) a = NAN, b = float(birdBlocks++);
 				else if (strcmp(kind, "bigwindmillblock") == 0) a = NAN, b = float(1000 + windmillBlocks++);
+				else if (strcmp(kind, "hangingbridgeboard") == 0) a = NAN, b = float(2000 + bridgeBoards++);
 				for (size_t k = 0; k < kinds.size(); k++)
 					if (kinds[k] == kind) {
 						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
@@ -202,6 +206,7 @@ bool loadLayer(const char* name, Layer& L) {
 						for (size_t u = 0; u < kinds.size(); u++)
 							if (kinds[u] == uk || kinds[u] == bk) under = int(u);
 						L.moverUnder.push_back(under);
+						L.moverStatic.push_back(strcmp(kind, "canopy") == 0);
 						break;
 					}
 			}
@@ -252,6 +257,9 @@ float s_appCover;             // (render thread) the map's own fade toward it, 0
 uint64_t s_appAt;
 constexpr float kAppFadeMs = 333.f;  // its own cover jumps, so the map fades over this
 volatile int s_layer;         // the layer he stands in
+// (by the user's eye) Pianta Village's hanging bridge to the main island dips under the village level's cut:
+// while he is on it the level shown stays as it was (the bridge's ends, THangingBridge::loadAfter, with a margin)
+bool s_bridgeHold;
 // The shines out in the stage, from the game thread each frame of free play (a torn read misplaces
 // a marker for a frame); prepare copies them for the paint
 // The marked objects (decomp patch 3ds-0079), as the game thread last gave them: places and kinds
@@ -260,7 +268,7 @@ volatile int s_layer;         // the layer he stands in
 // its own z, in the stage's
 // list's order (its layers' movers one after another)
 constexpr int kMoverF = 7;  // x, y, z, yaw, tint, size across (its x), size down (its z)
-constexpr int kMoversMax = 128;
+constexpr int kMoversMax = 256;  // (Pianta Village lists 135: its turning fences on both levels)
 volatile float s_moverLive[kMoverF * kMoversMax];
 volatile int s_moverN;
 // The render thread's: the sheet of the layer whose movers were last drawn, as a texture
@@ -731,8 +739,9 @@ int prepare() {
 		const Layer& L = d->layers[size_t(li)];
 		const View& v = si ? dv : fv;
 		PaintState::Stack& S = s_ps.st[si];
-		// the goop over its ground (on screen)
-		const int ng = std::min(s_goopN.load(), kGoopMax);
+		// the goop over its ground (on screen): on a stage's first level only (by the user's eye: Pianta Village's
+		// lower level never shows goop; Plaza's rooms and the hotel's floors have none)
+		const int ng = li == 0 ? std::min(s_goopN.load(), kGoopMax) : 0;
 		for (int i = 0; i < ng; i++) {
 			const GoopSrc& g = s_goopIn[i];
 			const float x0 = (g.x0 - L.x0) / L.upp - v.ox, y0 = (g.z0 - L.z0) / L.upp - v.oy;
@@ -765,7 +774,7 @@ int prepare() {
 			const float sx = (x - L.x0) / L.upp - v.ox, sy = (z - L.z0) / L.upp - v.oy;
 			if (sx < -kMarkM || sy < -kMarkM || sx > kScreenW + kMarkM || sy > kScreenH + kMarkM) continue;
 			// drawn on goop: as one covered (the goop maps are often pictures, the markers over them faint)
-			const uint8_t sk = (s_spotKind[i] & 0xC0) || !goopAt(x, z) ? s_spotKind[i] : uint8_t(s_spotKind[i] | 0x80);
+			const uint8_t sk = (s_spotKind[i] & 0xC0) || li != 0 || !goopAt(x, z) ? s_spotKind[i] : uint8_t(s_spotKind[i] | 0x80);
 			S.spot[2 * S.nSpot] = floorf(sx), S.spot[2 * S.nSpot + 1] = floorf(sy), S.spotKind[S.nSpot] = sk;
 			h = (h ^ uint32_t(int32_t(sx))) * 16777619u, h = (h ^ uint32_t(int32_t(sy))) * 16777619u, h = (h ^ sk) * 16777619u;
 			S.nSpot++;
@@ -778,11 +787,13 @@ int prepare() {
 		for (size_t i = 0; i < L.moverSprite.size(); i++) {
 			const int g = L.moverBase + int(i);
 			if (g >= nm) break;
-			const float yaw = s_moverLive[kMoverF * g + 3];
+			const bool fixed = i < L.moverStatic.size() && L.moverStatic[i];
+			const float yaw = fixed ? 0.f : s_moverLive[kMoverF * g + 3];
 			if (yaw <= -999.f) continue;
-			const float x = s_moverLive[kMoverF * g], y = s_moverLive[kMoverF * g + 1], z = s_moverLive[kMoverF * g + 2];
-			uint32_t tint;
-			{
+			float x = s_moverLive[kMoverF * g], y = s_moverLive[kMoverF * g + 1], z = s_moverLive[kMoverF * g + 2];
+			uint32_t tint = 0xFFFFFF;
+			if (fixed) x = L.moverXz[2 * i], z = L.moverXz[2 * i + 1], y = std::max(L.yLo, std::min(L.yHi - 1.f, 0.f));
+			else {
 				const float t = s_moverLive[kMoverF * g + 4];
 				memcpy(&tint, &t, 4);
 			}
@@ -796,8 +807,8 @@ int prepare() {
 			S.mover[3 * S.nMover] = sx, S.mover[3 * S.nMover + 1] = sy, S.mover[3 * S.nMover + 2] = yaw * float(M_PI / 180.0);
 			S.moverSprite[S.nMover] = spi;
 			S.moverTint[S.nMover] = (tint & 0xFFFFFF) << 8;
-			const float scale = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 5])));
-			const float scaleZ = std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 6])));
+			const float scale = fixed ? 1.f : std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 5])));
+			const float scaleZ = fixed ? 1.f : std::max(0.f, std::min(4.f, float(s_moverLive[kMoverF * g + 6])));
 			S.moverScale[2 * S.nMover] = scale, S.moverScale[2 * S.nMover + 1] = scaleZ;
 			hm = (hm ^ uint32_t(int32_t(scale * 64.f))) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(scaleZ * 64.f))) * 16777619u;
@@ -997,6 +1008,7 @@ void paintNow() {
 extern "C" void SMS3DS_MapStage(const char* arcName) {
 	char scene[32] = {};
 	for (size_t i = 0; i + 1 < sizeof scene && arcName[i] && arcName[i] != '.'; i++) scene[i] = arcName[i];
+	s_bridgeHold = strncmp(scene, "monte", 5) == 0;
 	MapData* d = nullptr;
 	if (s_slotCount && packOpen()) {
 		const uint64_t t0 = osGetTime();
@@ -1094,6 +1106,7 @@ extern "C" void SMS3DS_MapMario(const float* p, int deg) {
 		const float top = under ? L.yHi + kUnderReach : L.yHi, span = L.yHi - L.yLo;
 		if (p[1] >= L.yLo && p[1] < top && inside && span < bestSpan) best = int(i), bestSpan = span;
 	}
+	if (s_bridgeHold && fabsf(p[0]) < 600.f && p[2] > 11000.f && p[2] < 18100.f) best = s_layer;
 	// a change kept for a few frames before it is shown (a ledge's edge, a jump past a ceiling's rim)
 	static int want = -1, wantFrames;
 	if (best == s_layer) want = -1;

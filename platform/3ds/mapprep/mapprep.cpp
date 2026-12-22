@@ -2010,13 +2010,18 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 	                                     "Palm", "BananaTree", "MapObjTree", "MapObjNail", "SuperHipDropBlock", "WoodBox",
 	                                     // manholes: flipped over by a ground pound, so drawn live with a picture of
 	                                     // each side (see the sprites' "~under")
-	                                     "Manhole"};
+	                                     "Manhole",
+	                                     // (by the user's choice) Pianta Village: the hanging bridge's boards (made by
+	                                     // code; they sway and sag), the swings, and the chain-link panels that turn
+	                                     "HangingBridgeBoard", "SwingBoard", "FenceRevolve"};
 	for (const char* k : movers)
 		if (t.find(k) != std::string::npos) return true;
 	// (by the user's choice) Hotel Delfino's Boos: drawn live there, only those the juice turns into blocks (the
 	// pink ones, BoxTelesa) and the vents' ones Yoshi eats: the others give away where they hide (some as coins);
 	// enemies elsewhere are not on the map
 	if (t == "BoxTelesa" || t == "DebuTelesa") return g_stage && strncmp(g_stage, "delfino", 7) == 0;
+	// (by the user's choice) Pianta Village's burning Chain Chomps: drawn live there
+	if (t == "FireWanwan") return g_stage && strncmp(g_stage, "monte", 5) == 0;
 	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
 	if (t == "ResetFruit" && key == "RedPepper") return true;
 	// (by the user's choice) Ricco Harbor's stack of coloured cargo boxes at the end of the pier: a sprite
@@ -2050,7 +2055,9 @@ static bool skipType(const std::string& t) {
 	                                   // (a chili pepper is a mover), Yoshi eggs
 	                                   "NozzleBox", "ResetFruit", "EggYoshi",
 	                                   // Boos: movers in Hotel Delfino (isMover), nowhere else on the map
-	                                   "Telesa"};
+	                                   "Telesa",
+	                                   // burning Chain Chomps: movers in Pianta Village (isMover), nowhere else
+	                                   "FireWanwan"};
 	for (const char* k : skip)
 		if (t.find(k) != std::string::npos) return true;
 	return false;
@@ -2108,6 +2115,8 @@ static void scanScene(const View& d, std::vector<Placed>& out) {
 				// and the vents' ones Yoshi eats)
 				if (type.find("Telesa") != std::string::npos)
 					p.key = type == "MarioModokiTelesa" ? "modoki" : type == "DebuTelesa" ? "debutelesa" : "telesa";
+				// (and Pianta Village's burning Chain Chomps: their model's)
+				if (type == "FireWanwan") p.key = "wanwan";
 				bool sane = true;
 				for (int k = 0; k < 3; k++) sane &= fabsf(p.pos[k]) < 1e6f && p.scl[k] > 0.001f && p.scl[k] < 1000.f;
 				for (char c : p.key) sane &= c >= 0x20 && c < 0x7F;
@@ -3014,6 +3023,21 @@ static int makeMap(int argc, char** argv) {
 		for (char& c : stagePrefix) c = char(tolower(c));
 		auto it = files.find("/map/scene.bin");
 		if (it != files.end()) scanScene(it->second, objs);
+		// (by the user's choice) Pianta Village's hanging bridge, baked into the map: its boards are made by
+		// code, not placed (THangingBridge::loadAfter, this stage's numbers: 19 boards evenly from one end of
+		// the bridge to the other, each tipped 15 degrees about x)
+		if (stagePrefix == "monte")
+			for (const Placed& h : std::vector<Placed>(objs))
+				if (h.type == "HangingBridge")
+					for (int i = 0; i < 19; i++) {
+						const float t = float(i) / 18.f;
+						Placed b;
+						b.type = b.key = "HangingBridgeBoard";
+						b.pos[0] = 0.f, b.pos[1] = -750.f * t, b.pos[2] = 11356.f + t * (17743.f - 11356.f);
+						b.rot[0] = 15.f, b.rot[1] = b.rot[2] = 0.f;
+						b.scl[0] = b.scl[1] = b.scl[2] = 1.f;
+						objs.push_back(b);
+					}
 		int drawn = 0, missing = 0;
 		std::map<std::string, int> missed;
 		// the archive's paths in lower case, once (each object had lowered every path, twice for some)
@@ -3025,6 +3049,7 @@ static int makeMap(int argc, char** argv) {
 		}
 		auto lowerFind = [&](const std::string& lp) -> const View* { auto f = lower.find(lp); return f == lower.end() ? nullptr : f->second; };
 		const View* stageBmt = lowerFind("/mapobj/" + stagePrefix + ".bmt");
+		int fenceN = 0;  // (the turning fences met so far, in the scene's order)
 		for (const Placed& o : objs) {
 			if (getenv("MAPPREP_ALLOBJS")) fprintf(stderr, "  placed %s/%s%s rail '%s' at %.0f %.0f %.0f rot %.0f %.0f %.0f scale %.2f %.2f %.2f tint %06x\n", o.type.c_str(), o.key.c_str(), skipType(o.type) ? " (skipped)" : "", o.rail.c_str(), o.pos[0], o.pos[1], o.pos[2], o.rot[0], o.rot[1], o.rot[2], o.scl[0], o.scl[1], o.scl[2], o.tint);
 			// (by the user's choice) the Sand Bird's body: the game makes a sand block at each of the bird model's
@@ -3105,6 +3130,8 @@ static int makeMap(int argc, char** argv) {
 				mv.kind = b->first + (o.scl[0] != 1 || o.scl[1] != 1 || o.scl[2] != 1 ? "@" + std::to_string(o.scl[0]) : "");
 				// stood on edge or tipped by its placing (a spinning star board laid flat): drawn so
 				if (o.rot[0] != 0 || o.rot[2] != 0) mv.kind += "^" + std::to_string(int(o.rot[0])) + "," + std::to_string(int(o.rot[2]));
+				// (the hanging bridge's boards, made by code: matched by their order, by this name)
+				if (o.type == "HangingBridgeBoard") mv.kind = "hangingbridgeboard";
 				mv.model = b->second, mv.bmt = bmt;
 				memcpy(mv.scl, o.scl, sizeof mv.scl), mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = o.rot[1];
 				mv.rx = o.rot[0], mv.rz = o.rot[2];
@@ -3121,8 +3148,34 @@ static int makeMap(int argc, char** argv) {
 				// a stage drawn in levels (Hotel Delfino's floors): listed only in the level whose heights hold where
 				// it starts, so the game matches it there (each live object answers one listing) and the list stays
 				// short (it was every level's movers in every level: 140 for the hotel, past the game's 128)
-				if (g_nLayers > 0 && (mv.y < g_floor || mv.y >= g_ceil)) continue;
+				// Levels that overlap (Pianta Village's: the village spans every height, the level under it only
+				// the low ones): the narrowest holding it, as the game picks the level Mario is in
+				// (by the user's eye) a turning fence and its lattice: on every level its height is in (the village's
+				// map would show a hole where it stands), matched by their order in the scene: x NaN, z the group
+				// (3 the lattices, 4 the frames, decomp patch 3ds-0079) x 1000 plus the fence's number
+				const bool fence = o.type == "FenceRevolve";
+				if (fence) mv.x = NAN, mv.z = float(4000 + fenceN++);
+				if (g_nLayers > 0 && fence) {
+					if (mv.y < g_floor || mv.y >= g_ceil) continue;
+				} else if (g_nLayers > 0) {
+					int own = -1;
+					for (int k = 0; k < g_nLayers; k++)
+						if (mv.y >= g_layers[k * 2] && mv.y < g_layers[k * 2 + 1] &&
+						    (own < 0 || g_layers[k * 2 + 1] - g_layers[k * 2] < g_layers[own * 2 + 1] - g_layers[own * 2]))
+							own = k;
+					if (own < 0 || g_layers[own * 2] != g_floor || g_layers[own * 2 + 1] != g_ceil) continue;
+				}
 				movers.push_back(mv);
+				// a turning fence's frame makes the lattice that flips in it (TRevolvingFenceOuter): a mover of
+				// its own, where the frame is; both matched by their order (made by code, they start together)
+				if (o.type == "FenceRevolve")
+					if (const View* in = lowerFind("/mapobj/bamboofence_revolve_inner.bmd")) {
+						Mover inner = mv;
+						inner.kind = "bamboofence_revolve_inner" + mv.kind.substr(std::string("bamboofence_revolve_outer").size());
+						inner.model = in;
+						inner.z = mv.z - 1000.f;
+						movers.push_back(inner);
+					}
 				if (!getenv("MAPPREP_MOVERS_IN")) continue;
 			}
 			g_modelName = b->first;
@@ -5004,6 +5057,37 @@ static int makeMap(int argc, char** argv) {
 			}
 			if (hid) fprintf(stderr, "movers: %zu left out under cover\n", hid), movers.swap(kept);
 		}
+		// (by the user's choice) a canopy: the map's own pixels that stand well over a mover's path, cut out as a
+		// sprite the game draws over the movers, so the level covers them as it does from above. Pianta Village's
+		// palm leaves over the hanging bridge: the boards' height runs from 0 to -750 along the bridge
+		// (THangingBridge::loadAfter), the leaves stand well over it
+		Image canopy;
+		float canopyX = 0, canopyZ = 0;
+		bool haveCanopy = false;
+		if (!img.top.empty() && g_floor < -1e29f && g_ceil > 1e29f && strncmp(argv[2], "monte", 5) == 0)
+			for (const Mover& mv : movers)
+				if (mv.kind == "hangingbridgeboard") {
+					const float zA = 11356.f, zB = 17743.f, half = 450.f;
+					const int x0 = std::max(0, int((-half - lo[0]) * scale)), x1 = std::min(img.w, int((half - lo[0]) * scale) + 1);
+					const int y0 = std::max(0, int((zA - 200.f - lo[2]) * scale)), y1 = std::min(img.h, int((zB + 200.f - lo[2]) * scale) + 1);
+					if (x1 <= x0 || y1 <= y0) break;
+					canopy.w = x1 - x0, canopy.h = y1 - y0;
+					canopy.rgba.assign(size_t(canopy.w) * canopy.h * 4, 0);
+					size_t n = 0;
+					for (int y = y0; y < y1; y++) {
+						const float z = lo[2] + (y + 0.5f) / scale, t = std::max(0.f, std::min(1.f, (z - zA) / (zB - zA)));
+						const float deck = -750.f * t;
+						for (int x = x0; x < x1; x++) {
+							const size_t i = size_t(y) * img.w + x;
+							if (img.top[i] < deck + 150.f) continue;
+							uint8_t* o = &canopy.rgba[(size_t(y - y0) * canopy.w + (x - x0)) * 4];
+							memcpy(o, &img.rgba[i * 4], 3), o[3] = 255, n++;
+						}
+					}
+					canopyX = lo[0] + x0 / scale, canopyZ = lo[2] + y0 / scale, haveCanopy = n > 0;
+					fprintf(stderr, "canopy over the hanging bridge: %dx%d px, %zu covering\n", canopy.w, canopy.h, n);
+					break;
+				}
 		// the map is written by now: in the pack its buffers are freed before the sprites are drawn (only the
 		// preview below reads them, and the pack has none)
 		if (!pngs) BigVec<uint8_t>().swap(img.rgba), HeightBuf().swap(img.top), BigVec<int16_t>().swap(img.tag);
@@ -5045,6 +5129,11 @@ static int makeMap(int argc, char** argv) {
 			sprites[key] = std::move(sp);
 		}
 		g_ceil = keepCeil, g_floor = keepFloor;
+		if (haveCanopy) {  // (its origin its first pixel; drawn over every mover: the game sorts by top)
+			Sprite sp;
+			sp.img = std::move(canopy), sp.px = 0, sp.pz = 0, sp.top = 100000.f;
+			sprites["canopy"] = std::move(sp);
+		}
 		// the sheet: sprites side by side
 		Image sheet;
 		sheet.w = 0, sheet.h = 0;
@@ -5074,6 +5163,7 @@ static int makeMap(int argc, char** argv) {
 				    manifest += ln;
 			manifest += "# placed: kind worldX worldZ yawDegrees (the game uses live positions)\n";
 			for (const Mover& mv : movers) snprintf(ln, sizeof ln, "placed %s %.0f %.0f %.0f\n", mv.kind.c_str(), mv.x, mv.z, mv.yaw), manifest += ln;
+			if (haveCanopy) snprintf(ln, sizeof ln, "placed canopy %.1f %.1f 0\n", canopyX, canopyZ), manifest += ln;
 		}
 		if (g_pack) {  // (the sheet, then its manifest right after it)
 			g_rec.movers = g_pack->blob(sheet.rgba.data(), sheet.rgba.size());
