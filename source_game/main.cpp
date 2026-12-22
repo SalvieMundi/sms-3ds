@@ -448,21 +448,49 @@ static bool s_cullFreePlay;  // (free play only: in an intro or a cutscene the c
 // Each actor's own turn: the one it took at its last move (1 doubled: the next is left out). By its
 // own moves, not the frame's parity: an actor moved only every other frame (some are) would else get
 // the same turn each time and stop (a goop ball frozen in mid-air, Bianco Hills' intro, 22 Dec).
-static struct { const void* actor; u8 doubled; } s_cullTurn[2048];
-static int cull_turn(const void* actor)
+// judged: s_cullFrame + 1 when this frame's move found it culled and far (what cull_sound, cull_clock
+// and cull_shadow then leave out, SMS3DS_CullSkip); clock: its clock's turn.
+struct CullTurn { const void* actor; u8 doubled, clock; u32 judged; };
+static CullTurn s_cullTurn[2048];
+static CullTurn* cull_entry(const void* actor, bool add)
 {
 	const uint32_t h = uint32_t(uintptr_t(actor) >> 4);
 	for (uint32_t i = 0; i < 8; i++) {
-		auto& e = s_cullTurn[(h + i) & 2047];
-		if (e.actor == actor || !e.actor) {
+		CullTurn& e = s_cullTurn[(h + i) & 2047];
+		if (e.actor == actor) return &e;
+		if (!e.actor) {
+			if (!add) return nullptr;
 			e.actor = actor;
-			e.doubled = !e.doubled;
-			return e.doubled ? 2 : 1;
+			return &e;
 		}
 	}
-	auto& e = s_cullTurn[h & 2047];  // (full here: this slot taken over)
-	e.actor = actor, e.doubled = 1;
-	return 2;
+	if (!add) return nullptr;
+	CullTurn& e = s_cullTurn[h & 2047];  // (full here: this slot taken over)
+	e = CullTurn{actor, 0, 0, 0};
+	return &e;
+}
+static int cull_turn(CullTurn* e)
+{
+	e->doubled = !e->doubled;
+	return e->doubled ? 2 : 1;
+}
+// settings.txt cull_sound, cull_clock, cull_shadow (#195 B, lossy, off by default while they are
+// tried): an actor culled and more than cull_move_dist from Mario (as cull_move judges it, whether or
+// not cull_move is on) plays no animation sounds, advances its animation clock on every other frame
+// only (its animations at half speed while out of sight), or asks for no shadow (decomp patch 3ds-0082).
+static bool s_cullSound, s_cullClock, s_cullShadow;
+static u32 s_cullSkips[4];
+extern "C" int SMS3DS_CullSkip(const void* actor, int what)
+{
+	if (!(what == 1 ? s_cullSound : what == 2 ? s_cullClock : s_cullShadow)) return 0;
+	CullTurn* e = cull_entry(actor, false);
+	if (!e || e->judged != s_cullFrame + 1) return 0;
+	if (what == 2) {
+		e->clock = !e->clock;
+		if (!e->clock) return 0;
+	}
+	s_cullSkips[what]++;
+	return 1;
 }
 static u32 s_cullSeen, s_cullNever, s_cullCulled, s_cullSkipped, s_cullDoubled, s_cullFrames;
 // liveFlag: the actor's live flags (0x4 culled, 0x100 the game checks it for culling). radius: its
@@ -488,12 +516,16 @@ extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float*
 		s_farSeen[0] += d2 > 1000.f * 1000.f, s_farSeen[1] += d2 > 2000.f * 2000.f;
 		s_farSeen[2] += d2 > 3000.f * 3000.f, s_farSeen[3] += d2 > 5000.f * 5000.f;
 		if (!s_farMove || d2 < s_farMoveDist2) return 0;
-		const int how = cull_turn(actor);
+		CullTurn* e = cull_entry(actor, true);
+		const int how = cull_turn(e);
 		if (how == 1) s_farSkipped++;
 		return how;
 	}
-	if (!s_cullMove || d2 < s_cullMoveDist2) return 0;
-	const int how = cull_turn(actor);
+	if (d2 < s_cullMoveDist2 || !(s_cullMove || s_cullSound || s_cullClock || s_cullShadow)) return 0;
+	CullTurn* e = cull_entry(actor, true);
+	e->judged = s_cullFrame + 1;
+	if (!s_cullMove) return 0;
+	const int how = cull_turn(e);
 	if (how == 1) return s_cullSkipped++, 1;
 	return s_cullDoubled++, 2;
 }
@@ -538,6 +570,10 @@ extern "C" void SMS3DS_StageFrame(void)
 		        double(s_farSeen[0]) / s_cullFrames, double(s_farSeen[1]) / s_cullFrames, double(s_farSeen[2]) / s_cullFrames,
 		        double(s_farSeen[3]) / s_cullFrames, double(s_farSkipped) / s_cullFrames);
 		s_farSeen[0] = s_farSeen[1] = s_farSeen[2] = s_farSeen[3] = s_farSkipped = 0;
+		if (s_cullSound || s_cullClock || s_cullShadow)
+			fprintf(stderr, "[3ds] culled and far, left out a frame: %.1f animation sounds, %.1f clock steps, %.1f shadows\n",
+			        double(s_cullSkips[1]) / s_cullFrames, double(s_cullSkips[2]) / s_cullFrames, double(s_cullSkips[3]) / s_cullFrames);
+		s_cullSkips[1] = s_cullSkips[2] = s_cullSkips[3] = 0;
 		fprintf(stderr, "[3ds] far_pose: %.1f actors posed a frame, %.1f left out\n", double(s_farPoseSeen) / s_cullFrames,
 		        double(s_farPoseSkipped) / s_cullFrames);
 		s_farPoseSeen = s_farPoseSkipped = 0;
@@ -1449,7 +1485,7 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
+	"audio_cycle", "audio_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
@@ -1755,6 +1791,13 @@ static void* game_thread(void*)
 		if (s_cullFar != 1.f || s_cullFarObjects != 1.f)
 			fprintf(stderr, "[3ds] actors culled past %.2f of the game's far distance, map objects past %.2f (cull_far, lossy)\n",
 			        double(s_cullFar), double(s_cullFarObjects));
+		s_cullSound = setting_value(kSettingsPath, "cull_sound", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		s_cullClock = setting_value(kSettingsPath, "cull_clock", v, sizeof v) && strcmp(v, "on") == 0;
+		s_cullShadow = setting_value(kSettingsPath, "cull_shadow", v, sizeof v) && strcmp(v, "on") == 0;
+		if (s_cullSound || s_cullClock || s_cullShadow)
+			fprintf(stderr, "[3ds] culled actors far from Mario: %s%s%s (cull_sound/clock/shadow, lossy)\n",
+			        s_cullSound ? "no animation sounds; " : "", s_cullClock ? "animation clock every other frame; " : "",
+			        s_cullShadow ? "no shadow" : "");
 		s_farPose = setting_value(kSettingsPath, "far_pose", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "far_pose_dist", v, sizeof v)) s_farPoseDist2 = float(atof(v)) * float(atof(v));
 		if (s_farPose)
