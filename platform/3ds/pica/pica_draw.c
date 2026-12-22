@@ -414,7 +414,8 @@ int pica_init(void)
 		}
 		if (s_hudLayerWanted)
 			fprintf(stderr, s_hudLayer ? "[pica] the HUD's own layer, laid over the map: 256x320 RGBA4, 160 KB of VRAM\n"
-			                           : "[pica] no VRAM for the HUD's layer: the HUD redrawn whole while a map is shown\n");
+			                : !s_botCacheWanted ? "[pica] no HUD layer (hud_redraw = always): the HUD redrawn whole each frame\n"
+			                                    : "[pica] no VRAM for the HUD's layer: the HUD redrawn whole while a map is shown\n");
 		fprintf(stderr, s_bot ? "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n"
 		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");
 	}
