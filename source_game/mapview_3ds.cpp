@@ -206,7 +206,7 @@ bool loadLayer(const char* name, Layer& L) {
 						for (size_t u = 0; u < kinds.size(); u++)
 							if (kinds[u] == uk || kinds[u] == bk) under = int(u);
 						L.moverUnder.push_back(under);
-						L.moverStatic.push_back(strcmp(kind, "canopy") == 0);
+						L.moverStatic.push_back(strncmp(kind, "canopy", 6) == 0);
 						break;
 					}
 			}
@@ -935,7 +935,9 @@ void paintNow() {
 				while (th < L.moverH && th < 1024) th <<= 1;
 				C3D_TexInitParams p{};
 				p.width = uint16_t(tw), p.height = uint16_t(th), p.maxLevel = 0, p.format = GPU_RGBA8, p.type = GPU_TEX_2D, p.onVram = false;
-				if (C3D_TexInitWithParams(&s_moverTex, nullptr, p)) {
+				if (!C3D_TexInitWithParams(&s_moverTex, nullptr, p))
+					fprintf(stderr, "[map] movers' sheet %ux%u: no room for its %dx%d texture, movers not drawn\n", unsigned(L.moverW), unsigned(L.moverH), tw, th);
+				else {
 					C3D_TexSetFilter(&s_moverTex, GPU_LINEAR, GPU_LINEAR);
 					C3D_TexSetWrap(&s_moverTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 					uint32_t* dst = (uint32_t*)s_moverTex.data;
@@ -1060,7 +1062,11 @@ extern "C" int SMS3DS_MapMoverPlaces(float* xz, int max) {
 	int n = 0;
 	for (Layer& L : d->layers) {
 		L.moverBase = n;
-		for (size_t i = 0; i < L.moverSprite.size() && n < max; i++, n++) xz[2 * n] = L.moverXz[2 * i], xz[2 * n + 1] = L.moverXz[2 * i + 1];
+		for (size_t i = 0; i < L.moverSprite.size() && n < max; i++, n++) {
+			xz[2 * n] = L.moverXz[2 * i], xz[2 * n + 1] = L.moverXz[2 * i + 1];
+			// a canopy is drawn where it is placed, no live object behind it: group 9, not looked for
+			if (i < L.moverStatic.size() && L.moverStatic[i]) xz[2 * n] = NAN, xz[2 * n + 1] = 9000.f;
+		}
 	}
 	return n;
 }

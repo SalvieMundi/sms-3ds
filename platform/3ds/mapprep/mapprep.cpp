@@ -2021,7 +2021,7 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 	// enemies elsewhere are not on the map
 	if (t == "BoxTelesa" || t == "DebuTelesa") return g_stage && strncmp(g_stage, "delfino", 7) == 0;
 	// (by the user's choice) Pianta Village's burning Chain Chomps: drawn live there
-	if (t == "FireWanwan") return g_stage && strncmp(g_stage, "monte", 5) == 0;
+	if (t == "FireWanwan" || t == "BossWanwan") return g_stage && strncmp(g_stage, "monte", 5) == 0;
 	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
 	if (t == "ResetFruit" && key == "RedPepper") return true;
 	// (by the user's choice) Ricco Harbor's stack of coloured cargo boxes at the end of the pier: a sprite
@@ -2057,7 +2057,7 @@ static bool skipType(const std::string& t) {
 	                                   // Boos: movers in Hotel Delfino (isMover), nowhere else on the map
 	                                   "Telesa",
 	                                   // burning Chain Chomps: movers in Pianta Village (isMover), nowhere else
-	                                   "FireWanwan"};
+	                                   "FireWanwan", "BossWanwan"};
 	for (const char* k : skip)
 		if (t.find(k) != std::string::npos) return true;
 	return false;
@@ -2117,6 +2117,7 @@ static void scanScene(const View& d, std::vector<Placed>& out) {
 					p.key = type == "MarioModokiTelesa" ? "modoki" : type == "DebuTelesa" ? "debutelesa" : "telesa";
 				// (and Pianta Village's burning Chain Chomps: their model's)
 				if (type == "FireWanwan") p.key = "wanwan";
+				if (type == "BossWanwan") p.key = "bwanwan_body";
 				bool sane = true;
 				for (int k = 0; k < 3; k++) sane &= fabsf(p.pos[k]) < 1e6f && p.scl[k] > 0.001f && p.scl[k] < 1000.f;
 				for (char c : p.key) sane &= c >= 0x20 && c < 0x7F;
@@ -2575,9 +2576,9 @@ static int makeMap(int argc, char** argv) {
 		if (strcmp(argv[2], e.scene) == 0 || strcmp(layered, e.scene) == 0) sameMap = e.map, sameWater = e.water;
 	g_rec = MapprepMap{}, g_grid.clear();
 	packName(g_rec.name, argv[3]);
-	// (Hotel Delfino's episodes share one set of pictures, but each has its own Boos: made for their movers, the
-	// pictures left to the one they share)
-	const bool ownMovers = strncmp(argv[2], "delfino", 7) == 0;
+	// (episodes that share an earlier one's pictures still have movers of their own: Hotel Delfino's Boos,
+	// Pianta Village's daytime episodes: made for their movers, the pictures left to the one they share)
+	const bool ownMovers = true;
 	if ((getenv("MAPPREP_TILES") || g_pack) && !getenv("MAPPREP_ALL") && sameMap && sameWater && !ownMovers) {
 		fprintf(stderr, "uses %s's map and %s's water: nothing to make\n", sameMap, sameWater);
 		if (g_pack) packName(g_rec.sameMap, sameMap), packName(g_rec.sameWater, sameWater), g_pack->map(g_rec);
@@ -5129,25 +5130,59 @@ static int makeMap(int argc, char** argv) {
 			sprites[key] = std::move(sp);
 		}
 		g_ceil = keepCeil, g_floor = keepFloor;
-		if (haveCanopy) {  // (its origin its first pixel; drawn over every mover: the game sorts by top)
-			Sprite sp;
-			sp.img = std::move(canopy), sp.px = 0, sp.pz = 0, sp.top = 100000.f;
-			sprites["canopy"] = std::move(sp);
+		// the canopy in tiles of 32 pixels, only those with leaves in them: whole, it was the sheet's tallest
+		// sprite (54x401 at the pack's scale) and made the sheet too tall for its texture
+		std::vector<std::pair<float, float>> canopyAt;  // each tile's first pixel, in the world
+		if (haveCanopy) {
+			const int T = 32;
+			for (int ty = 0; ty < canopy.h; ty += T)
+				for (int tx = 0; tx < canopy.w; tx += T) {
+					Sprite sp;
+					sp.img.w = std::min(T, canopy.w - tx), sp.img.h = std::min(T, canopy.h - ty);
+					sp.img.rgba.assign(size_t(sp.img.w) * sp.img.h * 4, 0);
+					bool any = false;
+					for (int y = 0; y < sp.img.h; y++)
+						for (int x = 0; x < sp.img.w; x++) {
+							const uint8_t* c = &canopy.rgba[(size_t(ty + y) * canopy.w + tx + x) * 4];
+							memcpy(&sp.img.rgba[(size_t(y) * sp.img.w + x) * 4], c, 4), any = any || c[3];
+						}
+					if (!any) continue;
+					// (its origin its first pixel; drawn over every mover: the game sorts by top)
+					sp.px = 0, sp.pz = 0, sp.top = 100000.f;
+					sprites["canopy" + std::to_string(canopyAt.size())] = std::move(sp);
+					canopyAt.push_back({canopyX + tx / scale, canopyZ + ty / scale});
+				}
 		}
 		// the sheet: sprites side by side
 		Image sheet;
 		sheet.w = 0, sheet.h = 0;
-		// (in rows no wider than the 3DS's largest texture, 1024: tallest first, each row as tall as its first)
+		// (in rows, tallest first, each row as tall as its first; the rows' width the one of 128..1024 whose
+		// sheet needs the smallest texture: the game makes it in linear memory, rounded up to powers of two,
+		// and a 2 MB one found no room)
 		{
 			std::vector<Sprite*> order;
 			for (auto& [k, sp] : sprites) order.push_back(&sp);
 			std::stable_sort(order.begin(), order.end(), [](const Sprite* p, const Sprite* q) { return p->img.h > q->img.h; });
-			int x = 0, y = 0, rowH = 0;
-			for (Sprite* sp : order) {
-				if (x && x + sp->img.w > 1024) y += rowH + 1, x = 0, rowH = 0;
-				sp->sx = x, sp->sy = y, x += sp->img.w + 1, rowH = std::max(rowH, sp->img.h);
-				sheet.w = std::max(sheet.w, x), sheet.h = std::max(sheet.h, y + sp->img.h);
+			auto lay = [&](int rowW, bool place, int& w, int& h) {
+				int x = 0, y = 0, rowH = 0;
+				w = 0, h = 0;
+				for (Sprite* sp : order) {
+					if (x && x + sp->img.w > rowW) y += rowH + 1, x = 0, rowH = 0;
+					if (place) sp->sx = x, sp->sy = y;
+					x += sp->img.w + 1, rowH = std::max(rowH, sp->img.h);
+					w = std::max(w, x), h = std::max(h, y + sp->img.h);
+				}
+			};
+			auto pow2 = [](int v) { int p = 8; while (p < v && p < 1024) p <<= 1; return p; };
+			int bestW = 1024;
+			long bestArea = -1;
+			for (int rowW : {128, 256, 512, 1024}) {
+				int w, h;
+				lay(rowW, false, w, h);
+				const long area = w > 1024 || h > 1024 ? (1L << 40) : long(pow2(w)) * pow2(h);
+				if (bestArea < 0 || area < bestArea) bestArea = area, bestW = rowW;
 			}
+			lay(bestW, true, sheet.w, sheet.h);
 		}
 		sheet.rgba.assign(size_t(sheet.w) * sheet.h * 4, 0);
 		for (auto& [k, sp] : sprites)
@@ -5163,7 +5198,8 @@ static int makeMap(int argc, char** argv) {
 				    manifest += ln;
 			manifest += "# placed: kind worldX worldZ yawDegrees (the game uses live positions)\n";
 			for (const Mover& mv : movers) snprintf(ln, sizeof ln, "placed %s %.0f %.0f %.0f\n", mv.kind.c_str(), mv.x, mv.z, mv.yaw), manifest += ln;
-			if (haveCanopy) snprintf(ln, sizeof ln, "placed canopy %.1f %.1f 0\n", canopyX, canopyZ), manifest += ln;
+			for (size_t k = 0; k < canopyAt.size(); k++)
+				snprintf(ln, sizeof ln, "placed canopy%zu %.1f %.1f 0\n", k, canopyAt[k].first, canopyAt[k].second), manifest += ln;
 		}
 		if (g_pack) {  // (the sheet, then its manifest right after it)
 			g_rec.movers = g_pack->blob(sheet.rgba.data(), sheet.rgba.size());

@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-21 21:39:20.870897513 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-21 21:51:13.386267122 -0500
 @@ -1,5 +1,14 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
@@ -15,7 +15,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +990,359 @@
+@@ -981,8 +990,368 @@
  	mMActor = result;
  }
  
@@ -152,6 +152,10 @@
 +				static const char* const kGroups[] = {"SandBirdBlock", "bigWindmillBlock", "HangingBridgeBoard",
 +				                                      "bambooFence_revolve_inner", "bambooFence_revolve_outer"};
 +				const int code = int(placed[2 * i + 1]), group = code / 1000;
++				if (group == 9) {  // (drawn where the pack places it, by the map: a canopy over the movers)
++					found++;
++					continue;
++				}
 +				const char* const name = group < 5 ? kGroups[group] : "";
 +				for (int k = 0, nth = code % 1000; k < s_3dsSeenN; k++) {
 +					const TMapObjData* md = s_3dsSeen[k]->getMapObjData();
@@ -197,6 +201,10 @@
 +			found += s_3dsMover[i] != nullptr;
 +		}
 +		fprintf(stderr, "[map] movers: %d of %d found\n", found, n);
++		// (the ones not found, by where the pack places them: x NaN, z its group x 1000 plus its number)
++		for (int i = 0, shown = 0; i < n && shown < 12; i++)
++			if (!s_3dsMover[i] && !s_3dsMoverActor[i] && !(placed[2 * i] != placed[2 * i] && int(placed[2 * i + 1]) / 1000 == 9))
++				fprintf(stderr, "[map]   not found: #%d at %.0f %.0f\n", i, placed[2 * i], placed[2 * i + 1]), shown++;
 +	}
 +	for (int i = 0; i < n; i++) {
 +		const TMapObjBase* o = s_3dsMover[i];
@@ -204,7 +212,8 @@
 +		if (const TLiveActor* a = s_3dsMoverActor[i]) {  // an enemy (a Boo): where it is, its turn and its size
 +			// sprayed with juice: the block it hardens into (bit 24: the map draws its "~block" sprite), grown
 +			// to its size (TTelesa: unk140 rises to the block's full size), until it breaks free
-+			const TJuiceBlock* jb = static_cast<const TSmallEnemy*>(a)->mJuiceBlock;
++			// (only a Boo's: the other enemies drawn are no small enemies, or never turn into blocks)
++			const TJuiceBlock* jb = *(void* const*)a == &_ZTV10TBoxTelesa[2] ? static_cast<const TSmallEnemy*>(a)->mJuiceBlock : nullptr;
 +			if (jb && !jb->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN)) {
 +				// tinted the Boo's colour (pink; its TEV colour runs past 255, so as it lights a mid grey)
 +				u32 bit = 0x1FFFFFF;
@@ -448,3 +457,14 @@
  	mActorType = 0x1000000E;
  	unk150     = 1;
  	mSpine->initWith(&TNerveFireWanwanGraphWander::theNerve());
+--- a/src/Enemy/bosswanwan.cpp	2026-12-21 21:45:55.404645736 -0500
++++ b/src/Enemy/bosswanwan.cpp	2026-12-21 21:45:55.418810971 -0500
+@@ -936,6 +936,8 @@
+ {
+ 	mManager = live_manager;
+ 	mManager->manageActor(this);
++	// 3DS port (decomp patch 3ds-0079): Pianta Village's big Chain Chomp is drawn on the bottom screen's map (#89)
++	{ extern void SMS3DS_MapActorSeen(TLiveActor*); SMS3DS_MapActorSeen(this); }
+ 	mMActorKeeper = new TMActorKeeper(mManager, 0x11);
+ 	mMActor       = mMActorKeeper->createMActor("bwanwan_body.bmd", 0);
+ 
