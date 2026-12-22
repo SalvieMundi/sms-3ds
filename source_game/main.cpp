@@ -1137,10 +1137,11 @@ static const char kDefaultSettings[] =
     "tev_compiler = on\n"
     "\n"
     "# Texture data and display lists nothing reported writing to are hashed again, in case something\n"
-    "# did, every 8 and 30 frames as sms-pc-port does (often), or every 120 (seldom: about 380 KB less\n"
-    "# hashing a frame in Delfino Plaza, and such a write, as a texture Delfino Plaza changes when a\n"
-    "# movie starts, shows up to 120 frames late).\n"
-    "write_check = often\n"
+    "# did: textures every 120 frames and display lists never (textures; no such write was caught in a\n"
+    "# stage tour), both every 120 frames (seldom), or textures every 8 and display lists every 30 as\n"
+    "# sms-pc-port does (often: about 400 KB more hashing a frame; it once caught a texture Delfino Plaza\n"
+    "# changes when a movie starts, which the write stamps now see).\n"
+    "write_check = textures\n"
     "\n"
     "# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;\n"
     "# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:\n"
@@ -1999,15 +2000,22 @@ static void* game_thread(void*)
 			        "water %s (%d px, %d vertices)\n", !sm ? "off" : smSplit ? "split" : "on (GPU)", haze == 2 ? "on (GPU)" : haze ? "split" : "off", hs, hsharp ? " sharp" : "", hw, hp, hv,
 			        water ? "on" : "off", wp, wv);
 		}
-		// Data nothing reported writing to: hashed again every 8 frames (textures) and 30 (display lists),
-		// as sms-pc-port does, or every 120 with write_check = seldom.
+		// Data nothing reported writing to, hashed again in case something wrote it (#248, #249):
+		// textures every 120 frames and display lists never (textures, the default: none was caught in
+		// a stage tour and Delfino Plaza's movie), both every 120 (seldom), or every 8 and 30 frames as
+		// sms-pc-port does (often).
 		{
-			const bool seldom = (setting_value(kAutoPath, "write_check", v, sizeof v) ||
-			                     setting_value(kSettingsPath, "write_check", v, sizeof v)) &&
-			                    strcmp(v, "seldom") == 0;
-			GXPC_SetRecheckFrames(seldom ? 120 : 8, seldom ? 120 : 30);
-			fprintf(stderr, "[3ds] write check: textures every %d frames, display lists every %d (write_check = %s)\n",
-			        seldom ? 120 : 8, seldom ? 120 : 30, seldom ? "seldom" : "often");
+			const bool given = setting_value(kAutoPath, "write_check", v, sizeof v) ||
+			                   setting_value(kSettingsPath, "write_check", v, sizeof v);
+			const bool often = given && strcmp(v, "often") == 0, seldom = given && strcmp(v, "seldom") == 0;
+			const int tex = often ? 8 : 120, lists = often ? 30 : seldom ? 120 : 0;  // (lists 0: never)
+			GXPC_SetRecheckFrames(tex, lists);
+			if (lists)
+				fprintf(stderr, "[3ds] write check: textures every %d frames, display lists every %d (write_check = %s)\n",
+				        tex, lists, often ? "often" : "seldom");
+			else
+				fprintf(stderr, "[3ds] write check: textures every %d frames, display lists never (write_check = textures)\n",
+				        tex);
 		}
 		// gpu_projective (read before the renderer starts, with hud_screen, in main):
 		fprintf(stderr, "[3ds] projective texgens: %s (gpu_projective)\n",
