@@ -5553,16 +5553,24 @@ const char* mapprepRun(const char* iso, const char* dir, int threads, MapprepPar
 			for (const auto& e : kSameAs) if (l == e.scene) return e.map;
 			return nullptr;
 		};
-		std::vector<Job> order, sharers;
-		for (const Job& jb : c.jobs) (sourceOf(label(jb)) ? sharers : order).push_back(jb);
-		std::vector<Job> out;
-		std::vector<bool> placed(sharers.size());
-		for (const Job& jb : order) {
-			out.push_back(jb);
-			for (size_t i = 0; i < sharers.size(); i++)
-				if (!placed[i] && label(jb) == sourceOf(label(sharers[i]))) out.push_back(sharers[i]), placed[i] = true;
+		// (and every layer of a stage file together, so each file is read once: layer by layer, the hotel's,
+		// the Plaza's and Pianta's files were read three or four times, 33 reads more of 105)
+		auto sceneOf = [](const char* l) { std::string s(l); const size_t d = s.rfind("-l"); return d == std::string::npos ? s : s.substr(0, d); };
+		std::vector<std::string> scenes, sharerScenes;
+		for (const Job& jb : c.jobs) {
+			auto& v = sourceOf(label(jb)) ? sharerScenes : scenes;
+			if (std::find(v.begin(), v.end(), jb.scene) == v.end()) v.push_back(jb.scene);
 		}
-		for (size_t i = 0; i < sharers.size(); i++) if (!placed[i]) out.push_back(sharers[i]);
+		std::vector<Job> out;
+		auto add = [&](const std::string& sc) { for (const Job& jb : c.jobs) if (jb.scene == sc) out.push_back(jb); };
+		std::vector<bool> placed(sharerScenes.size());
+		for (const std::string& sc : scenes) {
+			add(sc);
+			for (size_t i = 0; i < sharerScenes.size(); i++)
+				for (const Job& jb : c.jobs)
+					if (!placed[i] && jb.scene == sharerScenes[i] && sourceOf(label(jb)) && sceneOf(sourceOf(label(jb))) == sc) { add(sharerScenes[i]), placed[i] = true; break; }
+		}
+		for (size_t i = 0; i < sharerScenes.size(); i++) if (!placed[i]) add(sharerScenes[i]);
 		c.jobs.swap(out);
 		// (a map is being made from when it is first in the jobs' order, so its sharers wait for it)
 		for (const Job& jb : c.jobs) keptMaking(label(jb), true);
