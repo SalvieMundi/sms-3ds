@@ -696,3 +696,350 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 	if (stats) *stats = r.st;
 	return fail ? fail : stopped ? "stopped" : nullptr;
 }
+
+// ---- The map's markers ----
+// Where each comes from: a disc file, a path inside its archive, and for a model's texture its name.
+// Tint: 0 none; else the colour the grey picture's brightest grey becomes (the coins), or with
+// kRecolour the colour its dark parts become, its light parts kept (the egg's spots).
+namespace {
+constexpr uint32_t kRecolour = 1u << 31;
+// The coins' picture is see-through in its middle (the game fills it with its own colour): here it lies
+// on a darker shade of the tint, filled to its circle.
+constexpr uint32_t kFillCircle = 1u << 30;
+struct MarkSource {
+	const char* disc;
+	const char* inner;
+	const char* tex;
+	uint32_t tint;  // 0xRRGGBB, with kRecolour or kFillCircle
+	uint32_t side;  // the square it fits, pixels (the coins smaller: there are many)
+};
+const MarkSource kMarkSources[TEXPREP_MARK_COUNT] = {
+    {"/data/game_6.szs", "timg/shine_get_icon.bti", nullptr, 0, TEXPREP_MARK_SIDE},
+    {"/data/guide.szs", "timg/guide_blue_coin.bti", nullptr, kFillCircle | 0xFFD028, 12},
+    {"/data/guide.szs", "timg/guide_blue_coin.bti", nullptr, kFillCircle | 0x3C78FF, 12},
+    {"/data/guide.szs", "timg/guide_blue_coin.bti", nullptr, kFillCircle | 0xF02828, 12},
+    {"/data/game_6.szs", "timg/water_nozzle_02.bti", nullptr, 0, TEXPREP_MARK_SIDE},
+    {"/data/game_6.szs", "timg/water_nozzle_03.bti", nullptr, 0, TEXPREP_MARK_SIDE},
+    {"/data/game_6.szs", "timg/water_nozzle_04.bti", nullptr, 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/dolpic0.szs", "mapobj/eggyoshi_fukidashi.bmd", "H_eggFukidashi_banana", 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/dolpic0.szs", "mapobj/eggyoshi_fukidashi.bmd", "H_eggFukidashi_durian", 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/dolpic0.szs", "mapobj/eggyoshi_fukidashi.bmd", "H_eggFukidashi_papaya", 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/dolpic0.szs", "mapobj/eggyoshi_fukidashi.bmd", "H_eggFukidashi_pine", 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/dolpic0.szs", "mapobj/eggyoshi_fukidashi.bmd", "H_eggFukidashi_yashi", 0, TEXPREP_MARK_SIDE},
+    {"/data/scene/pinnaBeach2.szs", "egggen/bad_gene_egg_model1.bmd", "Q_gene_egg_mip_s3tc", kRecolour | 0x3CBE46, TEXPREP_MARK_SIDE},
+};
+
+// The file at path (folders split by '/') in a RARC, from its root folder: its bytes, or null.
+const uint8_t* rarcFile(const uint8_t* d, size_t n, const char* path, size_t* size) {
+	if (n < 0x40 || memcmp(d, "RARC", 4) != 0) return nullptr;
+	const size_t info = 0x20, nodeOff = be32(d + info + 4) + info, entOff = be32(d + info + 0x0C) + info,
+	             strOff = be32(d + info + 0x14) + info, dataOff = size_t(be32(d + 0x0C)) + 0x20;
+	uint32_t node = 0;
+	for (;;) {
+		const char* slash = strchr(path, '/');
+		const size_t len = slash ? size_t(slash - path) : strlen(path);
+		const size_t q = nodeOff + size_t(node) * 0x10;
+		if (q + 0x10 > n) return nullptr;
+		const uint16_t cnt = be16(d + q + 0x0A);
+		const uint32_t first = be32(d + q + 0x0C);
+		bool found = false;
+		for (uint32_t e = first; e < first + cnt && !found; e++) {
+			const size_t r = entOff + size_t(e) * 0x14;
+			if (r + 0x10 > n) return nullptr;
+			const uint16_t flags = be16(d + r + 4), noff = be16(d + r + 6);
+			const uint32_t a = be32(d + r + 8), b = be32(d + r + 12);
+			if (strOff + noff + len >= n) continue;
+			const char* nm = reinterpret_cast<const char*>(d + strOff + noff);
+			if (strncmp(nm, path, len) != 0 || nm[len] != 0) continue;
+			const bool dir = (flags >> 8) & 0x02;
+			if (slash && dir) {
+				node = a, path = slash + 1, found = true;
+			} else if (!slash && !dir && dataOff + a + b <= n) {
+				*size = b;
+				return d + dataOff + a;
+			}
+		}
+		if (!found) return nullptr;
+	}
+}
+
+// A BTI header at hdr (its image and palette counted from base) decoded: false if not a format here.
+bool markDecode(const uint8_t* buf, size_t n, size_t hdr, size_t base, std::vector<uint8_t>& rgba, uint32_t* w, uint32_t* h) {
+	if (hdr + 0x20 > n) return false;
+	const uint8_t* p = buf + hdr;
+	const uint32_t fmt = p[0], img = be32(p + 0x1C);
+	*w = be16(p + 2), *h = be16(p + 4);
+	if (!*w || !*h || *w > 1024 || *h > 1024 || fmt > 14 || fmt == 7 || (fmt >= 11 && fmt <= 13)) return false;
+	if (base + img + texLevelBytes(fmt, *w, *h) > n) return false;
+	const uint8_t* tlut = nullptr;
+	if (fmt >= 8 && fmt <= 10) {
+		const uint32_t pal = be32(p + 0x0C);
+		if (!pal || base + pal + be16(p + 0x0A) * 2u > n) return false;
+		tlut = buf + base + pal;
+	}
+	rgba.assign(size_t(*w) * *h * 4, 0);
+	decodeTexture(buf + base + img, fmt, *w, *h, tlut, p[9], rgba.data());
+	return true;
+}
+
+// A model's texture by name (its TEX1 section's name table).
+bool markModelTex(const uint8_t* buf, size_t n, const char* name, std::vector<uint8_t>& rgba, uint32_t* w, uint32_t* h) {
+	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return false;
+	const uint32_t sections = be32(buf + 0x0C);
+	size_t at = 0x20;
+	for (uint32_t s = 0; s < sections && at + 8 <= n; s++) {
+		const uint32_t size = be32(buf + at + 4);
+		if (memcmp(buf + at, "TEX1", 4) == 0 && at + 0x14 <= n) {
+			const uint32_t count = be16(buf + at + 8), hdrs = be32(buf + at + 0x0C), names = be32(buf + at + 0x10);
+			const size_t st = at + names;
+			for (uint32_t i = 0; names && i < count && st + 8 + 4 * i <= n; i++) {
+				const size_t so = st + be16(buf + st + 4 + 4 * i + 2);
+				if (so >= n || strncmp(reinterpret_cast<const char*>(buf + so), name, n - so) != 0) continue;
+				const size_t hh = at + hdrs + size_t(i) * 0x20;
+				return markDecode(buf, n, hh, hh, rgba, w, h);
+			}
+		}
+		if (size < 8) break;
+		at += size;
+	}
+	return false;
+}
+
+// src (w x h) into dst's tw x th at (dx, dy) of a sheet sw wide: each texel the average of the source
+// area it covers, weighted by alpha (no dark fringes round see-through edges).
+void markShrink(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst, uint32_t sw, uint32_t dx, uint32_t dy, uint32_t tw, uint32_t th) {
+	for (uint32_t y = 0; y < th; y++)
+		for (uint32_t x = 0; x < tw; x++) {
+			const float x0 = float(x) * w / tw, x1 = float(x + 1) * w / tw, y0 = float(y) * h / th, y1 = float(y + 1) * h / th;
+			float c[3] = {0, 0, 0}, a = 0, area = 0;
+			for (uint32_t sy = uint32_t(y0); sy < h && float(sy) < y1; sy++)
+				for (uint32_t sx = uint32_t(x0); sx < w && float(sx) < x1; sx++) {
+					const float cover = (std::min(x1, float(sx + 1)) - std::max(x0, float(sx))) * (std::min(y1, float(sy + 1)) - std::max(y0, float(sy)));
+					const uint8_t* q = src + (size_t(sy) * w + sx) * 4;
+					const float qa = q[3] * cover;
+					for (int k = 0; k < 3; k++) c[k] += q[k] * qa;
+					a += qa, area += cover;
+				}
+			uint8_t* o = dst + (size_t(dy + y) * sw + dx + x) * 4;
+			for (int k = 0; k < 3; k++) o[k] = uint8_t(a > 0 ? c[k] / a + 0.5f : 0);
+			o[3] = uint8_t(area > 0 ? a / area + 0.5f : 0);
+		}
+}
+
+bool sameName(const char* a, const char* b) {  // (case aside: discs differ)
+	for (; *a && *b; a++, b++)
+		if (tolower(uint8_t(*a)) != tolower(uint8_t(*b))) return false;
+	return *a == *b;
+}
+
+void markTint(std::vector<uint8_t>& rgba, uint32_t tint) {
+	const float tc[3] = {float(tint >> 16 & 255), float(tint >> 8 & 255), float(tint & 255)};
+	if (tint & kRecolour) {
+		for (size_t i = 0; i < rgba.size(); i += 4) {
+			const float l = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / (3.f * 255.f);
+			for (int k = 0; k < 3; k++) rgba[i + k] = uint8_t(tc[k] + (rgba[i + k] - tc[k]) * l + 0.5f);
+		}
+		return;
+	}
+	const bool fill = tint & kFillCircle;
+	uint8_t most = 1;
+	for (size_t i = 0; i < rgba.size(); i += 4)
+		if (rgba[i + 3]) most = std::max<uint8_t>(most, std::max(rgba[i], std::max(rgba[i + 1], rgba[i + 2])));
+	for (size_t i = 0; i < rgba.size(); i += 4)
+		for (int k = 0; k < 3; k++) rgba[i + k] = uint8_t(std::min(255.f, rgba[i + k] * tc[k] / most + 0.5f));
+	if (!fill) return;
+	// over the tint at 60%, inside the circle the picture's opaque texels reach (its edge kept as drawn)
+	const uint32_t side = uint32_t(sqrtf(float(rgba.size() / 4)) + 0.5f);
+	float reach = 0;
+	for (uint32_t y = 0; y < side; y++)
+		for (uint32_t x = 0; x < side; x++)
+			if (rgba[(size_t(y) * side + x) * 4 + 3] > 200)
+				reach = std::max(reach, hypotf(x + 0.5f - side / 2.f, y + 0.5f - side / 2.f));
+	for (uint32_t y = 0; y < side; y++)
+		for (uint32_t x = 0; x < side; x++) {
+			uint8_t* q = &rgba[(size_t(y) * side + x) * 4];
+			if (hypotf(x + 0.5f - side / 2.f, y + 0.5f - side / 2.f) > reach - 0.5f) continue;
+			const float a = q[3] / 255.f;
+			for (int k = 0; k < 3; k++) q[k] = uint8_t(q[k] * a + tc[k] * 0.6f * (1 - a) + 0.5f);
+			q[3] = 255;
+		}
+}
+}  // namespace
+
+const char* texprepMarkers(const char* iso, const char* dir) {
+	FILE* f = fopen(iso, "rb");
+	if (!f) return "the disc image could not be opened";
+	std::vector<DiscFile> files;
+	if (!discFiles(f, files)) {
+		fclose(f);
+		return "the disc image's file table could not be read";
+	}
+	TexprepMarkHeader hd{};
+	memcpy(hd.magic, "MRKS", 4);
+	hd.version = TEXPREP_MARK_VERSION, hd.count = TEXPREP_MARK_COUNT;
+	std::vector<uint8_t> sheet(size_t(TEXPREP_MARK_SHEET_W) * TEXPREP_MARK_SHEET_H * 4, 0);
+	const char* lastDisc = nullptr;
+	std::vector<uint8_t> arc;
+	for (int m = 0; m < TEXPREP_MARK_COUNT; m++) {
+		const MarkSource& s = kMarkSources[m];
+		if (!lastDisc || strcmp(lastDisc, s.disc) != 0) {  // (the table keeps each disc file's markers together)
+			lastDisc = s.disc;
+			arc.clear();
+			for (const DiscFile& df : files) {
+				if (!sameName(df.path.c_str(), s.disc)) continue;
+				std::vector<uint8_t> raw(df.size);
+				if (readAt(f, df.off, raw.data(), df.size) && !(memcmp(raw.data(), "Yaz0", 4) == 0 ? yaz0(raw.data(), raw.size(), arc) : (arc = raw, true)))
+					arc.clear();
+				break;
+			}
+		}
+		size_t size = 0;
+		const uint8_t* file = arc.empty() ? nullptr : rarcFile(arc.data(), arc.size(), s.inner, &size);
+		std::vector<uint8_t> rgba;
+		uint32_t w = 0, h = 0;
+		if (!file || !(s.tex ? markModelTex(file, size, s.tex, rgba, &w, &h) : markDecode(file, size, 0, 0, rgba, &w, &h))) continue;
+		if (s.tint) markTint(rgba, s.tint);
+		const uint32_t side = s.side, tw = w >= h ? side : std::max<uint32_t>(1u, (w * side + h / 2) / h),
+		               th = h >= w ? side : std::max<uint32_t>(1u, (h * side + w / 2) / w);
+		const uint32_t cell = TEXPREP_MARK_SIDE, per = TEXPREP_MARK_SHEET_W / cell, cx = (m % per) * cell, cy = (m / per) * cell;
+		const uint32_t dx = cx + (cell - tw) / 2, dy = cy + (cell - th) / 2;
+		markShrink(rgba.data(), w, h, sheet.data(), TEXPREP_MARK_SHEET_W, dx, dy, tw, th);
+		hd.rect[m][0] = uint8_t(dx), hd.rect[m][1] = uint8_t(dy), hd.rect[m][2] = uint8_t(tw), hd.rect[m][3] = uint8_t(th);
+	}
+	fclose(f);
+	mkdir(dir, 0777);
+	const std::string path = std::string(dir) + "/" TEXPREP_MARK_NAME, tmp = path + ".tmp";
+	FILE* o = fopen(tmp.c_str(), "wb");
+	if (!o) return "the markers could not be made on the output folder";
+	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(sheet.data(), 1, sheet.size(), o) == sheet.size();
+	ok = fclose(o) == 0 && ok;
+	remove(path.c_str());  // (FAT's rename does not replace a file)
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+		remove(tmp.c_str());
+		return "the markers could not be written";
+	}
+	return nullptr;
+}
+
+// ---- The map's water: the pattern it lays over the water ----
+namespace {
+struct WaterSource {
+	const char* disc;
+	const char* inner;
+	const char* tex;
+};
+// Two sources, a soft sea warp and a fine puddle noise; the patterns are made from them (below).
+constexpr int kWaterSourceCount = 2;
+const WaterSource kWaterSources[kWaterSourceCount] = {
+    {"/data/scene/option.szs", "map/map/seaindirect.bmd", "B_indYURAYURA_s"},
+    {"/data/scene/monte3.szs", "map/mirror/puddle_ind00.bmd", "H_mizutamari_noise_i4"},
+};
+
+// Spread a pattern over 0..255 (the sea warp spans only about 40..91), then shape it by gamma.
+void waterStretch(std::vector<uint8_t>& a, float gamma) {
+	const uint8_t lo = *std::min_element(a.begin(), a.end()), hi = *std::max_element(a.begin(), a.end());
+	const float span = hi > lo ? float(hi - lo) : 1.f;
+	for (uint8_t& v : a) v = uint8_t(255.f * powf(float(v - lo) / span, gamma) + .5f);
+}
+// A box average of radius r, wrapping: calms the puddle noise's grain.
+std::vector<uint8_t> waterBlur(const std::vector<uint8_t>& a, int r) {
+	constexpr int S = TEXPREP_WATER_SIDE;
+	std::vector<uint8_t> o(a.size());
+	for (int y = 0; y < S; y++)
+		for (int x = 0; x < S; x++) {
+			uint32_t sum = 0, n = 0;
+			for (int j = -r; j <= r; j++)
+				for (int i = -r; i <= r; i++, n++) sum += a[size_t((y + j + S) % S) * S + (x + i + S) % S];
+			o[size_t(y) * S + x] = uint8_t(sum / n);
+		}
+	return o;
+}
+}  // namespace
+
+const char* texprepWater(const char* iso, const char* dir) {
+	FILE* f = fopen(iso, "rb");
+	if (!f) return "the disc image could not be opened";
+	std::vector<DiscFile> files;
+	if (!discFiles(f, files)) {
+		fclose(f);
+		return "the disc image's file table could not be read";
+	}
+	TexprepWaterHeader hd{};
+	memcpy(hd.magic, "WTRS", 4);
+	hd.version = TEXPREP_WATER_VERSION, hd.count = TEXPREP_WATER_COUNT;
+	constexpr uint32_t S = TEXPREP_WATER_SIDE;
+	std::vector<uint8_t> src[kWaterSourceCount];
+	for (int m = 0; m < kWaterSourceCount; m++) {
+		const WaterSource& s = kWaterSources[m];
+		std::vector<uint8_t> arc;
+		for (const DiscFile& df : files) {
+			if (!sameName(df.path.c_str(), s.disc)) continue;
+			std::vector<uint8_t> raw(df.size);
+			if (readAt(f, df.off, raw.data(), df.size) && !(memcmp(raw.data(), "Yaz0", 4) == 0 ? yaz0(raw.data(), raw.size(), arc) : (arc = raw, true)))
+				arc.clear();
+			break;
+		}
+		size_t size = 0;
+		const uint8_t* file = arc.empty() ? nullptr : rarcFile(arc.data(), arc.size(), s.inner, &size);
+		std::vector<uint8_t> rgba;
+		uint32_t w = 0, h = 0;
+		if (!file || !markModelTex(file, size, s.tex, rgba, &w, &h) || !w || !h) continue;
+		// S x S, tiled (a smaller one repeated, a larger one averaged): white, its brightness (and alpha) as the
+		// pattern's strength
+		src[m].assign(size_t(S) * S, 0);
+		uint8_t* o = src[m].data();
+		const uint32_t fx = w > S ? w / S : 1, fy = h > S ? h / S : 1;
+		for (uint32_t y = 0; y < S; y++)
+			for (uint32_t x = 0; x < S; x++) {
+				uint32_t sum = 0;
+				for (uint32_t j = 0; j < fy; j++)
+					for (uint32_t i = 0; i < fx; i++) {
+						const uint32_t sx = (w > S ? x * fx + i : x % w), sy = (h > S ? y * fy + j : y % h);
+						const uint8_t* c = &rgba[(size_t(sy) * w + sx) * 4];
+						sum += std::max(c[0], std::max(c[1], c[2])) * uint32_t(c[3]) / 255u;
+					}
+				o[size_t(y) * S + x] = uint8_t(sum / (fx * fy));
+			}
+	}
+	fclose(f);
+	if (src[0].empty() || src[1].empty()) return "the water textures were not found on the disc image";
+	// The pattern: the warp stretched (its broad patches, made visible), 2/3, with the noise smoothed (a
+	// fine shimmer inside them, without its grain), 1/3
+	std::vector<uint8_t> warp = src[0], noise = waterBlur(src[1], 2), pat[TEXPREP_WATER_COUNT];
+	waterStretch(warp, 1.3f), waterStretch(noise, 1.4f);
+	pat[0].resize(size_t(S) * S);
+	for (size_t i = 0; i < pat[0].size(); i++) pat[0][i] = uint8_t((warp[i] * 2u + noise[i]) / 3u);
+	// and the shimmer: short bright glints scattered over it (the sparkle on the game's water), each its
+	// own place, length, tilt and brightness, from a fixed seed (the same file each time); a bright pixel
+	// with a soft one above and below, fading at its ends; wrapping, so it tiles
+	uint32_t seed = 0x5EA5u;
+	auto rnd = [&seed](int n) { seed = seed * 1103515245u + 12345u; return int((seed >> 16) % uint32_t(n)); };
+	for (int g = 0; g < 11; g++) {
+		const int gx = rnd(S), gy = rnd(S), len = 3 + rnd(8), peak = 230 + rnd(26);
+		const float tilt = float(rnd(5) - 2) * 0.12f;
+		for (int t = 0; t < len; t++) {
+			const float edge = std::min(t + 1, len - t) / 2.f;  // (dimmer at the ends)
+			const int bright = int(float(peak) * std::min(1.f, 0.65f + 0.3f * edge));
+			const int x = (gx + t) % S, yc = gy + int(floorf(tilt * float(t) + .5f));
+			for (int dy = -1; dy <= 1; dy++) {
+				uint8_t& v = pat[0][size_t((yc + dy + S) % S) * S + x];
+				v = std::max<uint8_t>(v, uint8_t(dy ? bright * 3 / 4 : bright));
+			}
+		}
+	}
+	std::vector<uint8_t> out(size_t(S) * S * 4 * TEXPREP_WATER_COUNT, 255);
+	for (int m = 0; m < TEXPREP_WATER_COUNT; m++)
+		for (size_t i = 0; i < size_t(S) * S; i++) out[(size_t(m) * S * S + i) * 4 + 3] = pat[m][i];
+	mkdir(dir, 0777);
+	const std::string path = std::string(dir) + "/" TEXPREP_WATER_NAME, tmp = path + ".tmp";
+	FILE* o = fopen(tmp.c_str(), "wb");
+	if (!o) return "the water patterns could not be made on the output folder";
+	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(out.data(), 1, out.size(), o) == out.size();
+	ok = fclose(o) == 0 && ok;
+	remove(path.c_str());  // (FAT's rename does not replace a file)
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+		remove(tmp.c_str());
+		return "the water patterns could not be written";
+	}
+	return nullptr;
+}

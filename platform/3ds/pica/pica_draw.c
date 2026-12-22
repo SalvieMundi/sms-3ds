@@ -3889,7 +3889,37 @@ void pica_bottom_tris(void* tex, const float* xy, const float* uv, int n, uint32
 {
 	bottom_tris((C3D_Tex*)tex, xy, uv, n, rgba, 0);
 }
+static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int premul);
 static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uint32_t rgba, int premul)
+{
+	bottom_tris2(t, NULL, xy, uv, NULL, n, rgba, premul);
+}
+/* The map's goop (pica_bottom_tris2): t's colour times rgba's, where t1's red (a one-byte map, as an EFB
+ * copy keeps it whatever its PICA format) reaches threshold at rgba's alpha, else nothing; t1 at its own
+ * coordinates. Threshold below 0 (the water): t1's red a plain mask, times t's alpha and rgba's. */
+static uint8_t s_bot2Threshold, s_bot2Soft, s_bot2Chan;
+void pica_bottom_map_chan(int chan) { s_bot2Chan = (uint8_t)(chan & 3); }
+/* tex1's map as an alpha operand: its own channel (goop_pack shares a texture between maps of a size) */
+static GPU_TEVOP_A bot2_map_op(void)
+{
+	static const GPU_TEVOP_A op[4] = {GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA};
+	return op[s_bot2Chan];
+}
+void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold)
+{
+	s_bot2Soft = threshold < 0; /* (no threshold: tex1 as a plain mask, times tex's alpha) */
+	s_bot2Threshold = (uint8_t)(threshold < 0 ? 0 : threshold > 255 ? 255 : threshold);
+	bottom_tris2((C3D_Tex*)tex, (C3D_Tex*)tex1, xy, uv, uv1, n, rgba, 0);
+}
+int pica_tex_map_chan(PicaTex* t)
+{
+	return t && t->chan1 ? t->chan1 - 1 : 0;
+}
+void* pica_tex_c3d(PicaTex* t)
+{
+	return !t ? NULL : t->vram && t->vready ? &t->vtex : &t->tex;
+}
+static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int premul)
 {
 	if (!s_botOn || n <= 0) return;
 	PicaVtx* v;
@@ -3907,13 +3937,62 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 		v[i].z = -1.0f;
 		v[i].w = 1.0f;
 		if (uv) v[i].tc[0][0] = uv[i * 2], v[i].tc[0][1] = uv[i * 2 + 1];
+		if (uv1) v[i].tc[1][0] = uv1[i * 2], v[i].tc[1][1] = uv1[i * 2 + 1];
 		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
 		idx[i] = (uint16_t)i;
 	}
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
 	C3D_TexEnvColor(env, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
-	if (t) {
+	int stages = 1;
+	if (t && t1 && s_bot2Soft) {
+		/* soft: t's colour times rgba's, alpha t's alpha x t1's red x rgba's */
+		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE1, 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, bot2_map_op(), 0);
+		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+		C3D_TexEnvInit(e1);
+		C3D_TexEnvColor(e1, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
+		C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_RGB, GPU_REPLACE);
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_MODULATE);
+		static C3D_Tex rep;
+		rep = *t;
+		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
+		C3D_TexBind(0, &rep);
+		C3D_TexBind(1, t1);
+		stages = 2;
+	} else if (t && t1) {
+		/* a hard edge: (red - threshold) x 4 x 4 (full 16 steps past it), then times the alpha asked */
+		C3D_TexEnvColor(env, 0x00FFFFFFu | ((uint32_t)s_bot2Threshold << 24));
+		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE1, GPU_CONSTANT, 0);
+		C3D_TexEnvOpAlpha(env, bot2_map_op(), GPU_TEVOP_A_SRC_ALPHA, 0);
+		C3D_TexEnvFunc(env, C3D_Alpha, GPU_SUBTRACT);
+		C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_4);
+		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+		C3D_TexEnvInit(e1);
+		C3D_TexEnvSrc(e1, C3D_Both, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_Both, GPU_REPLACE);
+		C3D_TexEnvScale(e1, C3D_Alpha, GPU_TEVSCALE_4);
+		C3D_TexEnv* e2 = C3D_GetTexEnv(2);
+		C3D_TexEnvInit(e2);
+		C3D_TexEnvColor(e2, (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24));
+		C3D_TexEnvSrc(e2, C3D_Both, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(e2, C3D_Both, GPU_MODULATE);
+		stages = 3;
+		/* the surface repeats across the map (its coordinates past 1): a copy of its settings wraps,
+		 * the renderer's own as the world's draws set them */
+		static C3D_Tex rep;
+		rep = *t;
+		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
+		C3D_TexBind(0, &rep);
+		C3D_TexBind(1, t1);
+	} else if (t) {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
 		C3D_TexBind(0, t);
@@ -3921,7 +4000,7 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 		C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
 	}
-	passthrough_from(1);
+	passthrough_from(stages);
 	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
@@ -3931,6 +4010,7 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
 	C3D_DrawElements(GPU_TRIANGLES, n * 3, C3D_UNSIGNED_SHORT, idx);
 	s_last_valid = 0;
+	s_bot2Chan = 0;
 }
 
 void pica_efb_uv(float x, float y, float* s, float* t)

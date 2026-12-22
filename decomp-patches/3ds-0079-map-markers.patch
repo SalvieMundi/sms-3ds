@@ -1,0 +1,495 @@
+--- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-22 02:02:56.974583099 -0500
+@@ -1,5 +1,15 @@
++#include <stdio.h>
++#include <strings.h>
+ #include <MoveBG/Item.hpp>
+ #include <MoveBG/ItemManager.hpp>
++#include <MoveBG/MapObjManager.hpp>
++#include <MoveBG/MapObjRailBlock.hpp>
++#include <MoveBG/MapObjBlock.hpp>
++#include <Enemy/SmallEnemy.hpp>
++#include <Enemy/Telesa.hpp>
++#include <Enemy/FireWanwan.hpp>
++#include <MoveBG/MapObjTree.hpp>
++#include <MoveBG/MapObjTown.hpp>
+ #include <Map/MapMirror.hpp>
+ #include <Map/Map.hpp>
+ #include <Map/MapData.hpp>
+@@ -981,8 +991,392 @@
+ 	mMActor = result;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0079): the bottom screen map's markers (source_game/mapview_3ds.cpp).
++// The scene loader keeps shines in no object manager, so each one adds itself here as it is set up;
++// the stage clear empties the list before the next stage's are made.
++static TShine* s_3dsShines[64];
++static int s_3dsShineN;
++// Marked objects made mid-stage: no manager lists them (SMS3DS_MapObjMade)
++static TLiveActor* s_3dsMade[256];
++static int s_3dsMadeN;
++// Whether each marked object is covered from above (1: a roof over it) or enclosed (2: the ground round
++// it covered too, as in a sewer): its marker is drawn fainter; and whether it is under water (4): its
++// marker is drawn under the map's water. The answers are kept by the object's address
++// (kCoverSlots, open addressing) until the stage clear, with where it was asked: most objects never move,
++// so the collision is asked again only of one that has, at most once every kCoverEvery frames, in turns.
++static const int kCoverSlots = 1024, kCoverEvery = 30;
++static const void* s_3dsCoverKey[kCoverSlots];
++static f32 s_3dsCoverAt[kCoverSlots][3];
++static u8 s_3dsCover[kCoverSlots];
++static u32 s_3dsCoverFrame;
++// The map's movers (#89): for each mover the map's pack places (where the scene file puts it), the live
++// object that started there, found by its initial position once a stage and kept until the stage clear
++static const int kMoversMax = 256;
++static TMapObjBase* s_3dsMover[kMoversMax];
++static int s_3dsMoverN = -1;  // (-1: not matched yet)
++// every map object made this stage (TMapObjBase::initMapObj), the trees with them: no manager lists those
++static const int kSeenMax = 2048;
++static TMapObjBase* s_3dsSeen[kSeenMax];
++static int s_3dsSeenN;
++// enemies drawn as movers (Hotel Delfino's Boos), with where each started: no map object manager lists them
++static const int kActorsMax = 128;
++static TLiveActor* s_3dsActor[kActorsMax];
++static f32 s_3dsActorAt[kActorsMax][2];
++static int s_3dsActorN;
++static TLiveActor* s_3dsMoverActor[kMoversMax];
++void SMS3DS_MapActorSeen(TLiveActor* a)
++{
++	if (s_3dsActorN < kActorsMax)
++		s_3dsActor[s_3dsActorN] = a, s_3dsActorAt[s_3dsActorN][0] = a->mPosition.x, s_3dsActorAt[s_3dsActorN][1] = a->mPosition.z, s_3dsActorN++;
++}
++extern "C" void SMS3DS_MapObjSeen(TMapObjBase* obj)
++{
++	if (s_3dsSeenN < kSeenMax)
++		s_3dsSeen[s_3dsSeenN++] = obj;
++}
++extern "C" void SMS3DS_ShineListClear(void)
++{
++	s_3dsMoverN = -1;
++	s_3dsSeenN = 0;
++	s_3dsActorN = 0;
++	s_3dsShineN = 0;
++	s_3dsMadeN = 0;
++	for (int i = 0; i < kCoverSlots; i++)
++		s_3dsCoverKey[i] = nullptr;
++}
++// Whether anything is over height y at (x, z): the highest floor there, from far above (water surfaces
++// seen through), more than a coin's height up
++static bool sms3dsCoveredAt(f32 x, f32 y, f32 z)
++{
++	const TBGCheckData* bg = nullptr;
++	const f32 top = gpMap ? gpMap->checkGroundIgnoreWaterSurface(x, 100000.0f, z, &bg) : -100000.0f;
++	return top > y + 150.0f;
++}
++// Whether (x, y, z) is under water: a water surface above it, the highest floor over it with water
++// surfaces counted standing higher than without them
++static bool sms3dsUnderWaterAt(f32 x, f32 y, f32 z)
++{
++	if (!gpMap)
++		return false;
++	const TBGCheckData* bg = nullptr;
++	const f32 with = gpMap->checkGround(x, y + 3000.0f, z, &bg), without = gpMap->checkGroundIgnoreWaterSurface(x, y + 3000.0f, z, &bg);
++	return with > without + 1.0f && with > y;
++}
++static int sms3dsCovered(const TLiveActor* s, int turn)
++{
++	u32 h = (u32(uintptr_t(s)) >> 4) & (kCoverSlots - 1);
++	for (int probe = 0; probe < 16; probe++, h = (h + 1) & (kCoverSlots - 1)) {
++		if (s_3dsCoverKey[h] && s_3dsCoverKey[h] != s)
++			continue;
++		const f32 x = s->mPosition.x, y = s->mPosition.y, z = s->mPosition.z;
++		const f32* at = s_3dsCoverAt[h];
++		const f32 dx = x - at[0], dy = y - at[1], dz = z - at[2];
++		const bool moved = dx * dx + dy * dy + dz * dz > 20.0f * 20.0f;
++		if (!s_3dsCoverKey[h] || (moved && (turn + int(s_3dsCoverFrame)) % kCoverEvery == 0)) {
++			// covered (1); and enclosed (2) when none of 4 places round it (600 units off) is open to the sky
++			// either: beside a building, under an awning or a ledge, one is; in a sewer each is under the sea
++			// bed, the street, a walkway or a building, whatever its height
++			int c = sms3dsCoveredAt(x, y, z) ? 1 : 0;
++			if (c && sms3dsCoveredAt(x + 600.0f, y, z) && sms3dsCoveredAt(x - 600.0f, y, z) && sms3dsCoveredAt(x, y, z + 600.0f) &&
++			    sms3dsCoveredAt(x, y, z - 600.0f))
++				c = 2;
++			if (sms3dsUnderWaterAt(x, y, z))
++				c |= 4;
++			s_3dsCoverKey[h] = s;
++			s_3dsCover[h] = u8(c);
++			s_3dsCoverAt[h][0] = x, s_3dsCoverAt[h][1] = y, s_3dsCoverAt[h][2] = z;
++		}
++		return s_3dsCover[h];
++	}
++	return 0;  // (the table full here: shown plain)
++}
++
++// The game thread, each frame of free play (main.cpp): placed (x, z pairs, n of them) the map's movers as
++// its pack has them; out (7 each) where each is now, its yaw in degrees (-1000: none: not found, gone or
++// hidden), its tint (0xRRGGBB in the float's bits; white for none) and its size against its placing's, along
++// its own x and then its own z. Matched again whenever n changes (the
++// map read after the first frame).
++extern "C" void* _ZTV10TRollBlock[];
++extern "C" void* _ZTV10TWoodBlock[];
++extern "C" void* _ZTV11TNormalLift[];
++extern "C" void* _ZTV8TManhole[];
++extern "C" void* _ZTV16TMapObjTreeScale[];
++extern "C" void* _ZTV10TBoxTelesa[];
++extern "C" void* _ZTV11TFireWanwan[];
++// a TEV colour channel (it runs past 255) as it lights a mid grey, 0..255
++static u32 sms3dsTevToU8(s16 v)
++{
++	const int x = v * 160 / 255;
++	return u32(x < 0 ? 0 : x > 255 ? 255 : x);
++}
++// Whether o's model is the one named (a mover's kind's model, "yoshiblock"): its first model file's name
++static bool sms3dsModelIs(const TMapObjBase* o, const char* model)
++{
++	const TMapObjData* md = o->getMapObjData();
++	if (!model || !model[0] || !md || !md->mAnim || !md->mAnim->unk0 || !md->mAnim->unk4 || !md->mAnim->unk4[0].unk0)
++		return false;
++	const char* f = md->mAnim->unk4[0].unk0;
++	const size_t n = strlen(model);
++	return strncasecmp(f, model, n) == 0 && strcasecmp(f + n, ".bmd") == 0;
++}
++
++extern "C" int SMS3DS_MapMovers(const float* placed, const char (*model)[32], int n, float* out)
++{
++	if (n > kMoversMax)
++		n = kMoversMax;
++	if (n != s_3dsMoverN) {
++		s_3dsMoverN = n;
++		int found = 0;
++		for (int i = 0; i < n; i++) {
++			s_3dsMover[i] = nullptr, s_3dsMoverActor[i] = nullptr;
++			// a part a mover made for itself (x NaN): z / 1000 its group (0 the Sand Bird's body blocks, 1 the
++			// big windmill's platforms), the rest its number: that many of its group's made before it
++			if (placed[2 * i] != placed[2 * i]) {
++				static const char* const kGroups[] = {"SandBirdBlock", "bigWindmillBlock", "HangingBridgeBoard",
++				                                      "bambooFence_revolve_inner", "bambooFence_revolve_outer"};
++				const int code = int(placed[2 * i + 1]), group = code / 1000;
++				if (group == 9) {  // (drawn where the pack places it, by the map: a canopy over the movers)
++					found++;
++					continue;
++				}
++				const char* const name = group < 5 ? kGroups[group] : "";
++				for (int k = 0, nth = code % 1000; k < s_3dsSeenN; k++) {
++					const TMapObjData* md = s_3dsSeen[k]->getMapObjData();
++					if (md && md->unk0 && strcmp(md->unk0, name) == 0 && nth-- == 0) {
++						s_3dsMover[i] = s_3dsSeen[k];
++						break;
++					}
++				}
++				found += s_3dsMover[i] != nullptr;
++				continue;
++			}
++			f32 best = 30.0f * 30.0f;
++			// an enemy drawn as a mover (a Boo): by where it started
++			for (int k = 0; k < s_3dsActorN; k++) {
++				const f32 dx = s_3dsActorAt[k][0] - placed[2 * i], dz = s_3dsActorAt[k][1] - placed[2 * i + 1], d = dx * dx + dz * dz;
++				bool taken = false;
++				for (int j = 0; j < i && !taken; j++)
++					taken = s_3dsMoverActor[j] == s_3dsActor[k];
++				if (d < best && !taken)
++					best = d, s_3dsMoverActor[i] = s_3dsActor[k];
++			}
++			if (s_3dsMoverActor[i]) {
++				found++;
++				continue;
++			}
++			// the managers' objects first (map objects; items: 1-ups, chili peppers); then, for one none of
++			// them has, every map object made this stage (trees join no manager; but a mover's parts and
++			// copies, unmanaged, can start where it does)
++			// (one of its own model first: a red coin switch sits on a Yoshi-egg block, at its x and z)
++			bool bestIs = false;
++			TObjManager* lists[2] = {gpMapObjManager, gpItemManager};
++			for (int pass = 0; pass < 3 && !s_3dsMover[i]; pass++)
++			for (int k = 0; pass < 2 ? lists[pass] && k < lists[pass]->getObjNum() : k < s_3dsSeenN; k++) {
++				TMapObjBase* o = pass < 2 ? static_cast<TMapObjBase*>(lists[pass]->getObj(k)) : s_3dsSeen[k];
++				const JGeometry::TVec3<f32>& p = o->getInitialPosition();
++				const f32 dx = p.x - placed[2 * i], dz = p.z - placed[2 * i + 1], d = dx * dx + dz * dz;
++				if (d >= 30.0f * 30.0f)
++					continue;
++				const bool is = sms3dsModelIs(o, model[i]);
++				if (bestIs > is || (bestIs == is && d >= best))
++					continue;
++				bool taken = false;
++				for (int j = 0; j < i && !taken; j++)
++					taken = s_3dsMover[j] == o;
++				if (!taken)
++					best = d, bestIs = is, s_3dsMover[i] = o;
++			}
++			found += s_3dsMover[i] != nullptr;
++		}
++		fprintf(stderr, "[map] movers: %d of %d found\n", found, n);
++		// (the ones not found, by where the pack places them: x NaN, z its group x 1000 plus its number)
++		for (int i = 0, shown = 0; i < n && shown < 12; i++)
++			if (!s_3dsMover[i] && !s_3dsMoverActor[i] && !(placed[2 * i] != placed[2 * i] && int(placed[2 * i + 1]) / 1000 == 9))
++				fprintf(stderr, "[map]   not found: #%d at %.0f %.0f\n", i, placed[2 * i], placed[2 * i + 1]), shown++;
++	}
++	for (int i = 0; i < n; i++) {
++		const TMapObjBase* o = s_3dsMover[i];
++		float* r = out + 7 * i;
++		if (const TLiveActor* a = s_3dsMoverActor[i]) {  // an enemy (a Boo): where it is, its turn and its size
++			// sprayed with juice: the block it hardens into (bit 24: the map draws its "~block" sprite), grown
++			// to its size (TTelesa: unk140 rises to the block's full size), until it breaks free
++			// (only a Boo's: the other enemies drawn are no small enemies, or never turn into blocks)
++			const TJuiceBlock* jb = *(void* const*)a == &_ZTV10TBoxTelesa[2] ? static_cast<const TSmallEnemy*>(a)->mJuiceBlock : nullptr;
++			if (jb && !jb->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN)) {
++				// tinted the Boo's colour (pink; its TEV colour runs past 255, so as it lights a mid grey)
++				u32 bit = 0x1FFFFFF;
++				if (*(void* const*)a == &_ZTV10TBoxTelesa[2]) {
++					const GXColorS10& c = static_cast<const TTelesa*>(a)->mTelesaBaseColor;
++					bit = 0x1000000 | sms3dsTevToU8(c.r) << 16 | sms3dsTevToU8(c.g) << 8 | sms3dsTevToU8(c.b);
++				}
++				r[0] = jb->mPosition.x, r[1] = jb->mPosition.y, r[2] = jb->mPosition.z, r[3] = jb->mRotation.y;
++				r[5] = jb->unk140.x * jb->mScaling.x, r[6] = jb->unk140.z * jb->mScaling.z;
++				__builtin_memcpy(&r[4], &bit, 4);
++				continue;
++			}
++			if (a->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN)) {
++				r[3] = -1000.0f;
++				continue;
++			}
++			u32 white = 0xFFFFFF;
++			// a burning Chain Chomp: its body's colour as it changes (red on fire, dark once sprayed, silver in
++			// the water: TFireWanwan's colour lerp, past 0..255 either way)
++			if (*(void* const*)a == &_ZTV11TFireWanwan[2] && static_cast<const TFireWanwan*>(a)->unk238) {
++				const GXColorS10& c = static_cast<const TFireWanwan*>(a)->unk238->getCurrent();
++				const s16 ch[3] = {c.r, c.g, c.b};
++				white = 0;
++				for (int k = 0; k < 3; k++)
++					white = white << 8 | u32(ch[k] < 0 ? 0 : ch[k] > 255 ? 255 : ch[k]);
++			}
++			r[0] = a->mPosition.x, r[1] = a->mPosition.y, r[2] = a->mPosition.z, r[3] = a->mRotation.y;
++			// (the pack draws it at its placed size, 1; the game sizes Boos by their parameters)
++			r[5] = r[6] = a->mScaling.x;
++			__builtin_memcpy(&r[4], &white, 4);
++			continue;
++		}
++		const void* vt = o ? *(void* const*)o : nullptr;
++		// (a tree in goop: small, its shapes hidden, until the goop is washed off and it grows back)
++		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN) ||
++		    (vt == &_ZTV16TMapObjTreeScale[2] && o->mState == TMapObjTreeScale::STATE_SMALL)) {
++			r[3] = -1000.0f;
++			continue;
++		}
++		// a lift or a wooden or Yoshi-egg block faded away at its rail's end: put back at the start and left out
++		// of the drawing a while before it comes back (TNormalLift::perform), and off the map as long
++		if ((vt == &_ZTV10TWoodBlock[2] || vt == &_ZTV11TNormalLift[2]) && static_cast<const TNormalLift*>(o)->unk158 &&
++		    static_cast<const TNormalLift*>(o)->unk152) {
++			r[3] = -1000.0f;
++			continue;
++		}
++		r[0] = o->mPosition.x, r[1] = o->mPosition.y, r[2] = o->mPosition.z;
++		r[3] = o->mRotation.y;
++		u32 tint = 0xFFFFFF;
++		// its size against its placing's (a tree growing back; the sprite is drawn at the placed size)
++		r[5] = o->mInitialScaling.x > 0.0f ? o->mScaling.x / o->mInitialScaling.x : 1.0f;
++		r[6] = r[5];
++		// a Sand Bird body block: turned and sized by the bird's animated joint, whose matrix TJointCoin::control
++		// puts on its model (its own rotation and scaling stay put); stretched more one way than the other, so
++		// its sizes along its own x and z, and its turn about the vertical, from the matrix's columns (a turn
++		// about y puts x on (cos, 0, -sin)). The pack draws it at size 1.
++		if (o->mMActor && o->getMapObjData() && o->getMapObjData()->unk0 && strcmp(o->getMapObjData()->unk0, "SandBirdBlock") == 0) {
++			MtxPtr m = const_cast<TMapObjBase*>(o)->getModel()->getAnmMtx(0);
++			r[5] = sqrtf(m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]);
++			r[6] = sqrtf(m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]);
++			r[3] = atan2f(-m[2][0], m[0][0]) * (180.0f / 3.14159265f);
++		}
++		// a spinning board turns about its model's own z (TRollBlock::calcRootMatrix); stood on edge by its
++		// placing (x 90) that axis points down, and its spin turns it about the vertical, the other way
++		if (vt == &_ZTV10TRollBlock[2] && o->mInitialRotation.x > 45.0f && o->mInitialRotation.x < 135.0f)
++			r[3] -= static_cast<const TRollBlock*>(o)->unk138;
++		// a wooden block: its colour, its model's tint (TWoodBlock::load), darkened as it fades away
++		if (vt == &_ZTV10TWoodBlock[2]) {
++			const GXColorS10& c = static_cast<const TWoodBlock*>(o)->unk164;
++			tint = u32(c.r & 0xFF) << 16 | u32(c.g & 0xFF) << 8 | u32(c.b & 0xFF);
++		}
++		// a manhole turned over (its lid's animation, TManhole::animationFinished: it lands upside down at frame 45
++		// and rests at 79, lands the right way up again at 125): bit 24, so the map draws its underside's sprite
++		if (vt == &_ZTV8TManhole[2] && o->mMActor) {
++			J3DFrameCtrl* fc = const_cast<TMapObjBase*>(o)->getMActor()->getFrameCtrl(ANM_TYPE_BCK);
++			if (fc && fc->getFrame() >= 45.0f && fc->getFrame() < 125.0f) tint |= 0x1000000;
++		}
++		__builtin_memcpy(&r[4], &tint, 4);
++	}
++	return n;
++}
++
++// The marker kind of a stage object, numbered as texprep.h's TexprepMark (0 shine, 1 coin, 2 blue coin,
++// 3 red coin, 4 Hover, 5 Rocket, 6 Turbo, 7 banana, 8 durian, 9 papaya, 10 pineapple, 11 coconut,
++// 12 egg), or -1 for none.
++extern "C" void* _ZTV5TCoin[];
++extern "C" void* _ZTV8TCoinRed[];
++extern "C" void* _ZTV9TCoinBlue[];
++extern "C" void* _ZTV9TEggYoshi[];
++extern "C" void* _ZTV11TItemNozzle[];
++extern "C" void* _ZTV10TNozzleBox[];
++static int sms3dsNozzleMark(const char* name)
++{
++	if (!name)
++		return -1;
++	if (strcmp(name, "normal_nozzle_item") == 0)
++		return 4;
++	if (strcmp(name, "rocket_nozzle_item") == 0)
++		return 5;
++	if (strcmp(name, "back_nozzle_item") == 0)
++		return 6;
++	return -1;
++}
++static int sms3dsMarkOf(THitActor* a)
++{
++	void* vt = *(void**)a;
++	if (vt == &_ZTV5TCoin[2])
++		return 1;
++	if (vt == &_ZTV9TCoinBlue[2])
++		return 2;
++	if (vt == &_ZTV8TCoinRed[2])
++		return 3;
++	if (vt == &_ZTV9TEggYoshi[2])
++		return 12;
++	if (vt == &_ZTV11TItemNozzle[2])
++		return sms3dsNozzleMark(static_cast<TMapObjBase*>(a)->getUnkF4());
++	if (vt == &_ZTV10TNozzleBox[2])
++		return sms3dsNozzleMark(static_cast<TNozzleBox*>(a)->mContainedNozzleName);
++	static const u32 kFruit[5][2] = {{0x40000394, 7}, {0x40000393, 8}, {0x40000391, 9}, {0x40000392, 10}, {0x40000390, 11}};
++	for (int i = 0; i < 5; i++)
++		if (a->isActorType(kFruit[i][0]))
++			return int(kFruit[i][1]);
++	return -1;
++}
++
++// Where the marked objects out in the stage are (x, y, z each) and their kinds, 0x80 added when covered
++// from above, 0x40 when enclosed: one dead (collected, eaten) or hidden (still to appear) has no marker. At most max.
++static void sms3dsSpot(const TLiveActor* s, int k, float* xyz, u8* kind, int* n, int max)
++{
++	if (*n >= max || k < 0 || s->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN))
++		return;
++	xyz[3 * *n] = s->mPosition.x, xyz[3 * *n + 1] = s->mPosition.y, xyz[3 * *n + 2] = s->mPosition.z;
++	const int c = sms3dsCovered(s, *n);
++	kind[*n] = u8(k | ((c & 3) == 2 ? 0x40 : (c & 3) == 1 ? 0x80 : 0) | (c & 4 ? 0x20 : 0));
++	(*n)++;
++}
++// Called for every object made by name (initAndRegister); keeps the marked ones no manager lists
++extern "C" void SMS3DS_MapObjMade(TMapObjBase* obj)
++{
++	if (s_3dsMadeN >= 256 || sms3dsMarkOf(obj) < 0)
++		return;
++	TObjManager* lists[2] = {gpItemManager, gpMapObjManager};
++	for (int l = 0; l < 2; l++)
++		for (int i = 0; lists[l] && i < lists[l]->getObjNum(); i++)
++			if (lists[l]->getObj(i) == obj)
++				return;
++	for (int i = 0; i < s_3dsMadeN; i++)
++		if (s_3dsMade[i] == obj)
++			return;
++	s_3dsMade[s_3dsMadeN++] = obj;
++}
++extern "C" int SMS3DS_MapSpots(float* xyz, u8* kind, int max)
++{
++	s_3dsCoverFrame++;
++	int n = 0;
++	for (int i = 0; i < s_3dsShineN; i++)
++		sms3dsSpot(s_3dsShines[i], 0, xyz, kind, &n, max);
++	TObjManager* lists[2] = {gpItemManager, gpMapObjManager};
++	for (int l = 0; l < 2; l++)
++		for (int i = 0; lists[l] && i < lists[l]->getObjNum(); i++)
++			if (THitActor* a = lists[l]->getObj(i))
++				sms3dsSpot(static_cast<TLiveActor*>(a), sms3dsMarkOf(a), xyz, kind, &n, max);
++	for (int i = 0; i < s_3dsMadeN; i++)
++		sms3dsSpot(s_3dsMade[i], sms3dsMarkOf(s_3dsMade[i]), xyz, kind, &n, max);
++	return n;
++}
++#endif
++
+ void TShine::initMapObj()
+ {
++#if defined(__3DS__)
++	if (s_3dsShineN < 64)
++		s_3dsShines[s_3dsShineN++] = this;
++#endif
+ 	TItem::initMapObj();
+ 	unk1A4 = 0;
+ 	unk1A8.set(1.0f, 1.0f, 1.0f);
+--- a/src/MoveBG/MapObjBase.cpp	2026-12-19 22:13:08.087842306 -0500
++++ b/src/MoveBG/MapObjBase.cpp	2026-12-19 22:13:08.124632445 -0500
+@@ -661,10 +661,18 @@
+ 	return false;
+ }
+ 
++#if defined(__3DS__)
++extern "C" void SMS3DS_MapObjMade(TMapObjBase* obj);  // Item.cpp: the map's markers
++#endif
++
+ void TMapObjBase::initAndRegister(const char* param_1)
+ {
+ 	unkF4 = param_1;
+ 	initMapObj();
++#if defined(__3DS__)
++	// Objects made mid-stage (coins from enemies, fruit from trees) join no manager's list, only a group
++	SMS3DS_MapObjMade(this);
++#endif
+ 	if (mMapObjData->unkC) {
+ 		TIdxGroupObj* group
+ 		    = JDrama::TNameRefGen::search<TIdxGroupObj>(mMapObjData->unkC);
+--- a/src/MoveBG/MapObjInit.cpp	2026-12-20 00:47:09.186216798 -0500
++++ b/src/MoveBG/MapObjInit.cpp	2026-12-20 00:47:23.889051318 -0500
+@@ -11250,8 +11250,16 @@
+ 		unkE8 = 2;
+ }
+ 
++#if defined(__3DS__)
++extern "C" void SMS3DS_MapObjSeen(TMapObjBase* obj);  // Item.cpp: the map's movers
++#endif
++
+ void TMapObjBase::initMapObj()
+ {
++#if defined(__3DS__)
++	// every map object, managed or not (trees join no manager): the map's movers are found among them
++	SMS3DS_MapObjSeen(this);
++#endif
+ 	mInitialPosition = getPosition();
+ 	mInitialRotation = getRotation();
+ 	mInitialScaling  = mScaling;
+--- a/src/Enemy/telesa.cpp	2026-12-21 20:30:11.440129913 -0500
++++ b/src/Enemy/telesa.cpp	2026-12-21 20:30:31.589695782 -0500
+@@ -239,6 +239,8 @@
+ void TTelesa::init(TLiveManager* manager)
+ {
+ 	TWalkerEnemy::init(manager);
++	// 3DS port (decomp patch 3ds-0079): Hotel Delfino's Boos are drawn on the bottom screen's map (#89)
++	{ extern void SMS3DS_MapActorSeen(TLiveActor*); SMS3DS_MapActorSeen(this); }
+ 	mActorType = 0x1000000C;
+ 	unk150     = 18;
+ 	offHitFlag(HIT_FLAG_UNK10000000);
+--- a/src/Enemy/DebuTelesa.cpp	2026-12-21 20:30:31.579454760 -0500
++++ b/src/Enemy/DebuTelesa.cpp	2026-12-21 20:30:31.589769641 -0500
+@@ -30,6 +30,8 @@
+ {
+ 	mManager = manager;
+ 	mManager->manageActor(this);
++	// 3DS port (decomp patch 3ds-0079): the vents' Boos are drawn on the bottom screen's map (#89)
++	{ extern void SMS3DS_MapActorSeen(TLiveActor*); SMS3DS_MapActorSeen(this); }
+ 	setMActorAndKeeper();
+ 	mSpine->initWith(&TNerveDebuTelesaWait::theNerve());
+ 	initCollision();
+--- a/src/Enemy/fireWanwan.cpp	2026-12-21 21:06:46.976372314 -0500
++++ b/src/Enemy/fireWanwan.cpp	2026-12-21 21:06:46.988066057 -0500
+@@ -854,6 +854,8 @@
+ void TFireWanwan::init(TLiveManager* manager)
+ {
+ 	TSmallEnemy::init(manager);
++	// 3DS port (decomp patch 3ds-0079): Pianta Village's burning Chain Chomps are drawn on the bottom screen's map (#89)
++	{ extern void SMS3DS_MapActorSeen(TLiveActor*); SMS3DS_MapActorSeen(this); }
+ 	mActorType = 0x1000000E;
+ 	unk150     = 1;
+ 	mSpine->initWith(&TNerveFireWanwanGraphWander::theNerve());
+--- a/src/Enemy/bosswanwan.cpp	2026-12-21 21:45:55.404645736 -0500
++++ b/src/Enemy/bosswanwan.cpp	2026-12-21 21:45:55.418810971 -0500
+@@ -936,6 +936,8 @@
+ {
+ 	mManager = live_manager;
+ 	mManager->manageActor(this);
++	// 3DS port (decomp patch 3ds-0079): Pianta Village's big Chain Chomp is drawn on the bottom screen's map (#89)
++	{ extern void SMS3DS_MapActorSeen(TLiveActor*); SMS3DS_MapActorSeen(this); }
+ 	mMActorKeeper = new TMActorKeeper(mManager, 0x11);
+ 	mMActor       = mMActorKeeper->createMActor("bwanwan_body.bmd", 0);
+ 

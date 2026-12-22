@@ -106,3 +106,40 @@ void texprepLive(TexprepStats* s, char* file, size_t n);
 // Asks a running texprepRun to stop (its threads end after their current texture).
 void texprepStop();
 static_assert(sizeof(TexprepPlainHead) == 8, "the pack's layout");
+
+// ---- The bottom screen map's markers (mapview_3ds.cpp) ----
+// Pictures from the disc made once, beside the pack, at the size the map draws them: each fits a
+// square (TEXPREP_MARK_SIDE, the coins smaller), its proportions kept, some tinted (the coins, from one grey picture) or
+// recoloured (the egg's spots). One sheet: TEXPREP_MARK_SHEET_W x _H RGBA8, rows from the top.
+enum TexprepMark {
+	TEXPREP_MARK_SHINE, TEXPREP_MARK_COIN, TEXPREP_MARK_BLUE_COIN, TEXPREP_MARK_RED_COIN,
+	TEXPREP_MARK_HOVER, TEXPREP_MARK_ROCKET, TEXPREP_MARK_TURBO,
+	TEXPREP_MARK_BANANA, TEXPREP_MARK_DURIAN, TEXPREP_MARK_PAPAYA, TEXPREP_MARK_PINEAPPLE, TEXPREP_MARK_COCONUT,
+	TEXPREP_MARK_EGG,
+	TEXPREP_MARK_COUNT
+};
+#define TEXPREP_MARK_SIDE 18
+#define TEXPREP_MARK_SHEET_W 128
+#define TEXPREP_MARK_SHEET_H 64
+#define TEXPREP_MARK_NAME "markers.bin"
+#define TEXPREP_MARK_VERSION 2
+struct TexprepMarkHeader {
+	char magic[4];  // "MRKS"
+	uint32_t version, count;  // TEXPREP_MARK_VERSION, TEXPREP_MARK_COUNT
+	uint8_t rect[TEXPREP_MARK_COUNT][4];  // each one's x, y, w, h on the sheet (w 0: not found on the disc)
+};
+// Makes dir/TEXPREP_MARK_NAME from the disc image (a few of its archives): null, or why not.
+const char* texprepMarkers(const char* iso, const char* dir);
+
+// The map's water patterns (#89): dir/water.bin, a header then TEXPREP_WATER_COUNT patterns of
+// TEXPREP_WATER_SIDE squared RGBA8 (white, the pattern in alpha, rows top first), from the disc's water
+// and ripple textures; the bottom screen lays one over the water.
+#define TEXPREP_WATER_COUNT 1
+#define TEXPREP_WATER_SIDE 64
+#define TEXPREP_WATER_NAME "water.bin"
+#define TEXPREP_WATER_VERSION 6
+struct TexprepWaterHeader {
+	char magic[4];  // "WTRS"
+	uint32_t version, count;
+};
+const char* texprepWater(const char* iso, const char* dir);

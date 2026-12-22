@@ -372,6 +372,13 @@ static SceneState read_scene()
 // Mario is made and stale between stages: read only while a stage's director is up.
 extern float* gpMarioPos;
 extern s16* gpMarioAngleY;
+extern "C" int SMS3DS_MapSpots(float* xyz, u8* kind, int max);  // decomp patch 3ds-0079 (Item.cpp): the map's markers
+extern "C" void SMS3DS_MapMarkers(const float* xyz, const u8* kind, int n);  // mapview_3ds.cpp
+extern "C" int SMS3DS_MapGoop(float* geo, int* dims, const unsigned char** bytes, unsigned* degree, int max);
+extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const u8* const* bytes, const unsigned* degree, int n);  // mapview_3ds.cpp
+extern "C" int SMS3DS_MapMovers(const float* placed, const char (*model)[32], int n, float* out);  // decomp patch 3ds-0079: the movers, live
+extern "C" int SMS3DS_MapMoverPlaces(float* xz, char (*model)[32], int max);                 // mapview_3ds.cpp
+extern "C" void SMS3DS_MapMoversLive(const float* live, int n);            // mapview_3ds.cpp
 static bool mario_where(float* p, int* deg)
 {
 	if (!gpMarioPos || !probe_readable((uintptr_t)gpMarioPos, 12) || !gpMarioAngleY ||
@@ -424,7 +431,21 @@ extern "C" void SMS3DS_StageFrame(void)
 	{  // Mario, for the bottom screen's map: only in free play (none in a stage's opening or a cutscene)
 		float p[3];
 		int deg;
-		if (read_scene().mar_state == 4 && mario_where(p, &deg)) SMS3DS_MapMario(p, deg);
+		if (read_scene().mar_state == 4 && mario_where(p, &deg)) {
+			SMS3DS_MapMario(p, deg);
+			static float spots[3 * 256];  // the marked objects (shines, coins, nozzles, fruit, eggs)
+			static u8 kinds[256];
+			SMS3DS_MapMarkers(spots, kinds, SMS3DS_MapSpots(spots, kinds, 256));
+			static float goopGeo[4 * 16];  // the flat goop layers (decomp patch 3ds-0080)
+			static int goopDims[7 * 16];
+			static const u8* goopBytes[3 * 16];
+			static unsigned goopDegree[16];
+			SMS3DS_MapGoopSet(goopGeo, goopDims, goopBytes, goopDegree, SMS3DS_MapGoop(goopGeo, goopDims, goopBytes, goopDegree, 16));
+			static float moverXz[2 * 256], moverLive[7 * 256];  // the moving objects the map draws (up to 256: Pianta Village lists 135)
+			static char moverModel[256][32];
+			const int nm = SMS3DS_MapMoverPlaces(moverXz, moverModel, 256);
+			SMS3DS_MapMoversLive(moverLive, SMS3DS_MapMovers(moverXz, moverModel, nm, moverLive));
+		}
 		// and the screen's fade, which the map follows (once shown, it stays through a pause, a save
 		// dialog or a cutscene, and fades as the top screen does)
 		u32 rgb = 0, appRgb = 0;
@@ -508,11 +529,15 @@ extern "C" void SMS3DS_SmallStats(uint32_t* inUse, uint32_t* peak, uint32_t* pag
 extern "C" uint32_t SMS3DS_SmallRegionKB(void);  // smallheap_3ds.cpp
 static void SMS3DS_MemReserveRetake(void);  // below: the out-of-heap reserve
 extern "C" void SMS3DS_AudioStageClear(void);  // audio_3ds.cpp: its ADPCM checkpoints (#216)
+extern "C" void SMS3DS_ShineListClear(void);  // decomp patch 3ds-0079: the map's shines
 extern "C" void SMS3DS_StageClear(int stage, int scenario)
 {
 	const struct mallinfo m0 = mallinfo();
 	GX3DS_StageClear();
 	SMS3DS_AudioStageClear();
+	SMS3DS_ShineListClear();
+	SMS3DS_MapGoopSet(nullptr, nullptr, nullptr, nullptr, 0);  // (the goop layers go with the stage)
+	SMS3DS_MapMoversLive(nullptr, 0);                          // (and its movers)
 	SMS3DS_MemReserveRetake();
 	const struct mallinfo m1 = mallinfo();
 	s_clearedArea = (stage & 0xFF) << 8 | (scenario & 0xFF);
@@ -2351,6 +2376,35 @@ static void startup_parallel(void (*fn)(void*), void* arg, int n) {
 	}
 }
 
+// The bottom screen map's markers (sdmc:/sms/etc1/markers.bin, mapview_3ds.cpp): made from a few of the
+// disc image's archives when missing or from another version, by the CIA tool on the PC or here (about a
+// second). Without it the map marks shines with a drawn star and nothing else.
+static void startup_markers() {
+	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_MARK_NAME, "rb")) {
+		TexprepMarkHeader hd;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MRKS", 4) == 0 &&
+		                hd.version == TEXPREP_MARK_VERSION && hd.count == TEXPREP_MARK_COUNT;
+		fclose(f);
+		if (ok) return;
+	}
+	const u64 t0 = osGetTime();
+	const char* fail = texprepMarkers(DISC_PATH, "sdmc:/sms/etc1");
+	fprintf(stderr, "[3ds] map markers: %s, in %u ms\n", fail ? fail : "made", unsigned(osGetTime() - t0));
+}
+// The map's water patterns beside them (texprepWater), the same way
+static void startup_water() {
+	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_WATER_NAME, "rb")) {
+		TexprepWaterHeader hd;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 &&
+		                hd.version == TEXPREP_WATER_VERSION && hd.count == TEXPREP_WATER_COUNT;
+		fclose(f);
+		if (ok) return;
+	}
+	const u64 t0 = osGetTime();
+	const char* fail = texprepWater(DISC_PATH, "sdmc:/sms/etc1");
+	fprintf(stderr, "[3ds] map water patterns: %s, in %u ms\n", fail ? fail : "made", unsigned(osGetTime() - t0));
+}
+
 // etc1_textures (on) reads the game's compressed textures from sdmc:/sms/etc1/etc1.pak, made from
 // the player's disc image: by the CIA tool on the PC, or here the first time the game starts
 // without one, before anything else runs, on all three cores. Shown on both screens meanwhile.
@@ -2626,6 +2680,8 @@ int main()
 	settings_for_run();
 	startup_check_disc();
 	startup_texture_pass(logBuf, sizeof logBuf);
+	startup_markers();
+	startup_water();
 	startup_map_pass(logBuf, sizeof logBuf);
 	startup_screens_done(logBuf, sizeof logBuf);
 	{  // the stage's map under the bottom screen's HUD (mapview_3ds.cpp); autorun map_view = off: none, the
