@@ -63,6 +63,7 @@ struct Layer {
 	std::vector<int> moverSprite;
 	std::vector<uint8_t> moverStatic;  // a canopy (the map's own pixels over a mover's path): drawn where placed, over all
 	std::vector<int> moverUnder;  // its underside's sprite (a manhole, turned over in play: "<kind>~under"), or -1
+	std::vector<int> moverOver;   // drawn untinted over it (an egg block's white: "<kind>~over"), or -1
 	std::vector<float> moverXz;
 	int moverBase = 0;
 	uint32_t serial = 0;  // (its own: the movers' texture follows it)
@@ -206,6 +207,11 @@ bool loadLayer(const char* name, Layer& L) {
 						for (size_t u = 0; u < kinds.size(); u++)
 							if (kinds[u] == uk || kinds[u] == bk) under = int(u);
 						L.moverUnder.push_back(under);
+						int over = -1;
+						const std::string ok = std::string(kind) + "~over";
+						for (size_t u = 0; u < kinds.size(); u++)
+							if (kinds[u] == ok) over = int(u);
+						L.moverOver.push_back(over);
 						L.moverStatic.push_back(strncmp(kind, "canopy", 6) == 0);
 						break;
 					}
@@ -817,6 +823,16 @@ int prepare() {
 			hm = (hm ^ uint32_t(int32_t(sx * 2.f))) * 16777619u, hm = (hm ^ uint32_t(int32_t(sy * 2.f))) * 16777619u;
 			hm = (hm ^ uint32_t(int32_t(yaw * 4.f))) * 16777619u;
 			S.nMover++;
+			// (an egg block: its white parts over its tinted sprite, untinted, sorted just above it)
+			if (i < L.moverOver.size() && L.moverOver[i] >= 0 && S.nMover < kMoversMax) {
+				const int o = S.nMover - 1;
+				memcpy(&S.mover[3 * S.nMover], &S.mover[3 * o], 3 * sizeof(float));
+				S.moverSprite[S.nMover] = L.moverOver[i];
+				S.moverTint[S.nMover] = 0xFFFFFFu << 8;
+				S.moverScale[2 * S.nMover] = S.moverScale[2 * o], S.moverScale[2 * S.nMover + 1] = S.moverScale[2 * o + 1];
+				S.moverY[S.nMover] = S.moverY[o] + 0.01f;
+				S.nMover++;
+			}
 		}
 		shineSig ^= int32_t(hm ^ uint32_t(S.nMover << 8));
 	}

@@ -2745,6 +2745,7 @@ static int makeMap(int argc, char** argv) {
 		bool flips = false;    // turned over in play (a manhole): a second sprite of its underside, "<kind>~under"
 		bool hideCovered = false;  // left out where the stage covers it from above (kHideCovered)
 		const View* block = nullptr;  // what it turns into in play (a Boo juiced into a block): a second sprite, "<kind>~block"
+		bool over = false;  // a Yoshi egg block: white with spots of its tint; its white drawn untinted over it, "<kind>~over"
 		float y = 0;               // its placed height
 	};
 	std::vector<Mover> movers;
@@ -3137,6 +3138,7 @@ static int makeMap(int argc, char** argv) {
 				memcpy(mv.scl, o.scl, sizeof mv.scl), mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = o.rot[1];
 				mv.rx = o.rot[0], mv.rz = o.rot[2];
 				mv.flips = o.type == "Manhole";
+				mv.over = o.type == "YoshiBlock";
 				// a Boo sprayed with juice hardens into a block (TSmallEnemy's juice block, "TelesaBlock")
 				if (o.type.find("Telesa") != std::string::npos) mv.block = lowerFind("/mapobj/telesablock.bmd");
 				mv.y = o.pos[1];
@@ -5127,6 +5129,21 @@ static int makeMap(int argc, char** argv) {
 			raster(SM, sp.img, a[0], a[1], scale, false, true);
 			raster(SM, sp.img, a[0], a[1], scale, true);
 			sp.px = -a[0] * scale, sp.pz = -a[1] * scale;
+			if (!side && mv.over) {
+				// (an egg block's material: its tint where its texture is darker than the tint, else white (a TEV
+				// compare); its texture is white but for quarter discs. The map tints a sprite by multiplying, so
+				// the block in two: the sprite all white, tinted live (the spots), and its white parts over it)
+				Sprite ov = sp;
+				for (size_t i = 0; i < size_t(sp.img.w) * sp.img.h; i++) {
+					uint8_t* p = &sp.img.rgba[i * 4];
+					uint8_t* q = &ov.img.rgba[i * 4];
+					const bool white = p[3] && p[0] + p[1] + p[2] > 3 * 150;
+					if (p[3]) p[0] = p[1] = p[2] = 255;
+					if (white) q[0] = q[1] = q[2] = 255;
+					else q[3] = 0;
+				}
+				sprites[key + "~over"] = std::move(ov);
+			}
 			sprites[key] = std::move(sp);
 		}
 		g_ceil = keepCeil, g_floor = keepFloor;
