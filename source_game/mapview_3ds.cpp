@@ -197,9 +197,10 @@ bool loadLayer(const char* name, Layer& L) {
 					if (kinds[k] == kind) {
 						L.moverSprite.push_back(int(k)), L.moverXz.push_back(a), L.moverXz.push_back(b);
 						int under = -1;
-						const std::string uk = std::string(kind) + "~under";
+						// (its other sprite: a manhole's underside, or the block a Boo is juiced into)
+						const std::string uk = std::string(kind) + "~under", bk = std::string(kind) + "~block";
 						for (size_t u = 0; u < kinds.size(); u++)
-							if (kinds[u] == uk) under = int(u);
+							if (kinds[u] == uk || kinds[u] == bk) under = int(u);
 						L.moverUnder.push_back(under);
 						break;
 					}

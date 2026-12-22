@@ -2013,6 +2013,10 @@ static bool isMover(const std::string& t, const std::string& rail, const std::st
 	                                     "Manhole"};
 	for (const char* k : movers)
 		if (t.find(k) != std::string::npos) return true;
+	// (by the user's choice) Hotel Delfino's Boos: drawn live there, only those the juice turns into blocks (the
+	// pink ones, BoxTelesa) and the vents' ones Yoshi eats: the others give away where they hide (some as coins);
+	// enemies elsewhere are not on the map
+	if (t == "BoxTelesa" || t == "DebuTelesa") return g_stage && strncmp(g_stage, "delfino", 7) == 0;
 	// a chili pepper (no marker of its own): a sprite, where the fruits are marked and left out
 	if (t == "ResetFruit" && key == "RedPepper") return true;
 	// (by the user's choice) Ricco Harbor's stack of coloured cargo boxes at the end of the pier: a sprite
@@ -2044,7 +2048,9 @@ static bool skipType(const std::string& t) {
 	                                   "SandCastle",
 	                                   // marked on the map (markers), so left out of its picture: nozzle boxes, fruits
 	                                   // (a chili pepper is a mover), Yoshi eggs
-	                                   "NozzleBox", "ResetFruit", "EggYoshi"};
+	                                   "NozzleBox", "ResetFruit", "EggYoshi",
+	                                   // Boos: movers in Hotel Delfino (isMover), nowhere else on the map
+	                                   "Telesa"};
 	for (const char* k : skip)
 		if (t.find(k) != std::string::npos) return true;
 	return false;
@@ -2097,6 +2103,11 @@ static void scanScene(const View& d, std::vector<Placed>& out) {
 					const uint8_t* c = &d[nodeEnd - 12];
 					p.tint = uint32_t(be32(c) & 0xFF) << 16 | uint32_t(be32(c + 4) & 0xFF) << 8 | (be32(c + 8) & 0xFF);
 				}
+				// (by the user's choice) Hotel Delfino's Boos: their fourth string is a Japanese name, not a model
+				// key, so the key is their model's (the Boos the juice turns into blocks, the Mario-shaped ones,
+				// and the vents' ones Yoshi eats)
+				if (type.find("Telesa") != std::string::npos)
+					p.key = type == "MarioModokiTelesa" ? "modoki" : type == "DebuTelesa" ? "debutelesa" : "telesa";
 				bool sane = true;
 				for (int k = 0; k < 3; k++) sane &= fabsf(p.pos[k]) < 1e6f && p.scl[k] > 0.001f && p.scl[k] < 1000.f;
 				for (char c : p.key) sane &= c >= 0x20 && c < 0x7F;
@@ -2131,13 +2142,29 @@ static const struct { const char *scene, *map, *water; } kSameAs[] = {
 	{"coro_ex5", nullptr, "none"},
 	{"coro_ex6", nullptr, "none"},
 	{"coronaBoss", nullptr, "none"},
-	{"delfino1", nullptr, "none"},
-	{"delfino2", "delfino1", "none"},
-	{"delfino3", "delfino1", "none"},  // the same maze
-	{"delfino4", "delfino1", "none"},
-	{"delfino0-l0", nullptr, nullptr},
-	{"delfino0-l1", nullptr, "none"},
-	{"delfino0-l2", nullptr, nullptr},
+	// (by the user's choice) Hotel Delfino: one set of pictures for every episode, delfino2's (its floors
+	// are the fullest, all rooms open; its movers, six crates, hold the others' five), in four levels: the
+	// lobby with its pool, the two floors of rooms (the top one's pool), and the vents' maze over them
+	{"delfino2-l0", nullptr, nullptr},
+	{"delfino2-l1", nullptr, "none"},
+	{"delfino2-l2", nullptr, nullptr},
+	{"delfino2-l3", nullptr, "none"},
+	{"delfino0-l0", "delfino2-l0", "delfino2-l0"},
+	{"delfino0-l1", "delfino2-l1", "none"},
+	{"delfino0-l2", "delfino2-l2", "delfino2-l2"},
+	{"delfino0-l3", "delfino2-l3", "none"},
+	{"delfino1-l0", "delfino2-l0", "delfino2-l0"},
+	{"delfino1-l1", "delfino2-l1", "none"},
+	{"delfino1-l2", "delfino2-l2", "delfino2-l2"},
+	{"delfino1-l3", "delfino2-l3", "none"},
+	{"delfino3-l0", "delfino2-l0", "delfino2-l0"},
+	{"delfino3-l1", "delfino2-l1", "none"},
+	{"delfino3-l2", "delfino2-l2", "delfino2-l2"},
+	{"delfino3-l3", "delfino2-l3", "none"},
+	{"delfino4-l0", "delfino2-l0", "delfino2-l0"},
+	{"delfino4-l1", "delfino2-l1", "none"},
+	{"delfino4-l2", "delfino2-l2", "delfino2-l2"},
+	{"delfino4-l3", "delfino2-l3", "none"},
 	{"delfinoBoss", nullptr, "none"},
 	{"dolpic6-l0", "dolpic5-l0", "dolpic5-l0"},
 	{"dolpic7-l0", "dolpic5-l0", "dolpic5-l0"},
@@ -2412,7 +2439,9 @@ void mapprepArenaClear() {
 }
 // The layered stages' layers: pairs of heights (from, to), one map each (shared with the bottom screen's
 // map, which picks the layer Mario stands in: mapprepLayers)
-const float kHotelFloors[] = {-1e30f, 800.f, 800.f, 1700.f, 1700.f, 2600.f};  // (above: the lobby's ceiling)
+// Hotel Delfino (every episode, delfino0-4): its three floors, and over them the maze of vents (the user's "upper
+// air vents"), which drawn from above hid the floors
+const float kHotelFloorsVents[] = {-1e30f, 800.f, 800.f, 1700.f, 1700.f, 2600.f, 2600.f, 1e30f};
 // Delfino Plaza (episodes 5-8 and 10; 0, 1 and 9 have no rooms) keeps its rooms high above the town (the Tanooki hut, the box-breaking room): a layer
 // each, under their ceilings at 11,000 (the town's own layer is the whole stage, as before)
 // (the town's layer stops below the rooms, or they show over the square)
@@ -2421,7 +2450,8 @@ const float kPlazaLayers[] = {-1e30f, 8500.f, 9000.f, 10900.f, 9000.f, 10900.f};
 const float kMonteLayers[] = {-1e30f, 1e30f, -1e30f, -1000.f};
 bool mapprepLayers(const char* scene, const float** heights, int* n) {
 	static const struct { const char* stage; const float* h; int n; } kLayered[] = {
-		{"monte", kMonteLayers, 2}, {"delfino0", kHotelFloors, 3}, {"dolpic5", kPlazaLayers, 3}, {"dolpic6", kPlazaLayers, 3},
+		{"monte", kMonteLayers, 2}, {"delfino0", kHotelFloorsVents, 4}, {"delfino1", kHotelFloorsVents, 4}, {"delfino2", kHotelFloorsVents, 4},
+		{"delfino3", kHotelFloorsVents, 4}, {"delfino4", kHotelFloorsVents, 4}, {"dolpic5", kPlazaLayers, 3}, {"dolpic6", kPlazaLayers, 3},
 		{"dolpic7", kPlazaLayers, 3}, {"dolpic8", kPlazaLayers, 3}, {"dolpic10", kPlazaLayers, 3}};
 	for (const auto& l : kLayered)
 		if (strncmp(scene, l.stage, strlen(l.stage)) == 0 && (strlen(l.stage) > 5 || strncmp(scene, "monte_", 6) != 0)) {
@@ -2498,7 +2528,15 @@ static int makeMap(int argc, char** argv) {
 		{"monte", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0x061a33, 0x061a33,  // the village floats over an abyss (the shade of the game's baked shadows)
 		 "_dis_ha0", 0.25f, false, false, 1000.f, -1.f, kMonteLayers, 2},
 		{"delfino0", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, true, 1e30f, -1.f,
-		 kHotelFloors, 3},  // Hotel Delfino: three floors, black around them
+		 kHotelFloorsVents, 4},  // Hotel Delfino: three floors and the vents, black around them
+		{"delfino1", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, true, 1e30f, -1.f,
+		 kHotelFloorsVents, 4},  // its later episodes: the floors, and the vents' maze above them
+		{"delfino2", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, true, 1e30f, -1.f,
+		 kHotelFloorsVents, 4},
+		{"delfino3", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, true, 1e30f, -1.f,
+		 kHotelFloorsVents, 4},
+		{"delfino4", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, true, 1e30f, -1.f,
+		 kHotelFloorsVents, 4},
 		{"dolpic5", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, false, 1000.f, -1.f,
 		 kPlazaLayers, 3},
 		{"dolpic6", 1e30f, nullptr, 0, 3000.f, 0, 6000.f, 0.08f, 0, 0, nullptr, 0.25f, false, false, 1000.f, -1.f,
@@ -2528,7 +2566,10 @@ static int makeMap(int argc, char** argv) {
 		if (strcmp(argv[2], e.scene) == 0 || strcmp(layered, e.scene) == 0) sameMap = e.map, sameWater = e.water;
 	g_rec = MapprepMap{}, g_grid.clear();
 	packName(g_rec.name, argv[3]);
-	if ((getenv("MAPPREP_TILES") || g_pack) && !getenv("MAPPREP_ALL") && sameMap && sameWater) {
+	// (Hotel Delfino's episodes share one set of pictures, but each has its own Boos: made for their movers, the
+	// pictures left to the one they share)
+	const bool ownMovers = strncmp(argv[2], "delfino", 7) == 0;
+	if ((getenv("MAPPREP_TILES") || g_pack) && !getenv("MAPPREP_ALL") && sameMap && sameWater && !ownMovers) {
 		fprintf(stderr, "uses %s's map and %s's water: nothing to make\n", sameMap, sameWater);
 		if (g_pack) packName(g_rec.sameMap, sameMap), packName(g_rec.sameWater, sameWater), g_pack->map(g_rec);
 		return 0;
@@ -2693,6 +2734,7 @@ static int makeMap(int argc, char** argv) {
 		float rx = 0, rz = 0;  // its placing's turn about x and z (its sprite drawn so; the yaw is the game's, live)
 		bool flips = false;    // turned over in play (a manhole): a second sprite of its underside, "<kind>~under"
 		bool hideCovered = false;  // left out where the stage covers it from above (kHideCovered)
+		const View* block = nullptr;  // what it turns into in play (a Boo juiced into a block): a second sprite, "<kind>~block"
 		float y = 0;               // its placed height
 	};
 	std::vector<Mover> movers;
@@ -3067,6 +3109,8 @@ static int makeMap(int argc, char** argv) {
 				memcpy(mv.scl, o.scl, sizeof mv.scl), mv.x = o.pos[0], mv.z = o.pos[2], mv.yaw = o.rot[1];
 				mv.rx = o.rot[0], mv.rz = o.rot[2];
 				mv.flips = o.type == "Manhole";
+				// a Boo sprayed with juice hardens into a block (TSmallEnemy's juice block, "TelesaBlock")
+				if (o.type.find("Telesa") != std::string::npos) mv.block = lowerFind("/mapobj/telesablock.bmd");
 				mv.y = o.pos[1];
 				{	// (by the user's choice) kinds left out of the map where the stage covers them: they cannot be
 					// seen from above, and drawing them costs the map for nothing. Not every mover: a platform rides
@@ -3074,6 +3118,10 @@ static int makeMap(int argc, char** argv) {
 					static const char* const kHideCovered[] = {"Manhole"};
 					for (const char* hk : kHideCovered) mv.hideCovered |= o.type == hk;
 				}
+				// a stage drawn in levels (Hotel Delfino's floors): listed only in the level whose heights hold where
+				// it starts, so the game matches it there (each live object answers one listing) and the list stays
+				// short (it was every level's movers in every level: 140 for the hotel, past the game's 128)
+				if (g_nLayers > 0 && (mv.y < g_floor || mv.y >= g_ceil)) continue;
 				movers.push_back(mv);
 				if (!getenv("MAPPREP_MOVERS_IN")) continue;
 			}
@@ -3188,7 +3236,7 @@ static int makeMap(int argc, char** argv) {
 		std::sort(xs.begin(), xs.end()), std::sort(zs.begin(), zs.end());
 		// (all of it on the hotel's pool mazes: their outer passages run along the collision's edge, and the
 		// percentile cut trims them)
-		const bool whole = strcmp(argv[2], "delfino1") == 0 || strcmp(argv[2], "delfino3") == 0 || strcmp(argv[2], "mare_ex0") == 0;
+		const bool whole = strncmp(argv[2], "delfino", 7) == 0 || strcmp(argv[2], "mare_ex0") == 0;
 		const size_t a = whole ? 0 : xs.size() / 100, b = xs.size() - 1 - (whole ? 0 : xs.size() / 100);
 		lo[0] = xs[a], hi[0] = xs[b], lo[2] = zs[a], hi[2] = zs[b];
 		// A stage built of objects over a flat plane (some secret stages: the map model is the plane's two
@@ -4327,6 +4375,12 @@ static int makeMap(int argc, char** argv) {
 		// no sea model (the casino, the hotel): the collision's water surfaces are the pools
 		if (wtris.empty())
 			for (const auto& t : colWater) {
+				// a building's floors (a layered map): only this floor's water, not a pool on the floor above
+				// showing through on the lobby's map
+				if (g_nLayers > 0) {
+					const float y = (t[1] + t[4] + t[7]) / 3.f;
+					if (y < g_floor || y >= g_ceil) continue;
+				}
 				WTri w;
 				for (int i = 0; i < 3; i++) w.sx[i] = (t[size_t(i * 3)] - lo[0]) * scale, w.sy[i] = (t[size_t(i * 3 + 2)] - lo[2]) * scale, w.h[i] = t[size_t(i * 3 + 1)];
 				w.d = (w.sx[1] - w.sx[0]) * (w.sy[2] - w.sy[0]) - (w.sx[2] - w.sx[0]) * (w.sy[1] - w.sy[0]);
@@ -4338,7 +4392,8 @@ static int makeMap(int argc, char** argv) {
 		// the hotel's top floor: its pool (by the user's eye) is drawn but is no water to the game. The pool is
 		// the rectangle its basin's triangles below the rim span, the grey piece in its middle too (its material also
 		// makes the raised rim, and a doorway's light: those are higher, or away from the pool's middle)
-		if (strcmp(argv[2], "delfino0") == 0 && g_floor >= 1700.f) {
+		// (delfino0 only: the later episodes' hotel, whose pictures every episode now uses, has the pool's water surface)
+		if (strcmp(argv[2], "delfino0") == 0 && g_floor >= 1700.f && g_ceil <= 2600.f) {
 			auto isPool = [&](const Tri& t) {  // (this floor's: the material is on the floors below too)
 				const float y = (t.v[0].p[1] + t.v[1].p[1] + t.v[2].p[1]) / 3.f;
 				return !t.hidden && t.tag >= 0 && y >= g_floor && y <= g_ceil && M.tags[size_t(t.tag)].find("'_o12329_20'") != std::string::npos;
@@ -4962,13 +5017,15 @@ static int makeMap(int argc, char** argv) {
 		const float keepCeil = g_ceil, keepFloor = g_floor;
 		g_ceil = 1e30f, g_floor = -1e30f;
 		for (const Mover& mv : movers)
-		for (int side = 0; side < (mv.flips ? 2 : 1); side++) {
-			// (side 1: its underside, the model turned over about its x, for a mover the game flips)
-			const std::string key = side ? mv.kind + "~under" : mv.kind;
+		for (int side = 0; side < (mv.flips || mv.block ? 2 : 1); side++) {
+			// (side 1: its underside, the model turned over about its x, for a mover the game flips; or the block
+			// it turns into, at size 1: the game gives the block's size)
+			const std::string key = !side ? mv.kind : mv.flips ? mv.kind + "~under" : mv.kind + "~block";
 			if (sprites.count(key)) continue;
 			Model SM;
 			const float dg = 32768.f / 180.f;
-			if (!loadModel(*mv.model, SM, srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t((mv.rx + (side ? 180.f : 0.f)) * dg), 0, int16_t(mv.rz * dg), 0, 0, 0),
+			const bool blk = side && !mv.flips;
+			if (!loadModel(blk ? *mv.block : *mv.model, SM, blk ? srt(1, 1, 1, 0, 0, 0, 0, 0, 0) : srt(mv.scl[0], mv.scl[1], mv.scl[2], int16_t((mv.rx + (side ? 180.f : 0.f)) * dg), 0, int16_t(mv.rz * dg), 0, 0, 0),
 			               mv.bmt) ||
 			    SM.tris.empty())
 				continue;
@@ -5094,8 +5151,9 @@ static std::vector<Job> mapJobs(const char* iso) {
 		for (const char* k : kNotMaps) skip |= sc == k;
 		if (skip) continue;
 		int layers = 1;
-		for (const char* k : {"delfino0", "dolpic5", "dolpic6", "dolpic7", "dolpic8", "dolpic10"}) if (sc == k) layers = 3;
+		for (const char* k : {"dolpic5", "dolpic6", "dolpic7", "dolpic8", "dolpic10"}) if (sc == k) layers = 3;
 		for (const char* k : {"monte0", "monte1", "monte2", "monte3", "monte4", "monte5", "monte6", "monte7"}) if (sc == k) layers = 2;
+		for (const char* k : {"delfino0", "delfino1", "delfino2", "delfino3", "delfino4"}) if (sc == k) layers = 4;  // (kHotelFloorsVents)
 		for (int l = 0; l < layers; l++) jobs.push_back({sc, l, layers});
 	}
 	return jobs;
