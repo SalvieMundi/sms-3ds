@@ -87,10 +87,10 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 | C-Stick (New 3DS) | C-stick (camera) |
 | A, B, X, Y | A, B, X, Y |
 | L, R | L and R, pressed all the way |
-| ZL | Z |
+| ZL | L (crouch, ground pound) |
+| SELECT | Z |
 | ZR | R pressed part of the way: FLUDD sprays while Mario moves (or R's opposite: `zr_press`) |
 | D-pad, START | D-pad, START |
-| SELECT | Switches R between the hard press (Mario stops to aim) and the soft one (as ZR) |
 | Touch FLUDD's tank (bottom screen) | X: switch nozzles (`touch_fludd`) |
 | Touch "Skip" (bottom screen, during a movie) | A: skip the movie |
 | Gyroscope | Aims in first person and with R held (`gyro`) |
@@ -132,7 +132,7 @@ The ones a player may want:
   them as the game runs, and `check` does both and logs any texture that differs (for testing).
 - `render_size`: the pixels the game draws, `400x240` by default (1:1 with the screen), at most
   `512x256`; fewer is less GPU work but less detail.
-- `r_press`: `hard` or `soft`, the press R starts as (SELECT switches it).
+- `r_press`: `hard` or `soft`, R's press.
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
@@ -161,8 +161,8 @@ The ones a player may want:
 - `stereo`: `on` (the default) or `off`: stereoscopic 3D with the 3D slider (experimental). Each
   frame is drawn twice, so 3D runs slower, and effects that paste a copy of the screen (the heat
   haze, the distance blur) are left out while the slider is up.
-- `debug_input = on`: the port's debug and test controls (the touch screen, L + SELECT, buttons
-  held at launch). Off by default.
+- `debug_input = on`: the port's debug and test controls (the touch screen, buttons held at
+  launch). Off by default.
 
 ## Building from source
 

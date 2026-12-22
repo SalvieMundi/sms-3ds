@@ -98,8 +98,9 @@ void sms3ds_wait_resumed(void);
 // Mapping:
 //   Circle Pad -> main stick        C-stick (New 3DS) -> C-stick
 //   A/B/X/Y    -> A/B/X/Y           L / R             -> L / R (full press; R soft: pad3ds_soft_r)
-//   ZL         -> Z                 ZR (New 3DS)      -> R part of the way (soft; zr_press)
+//   ZL         -> L (as L)          ZR (New 3DS)      -> R part of the way (soft; zr_press)
 //   D-pad      -> D-pad             Start             -> Start
+//   Select     -> Z (Start + Select: quit)
 
 #ifdef __cplusplus
 }

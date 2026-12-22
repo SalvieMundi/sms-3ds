@@ -131,7 +131,7 @@ static float s_memTestAt = -1.0f;  // autorun.txt mem_test = <seconds>: the heap
 static float s_cpuPathAt = -1.0f;  // autorun.txt cpu_path_at = <seconds>: the CPU vertex path from then on (comparing the paths)
 static float s_j3dOffAt = -1.0f;  // autorun.txt native_j3d_off_at = <seconds>: native J3D off from then on (comparing the paths)
 extern "C" void GX3DS_SetTraceRect(float x0, float y0, float x1, float y1);  // gx3ds_backend.cpp
-static float s_coloursAt[2] = {-1.0f, -1.0f};  // autorun.txt colours_at = <seconds>:<mode>,<seconds>:<mode> (as L+SELECT: 1 flat, 2 opaque, 3 no alpha test)
+static float s_coloursAt[2] = {-1.0f, -1.0f};  // autorun.txt colours_at = <seconds>:<mode>,<seconds>:<mode> (colour modes: 1 flat, 2 opaque, 3 no alpha test)
 static int s_coloursMode[2];
 static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-screen display lists drawn from then on
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
@@ -173,7 +173,7 @@ static u32 script_keys(const char* s)
 	return keys;
 }
 static bool s_statusDraw = true;  // autorun.txt status_screen = off: the bottom screen not redrawn
-// settings.txt (or autorun.txt) debug_input = on: the touch screen's, SELECT's and the launch holds'
+// settings.txt (or autorun.txt) debug_input = on: the touch screen's and the launch holds'
 // debug and test modes (main). Off by default, so that a player's touch or held button changes nothing.
 static bool s_debugInput;
 extern "C" void SMS3DS_MapTouch(int down, int px, int py);  // mapview_3ds.cpp
@@ -1063,17 +1063,16 @@ static const char kDefaultSettings[] =
     "\n"
     "# The port's debug and test controls (on): touching the screen (the top half shows the frame's\n"
     "# copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU\n"
-    "# vertex paths or starts a profile run), L + SELECT (cycles the colours) and buttons held at\n"
-    "# launch (test modes, named in the log). Off: the port's only controls are SELECT (R's press)\n"
-    "# and START + SELECT (quit).\n"
+    "# vertex paths or starts a profile run) and buttons held at launch (test modes, named in the\n"
+    "# log). Off: the port's only own control is START + SELECT (quit).\n"
     "debug_input = off\n"
     "\n"
     "# The R button as a soft press (soft: FLUDD sprays while Mario moves) or a hard one (hard: Mario\n"
-    "# stops to aim, as the GameCube's R pushed all the way). SELECT switches between them in play.\n"
+    "# stops to aim, as the GameCube's R pushed all the way).\n"
     "r_press = hard\n"
     "\n"
-    "# ZR: always the soft press (soft), or whichever press R is not (opposite: hard once SELECT has\n"
-    "# made R soft).\n"
+    "# ZR: always the soft press (soft), or whichever press R is not (opposite: hard when r_press is\n"
+    "# soft).\n"
     "zr_press = soft\n"
     "\n"
     "# The Circle Pad's and the C-stick's dead zone, out of about 156 to the edge: within it a stick\n"
@@ -2068,7 +2067,7 @@ static void draw_status(const uint32_t* s) {
 	GX3DS_GetPathStats(ps2);
 	printf("transform: %s  gpu %lu cpu %lu   \n", GX3DS_GetGpuTransform() ? "GPU" : "CPU", (unsigned long)ps2[0],
 	       (unsigned long)ps2[1]);
-	printf("\x1b[28;0HR %s, ZR %s (SELECT switches)  ", pad3ds_soft_r ? "soft" : "hard",
+	printf("\x1b[28;0HR %s, ZR %s  ", pad3ds_soft_r ? "soft" : "hard",
 	       pad3ds_zr_opposite && pad3ds_soft_r ? "hard" : "soft");
 	// No gfxSwapBuffers: citro3d swaps the top screen, and the console's bottom screen is
 	// single-buffered, so writing back the CPU cache is enough.
@@ -2755,12 +2754,12 @@ int main()
 		               strcmp(v, "on") == 0;
 	}
 	fprintf(stderr, "[3ds] debug input: %s (debug_input)\n",
-	        s_debugInput ? "on (the touch screen, L+SELECT, buttons held at launch)" : "off");
+	        s_debugInput ? "on (the touch screen, buttons held at launch)" : "off");
 	{
 		char v[8];
 		pad3ds_soft_r = setting_value(s_settingsPath, "r_press", v, sizeof v) && strcmp(v, "soft") == 0;
 	}
-	fprintf(stderr, "[3ds] R: %s press (r_press; SELECT switches)\n", pad3ds_soft_r ? "soft" : "hard");
+	fprintf(stderr, "[3ds] R: %s press (r_press)\n", pad3ds_soft_r ? "soft" : "hard");
 	{
 		char v[12];
 		pad3ds_zr_opposite =
@@ -2808,8 +2807,8 @@ int main()
 	        "Circle Pad, %d C-stick (stick_sensitivity, cstick_sensitivity)\n",
 	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone,
 	        pad3ds_stick_sensitivity, pad3ds_cstick_sensitivity);
-	printf("log: %s\nSELECT: R soft/hard, START+SELECT: exit\n", LOG_PATH);
-	if (s_debugInput) printf("L+SELECT = colours\ntouch: top=view  bottom: L=trace M=GPU R=profile\n");
+	printf("log: %s\nSTART+SELECT: exit\n", LOG_PATH);
+	if (s_debugInput) printf("touch: top=view  bottom: L=trace M=GPU R=profile\n");
 
 	// Holding B at launch starts on the CPU vertex path (as the BR touch toggle), to tell a GPU
 	// lock-up in the GPU transform path from other hangs on hardware.
@@ -3141,7 +3140,7 @@ int main()
 		}
 		pad3ds_poll();  // the game's PADRead takes this reading (pad_3ds.c)
 		static u32 prevHeld = launchHeld;  // buttons held through launch are not presses
-		u32 held = hidKeysHeld(), pressed = held & ~prevHeld, released = prevHeld & ~held;
+		u32 held = hidKeysHeld(), pressed = held & ~prevHeld;
 		prevHeld = held;
 		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT))
 			break;
@@ -3231,21 +3230,6 @@ int main()
 					fprintf(stderr, "[3ds] autorun: the run is done, quitting\n");
 					break;
 				}
-			}
-		}
-		// SELECT on its own switches R between a soft and a hard press (pad_3ds.c), on its release, so
-		// the first half of a START+SELECT quit pressed SELECT first does not switch it. With
-		// debug_input = on, L + SELECT cycles the colours (material, debug, opaque) instead.
-		static bool selectAlone;
-		if (pressed & KEY_SELECT) selectAlone = true;
-		if (held & KEY_START) selectAlone = false;
-		if ((released & KEY_SELECT) && selectAlone) {
-			selectAlone = false;
-			if (s_debugInput && (held & KEY_L)) {
-				GX3DS_SetDebugColors((GX3DS_GetDebugColors() + 1) % 4);
-			} else {
-				pad3ds_soft_r = !pad3ds_soft_r;
-				fprintf(stderr, "[pad] R: %s press (SELECT)\n", pad3ds_soft_r ? "soft" : "hard");
 			}
 		}
 		// Debug input stays on the touch screen, which the game does not use (its buttons all

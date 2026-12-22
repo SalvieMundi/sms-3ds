@@ -48,10 +48,12 @@ static void read_now(Pad3DSStatus* out)
 	if (held & KEY_X)      out->button |= P3DS_BUTTON_X;
 	if (held & KEY_Y)      out->button |= P3DS_BUTTON_Y;
 	if (held & KEY_START)  out->button |= P3DS_BUTTON_START;
-	if (held & KEY_ZL) out->button |= P3DS_TRIGGER_Z;
-	if (held & KEY_L) { out->button |= P3DS_TRIGGER_L; out->triggerL = 255; }
-	/* R is a hard press (the analog value and the click: Mario stops to aim), or a soft one once
-	 * SELECT has switched it (pad3ds_soft_r). ZR is the soft press, so FLUDD sprays while Mario
+	/* SELECT is Z (#243), held alone: with START it is the quit (main.cpp), never Z. ZL is a second L
+	 * (crouch, ground pound). */
+	if ((held & KEY_SELECT) && !(held & KEY_START)) out->button |= P3DS_TRIGGER_Z;
+	if (held & (KEY_L | KEY_ZL)) { out->button |= P3DS_TRIGGER_L; out->triggerL = 255; }
+	/* R is a hard press (the analog value and the click: Mario stops to aim), or a soft one with
+	 * settings.txt r_press = soft (pad3ds_soft_r). ZR is the soft press, so FLUDD sprays while Mario
 	 * moves; with settings.txt zr_press = opposite (pad3ds_zr_opposite) it is whichever press R is
 	 * not, so hard while R is soft. Soft: past the analog level at which the game's spray pressure is
 	 * full (150 of 255: TMario::getLRLevel, mAnalogLRToMaxVal), without the click. */
