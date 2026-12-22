@@ -1,7 +1,8 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-22 02:02:56.950853188 -0500
-@@ -1,5 +1,14 @@
++++ b/src/MoveBG/Item.cpp	2026-12-22 02:02:56.974583099 -0500
+@@ -1,5 +1,15 @@
 +#include <stdio.h>
++#include <strings.h>
  #include <MoveBG/Item.hpp>
  #include <MoveBG/ItemManager.hpp>
 +#include <MoveBG/MapObjManager.hpp>
@@ -15,7 +16,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +990,376 @@
+@@ -981,8 +991,392 @@
  	mMActor = result;
  }
  
@@ -138,7 +139,18 @@
 +	const int x = v * 160 / 255;
 +	return u32(x < 0 ? 0 : x > 255 ? 255 : x);
 +}
-+extern "C" int SMS3DS_MapMovers(const float* placed, int n, float* out)
++// Whether o's model is the one named (a mover's kind's model, "yoshiblock"): its first model file's name
++static bool sms3dsModelIs(const TMapObjBase* o, const char* model)
++{
++	const TMapObjData* md = o->getMapObjData();
++	if (!model || !model[0] || !md || !md->mAnim || !md->mAnim->unk0 || !md->mAnim->unk4 || !md->mAnim->unk4[0].unk0)
++		return false;
++	const char* f = md->mAnim->unk4[0].unk0;
++	const size_t n = strlen(model);
++	return strncasecmp(f, model, n) == 0 && strcasecmp(f + n, ".bmd") == 0;
++}
++
++extern "C" int SMS3DS_MapMovers(const float* placed, const char (*model)[32], int n, float* out)
 +{
 +	if (n > kMoversMax)
 +		n = kMoversMax;
@@ -185,19 +197,24 @@
 +			// the managers' objects first (map objects; items: 1-ups, chili peppers); then, for one none of
 +			// them has, every map object made this stage (trees join no manager; but a mover's parts and
 +			// copies, unmanaged, can start where it does)
++			// (one of its own model first: a red coin switch sits on a Yoshi-egg block, at its x and z)
++			bool bestIs = false;
 +			TObjManager* lists[2] = {gpMapObjManager, gpItemManager};
 +			for (int pass = 0; pass < 3 && !s_3dsMover[i]; pass++)
 +			for (int k = 0; pass < 2 ? lists[pass] && k < lists[pass]->getObjNum() : k < s_3dsSeenN; k++) {
 +				TMapObjBase* o = pass < 2 ? static_cast<TMapObjBase*>(lists[pass]->getObj(k)) : s_3dsSeen[k];
 +				const JGeometry::TVec3<f32>& p = o->getInitialPosition();
 +				const f32 dx = p.x - placed[2 * i], dz = p.z - placed[2 * i + 1], d = dx * dx + dz * dz;
-+				if (d >= best)
++				if (d >= 30.0f * 30.0f)
++					continue;
++				const bool is = sms3dsModelIs(o, model[i]);
++				if (bestIs > is || (bestIs == is && d >= best))
 +					continue;
 +				bool taken = false;
 +				for (int j = 0; j < i && !taken; j++)
 +					taken = s_3dsMover[j] == o;
 +				if (!taken)
-+					best = d, s_3dsMover[i] = o;
++					best = d, bestIs = is, s_3dsMover[i] = o;
 +			}
 +			found += s_3dsMover[i] != nullptr;
 +		}

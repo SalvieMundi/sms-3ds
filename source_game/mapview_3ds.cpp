@@ -65,6 +65,7 @@ struct Layer {
 	std::vector<int> moverUnder;  // its underside's sprite (a manhole, turned over in play: "<kind>~under"), or -1
 	std::vector<int> moverOver;   // drawn untinted over it (an egg block's white: "<kind>~over"), or -1
 	std::vector<float> moverXz;
+	std::vector<std::string> moverModel;  // its model's name ("yoshiblock" of "yoshiblock@4^90,0"): the live one told by it
 	int moverBase = 0;
 	uint32_t serial = 0;  // (its own: the movers' texture follows it)
 };
@@ -213,6 +214,7 @@ bool loadLayer(const char* name, Layer& L) {
 							if (kinds[u] == ok) over = int(u);
 						L.moverOver.push_back(over);
 						L.moverStatic.push_back(strncmp(kind, "canopy", 6) == 0);
+						L.moverModel.push_back(std::string(kind).substr(0, strcspn(kind, "@^~")));
 						break;
 					}
 			}
@@ -1069,9 +1071,9 @@ extern "C" void SMS3DS_MapMarkers(const float* xyz, const uint8_t* kind, int n) 
 	for (int i = 0; i < n; i++) s_spotXyz[3 * i] = xyz[3 * i], s_spotXyz[3 * i + 1] = xyz[3 * i + 1], s_spotXyz[3 * i + 2] = xyz[3 * i + 2], s_spotKind[i] = kind[i];
 	s_spotN = n;
 }
-// The game thread, each frame of free play: the stage's movers as its pack places them (x, z pairs), its
-// layers' one after another; 0 before its map is read
-extern "C" int SMS3DS_MapMoverPlaces(float* xz, int max) {
+// The game thread, each frame of free play: the stage's movers as its pack places them (x, z pairs) and their
+// models' names, its layers' one after another; 0 before its map is read
+extern "C" int SMS3DS_MapMoverPlaces(float* xz, char (*model)[32], int max) {
 	MapData* d = s_pending.load();
 	if (!d || d == kNone) d = s_shown;  // (as SMS3DS_MapMario reads it)
 	if (!d) return 0;
@@ -1080,6 +1082,7 @@ extern "C" int SMS3DS_MapMoverPlaces(float* xz, int max) {
 		L.moverBase = n;
 		for (size_t i = 0; i < L.moverSprite.size() && n < max; i++, n++) {
 			xz[2 * n] = L.moverXz[2 * i], xz[2 * n + 1] = L.moverXz[2 * i + 1];
+			snprintf(model[n], sizeof model[n], "%s", i < L.moverModel.size() ? L.moverModel[i].c_str() : "");
 			// a canopy is drawn where it is placed, no live object behind it: group 9, not looked for
 			if (i < L.moverStatic.size() && L.moverStatic[i]) xz[2 * n] = NAN, xz[2 * n + 1] = 9000.f;
 		}
