@@ -3105,7 +3105,9 @@ static int makeMap(int argc, char** argv) {
 				for (size_t i = 0; i < size_t(sp.img.w) * sp.img.h; i++) {
 					uint8_t* p = &sp.img.rgba[i * 4];
 					uint8_t* q = &ov.img.rgba[i * 4];
-					const bool white = p[3] && p[0] + p[1] + p[2] > 3 * 150;
+					// (the white parts come out a mid grey, 0x97, the spots 0x33: the cut halfway, so the block's rounded
+					// edges, shaded a little darker, stay white; at 150 they read as spots, a line of the tint at its ends)
+					const bool white = p[3] && p[0] + p[1] + p[2] > 3 * 100;
 					if (p[3]) p[0] = p[1] = p[2] = 255;
 					if (white) q[0] = q[1] = q[2] = 255;
 					else q[3] = 0;
