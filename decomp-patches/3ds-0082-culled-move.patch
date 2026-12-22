@@ -1,0 +1,98 @@
+--- a/src/Strategic/liveactor.cpp	2026-12-22 11:39:04.612953365 -0500
++++ b/src/Strategic/liveactor.cpp	2026-12-22 12:49:10.951399557 -0500
+@@ -1,4 +1,20 @@
+ #include <Strategic/LiveActor.hpp>
++#if defined(__3DS__)
++#include <Player/MarioAccess.hpp>
++// 3DS port (#195, settings.txt cull_move, lossy): culled actors far from Mario move every other
++// frame with a doubled step (main.cpp, SMS3DS_CullMove: 0 move, 1 not this frame, 2 doubled).
++extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
++                                int moving_collision);
++static bool s_cullMoveDouble;
++// settings.txt far_pose (#195 D13, lossy): an actor on screen far from Mario posed (its animation and
++// skeleton calculated) on every other frame, its last pose kept between (main.cpp, SMS3DS_FarPose).
++// settings.txt cull_sound / cull_clock / cull_shadow (#195 B, lossy): what a culled actor far from
++// Mario leaves out (main.cpp, SMS3DS_CullSkip; what: 1 its animation's sounds, 2 its animation clock
++// on every other frame, 3 its shadow request), judged at its move (SMS3DS_CullMove) this frame.
++extern "C" int SMS3DS_CullSkip(const void* actor, int what);
++extern "C" int SMS3DS_FarPose(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
++                              int moving_collision);
++#endif
+ #include <Strategic/ObjModel.hpp>
+ #include <Strategic/question.hpp>
+ #include <Strategic/Spine.hpp>
+@@ -331,6 +347,12 @@
+ 	mAngularVelocity.zero();
+ 
+ 	control();
++#if defined(__3DS__)
++	if (s_cullMoveDouble) {  // (this frame's step for two: the next frame it does not move)
++		mLinearVelocity *= 2.0f;
++		mAngularVelocity *= 2.0f;
++	}
++#endif
+ 	calcRideMomentum();
+ 	bind();
+ 
+@@ -398,10 +420,25 @@
+ 	if (mLiveFlag & (LIVE_FLAG_UNK200 | LIVE_FLAG_DEAD))
+ 		return;
+ 
++#if defined(__3DS__)
++	if (cue & CUE_MOVE) {
++		const int how = SMS3DS_CullMove(this, &mPosition.x, gpMarioPos ? &gpMarioPos->x : nullptr, mLiveFlag,
++		                                mEntryRadius, mMapCollisionManager != nullptr || hasMapCollision());
++		if (how != 1) {
++			s_cullMoveDouble = how == 2;
++			moveObject();
++			s_cullMoveDouble = false;
++		}
++	}
++#else
+ 	if (cue & CUE_MOVE)
+ 		moveObject();
++#endif
+ 
+ 	if (cue & CUE_CALC_ANIM)
++#if defined(__3DS__)
++		if (!SMS3DS_CullSkip(this, 1))
++#endif
+ 		updateAnmSound();
+ 
+ #ifdef TARGET_PC
+@@ -417,7 +454,11 @@
+ #ifdef VERSION_GMSP01
+ 		f32 frame;
+ #endif
+-		if (cue & CUE_CALC_ANIM) {
++		if ((cue & CUE_CALC_ANIM)
++#if defined(__3DS__)
++		    && !SMS3DS_CullSkip(this, 2)
++#endif
++		) {
+ 			mMActor->frameUpdate();
+ #ifdef VERSION_GMSP01
+ 			if (mLiveFlag & LIVE_FLAG_CALC_INT_FRAME) {
+@@ -428,11 +469,20 @@
+ #endif
+ 		}
+ 
+-		if (cue & CUE_CALC_VIEW)
++		if ((cue & CUE_CALC_VIEW)
++#if defined(__3DS__)
++		    && !SMS3DS_CullSkip(this, 3)
++#endif
++		)
+ 			requestShadow();
+ 
+ 		if (!(mLiveFlag & (LIVE_FLAG_HIDDEN | LIVE_FLAG_CLIPPED_OUT))) {
+-			if (cue & CUE_CALC_ANIM) {
++			if ((cue & CUE_CALC_ANIM)
++#if defined(__3DS__)
++			    && !SMS3DS_FarPose(this, &mPosition.x, gpMarioPos ? &gpMarioPos->x : nullptr, mLiveFlag,
++			                       mEntryRadius, mMapCollisionManager != nullptr || hasMapCollision())
++#endif
++			) {
+ 				calcRootMatrix();
+ 				mMActor->calc();
+ #ifdef VERSION_GMSP01
