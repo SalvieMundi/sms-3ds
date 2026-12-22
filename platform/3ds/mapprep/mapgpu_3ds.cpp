@@ -223,6 +223,39 @@ bool uploadTex(const MapGpuLevel* L, uint32_t nLevels, bool wrapS, bool wrapT, C
 	return true;
 }
 
+// Where levels from..from + n - 1 of a pack entry lie in the pack (n 0: all from there), as uploadPack reads them
+bool packSpan(const TexprepPackEntry& e, int& from, int& n, int& tf, uint32_t& skip, uint32_t& bytes) {
+	const bool etc = e.alpha <= 1;
+	tf = etc ? (e.alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1) : int(e.quality & 0xFF);
+	if (tf < 0 || tf > PICA_TF_I4) return false;
+	const int levels = e.levels ? e.levels : 1;
+	if (from > levels - 1) from = levels - 1;
+	if (n <= 0 || from + n > levels) n = levels - from;
+	auto lvBytes = [&](int l) { return etc ? texprepLevelBytes(e.pw, e.ph, l, e.alpha) : texconvLevelBytes(tf, e.pw >> l, e.ph >> l); };
+	skip = etc ? 0 : uint32_t(sizeof(TexprepPlainHead)), bytes = 0;
+	for (int l = 0; l < from; l++) skip += lvBytes(l);
+	for (int l = from; l < from + n; l++) bytes += lvBytes(l);
+	return skip + bytes <= e.bytes;
+}
+// A stretch of the pack read in one go: a map's textures read in the pack's order, many to a read (each read
+// on the SD card costs ~9 ms however small: one a texture, 1,577 of them took 14 s for 29 MB)
+// (256 KB, taken from the heap only while a map's textures are read: the heap's margin for small things is
+// a few MB, and the maps' own work needs it)
+struct PackRun {
+	uint32_t off = 0, size = 0;
+	uint8_t* buf = nullptr;
+} s_run;
+constexpr uint32_t kRunMax = 256u << 10, kRunGap = 32u << 10;  // (a gap that small is read through: cheaper than a read)
+bool packBytes(uint32_t off, void* dst, uint32_t n) {
+	if (off >= s_run.off && off + uint64_t(n) <= uint64_t(s_run.off) + s_run.size) return memcpy(dst, &s_run.buf[off - s_run.off], n), true;
+	return fseek(s_pack, long(off), SEEK_SET) == 0 && fread(dst, 1, n, s_pack) == n;
+}
+void packRunRead(uint32_t off, uint32_t n) {
+	s_run.size = 0;
+	if (!s_run.buf) s_run.buf = (uint8_t*)malloc(kRunMax);
+	if (s_run.buf && n <= kRunMax && fseek(s_pack, long(off), SEEK_SET) == 0 && fread(s_run.buf, 1, n, s_pack) == n) s_run.off = off, s_run.size = n;
+}
+
 // A pack entry's levels from..from + n - 1 (n 0: all from there) onto the GPU as they are: no decoding or
 // tiling, a quarter to an eighth of RGBA8's bytes. VRAM first, the linear heap when full (L4 and I4 always:
 // the GPU breaks down reading 4-bit grey from VRAM).
@@ -243,7 +276,7 @@ bool uploadPack(const TexprepPackEntry& e, int from, int n, bool wrapS, bool wra
 	uint8_t* stage = (uint8_t*)linearAlloc(bytes);
 	if (!stage) return false;
 	const double t0 = nowMs();
-	const bool read = fseek(s_pack, long(e.offset + skip), SEEK_SET) == 0 && fread(stage, 1, bytes, s_pack) == bytes;
+	const bool read = packBytes(e.offset + skip, stage, bytes);
 	s_packMs += uint64_t(nowMs() - t0);
 	if (!read) { linearFree(stage); return false; }
 	C3D_TexInitParams p{};
@@ -490,6 +523,7 @@ bool mapGpuDraw(const MapGpuJob* J, MapGpuTimes* tm) {
 	const uint64_t b0 = s_texBytes;
 	uint64_t alphaBytes = 0, lv0Bytes = 0;  // (debug: the alpha test's level-0 copies; chains kept from level 0)
 	uint32_t skipped = 0;
+	std::vector<uint32_t> pend;  // the pack's textures to read
 	// the textures kept from the map before that this one takes; the rest let go before any is placed
 	std::vector<int32_t> packOf(J->nTexs, -1), hit(J->nTexs, -1);
 	for (CachedTex& c : s_cache) c.used = false;
@@ -517,9 +551,42 @@ bool mapGpuDraw(const MapGpuJob* J, MapGpuTimes* tm) {
 	for (uint32_t k = 0; k < J->nTexs; k++) {
 		const MapGpuTex& T = J->texs[k];
 		if (hit[k] >= 0) { tex[k] = s_cache[size_t(hit[k])].g, s_cacheHits++; continue; }
-		if (T.gx) {  // ready-made in the pack: the levels the map takes, and level 0 alone where alpha-tested
+		if (T.gx) {  // ready-made in the pack: read after the rest, in the pack's order (below)
+			if (packOf[k] < 0) texFailed++;
+			else pend.push_back(k);
+			continue;
+		}
+		if (!T.nLevels) continue;
+		if (!(tex[k].ok = uploadTex(T.levels, T.nLevels, T.wrapS, T.wrapT, tex[k].t))) texFailed++;
+		if (tex[k].ok && T.full && !(tex[k].fok = uploadTex(T.full, 1, T.wrapS, T.wrapT, tex[k].f))) texFailed++;
+		s_rgbaTex++;
+	}
+	{	// the pack's textures: where each one's bytes lie (the levels the map takes, and level 0 where alpha-tested),
+		// then in that order, a stretch of them read at a time
+		struct Op { uint32_t k, lo, hi; };
+		std::vector<Op> ops;
+		for (uint32_t k : pend) {
+			const MapGpuTex& T = J->texs[k];
+			const TexprepPackEntry& e = s_packIdx[size_t(packOf[k])];
+			int from = T.finest, n = 0, tf, f0 = 0, n0 = 1;
+			uint32_t skip, bytes, s0, b0;
+			uint32_t lo = e.offset, hi = e.offset + e.bytes;  // (unknown: the whole entry)
+			if (packSpan(e, from, n, tf, skip, bytes)) {
+				lo = e.offset + skip, hi = lo + bytes;
+				if (T.alphaTested && T.finest != 0 && packSpan(e, f0, n0, tf, s0, b0)) lo = std::min(lo, e.offset + s0), hi = std::max(hi, e.offset + s0 + b0);
+			}
+			ops.push_back({k, lo, hi});
+		}
+		std::sort(ops.begin(), ops.end(), [](const Op& a, const Op& b) { return a.lo < b.lo; });
+		for (size_t i = 0; i < ops.size(); i++) {
+			if (!(ops[i].lo >= s_run.off && ops[i].hi <= s_run.off + s_run.size)) {
+				uint32_t end = ops[i].hi;
+				for (size_t j = i + 1; j < ops.size() && ops[j].lo <= end + kRunGap && ops[j].hi - ops[i].lo <= kRunMax; j++) end = std::max(end, ops[j].hi);
+				packRunRead(ops[i].lo, end - ops[i].lo);
+			}
+			const uint32_t k = ops[i].k;
+			const MapGpuTex& T = J->texs[k];
 			const int32_t pe = packOf[k];
-			if (pe < 0) { texFailed++; continue; }
 			const TexprepPackEntry& e = s_packIdx[size_t(pe)];
 			const uint64_t bb = s_texBytes;
 			if (!(tex[k].ok = uploadPack(e, T.finest, 0, T.wrapS, T.wrapT, tex[k].t, tex[k].intensity))) texFailed++;
@@ -539,12 +606,9 @@ bool mapGpuDraw(const MapGpuJob* J, MapGpuTimes* tm) {
 				tex[k].cached = true;
 				s_cache.push_back(CachedTex{pe, T.finest, T.wrapS, T.wrapT, true, tex[k]});
 			}
-			continue;
 		}
-		if (!T.nLevels) continue;
-		if (!(tex[k].ok = uploadTex(T.levels, T.nLevels, T.wrapS, T.wrapT, tex[k].t))) texFailed++;
-		if (tex[k].ok && T.full && !(tex[k].fok = uploadTex(T.full, 1, T.wrapS, T.wrapT, tex[k].f))) texFailed++;
-		s_rgbaTex++;
+		s_run.size = 0;
+		free(s_run.buf), s_run.buf = nullptr;
 	}
 	tm->upload = uint32_t(nowMs() - t0);
 	if (texFailed) fprintf(stderr, "[3ds] mapgpu: %zu textures found no room\n", texFailed);
