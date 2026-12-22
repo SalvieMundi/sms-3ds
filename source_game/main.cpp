@@ -902,9 +902,10 @@ static const char kDefaultSettings[] =
     "# the GameCube shows it (top).\n"
     "hud_screen = bottom\n"
     "\n"
-    "# With the HUD on the bottom screen: redrawn only where it changed (changes, the default: the\n"
-    "# same picture for less work) or all of it every frame (always).\n"
-    "hud_redraw = changes\n"
+    "# With the HUD on the bottom screen: all of it redrawn every frame (always, the default) or only\n"
+    "# where it changed (changes: less work, but 224 KB less video memory for the stage, slower where\n"
+    "# that memory is short, such as Delfino Plaza).\n"
+    "hud_redraw = always\n"
     "\n"
     "# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour\n"
     "# steps) or exact (exact: 32 bits where 16 do not hold them).\n"
@@ -2706,7 +2707,11 @@ int main()
 			gfxSetDoubleBuffering(GFX_BOTTOM, true);
 			s_statusDraw = false;
 			GX3DS_SetHudScreen(1);
-			GX3DS_SetHudRedraw(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "always") == 0);
+			// hud_redraw: always by default. With the map under the HUD, "changes" needs the HUD's own layer
+			// and a redraw cache (224 KB of VRAM): console tour of 22 Dec, Delfino Plaza 3.4 ms faster
+			// without them (vertices kept in VRAM 44% -> 60% of what its draws read), the other stages
+			// 0.3-0.9 ms slower.
+			GX3DS_SetHudRedraw(!(setting_value(s_settingsPath, "hud_redraw", v, sizeof v) && strcmp(v, "changes") == 0));
 		} else {
 			consoleInit(GFX_BOTTOM, NULL);
 		}
