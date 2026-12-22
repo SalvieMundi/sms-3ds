@@ -1,6 +1,6 @@
 --- a/src/Strategic/liveactor.cpp	2026-12-22 11:39:04.612953365 -0500
-+++ b/src/Strategic/liveactor.cpp	2026-12-22 12:14:13.946435090 -0500
-@@ -1,4 +1,12 @@
++++ b/src/Strategic/liveactor.cpp	2026-12-22 12:41:35.350164139 -0500
+@@ -1,4 +1,16 @@
  #include <Strategic/LiveActor.hpp>
 +#if defined(__3DS__)
 +#include <Player/MarioAccess.hpp>
@@ -9,11 +9,15 @@
 +extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
 +                                int moving_collision);
 +static bool s_cullMoveDouble;
++// settings.txt far_pose (#195 D13, lossy): an actor on screen far from Mario posed (its animation and
++// skeleton calculated) on every other frame, its last pose kept between (main.cpp, SMS3DS_FarPose).
++extern "C" int SMS3DS_FarPose(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
++                              int moving_collision);
 +#endif
  #include <Strategic/ObjModel.hpp>
  #include <Strategic/question.hpp>
  #include <Strategic/Spine.hpp>
-@@ -331,6 +339,12 @@
+@@ -331,6 +343,12 @@
  	mAngularVelocity.zero();
  
  	control();
@@ -26,7 +30,7 @@
  	calcRideMomentum();
  	bind();
  
-@@ -398,8 +412,20 @@
+@@ -398,8 +416,20 @@
  	if (mLiveFlag & (LIVE_FLAG_UNK200 | LIVE_FLAG_DEAD))
  		return;
  
@@ -47,3 +51,17 @@
  
  	if (cue & CUE_CALC_ANIM)
  		updateAnmSound();
+@@ -432,7 +462,12 @@
+ 			requestShadow();
+ 
+ 		if (!(mLiveFlag & (LIVE_FLAG_HIDDEN | LIVE_FLAG_CLIPPED_OUT))) {
+-			if (cue & CUE_CALC_ANIM) {
++			if ((cue & CUE_CALC_ANIM)
++#if defined(__3DS__)
++			    && !SMS3DS_FarPose(this, &mPosition.x, gpMarioPos ? &gpMarioPos->x : nullptr, mLiveFlag,
++			                       mEntryRadius, mMapCollisionManager != nullptr || hasMapCollision())
++#endif
++			) {
+ 				calcRootMatrix();
+ 				mMActor->calc();
+ #ifdef VERSION_GMSP01

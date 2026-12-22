@@ -498,6 +498,36 @@ extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float*
 	return s_cullDoubled++, 2;
 }
 
+// settings.txt far_pose (#195 D13, lossy, off by default while it is tried): an actor on screen more
+// than far_pose_dist units from Mario (to its edge) is posed (its animation and skeleton calculated)
+// on every other frame, its last pose kept between; its view and draw still every frame (decomp patch
+// 3ds-0082). Left alone as far_move leaves them: outside free play, with collision, with no size.
+static bool s_farPose;
+static float s_farPoseDist2 = 3000.f * 3000.f;
+static u32 s_farPoseSeen, s_farPoseSkipped;
+static struct { const void* actor; u8 skipped; } s_poseTurn[2048];
+extern "C" int SMS3DS_FarPose(const void* actor, const float* pos, const float* mario, u32 liveFlag, float radius,
+                              int moving_collision)
+{
+	(void)liveFlag;
+	s_farPoseSeen++;
+	if (!s_farPose || !mario || !s_cullFreePlay || moving_collision || radius <= 0.f) return 0;
+	const float dx = pos[0] - mario[0], dy = pos[1] - mario[1], dz = pos[2] - mario[2];
+	const float d = __builtin_sqrtf(dx * dx + dy * dy + dz * dz) - radius;
+	if (d * d < s_farPoseDist2 || d <= 0.f) return 0;
+	const uint32_t h = uint32_t(uintptr_t(actor) >> 4);
+	for (uint32_t i = 0; i < 8; i++) {  // (its own turns, by its own poses: as cull_turn)
+		auto& e = s_poseTurn[(h + i) & 2047];
+		if (e.actor == actor || !e.actor) {
+			e.actor = actor;
+			e.skipped = !e.skipped;
+			if (e.skipped) s_farPoseSkipped++;
+			return e.skipped;
+		}
+	}
+	return 0;
+}
+
 extern "C" void SMS3DS_StageFrame(void)
 {
 	if (++s_cullFrames >= 300) {
@@ -508,12 +538,15 @@ extern "C" void SMS3DS_StageFrame(void)
 		        double(s_farSeen[0]) / s_cullFrames, double(s_farSeen[1]) / s_cullFrames, double(s_farSeen[2]) / s_cullFrames,
 		        double(s_farSeen[3]) / s_cullFrames, double(s_farSkipped) / s_cullFrames);
 		s_farSeen[0] = s_farSeen[1] = s_farSeen[2] = s_farSeen[3] = s_farSkipped = 0;
+		fprintf(stderr, "[3ds] far_pose: %.1f actors posed a frame, %.1f left out\n", double(s_farPoseSeen) / s_cullFrames,
+		        double(s_farPoseSkipped) / s_cullFrames);
+		s_farPoseSeen = s_farPoseSkipped = 0;
 		s_cullSeen = s_cullNever = s_cullCulled = s_cullSkipped = s_cullDoubled = s_cullFrames = 0;
 	}
 	s_cullFrame++;
 	{
 		const bool free = read_scene().mar_state == 4;
-		if (free != s_cullFreePlay) memset(s_cullTurn, 0, sizeof s_cullTurn);  // (stage changes pass through)
+		if (free != s_cullFreePlay) memset(s_cullTurn, 0, sizeof s_cullTurn), memset(s_poseTurn, 0, sizeof s_poseTurn);  // (stage changes pass through)
 		s_cullFreePlay = free;
 	}
 	{  // Mario, for the bottom screen's map: only in free play (none in a stage's opening or a cutscene)
@@ -1416,7 +1449,7 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "audio_update_interval", "debug_input", "draw_state_check",
+	"audio_cycle", "audio_thread", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
@@ -1722,6 +1755,11 @@ static void* game_thread(void*)
 		if (s_cullFar != 1.f || s_cullFarObjects != 1.f)
 			fprintf(stderr, "[3ds] actors culled past %.2f of the game's far distance, map objects past %.2f (cull_far, lossy)\n",
 			        double(s_cullFar), double(s_cullFarObjects));
+		s_farPose = setting_value(kSettingsPath, "far_pose", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		if (setting_value(kSettingsPath, "far_pose_dist", v, sizeof v)) s_farPoseDist2 = float(atof(v)) * float(atof(v));
+		if (s_farPose)
+			fprintf(stderr, "[3ds] actors on screen over %.0f units from Mario posed every other frame (far_pose, lossy)\n",
+			        double(__builtin_sqrtf(s_farPoseDist2)));
 		s_farMove = setting_value(kSettingsPath, "far_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "far_move_dist", v, sizeof v)) s_farMoveDist2 = float(atof(v)) * float(atof(v));
 		if (s_farMove)
