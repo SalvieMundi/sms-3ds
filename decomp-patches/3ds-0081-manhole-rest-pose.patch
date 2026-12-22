@@ -1,0 +1,19 @@
+--- a/src/MoveBG/MapObjTown.cpp	2026-12-22 02:13:59.281157589 -0500
++++ b/src/MoveBG/MapObjTown.cpp	2026-12-22 02:13:59.325093443 -0500
+@@ -167,7 +167,16 @@
+ 		frameCtrl->setFrame(79.0f);
+ 		frameCtrl->setRate(0.0f);
+ 		calcRootMatrix();
++#if defined(__3DS__)
++		// 3DS port: the model is calculated with its animation at frame 79, so
++		// the lid rests turned over (#237).  A bare model calc has no animation
++		// attached (MActor::calc attaches it only for its own call) and gives
++		// the lid's upright bind pose, and once the lid rests (rate 0, map flag
++		// 0x100) nothing calculates it again.
++		getMActor()->calc();
++#else
+ 		getModel()->calc();
++#endif
+ 		onMapObjFlag(MAP_OBJ_FLAG_UNK100);
+ 		return true;
+ 	}
