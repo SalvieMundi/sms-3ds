@@ -1,5 +1,5 @@
 --- a/src/MoveBG/Item.cpp	2026-12-19 20:42:44.598399552 -0500
-+++ b/src/MoveBG/Item.cpp	2026-12-21 21:51:13.386267122 -0500
++++ b/src/MoveBG/Item.cpp	2026-12-22 02:02:56.950853188 -0500
 @@ -1,5 +1,14 @@
 +#include <stdio.h>
  #include <MoveBG/Item.hpp>
@@ -15,7 +15,7 @@
  #include <Map/MapMirror.hpp>
  #include <Map/Map.hpp>
  #include <Map/MapData.hpp>
-@@ -981,8 +990,368 @@
+@@ -981,8 +990,376 @@
  	mMActor = result;
  }
  
@@ -127,6 +127,7 @@
 +// map read after the first frame).
 +extern "C" void* _ZTV10TRollBlock[];
 +extern "C" void* _ZTV10TWoodBlock[];
++extern "C" void* _ZTV11TNormalLift[];
 +extern "C" void* _ZTV8TManhole[];
 +extern "C" void* _ZTV16TMapObjTreeScale[];
 +extern "C" void* _ZTV10TBoxTelesa[];
@@ -250,6 +251,13 @@
 +		// (a tree in goop: small, its shapes hidden, until the goop is washed off and it grows back)
 +		if (!o || o->checkLiveFlag(LIVE_FLAG_DEAD | LIVE_FLAG_HIDDEN) ||
 +		    (vt == &_ZTV16TMapObjTreeScale[2] && o->mState == TMapObjTreeScale::STATE_SMALL)) {
++			r[3] = -1000.0f;
++			continue;
++		}
++		// a lift or a wooden or Yoshi-egg block faded away at its rail's end: put back at the start and left out
++		// of the drawing a while before it comes back (TNormalLift::perform), and off the map as long
++		if ((vt == &_ZTV10TWoodBlock[2] || vt == &_ZTV11TNormalLift[2]) && static_cast<const TNormalLift*>(o)->unk158 &&
++		    static_cast<const TNormalLift*>(o)->unk152) {
 +			r[3] = -1000.0f;
 +			continue;
 +		}
