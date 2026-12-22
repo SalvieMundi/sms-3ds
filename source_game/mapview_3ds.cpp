@@ -261,6 +261,7 @@ volatile bool s_live;         // free play has begun in this stage (its opening 
 volatile uint32_t s_fadeRgb;  // the screen's fade: its colour, and how far it covers (0 to 255)
 volatile int s_fadeCover;
 volatile uint32_t s_appFade;  // the application's fader: its colour, bit 24 while it goes out
+volatile bool s_movieStop;    // a full-screen movie began (SMS3DS_MapMovie): no map until the stage runs again
 float s_appCover;             // (render thread) the map's own fade toward it, 0 to 255
 uint64_t s_appAt;
 constexpr float kAppFadeMs = 333.f;  // its own cover jumps, so the map fades over this
@@ -709,6 +710,10 @@ int prepare() {
 	if (s_asked) LightEvent_Signal(&s_wake);
 	if (!s_wantSince) s_wantSince = now;
 	if (s_alpha > 0 || !missing || now - s_wantSince > kWaitMs) s_alpha = std::min(1.f, s_alpha + std::max(dt, 1.f) / kFadeMs);
+	// From a full-screen movie until the stage runs again (its loads between movies included) the map is
+	// not drawn, so the bottom screen is black: the stage's fade is not sent then, and its last one (the
+	// white after a shine) would have stayed over the map (#239).
+	if (s_movieStop) return changed(none);
 	if (s_alpha <= 0) return changed(none);
 	const uint32_t a = uint32_t(s_alpha * 255.f + 0.5f);
 	// a change of level: the old one under the new, which comes in over it
@@ -1063,7 +1068,11 @@ extern "C" void SMS3DS_MapStage(const char* arcName) {
 }
 
 // The game thread, each stage frame: the screen's fade
-extern "C" void SMS3DS_MapFade(uint32_t rgb, int cover, uint32_t appRgb) { s_fadeRgb = rgb & 0xFFFFFF, s_fadeCover = cover, s_appFade = appRgb; }
+extern "C" void SMS3DS_MapFade(uint32_t rgb, int cover, uint32_t appRgb) {
+	s_fadeRgb = rgb & 0xFFFFFF, s_fadeCover = cover, s_appFade = appRgb, s_movieStop = false;
+}
+// A full-screen movie begins (decomp patch 3ds-0056, TMovieDirector): the map stops until the stage's next frame.
+extern "C" void SMS3DS_MapMovie(void) { s_movieStop = true; }
 
 // The game thread, each frame of free play: where Mario is
 extern "C" void SMS3DS_MapMarkers(const float* xyz, const uint8_t* kind, int n) {
