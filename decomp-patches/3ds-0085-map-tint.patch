@@ -1,0 +1,27 @@
+--- a/src/GC2D/SunGlass.cpp
++++ b/src/GC2D/SunGlass.cpp
+@@ -121,6 +121,10 @@
+ 	GXEnd();
+ }
+ 
++#ifdef __3DS__
++// 3DS port (source_game/mapview_3ds.cpp): the bottom screen's map tinted as the picture is.
++extern "C" void SMS3DS_MapTint(const void* who, u32 rgba, int additive);
++#endif
+ void TSunGlass::perform(u32 cue, JDrama::TGraphics* graphics)
+ {
+ 	if ((cue & CUE_MOVE) && unk26 != 0) {
+@@ -132,8 +136,12 @@
+ 			unk26 = 0;
+ 	}
+ 
+-	if (cue & CUE_DRAW)
++	if (cue & CUE_DRAW) {
+ 		draw(graphics->getViewport(), unk14);
++#ifdef __3DS__
++		SMS3DS_MapTint(this, (u32)unk14, (unk1A & 2) != 0);
++#endif
++	}
+ }
+ 
+ // Both this and changeAlpha(u8*) are UNUSED at 0xa4 in the map, and this body

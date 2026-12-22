@@ -630,6 +630,8 @@ struct PaintState {
 	float px, py, k;  // the pan; the crossfade (1: none)
 	uint32_t a;       // the map's alpha, 0 to 255
 	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
+	uint32_t tint[4]; // the game's tints over its picture (TSunGlass, decomp patch 3ds-0085): 0xRRGGBBAA
+	int nTint;
 	int waterPat;     // the water's pattern (-1: none)
 	uint64_t waterMs; // its time (its scroll)
 	// each map's own stack over its blocks, [0] the one faded from, [1] the one shown: its goop (a
@@ -655,6 +657,15 @@ struct PaintState {
 	} st[2];
 };
 PaintState s_ps;
+// TSunGlass's tints (SMS3DS_MapTint), each object's latest; kept until the stage changes. Additive ones
+// (that brighten the picture) are not drawn: the map's draws only blend by alpha.
+struct Tint {
+	const void* who;
+	uint32_t rgba;
+};
+Tint s_tint[4];
+int s_nTint;
+bool s_tintAddSeen;
 int32_t s_sig[18];
 int prepare() {
 	s_ps.on = false;
@@ -738,6 +749,9 @@ int prepare() {
 	}
 	s_ps.on = true, s_ps.d = d, s_ps.drawLayer = s_drawLayer, s_ps.fromLayer = s_fromLayer;
 	s_ps.px = px, s_ps.py = py, s_ps.k = k, s_ps.a = a, s_ps.fade = fade;
+	s_ps.nTint = 0;
+	for (int i = 0; i < s_nTint; i++)
+		if (s_tint[i].rgba & 0xFF) s_ps.tint[s_ps.nTint++] = s_tint[i].rgba;
 	s_ps.waterMs = now, s_ps.waterPat = s_waterPatOk ? 0 : -1;
 	bool anyWater = false;
 	s_ps.st[0].nGoop = s_ps.st[0].nSpot = s_ps.st[1].nGoop = s_ps.st[1].nSpot = 0;
@@ -1005,6 +1019,12 @@ void paintNow() {
 				}
 			}
 		}
+		// the game's tint over its picture (lighter as shines are collected): over the map's world, under
+		// its markers
+		for (int i = 0; i < s_ps.nTint; i++) {
+			const uint32_t t = s_ps.tint[i];
+			quad(nullptr, 0, 0, kScreenW, kScreenH, (t & 0xFFFFFF00u) | (((t & 0xFF) * sa + 127) / 255));
+		}
 		markers(false);
 	};
 	// the level faded from (only while the two cross), then the one shown over it
@@ -1030,7 +1050,22 @@ void paintNow() {
 }  // namespace
 
 // The game thread, as a stage's scene archive is chosen ("dolpic9.szs"): its map read for the bottom screen
+extern "C" void SMS3DS_MapTint(const void* who, uint32_t rgba, int additive) {
+	if (additive) {
+		if (!s_tintAddSeen) s_tintAddSeen = true, fprintf(stderr, "[map] an additive tint (0x%08lX) left off the map\n", (unsigned long)rgba);
+		return;
+	}
+	int i = 0;
+	while (i < s_nTint && s_tint[i].who != who) i++;
+	if (i == s_nTint) {
+		if (s_nTint == 4) return;
+		s_nTint++;
+		fprintf(stderr, "[map] tint over the map: 0x%08lX\n", (unsigned long)rgba);
+	}
+	s_tint[i].who = who, s_tint[i].rgba = rgba;
+}
 extern "C" void SMS3DS_MapStage(const char* arcName) {
+	s_nTint = 0;
 	char scene[32] = {};
 	for (size_t i = 0; i + 1 < sizeof scene && arcName[i] && arcName[i] != '.'; i++) scene[i] = arcName[i];
 	s_bridgeHold = strncmp(scene, "monte", 5) == 0;
