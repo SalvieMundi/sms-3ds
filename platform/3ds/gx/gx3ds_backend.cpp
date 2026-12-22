@@ -4493,15 +4493,28 @@ static void tevSymImprove(TevSetup& tev, const bool pwhite[kMaxPairs], PicaState
 		tev.symUsed = true;
 		s_tevSymUsed++;
 	};
+	// A setup holding a register past 0-255 is never drawn translated on another draw's word: the
+	// translation clamps where GX does not, and a check can pass for one draw's colours and fail for
+	// the next ones' (#238: a Boo almost faded out passed with the clamp, and every Boo of its
+	// structure, the pink ones' 600 270 220 included, was then drawn clamped, washed out).
+	bool over = false;
+	for (int r = 0; r < 4; r++)
+		for (int c = 0; c < 4; c++) over |= in.reg[r][c] < 0 || in.reg[r][c] > 255;
 	const uint64_t key = tevStructKey(tev, pwhite);
 	auto it = s_tevSymChoice.find(key);
-	if (it != s_tevSymChoice.end()) {
-		if (it->second < 0) return;
-		if (tevSymCompileChoice(in, it->second, out)) {
-			adopt();
-			return;
-		}
+	const int known = it != s_tevSymChoice.end() ? it->second : -2;  // -2: none yet
+	if (known == -1 && !over) return;
+	if (known >= 0 && tevSymCompileChoice(in, known, out)) {
+		adopt();
+		return;
 	}
+	// A translation found good enough for a setup the structure's choice does not settle (registers
+	// past 0-255, or a variant that does not fit these colours) is kept for these exact registers.
+	uint64_t keyExact = key;
+	for (int r = 0; r < 4; r++)
+		for (int c = 0; c < 4; c++)
+			keyExact = (keyExact ^ (uint64_t(uint16_t(in.reg[r][c])) << 8 | in.konst[r][c])) * 1099511628211ull;
+	if ((over || known >= 0) && s_tevSymChoice.find(keyExact) != s_tevSymChoice.end()) return;
 	TevSymOut old;
 	memset(&old, 0, sizeof old);
 	memcpy(old.stage, st.stage, sizeof old.stage);
@@ -4525,8 +4538,10 @@ static void tevSymImprove(TevSetup& tev, const bool pwhite[kMaxPairs], PicaState
 			choice = -1;
 		}
 	}
+	// Kept for the structure: a compile's variant, or the translation for an in-range setup with no
+	// variant chosen yet; any other translation for these exact registers only.
 	if (s_tevSymChoice.size() >= 4096) s_tevSymChoice.clear();
-	s_tevSymChoice[key] = int8_t(choice);
+	s_tevSymChoice[choice < 0 && (over || known >= 0) ? keyExact : key] = int8_t(choice);
 }
 
 // THP movies (THPPlayer's THPGXYuv2RgbSetup) convert Y, U, V textures to RGB through signed,
