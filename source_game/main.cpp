@@ -100,7 +100,7 @@ extern "C" double SMS3DS_MovieFrameShape(void) { return s_frame43 ? 4.0 / 3.0 : 
 // ceilings; reverts: parts of this build put back as before, one window each; cache: the frame's
 // cache work three ways; fixed: the GPU's fixed work by part; gpusplit: the GPU's time by part (#210);
 // trades: quality trade-offs' ceilings).
-static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt;
+static int s_profAuto, s_profAutoQuit, s_quitAfter, s_timelineAt, s_timelineFrames;
 // profile_each_stage = on: the profile_auto run starts again in each stage (a stage_tour ranking
 // each stage's game-logic objects, #191), not only once.
 static bool s_profEachStage;
@@ -191,6 +191,7 @@ extern "C" int SMS3DS_HealthAlways(void) { return s_healthAlways; }
 extern "C" volatile int SMS3DS_SkipBox[5];
 volatile int SMS3DS_SkipBox[5];
 extern "C" int SMS3DS_TimelineOn, SMS3DS_ProfOn;  // prof_3ds.cpp: the frame timeline (autorun.txt timeline)
+extern "C" void SMS3DS_TimelineStart(int frames);
 extern "C" void SMS3DS_TimelineReport(void);
 // autorun.txt game_thread_core (profiling in Azahar, whose debugger stub reads fresh registers only
 // for the threads of its later cores): the game thread made on that core with threadCreate (as
@@ -2127,6 +2128,8 @@ static void* game_thread(void*)
 				fprintf(stderr, "[3ds] autorun.txt: %d scripted button presses, %d screenshots\n", s_nPress, s_nShot);
 		}
 		if (setting_value(kAutoPath, "timeline", v, sizeof v)) s_timelineAt = atoi(v);
+		// timeline_frames: the timeline for that many frames rather than until the next check
+		if (setting_value(kAutoPath, "timeline_frames", v, sizeof v)) s_timelineFrames = atoi(v);
 		if (setting_value(kAutoPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
 		if (setting_value(kAutoPath, "long_frame_ms", v, sizeof v)) GX3DS_SetLongFrameMs(atoi(v));
 		if (setting_value(kAutoPath, "draw_state_check", v, sizeof v)) {
@@ -3393,9 +3396,12 @@ int main()
 				static int timelineState;
 				if (s_timelineAt > 0 && timelineState == 0 && playSecs >= (unsigned)s_timelineAt && !SMS3DS_ProfOn) {
 					SMS3DS_ProfOn = 2;
-					SMS3DS_TimelineOn = 1;
+					if (s_timelineFrames > 0)
+						SMS3DS_TimelineStart(s_timelineFrames);
+					else
+						SMS3DS_TimelineOn = 1;
 					timelineState = 1;
-				} else if (timelineState == 1) {
+				} else if (timelineState == 1 && !(s_timelineFrames > 0 && SMS3DS_TimelineOn)) {
 					SMS3DS_TimelineOn = 0;
 					SMS3DS_ProfOn = 0;
 					SMS3DS_TimelineReport();

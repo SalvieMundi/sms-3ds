@@ -170,8 +170,12 @@ unsigned SMS3DS_ProfRunsDone;  // profile runs finished ("[prof] done"), for una
 // phase changes and frame-end waits and the GX and render threads' waits for work, stamped,
 // printed once by SMS3DS_TimelineReport. Who: 0 game phase (what: the phase), 1 GX thread waits,
 // 2 GX thread wakes, 3 render thread waits, 4 render thread wakes, 5 game thread waits at the frame
-// end, 6 game thread done waiting.
+// end, 6 game thread done waiting, 7 GX thread waits for the render thread (what: 0 its queue
+// full, 1 a frame ahead, 2 an arena reset), 8 done waiting. SMS3DS_TimelineStart(frames): the
+// timeline for that many frame ends (game thread waits), in a buffer made for it; it then stops
+// on its own (SMS3DS_TimelineOn back to 0).
 int SMS3DS_TimelineOn;
+extern "C" void SMS3DS_TimelineStart(int frames);
 void SMS3DS_TimelineEvent(int who, int what);
 void SMS3DS_TimelineReport(void);
 // The event watcher's name cache (decomp patch 3ds-0029): the name tree's changes so far, the
@@ -1883,25 +1887,44 @@ struct TlEv {
 	uint64_t t;
 	uint8_t who, what;
 };
-static TlEv s_tl[4096];
+static TlEv s_tlFixed[4096];
+static TlEv* s_tl = s_tlFixed;
+static uint32_t s_tlCap = 4096;
 static std::atomic<uint32_t> s_tlN{0};
+static std::atomic<int> s_tlFramesLeft{0};
+extern "C" void SMS3DS_TimelineStart(int frames) {
+	const uint32_t cap = uint32_t(frames) * 200u;  // (about 150 events a frame in a stage)
+	if (cap > s_tlCap) {
+		if (TlEv* p = (TlEv*)malloc(cap * sizeof(TlEv))) {  // (kept: one timeline a run)
+			s_tl = p;
+			s_tlCap = cap;
+		}
+	}
+	s_tlN.store(0);
+	s_tlFramesLeft.store(frames);
+	SMS3DS_TimelineOn = 1;
+}
 void SMS3DS_TimelineEvent(int who, int what) {
 	if (!SMS3DS_TimelineOn) return;
 	const uint32_t i = s_tlN.fetch_add(1, std::memory_order_relaxed);
-	if (i < 4096) s_tl[i] = TlEv{svcGetSystemTick(), uint8_t(who), uint8_t(what)};
+	if (i < s_tlCap) s_tl[i] = TlEv{svcGetSystemTick(), uint8_t(who), uint8_t(what)};
+	if (who == 6 && s_tlFramesLeft.load(std::memory_order_relaxed) > 0 && s_tlFramesLeft.fetch_sub(1) == 1)
+		SMS3DS_TimelineOn = 0;
 }
 void SMS3DS_TimelineReport(void) {
-	const uint32_t n = std::min<uint32_t>(s_tlN.load(), 4096);
+	const uint32_t n = std::min<uint32_t>(s_tlN.load(), s_tlCap);
 	if (!n) return;
 	std::sort(s_tl, s_tl + n, [](const TlEv& a, const TlEv& b) { return a.t < b.t; });
-	static const char* const kWho[7] = {"game phase", "GX thread waits", "GX thread wakes", "render thread waits",
+	static const char* const kWho[9] = {"game phase", "GX thread waits", "GX thread wakes", "render thread waits",
 	                                    "render thread wakes", "game thread waits at the frame end",
-	                                    "game thread done waiting"};
+	                                    "game thread done waiting", "GX thread waits for the render thread",
+	                                    "GX thread done waiting for the render thread"};
 	const uint64_t t0 = s_tl[0].t;
 	fprintf(stderr, "[tl] frame timeline, %lu events (ms from the first):\n", (unsigned long)n);
 	for (uint32_t i = 0; i < n; i++)
-		fprintf(stderr, "[tl] %8.3f %s%s%s\n", double(s_tl[i].t - t0) / kTicksPerMs, kWho[s_tl[i].who],
-		        s_tl[i].who == 0 ? " " : "", s_tl[i].who == 0 && s_tl[i].what < PHASES ? kPhaseName[s_tl[i].what] : "");
+		fprintf(stderr, "[tl] %8.3f %s%s%s%s\n", double(s_tl[i].t - t0) / kTicksPerMs, kWho[s_tl[i].who],
+		        s_tl[i].who == 0 ? " " : "", s_tl[i].who == 0 && s_tl[i].what < PHASES ? kPhaseName[s_tl[i].what] : "",
+		        s_tl[i].who == 7 ? (s_tl[i].what == 0 ? " (queue full)" : s_tl[i].what == 1 ? " (a frame ahead)" : " (arena reset)") : "");
 	s_tlN.store(0);
 }
 

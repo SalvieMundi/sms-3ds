@@ -9131,6 +9131,8 @@ void stateReset() { s_dAll = true; }
 template <class F>
 static void gameWaitFor(uint64_t& acc, F ready) {
 	if (ready()) return;
+	const int why = &acc == &s_gWait[0] ? 0 : &acc == &s_gWait[1] ? 1 : 2;
+	SMS3DS_TimelineEvent(7, why);
 	const uint64_t t0 = svcGetSystemTick();
 	for (;;) {
 		s_gSleeping.store(1);
@@ -9142,6 +9144,7 @@ static void gameWaitFor(uint64_t& acc, F ready) {
 	s_gSleeping.store(0);
 	const uint64_t dt = svcGetSystemTick() - t0;
 	acc += dt;
+	SMS3DS_TimelineEvent(8, why);
 	GX3DS_OursTicks += dt;  // not the front half's own time
 	GX3DS_GxWaitTicks += dt;
 }
