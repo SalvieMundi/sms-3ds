@@ -1,0 +1,25 @@
+--- a/src/System/MarDirectorDirect.cpp
++++ b/src/System/MarDirectorDirect.cpp
+@@ -4,6 +4,8 @@
+ // 3DS profiler (platform/3ds/prof_3ds.cpp): timed only during a profile run.
+ extern "C" int SMS3DS_ProfOn;
+ extern "C" void SMS3DS_ProfPhase(int phase);
++// 3DS port (#253): the GX stream's partly filled chunk handed to the GX thread now (gx_fifo.cpp).
++extern "C" void GXPC_StreamFlush(void);
+ #define SMS3DS_PROF_PHASE(p) do { if (SMS3DS_ProfOn) SMS3DS_ProfPhase(p); } while (0)
+ #else
+ #define SMS3DS_PROF_PHASE(p) do { } while (0)
+@@ -286,6 +288,13 @@
+ #endif
+ 			GXInvalidateTexAll();
+ 		}
++#ifdef __3DS__
++		// The frame's draws are all written: the last of them, in the GX stream's partly filled
++		// chunk, go to the GX thread now. Kept until the frame end, they waited there through the
++		// game's simulation (the GX thread idle), then held the game thread at the frame end's sync
++		// while the GX thread drew them (about 2 ms a frame, Noki Bay on a New 3DS).
++		GXPC_StreamFlush();
++#endif
+ 		SMS3DS_PROF_PHASE(13);  // change state
+ 		desiredAppState = ({ typedef __typeof__(changeState()) sms_mod_r_; void* sms_mod_t_ = SMS_MOD_SITE(0x80299D0C); sms_mod_t_ ? ((__typeof__(sms_mod_as_free(static_cast<sms_mod_r_ (TMarDirector::*)()>(&TMarDirector::changeState))))sms_mod_t_)(this) : changeState(); });
+ 		offFlag(DIRECTOR_FLAG_LAST_SIMULATION_TICK
