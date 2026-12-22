@@ -438,6 +438,12 @@ static bool s_farMove;
 static float s_farMoveDist2 = 3000.f * 3000.f;
 static u32 s_farSeen[4], s_farSkipped;  // (visible actors past 1000, 2000, 3000, 5000 units)
 static u32 s_cullFrame;
+// settings.txt cull_far and cull_far_objects (#195 C9, lossy, 1 by default while they are tried): the
+// far distance past which the game culls actors (neither posed nor drawn), times this; cull_far for
+// enemies, NPCs and other actors, cull_far_objects for map objects (decomp patch 3ds-0083). Bosses
+// keep their own. Below 1: distant actors vanish sooner.
+static float s_cullFar = 1.f, s_cullFarObjects = 1.f;
+extern "C" float SMS3DS_CullFar(int kind) { return kind == 2 ? s_cullFarObjects : s_cullFar; }
 static bool s_cullFreePlay;  // (free play only: in an intro or a cutscene the camera is not near Mario)
 // Each actor's own turn: the one it took at its last move (1 doubled: the next is left out). By its
 // own moves, not the frame's parity: an actor moved only every other frame (some are) would else get
@@ -468,6 +474,7 @@ extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float*
 {
 	s_cullSeen++;
 	if (!(liveFlag & 0x100)) s_cullNever++;
+	if (liveFlag & 0x4) s_cullCulled++;
 	// radius 0: no size to judge its edge by, and some such actors are big (Bowser's bath, which keeps
 	// its collision in a list of its own that neither check sees: Mario fell through it, 22 Dec).
 	if (!mario || !s_cullFreePlay || moving_collision || radius <= 0.f) return 0;
@@ -485,7 +492,6 @@ extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float*
 		if (how == 1) s_farSkipped++;
 		return how;
 	}
-	s_cullCulled++;
 	if (!s_cullMove || d2 < s_cullMoveDist2) return 0;
 	const int how = cull_turn(actor);
 	if (how == 1) return s_cullSkipped++, 1;
@@ -1410,7 +1416,7 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "audio_update_interval", "debug_input", "draw_state_check",
+	"audio_cycle", "audio_thread", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "far_move", "far_move_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
@@ -1711,6 +1717,11 @@ static void* game_thread(void*)
 		else fprintf(stderr, "[3ds] tiny animated objects: all drawn (tiny_skinned = 0)\n");
 		s_cullMove = setting_value(kSettingsPath, "cull_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "cull_move_dist", v, sizeof v)) s_cullMoveDist2 = float(atof(v)) * float(atof(v));
+		if (setting_value(kSettingsPath, "cull_far", v, sizeof v)) s_cullFar = float(atof(v));  // lossy (#195)
+		if (setting_value(kSettingsPath, "cull_far_objects", v, sizeof v)) s_cullFarObjects = float(atof(v));
+		if (s_cullFar != 1.f || s_cullFarObjects != 1.f)
+			fprintf(stderr, "[3ds] actors culled past %.2f of the game's far distance, map objects past %.2f (cull_far, lossy)\n",
+			        double(s_cullFar), double(s_cullFarObjects));
 		s_farMove = setting_value(kSettingsPath, "far_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "far_move_dist", v, sizeof v)) s_farMoveDist2 = float(atof(v)) * float(atof(v));
 		if (s_farMove)
