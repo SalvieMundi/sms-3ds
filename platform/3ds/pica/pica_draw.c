@@ -2776,6 +2776,9 @@ static void ovl_frame_end(void)
 	}
 	s_leftSent = 0;
 	/* (s_oneCopy) both pictures, into the buffer neither screen shows, in one transfer */
+	/* (out of step, after a stereo frame: the bottom keeps its picture a frame, and the top's lands in the
+	 * buffer the bottom shows, so the two show the same one from the next frame) */
+	if (s_oneCopy && s_top->used && s_bot->used && s_scrShown != 2 && s_scrShown != s_botBuf) s_bot->used = false;
 	if (s_oneCopy && s_top->used && s_bot->used && s_scrShown == s_botBuf) {
 		const int b = s_scrShown == 0 ? 1 : 0;
 		s_top->used = s_bot->used = false;
