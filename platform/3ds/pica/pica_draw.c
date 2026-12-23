@@ -531,8 +531,8 @@ int pica_init(void)
 		s_queue = q->entries && q->maxEntries == 32 && q->numEntries <= q->maxEntries ? q : NULL;
 		if (!s_queue) fprintf(stderr, "[pica] citro3d queue not as expected: no mid-frame GPU submission\n");
 	}
-	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn at %ux%u (render_size) in a %dx%d texture -> top screen "
-	        "400x240 %s (aspect), rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, s_efbW, s_efbH, EFB_TEX_W, EFB_TEX_H,
+	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn at %ux%u (render_size) in a %dx%d texture (stored sideways, %dx%d) -> top screen "
+	        "400x240 %s (aspect), rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, s_efbW, s_efbH, EFB_TEX_W, EFB_TEX_H, EFB_TEX_H, EFB_TEX_W,
 	        s_aspect43 ? "4:3, pillarboxed" : "stretched", (unsigned)(VTX_RING_BYTES >> 10), IDX_RING_BYTES >> 10);
 	return 1;
 fail:
