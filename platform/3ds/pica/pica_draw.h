@@ -481,6 +481,7 @@ void pica_set_stereo(int on);
 /* The top screen's framebuffers in VRAM (#210; before pica_init): two, 562 KB (0: libctru's, in
  * FCRAM); pica_screen_vram: whether they were taken. */
 void pica_set_screen_vram(int on);
+void pica_set_screen_copy_one(int on);
 int pica_screen_vram(void);
 int pica_stereo_ready(void);
 float pica_slider_3d(void); /* the 3D slider, 0 to 1 (osGet3DSliderState) */
