@@ -1660,11 +1660,20 @@ static size_t pfRelief(size_t want) {
 	if (!l.owns_lock() || s_pfSets.empty()) return 0;
 	const size_t goal = want + (512u << 10), before = pfHeldLocked();
 	size_t held = pfFreeTakenLocked(before, 0);
-	while (!s_pfSets.empty() && pica_linear_free() < goal) {
-		held -= s_pfSets.front()->bytes;
-		pfFreeSet(s_pfSets.front());
-		s_pfSets.erase(s_pfSets.begin());
-	}
+	// whole sets, oldest first, the shared ones (game_6: the HUD, mario, common) last: they were read at
+	// boot, so they are the oldest, but the next stage needs them again (Noki Bay's landing read the HUD's
+	// textures one at a time after a stage load gave its set away, #250)
+	for (int shared = 0; shared < 2; shared++)
+		for (size_t i = 0; i < s_pfSets.size() && pica_linear_free() < goal;) {
+			PrefetchSet* s = s_pfSets[i];
+			if (s->shared != bool(shared)) {
+				i++;
+				continue;
+			}
+			held -= s->bytes;
+			pfFreeSet(s);
+			s_pfSets.erase(s_pfSets.begin() + long(i));
+		}
 	s_pfRelief++;
 	s_pfReliefKB += uint32_t((before - held) >> 10);
 	return before - held;
