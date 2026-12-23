@@ -41,6 +41,12 @@ static uint32_t s_vringBytes = 3584u << 10;
  * the rotated top screen as one quad. */
 #define EFB_TEX_W 512
 #define EFB_TEX_H 256
+/* The EFB texture is stored sideways (#218): EFB_TEX_H texels wide, EFB_TEX_W rows, the picture's
+ * columns along its rows. A texture's memory runs its rows last first, so the rows past the
+ * picture's last column (400 of 512 at render_size 400x240) are the first bytes of its memory,
+ * which can be lent out on stages that never draw there. The EFB's texel (u across the picture,
+ * v up from its bottom row, as pica_efb_uv lays it) is the texture's column EFB_TEX_H - v and row
+ * u: a quarter turn, so triangles keep their facing. */
 
 static int s_ready, s_failed, s_in_frame;
 void pica_set_big_ring(int on) { if (!s_ready) s_vringBytes = (on ? 5120u : 3584u) << 10; }
@@ -155,6 +161,14 @@ float pica_slider_3d(void) { return s_sliderForced >= 0.0f ? s_sliderForced : os
 void pica_set_hud_cache(int on) { if (!s_ready) s_botCacheWanted = on != 0; }
 static inline C3D_RenderTarget* game_rt(void) { return s_botOn ? (s_hudLayer ? s_hudRT : s_bot) : s_efb; }
 static C3D_Tex s_efbTex;
+/* The EFB's spare rows (#218, see efb_spare_alloc): */
+static uint8_t* s_spareAt[2];   /* colour, depth: the stretches' starts (the buffers' starts) */
+static uint32_t s_spareBytes;   /* each stretch's size (0: none, render_size as wide as the EFB) */
+static uint32_t s_spareRows;    /* the rows they are (picture columns from EFB_TEX_W - s_spareRows on) */
+static int s_spareLend;         /* lent now: no map pass of this stage has needed the rows */
+static int s_spareKept;         /* a map pass of this stage needed them: not lent until the next stage */
+static uint32_t s_spareFrom;    /* lent from this frame on (efb_spare_frame) */
+#define SPARE_WAIT 120          /* frames into a stage before they are lent */
 static DVLB_s* s_dvlb;
 static shaderProgram_s s_prog;
 /* Vertex shader uniforms (shaders/gx_pass.v.pica) and the vertex mode they are set up for. */
@@ -184,8 +198,14 @@ static void efb_proj_make(void)
 {
 	if (s_botOn) /* the bottom screen, rotated as the top one's present pass draws it */
 		Mtx_OrthoTilt(&s_projEfb, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
-	else
+	else {
+		/* Upright, then turned onto the sideways texture: clip x from the upright clip y (the
+		 * viewport's columns run against the picture's rows), clip y from its clip x. */
 		Mtx_Ortho(&s_projEfb, 0.0f, efb_vw() / efb_kx(), efb_vh() / efb_ky(), 0.0f, 0.0f, 1.0f, true);
+		const C3D_FVec r0 = s_projEfb.r[0], r1 = s_projEfb.r[1];
+		s_projEfb.r[0] = FVec4_Scale(r1, -1.0f);
+		s_projEfb.r[1] = r0;
+	}
 	s_projEfb.r[2].x = 0.0f;
 	s_projEfb.r[2].y = 0.0f;
 	s_projEfb.r[2].z = 1.0f;
@@ -434,16 +454,35 @@ int pica_init(void)
 	for (int i = 0; i < C3D_FVUNIF_COUNT; i++) C3D_FVUnifSet(GPU_VERTEX_SHADER, i, 0.0f, 0.0f, 0.0f, 0.0f);
 	s_projShader = s_projWanted && s_uTQ >= 0 && s_uTQ1 >= 0;
 
-	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_W, EFB_TEX_H, GPU_RGBA8)) goto fail;
+	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_H, EFB_TEX_W, GPU_RGBA8)) goto fail;
 	s_efb = C3D_RenderTargetCreateFromTex(&s_efbTex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
 	if (!s_efb) goto fail;
 	/* Its depth buffer read as a texture (Z copies): D24S8 texels are laid out as RGBA8 ones. */
 	memset(&s_efbDepthTex, 0, sizeof s_efbDepthTex);
 	s_efbDepthTex.data = s_efb->frameBuf.depthBuf;
+	/* The spare rows (s_spareAt): whole 8-row tiles past the picture's last column. */
+	s_spareRows = (uint32_t)(EFB_TEX_W - s_efbW) & ~7u;
+	s_spareBytes = s_spareRows * EFB_TEX_H * 4u;
+	s_spareAt[0] = (uint8_t*)s_efbTex.data;
+	s_spareAt[1] = (uint8_t*)s_efb->frameBuf.depthBuf;
+	{
+		/* Not the depth buffer's in Azahar: it keeps the depth buffer as a surface of its own and
+		 * writes all of it back to emulated VRAM, rows never drawn included, each 24-bit depth
+		 * through a float (vertex bytes there came back a unit off: the segment self-check, 22 Dec,
+		 * where the console's found nothing in 900 checks). Citra's descendants answer this call. */
+		s64 emu = 0;
+		if (R_SUCCEEDED(svcGetSystemInfo(&emu, 0x20000, 0)) && emu) s_spareAt[1] = NULL;
+	}
+	if (!s_efbTex.data || !s_efb->frameBuf.depthBuf) s_spareBytes = 0;
+	s_spareLend = 0;
+	s_spareFrom = SPARE_WAIT;
+	fprintf(stderr, "[pica] the EFB's spare rows: %lu, %lu KB at %p (colour) and %p (depth%s), lent to resident vertices\n",
+	        (unsigned long)s_spareRows, (unsigned long)(s_spareBytes >> 10), (void*)s_spareAt[0], (void*)s_spareAt[1],
+	        s_spareAt[1] ? "" : ": not in an emulator");
 	s_efbDepthTex.fmt = GPU_RGBA8;
 	s_efbDepthTex.size = EFB_TEX_W * EFB_TEX_H * 4;
-	s_efbDepthTex.width = EFB_TEX_W;
-	s_efbDepthTex.height = EFB_TEX_H;
+	s_efbDepthTex.width = EFB_TEX_H;
+	s_efbDepthTex.height = EFB_TEX_W;
 	s_efbDepthTex.param = GPU_TEXTURE_MAG_FILTER(GPU_NEAREST) | GPU_TEXTURE_MIN_FILTER(GPU_NEAREST) |
 	                      GPU_TEXTURE_WRAP_S(GPU_CLAMP_TO_EDGE) | GPU_TEXTURE_WRAP_T(GPU_CLAMP_TO_EDGE);
 	C3D_TexSetFilter(&s_efbTex, GPU_LINEAR, GPU_LINEAR);
@@ -497,8 +536,8 @@ int pica_init(void)
 		s_queue = q->entries && q->maxEntries == 32 && q->numEntries <= q->maxEntries ? q : NULL;
 		if (!s_queue) fprintf(stderr, "[pica] citro3d queue not as expected: no mid-frame GPU submission\n");
 	}
-	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn at %ux%u (render_size) in a %dx%d texture -> top screen "
-	        "400x240 %s (aspect), rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, s_efbW, s_efbH, EFB_TEX_W, EFB_TEX_H,
+	fprintf(stderr, "[pica] citro3d ready: EFB %dx%d drawn at %ux%u (render_size) in a %dx%d texture (stored sideways, %dx%d) -> top screen "
+	        "400x240 %s (aspect), rings %u+%u KB x2\n", PICA_EFB_WIDTH, PICA_EFB_HEIGHT, s_efbW, s_efbH, EFB_TEX_W, EFB_TEX_H, EFB_TEX_H, EFB_TEX_W,
 	        s_aspect43 ? "4:3, pillarboxed" : "stretched", (unsigned)(VTX_RING_BYTES >> 10), IDX_RING_BYTES >> 10);
 	return 1;
 fail:
@@ -845,11 +884,102 @@ static int pool_find(const void* p)
 	}
 	return -1;
 }
+/* The EFB's spare rows (#218): stored sideways, the EFB's colour and depth buffers each start with
+ * the rows past the picture's last column (112 rows, 112 KB each, at render_size 400x240). Nothing
+ * draws there but a map pass wider than the picture (Ricco Harbor's, Pianta Village's and Delfino
+ * Airstrip's goop maps), so until a stage draws one they are lent to copies of resident vertices,
+ * and only to them: segments come and go whole, where textures would leave the stretch in pieces.
+ * Lent only once a stage has drawn SPARE_WAIT frames without such a pass: the stages that have one
+ * draw it each frame from the start, and keep their vertex copies where they would be without the
+ * rows. Lent from the start, the copies were laid out around them, and when a map pass took them
+ * back a few seconds in, the larger ones found no gap left in the pool (Sirena Beach: 1845 KB of
+ * copies, then 954 KB for good, where it held 1316 KB without the lending; console, 22 Dec).
+ * Taken back at that map pass all the same (efb_spare_take), should one come later: the segments
+ * there go back to FCRAM at once, and the GPU, running its commands in order, has read them for
+ * every draw queued before the pass writes there. The EFB's clears leave the lent rows alone
+ * (efb_clear). */
+static uint32_t s_spareUsed, s_spareTakes; /* (for [perf]) bytes lent now; take-backs so far */
+#define SPARE_BLKS 96
+typedef struct {
+	uint8_t* p;
+	uint32_t size;
+} SpareBlk;
+static SpareBlk s_spareBlk[SPARE_BLKS]; /* by address */
+static int s_nSpareBlk;
+static int efb_spare_has(const void* p)
+{
+	const uint8_t* q = (const uint8_t*)p;
+	for (int r = 0; r < 2; r++)
+		if (s_spareAt[r] && q >= s_spareAt[r] && q < s_spareAt[r] + s_spareBytes) return 1;
+	return 0;
+}
+static void* efb_spare_alloc(uint32_t size)
+{
+	if (!s_spareLend || !s_spareBytes || s_nSpareBlk >= SPARE_BLKS) return NULL;
+	for (int r = 0; r < 2; r++) {
+		uint8_t* at = s_spareAt[r];
+		if (!at) continue;
+		uint8_t* const end = at + s_spareBytes;
+		int i = 0;
+		while (i < s_nSpareBlk && s_spareBlk[i].p < at) i++;
+		for (;; i++) {
+			uint8_t* lim = i < s_nSpareBlk && s_spareBlk[i].p < end ? s_spareBlk[i].p : end;
+			if ((uint32_t)(lim - at) >= size) {
+				memmove(&s_spareBlk[i + 1], &s_spareBlk[i], sizeof(SpareBlk) * (size_t)(s_nSpareBlk - i));
+				s_spareBlk[i] = (SpareBlk){at, size};
+				s_nSpareBlk++;
+				s_spareUsed += size;
+				return at;
+			}
+			if (lim == end) break;
+			at = s_spareBlk[i].p + s_spareBlk[i].size;
+		}
+	}
+	return NULL;
+}
+static int efb_spare_free(const void* p)
+{
+	for (int i = 0; i < s_nSpareBlk; i++)
+		if (s_spareBlk[i].p == (const uint8_t*)p) {
+			s_spareUsed -= s_spareBlk[i].size;
+			memmove(&s_spareBlk[i], &s_spareBlk[i + 1], sizeof(SpareBlk) * (size_t)(s_nSpareBlk - i - 1));
+			s_nSpareBlk--;
+			return 1;
+		}
+	return 0;
+}
+/* The EFB cleared: all of it, or, while its spare rows are lent, the rest (each buffer's memory from
+ * the end of those rows: citro3d's clear fills from colorBuf over width x height texels). */
+static void efb_clear(void)
+{
+	C3D_FrameBuf* fb = &s_efb->frameBuf;
+	if (!s_spareLend || !s_spareBytes) {
+		C3D_RenderTargetClear(s_efb, C3D_CLEAR_ALL, s_clear_rgba, s_clear_depth);
+		return;
+	}
+	void *c = fb->colorBuf, *d = fb->depthBuf;
+	const u16 h = fb->height;
+	fb->colorBuf = (u8*)c + s_spareBytes;
+	fb->depthBuf = (u8*)d + s_spareBytes;
+	fb->height = (u16)(h - s_spareRows);
+	C3D_RenderTargetClear(s_efb, C3D_CLEAR_ALL, s_clear_rgba, s_clear_depth);
+	fb->colorBuf = c, fb->depthBuf = d, fb->height = h;
+}
+
+static void efb_spare_take(void);
+void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB, uint32_t* takes)
+{
+	*lentKB = s_spareLend ? ((s_spareAt[0] != NULL) + (s_spareAt[1] != NULL)) * s_spareBytes >> 10 : 0;
+	*usedKB = s_spareUsed >> 10;
+	*takes = s_spareTakes;
+}
+
 /* The entries for the memory between the pool's pieces are never freed. An EFB copy's own memory from
  * libctru, at the start of that memory, once freed such an entry: textures were then given the EFB-copy
  * arena's VRAM, and palm leaves and HUD icons drawn blank in Bianco Hills (Azahar). */
 static void pool_free(void* p)
 {
+	if (efb_spare_free(p)) return;
 	const int i = pool_find(p);
 	if (i < 0 || (s_pent[i].copy == 1 && !s_pent[i].t)) return;
 	s_poolUsed -= s_pent[i].size;
@@ -1027,7 +1157,7 @@ static uint32_t s_moveFrame;
 static void vram_make_room_moving(PicaTex* t, uint32_t h, int withVtx)
 {
 	if (withVtx) {
-		if (!h || !s_vmBytes || s_poolSize - s_poolUsed + s_vmBytes < pool_round(t->vslot) + copy_reserve()) return;
+		if (!h || s_vmBytes <= s_spareUsed || s_poolSize - s_poolUsed + s_vmBytes - s_spareUsed < pool_round(t->vslot) + copy_reserve()) return;
 	} else if (s_moveFrame && s_frameNo - s_moveFrame < 60) {
 		return;
 	}
@@ -1438,8 +1568,9 @@ static int vm_seg_drop(int si)
 {
 	VSeg* g = &s_vs[si];
 	if (g->pg < 0) return 1;
-	if (s_nvlater[0] >= VRAM_LATER) return 0;
-	s_vlater[0][s_nvlater[0]++] = g->vram;
+	if (s_nvlater[0] < VRAM_LATER) s_vlater[0][s_nvlater[0]++] = g->vram;
+	else if (!s_spareLend && efb_spare_has(g->vram)) efb_spare_free(g->vram); /* (taken back: efb_spare_take) */
+	else return 0;
 	VPage* p = &s_vp[g->pg];
 	for (int16_t* at = &p->first; *at >= 0; at = &s_vs[*at].next)
 		if (*at == si) {
@@ -1659,7 +1790,7 @@ static void vm_check(void)
 		if (g->pg < 0 || g->hi - g->lo > VM_CHECK_BYTES || !ovl_queue_room()) continue;
 		g->checked = 1;
 		const int pe = pool_find(g->vram);
-		if (pe < 0 || s_pent[pe].copy != 2 || s_pent[pe].size != g->size)
+		if (!efb_spare_has(g->vram) && (pe < 0 || s_pent[pe].copy != 2 || s_pent[pe].size != g->size))
 			fprintf(stderr, "[vmcheck] segment %d at %p: pool entry %d (copy %d, size %lu vs %lu)\n", si, (void*)g->vram, pe,
 			        pe >= 0 ? s_pent[pe].copy : -1, pe >= 0 ? (unsigned long)s_pent[pe].size : 0, (unsigned long)g->size);
 		GX_TextureCopy((u32*)g->vram, 0, (u32*)s_vmCheckBuf, 0, (g->hi - g->lo + 15) & ~15u, 8);
@@ -1674,9 +1805,11 @@ static void vm_check(void)
 	}
 }
 /* At a frame start, in the frame (its copies run before its draws). */
+static void efb_spare_frame(void);
 static void vm_frame(void)
 {
 	if (!s_pool || !s_ovl) return;
+	efb_spare_frame();
 	if (!s_vmReady) { /* (pg -1: a free slot) */
 		for (int i = 0; i < VM_SEGS; i++) s_vs[i].pg = -1;
 		s_vmReady = 1;
@@ -1717,14 +1850,19 @@ static void vm_frame(void)
 		if (k->seg >= 0 || k->pg < 0 || !k->heat) continue;
 		const VPage* p = &s_vp[k->pg];
 		const uint32_t bytes = (k->hi - k->lo + 15) & ~15u, size = pool_round(bytes);
-		if (s_poolSize - s_poolUsed < size + VM_MARGIN + copy_reserve()) {
+		/* The EFB's spare rows first (efb_spare_alloc), then the pool. */
+		uint8_t* v = (uint8_t*)efb_spare_alloc(size);
+		if (!v && s_poolSize - s_poolUsed < size + VM_MARGIN + copy_reserve()) {
 			s_vmNoRoom++;
 			continue; /* (a smaller one may fit) */
 		}
 		int si = 0;
 		while (si < VM_SEGS && s_vs[si].pg >= 0) si++;
-		if (si == VM_SEGS) break;
-		uint8_t* v = (uint8_t*)pool_last_fit(bytes, NULL, 2, lo, hi);
+		if (si == VM_SEGS) {
+			if (v) efb_spare_free(v);
+			break;
+		}
+		if (!v) v = (uint8_t*)pool_last_fit(bytes, NULL, 2, lo, hi);
 		if (!v) continue;
 		/* The GPU reads from the segment's base, k->lo bytes before it: inside VRAM (from 0x1F000000). */
 		if ((uintptr_t)v - 0x1F000000u < k->lo) {
@@ -2475,7 +2613,7 @@ static void shot_save(int id)
 	const C3D_Tex* t = &s_efbTex;
 	/* The drawn part only (render_size): the first columns, and the rows ending at the texture's
 	 * last row in memory (the EFB's bottom). */
-	const int tw = t->width, w = s_efbW, h = s_efbH, row0 = t->height - s_efbH;
+	const int tw = t->width, w = s_efbW, h = s_efbH, col0 = EFB_TEX_H - s_efbH; /* (sideways) */
 	char path[48];
 	snprintf(path, sizeof path, "sdmc:/sms/shot-%d.ppm", id);
 	FILE* f = fopen(path, "wb");
@@ -2484,11 +2622,12 @@ static void shot_save(int id)
 	const uint8_t* src = (const uint8_t*)t->data;
 	uint8_t* row = (uint8_t*)malloc((size_t)w * 3);
 	for (int y = 0; row && y < h; y++) {
-		const int r = row0 + y;
+		const int c = col0 + y;
 		for (int x = 0; x < w; x++) {
-			const int ix = x & 7, iy = r & 7;
+			const int r = EFB_TEX_W - 1 - x; /* (memory rows from the texture's top) */
+			const int ix = c & 7, iy = r & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint8_t* p = src + (((size_t)(r >> 3) * (tw >> 3) + (x >> 3)) * 64 + m) * 4; /* A B G R */
+			const uint8_t* p = src + (((size_t)(r >> 3) * (tw >> 3) + (c >> 3)) * 64 + m) * 4; /* A B G R */
 			row[x * 3] = p[3];
 			row[x * 3 + 1] = p[2];
 			row[x * 3 + 2] = p[1];
@@ -2659,7 +2798,8 @@ static void draw_on(C3D_RenderTarget* t)
 		C3D_SetFrameBuf(&t->frameBuf);
 		C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
 	}
-	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) C3D_SetViewport(0, 0, efb_vw(), efb_vh());
+	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) /* (sideways) */
+		C3D_SetViewport(EFB_TEX_H - efb_vh(), 0, efb_vh(), efb_vw());
 	if (t == s_hudRT && t) C3D_SetViewport(0, 0, 240, 320); /* (the bottom screen's picture in its corner) */
 	/* The other targets have no stencil (PicaState.stencil): nothing drawn there tests a mark. */
 	if (t != s_efb) {
@@ -2745,7 +2885,7 @@ static int frame_begin_ex(u8 flags)
 	s_last_valid = 0;
 	if (s_clear_pending) {
 		if (!test_skips(SKIP_FILL)) {
-			C3D_RenderTargetClear(s_efb, C3D_CLEAR_ALL, s_clear_rgba, s_clear_depth);
+			efb_clear();
 			s_fx[FX_FILL]++;
 		}
 		s_clear_pending = 0;
@@ -3614,10 +3754,10 @@ static void apply_state(const PicaState* st, uint32_t same)
 			const float eb = ceilf(top - st->sc_y1 * ky - 0.5f), et = ceilf(top - st->sc_y0 * ky - 0.5f);
 			const u32 l = el < 0.0f ? 0 : (u32)el, b = eb < 0.0f ? 0 : (u32)eb;
 			const u32 r = er < (float)l ? l : (u32)er, t = et < (float)b ? b : (u32)et;
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, l, b, r, t);
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, EFB_TEX_H - t, l, EFB_TEX_H - b, r); /* (sideways) */
 		} else if (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H) {
 			/* Kept to the drawn part: the texels around it are read by filtering at its edges. */
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, efb_vw(), efb_vh());
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, EFB_TEX_H - efb_vh(), 0, EFB_TEX_H, efb_vw()); /* (sideways) */
 		} else {
 			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 		}
@@ -3692,7 +3832,7 @@ void pica_clear(uint32_t rgba, uint32_t depth24)
 	s_clear_rgba = rgba;
 	s_clear_depth = 0xFFFFFF - (depth24 & 0xFFFFFF);
 	if (s_in_frame) {
-		C3D_RenderTargetClear(s_efb, C3D_CLEAR_ALL, s_clear_rgba, s_clear_depth);
+		efb_clear();
 		draw_on(game_rt());
 		s_last_valid = 0;
 		gpu_check("EFB clear", NULL, 0, NULL);
@@ -3765,6 +3905,7 @@ void pica_efb_map_pass(float right, float bottom)
 	/* Texel for texel where the texture has room, else as fine as it has. */
 	const float kx = right > 0.0f ? fminf(1.0f, EFB_TEX_W / right) : 0.0f;
 	const float ky = bottom > 0.0f ? fminf(1.0f, EFB_TEX_H / bottom) : 0.0f;
+	if (kx > 0.0f && ky > 0.0f && right * kx > (float)(EFB_TEX_W - s_spareRows)) efb_spare_take();
 	if (kx == s_mapKx && ky == s_mapKy) return;
 	s_mapKx = kx > 0.0f && ky > 0.0f ? kx : 0.0f;
 	s_mapKy = kx > 0.0f && ky > 0.0f ? ky : 0.0f;
@@ -4037,8 +4178,10 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 
 void pica_efb_uv(float x, float y, float* s, float* t)
 {
-	*s = x * efb_kx() * (1.0f / EFB_TEX_W);
-	*t = (efb_top() - y * efb_ky()) * (1.0f / EFB_TEX_H);
+	/* u across the picture, v up from its bottom row; stored sideways (EFB_TEX_H) */
+	const float u = x * efb_kx(), v = efb_top() - y * efb_ky();
+	*s = (EFB_TEX_H - v) * (1.0f / EFB_TEX_H);
+	*t = u * (1.0f / EFB_TEX_W);
 }
 
 /* An EFB-copy texture's memory in the copies' region: a gap there, else textures lent it that no
@@ -4077,7 +4220,29 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 
 /* A new stage (GX3DS_NewStage): the textures lent the copies' region give it back (freed two frame
  * starts on), so the stage's copies find it whole; lent again only once they are made. */
-void pica_vram_new_stage(void) { s_lendBackReq = 1; }
+void pica_vram_new_stage(void)
+{
+	s_lendBackReq = 1;
+	s_spareLend = s_spareKept = 0; /* (lent again SPARE_WAIT frames on: efb_spare_frame) */
+	s_spareFrom = s_frameNo + SPARE_WAIT;
+}
+/* At a frame start: lent once the stage has gone SPARE_WAIT frames without needing them. */
+static void efb_spare_frame(void)
+{
+	if (!s_spareLend && !s_spareKept && s_spareBytes && (int32_t)(s_frameNo - s_spareFrom) >= 0) s_spareLend = 1;
+}
+/* A map pass draws on the EFB's spare rows: the vertex segments there go, now (see s_spareAt). */
+static void efb_spare_take(void)
+{
+	s_spareKept = 1;
+	if (!s_spareLend) return;
+	s_spareLend = 0;
+	s_spareTakes++;
+	for (int i = 0; i < VM_SEGS; i++)
+		if (s_vs[i].pg >= 0 && efb_spare_has(s_vs[i].vram)) vm_seg_drop(i);
+	fprintf(stderr, "[pica] the EFB's spare rows taken back for a map pass (%lu KB of vertex copies there)\n",
+	        (unsigned long)(s_spareUsed >> 10));
+}
 static void copy_region_take_back(void)
 {
 	s_lendBackFrame = s_frameNo;
@@ -4345,6 +4510,11 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 		memset(v[i].tc, 0, sizeof v[i].tc);
 		pica_efb_uv(x + corners[i][0] * (w / PICA_EFB_WIDTH), y + corners[i][1] * (h / PICA_EFB_HEIGHT), &v[i].tc[0][0],
 		            &v[i].tc[0][1]);
+		if (src != &s_efbTex && src != &s_efbDepthTex) { /* (a copy shown in its place, s_view: upright) */
+			const float ts = v[i].tc[0][0];
+			v[i].tc[0][0] = v[i].tc[0][1];
+			v[i].tc[0][1] = 1.0f - ts;
+		}
 		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
 	}
 	static const uint16_t q[6] = {0, 1, 2, 0, 2, 3};

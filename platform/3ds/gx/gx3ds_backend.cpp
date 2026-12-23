@@ -947,10 +947,13 @@ static void perfFrameEnd() {
 		{
 			uint32_t kb, segs, pm, copies, gaveTex, gaveCopies, swaps;
 			pica_vertex_vram_stats(&kb, &segs, &pm, &copies, &gaveTex, &gaveCopies, &swaps);
+			uint32_t spareKB, spareUsed, spareTakes;
+			pica_efb_spare_stats(&spareKB, &spareUsed, &spareTakes);
 			fprintf(stderr, "[perf]   resident vertices in VRAM: %u segments (%u KB), %u.%u%% of the bytes resident draws read | "
-			        "%u copies made, given up so far: %u for textures, %u for EFB copies, %u for vertices read more\n",
+			        "%u copies made, given up so far: %u for textures, %u for EFB copies, %u for vertices read more | "
+			        "EFB spare rows: %u KB lent, %u KB of it used, taken back %u times\n",
 			        unsigned(segs), unsigned(kb), unsigned(pm / 10), unsigned(pm % 10), unsigned(copies), unsigned(gaveTex),
-			        unsigned(gaveCopies), unsigned(swaps));
+			        unsigned(gaveCopies), unsigned(swaps), unsigned(spareKB), unsigned(spareUsed), unsigned(spareTakes));
 		}
 		fprintf(stderr, "[perf]   resident vertices: %.0f drawn from %u pages (%u KB with their indices) per frame, %.0f KB "
 		        "stored per frame | %lu resets, %lu times full%s | resident batches %.0f/frame in %.0f index spans, %.0f "
