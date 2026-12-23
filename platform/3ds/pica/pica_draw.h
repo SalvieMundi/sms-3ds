@@ -482,6 +482,8 @@ void pica_set_stereo(int on);
  * FCRAM); pica_screen_vram: whether they were taken. */
 void pica_set_screen_vram(int on);
 void pica_set_screen_copy_one(int on);
+void pica_set_screen_bits(int bits); /* settings.txt screen_bits: 16 = RGB565 screens [lossy] */
+void pica_set_screen_dither(int on); /* settings.txt screen_dither (with screen_bits = 16) */
 int pica_screen_vram(void);
 int pica_stereo_ready(void);
 float pica_slider_3d(void); /* the 3D slider, 0 to 1 (osGet3DSliderState) */
@@ -509,6 +511,8 @@ void pica_set_readback_pack(int on);
 /* Packed readbacks compared with the map's last on the GPU and converted only in the tiles that
  * changed (#79; on by default; off: converted whole, for A/B runs). */
 void pica_set_readback_tiles(int on);
+void pica_efb_readback_rect(int ok, const float* rects, int n, int lo, int hi);
+void pica_set_readback_rect_check(int on); /* autorun.txt readback_rect_check (testing) */
 /* The destination of this frame's readback was written by the CPU since its last readback (the
  * stage set it up again): it is converted whole, not only where the map changed. */
 void pica_efb_readback_full(const void* dest);

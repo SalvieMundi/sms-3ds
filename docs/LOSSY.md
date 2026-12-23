@@ -217,3 +217,32 @@ Each shell costs a pass over the screen or more however the shadow is drawn
 
 **Checked:** played by hand in Azahar across Delfino Plaza, inside and outside the dome and along its
 wall, with one shell and with five.
+
+## `screen_bits = 16`
+
+**What changes:** the pictures sent to both screens, and the screens' own buffers, are kept in
+RGB565 (5, 6 and 5 bits of red, green and blue) instead of RGB8. The game still draws into a
+32-bit picture (RGBA8), so lighting, blending and EFB copies keep their full precision; only the
+last step, the present pass that writes that picture onto the screen's, drops to 16 bits. The
+bottom screen was already RGB565 before `screen_copy = one`. With `screen_dither = on` (the
+default) the present pass adds a fixed 8x8 ordered pattern, half a step of RGB565 either way, as it
+writes.
+
+**Why it should not show:** most of the frame is textured, and texture detail hides the coarser
+steps. Without the dither, only the smoothest gradients banded: skyboxes and large, smoothly
+transparent effects. The dither turns those bands into a fine, even grain that the 3DS's screen
+hides. Turn the dither off and the bands show in those places.
+
+**What it gains:** about 506 KB of VRAM, given to the texture pool (3,537 to 4,043 KB) for
+textures and resident vertices. Each frame's screen transfer moves a third fewer bytes. On a
+New 3DS, in a nine-stage tour against RGB8, frames were 0.4 ms faster on average and none slower
+(Pianta Village 40.9 to 39.6, Ricco Harbor 41.8 to 41.1). The GPU drew each frame 0.4-2.4 ms
+faster on every stage. Sirena Beach's resident vertices went from 515 KB to 1,032 KB (all of what
+its draws read), and long frames fell from 173 to 159 over the tour. The dither is one more texture
+stage on the one present quad (about 96,000 pixels, its 8x8 pattern always in the texture cache);
+it has not been timed on its own.
+
+**Checked:** on a New 3DS through the nine-stage tour, without the dither: banding only in
+skyboxes and large, smoothly transparent effects, less intrusive on the 3DS's screen than on a
+monitor. In Azahar with the dither, across Delfino Plaza: the banding was gone except when staring
+straight at the sky in first person, and much reduced even then.

@@ -9563,6 +9563,283 @@ static void mpNoteTex(const uint8_t* ptr, uint32_t bytes, uint32_t clock) {
 	}
 	s_mpTex[s_mpNTex++] = MpTex{ptr, bytes, clock};
 }
+// The part of a map pass its draws may change (pica_efb_readback_rect). A goop map's pass fills the
+// map, draws the map's last copy back over all of it, replacing, then the frame's stamps (Bianco Hills:
+// 2 to 4 flat quads): with the copy drawn back texel for texel, everything outside the stamps is last
+// frame's map, which the map's memory holds already. So the stamps' rectangles bound what changed.
+// Unknown (whole, or the GPU's comparison) when the pass draws something not bounded here: a draw
+// before any copy drawn back that does not replace the whole scissor, skinned or resident vertices,
+// a point behind the eye.
+// The copy is not drawn back unchanged everywhere: TPollutionCounterLayer's draw-back (its TEV,
+// initGXforPollutionLayer) takes step off the texels below a threshold (goop fading out), takes
+// step off every texel (a decaying layer), or adds step to those above it (goop that grows). Those
+// texels are known from the map's last readback in memory: the readback converts the tiles holding
+// one as well (s_mdLo, s_mdHi: the texels above lo and below hi change). Another draw-back: unknown.
+static bool s_mdOk, s_mdBack;
+static const uint8_t* s_mdBackTex;
+static float s_mdRect[4];  // the stamp being bounded
+static float s_mdRects[16][4];
+static int s_mdN, s_mdLo, s_mdHi;
+// A draw not bounded here (Delfino Plaza: a skinned model, resident, after the copy drawn back,
+// every frame): its hash; the pass is still bounded when each such draw is the one at its place in
+// the map's previous pass (the frame before), with the textures it reads unwritten since. Drawn
+// alike over a map that changed only in the tiles already taken, it changes only those.
+static uint64_t s_mdUnbH[8];
+static int s_mdUnbN;
+static struct { const uint8_t* ptr; uint32_t bytes; } s_mdUnbTex[8];
+static int s_mdUnbTexN;
+struct MdPrev { const void* dest; uint32_t frame, clock; int n; uint64_t h[8]; };
+static MdPrev s_mdPrev[16];
+static void mdBegin() {
+	s_mdUnbN = s_mdUnbTexN = 0;
+	s_mdOk = true;
+	s_mdBack = false;
+	s_mdBackTex = nullptr;
+	s_mdN = 0;
+	s_mdLo = s_mdHi = 0;
+}
+// The draw-back's TEV as one of the three, into s_mdLo / s_mdHi; false if it is none of them.
+static bool mdBackMode() {
+	const uint32_t n = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
+	auto in = [](uint32_t ce, int i) { return (ce >> (12 - 4 * i)) & 15; };  // a, b, c, d
+	const uint32_t c0 = rs.bp[BP_TEV_COLOR_ENV] & 0xFFFFFF, c1 = rs.bp[BP_TEV_COLOR_ENV + 2] & 0xFFFFFF;
+	const bool cmp0 = ((c0 >> 16) & 3) == 3, sub0 = (c0 >> 18) & 1;
+	const int step = tevRegComp(1, 0), thr = tevRegComp(2, 0);
+	enum { CPREV = 0, C0 = 2, C1 = 4, TEXC = 8, ZERO = 15 };
+	if (n == 1 && !cmp0 && sub0 && in(c0, 0) == C0 && in(c0, 1) == ZERO && in(c0, 2) == ZERO && in(c0, 3) == TEXC) {
+		s_mdLo = 0, s_mdHi = step > 0 ? 256 : 1;  // decaying: every texel above 0
+		return true;
+	}
+	if (n != 2 || !cmp0 || sub0 || ((c0 >> 20) & 3) != 0 || in(c0, 2) != C0 || in(c0, 3) != ZERO) return false;
+	const bool cmp1 = ((c1 >> 16) & 3) == 3, sub1 = (c1 >> 18) & 1;
+	if (cmp1 || in(c1, 0) != CPREV || in(c1, 1) != ZERO || in(c1, 2) != ZERO || in(c1, 3) != TEXC) return false;
+	if (step <= 0) {
+		s_mdLo = 0, s_mdHi = 1;  // nothing changes
+		return true;
+	}
+	if (in(c0, 0) == C1 && in(c0, 1) == TEXC && sub1) {  // fading: 0 < v < threshold
+		s_mdLo = 0, s_mdHi = std::max(1, std::min(thr, 256));
+		return true;
+	}
+	if (in(c0, 0) == TEXC && in(c0, 1) == C1 && !sub1) {  // growing: threshold < v < 255
+		s_mdLo = std::max(0, std::min(thr, 255)), s_mdHi = 255;
+		return true;
+	}
+	return false;
+}
+static bool mdUnbNote(const DrawRec* d, const uint8_t* data, size_t vbytes) {
+	if (s_mdUnbN >= 8 || !data) return false;
+	uint32_t bp[256];
+	memcpy(bp, rs.bp, sizeof bp);
+	bp[BP_DRAWDONE] = bp[BP_PE_TOKEN] = bp[BP_PE_TOKEN_INT] = 0;
+	uint64_t h = hashBytes(bp, sizeof bp, 0x6d64u);
+	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
+	h = hashBytes(rs.xfReg, sizeof rs.xfReg, h);
+	const uint32_t ia = rs.xfReg[XFR_MATIDX_A], ib = rs.xfReg[XFR_MATIDX_B];
+	if (d->fmt & VF_MTX) {
+		h = hashBytes(&rs.xfMem[0], 0x100 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm], 0x60 * 4, h);
+	} else {
+		const uint32_t pos = ia & 63;
+		h = hashBytes(&rs.xfMem[pos * 4], 12 * 4, h);
+		h = hashBytes(&rs.xfMem[kXfNrm + pos * 3], 9 * 4, h);
+		for (uint32_t t = 0; t < 8; t++) {
+			const uint32_t tm = t < 4 ? (ia >> (6 + 6 * t)) & 63 : (ib >> (6 * (t - 4))) & 63;
+			h = hashBytes(&rs.xfMem[tm * 4], 12 * 4, h);
+		}
+	}
+	if (rs.xfReg[XFR_DUALTEX] & 1)
+		for (uint32_t t = 0; t < 8; t++) h = hashBytes(&rs.xfMem[0x500 + (rs.xfReg[XFR_POSTTEX + t] & 63) * 4], 12 * 4, h);
+	bool lit = false;  // lights: when a channel is lit
+	for (uint32_t ch = 0; ch < 4; ch++) lit |= (rs.xfReg[XFR_COLOR0CTRL + ch] >> 1) & 1;
+	if (lit) h = hashBytes(&rs.xfMem[0x600], 0x80 * 4, h);
+	const uint32_t head[6] = {d->cls, d->fmt, d->stride, d->count, d->nidx, uint32_t(d->native) | uint32_t(d->pnMax) << 8};
+	h = hashBytes(head, sizeof head, h);
+	h = hashBytes(&d->L, sizeof d->L, h);
+	h = hashBytes(d->texMtx, sizeof d->texMtx, h);
+	if (d->nspans) {
+		const uintptr_t at[3] = {uintptr_t(d->arena), uintptr_t(d->bmin), uintptr_t(arenaGeneration())};
+		h = hashBytes(at, sizeof at, h);
+		h = hashBytes(data, size_t(d->nspans) * sizeof(IdxSpan), h);
+	} else {
+		h = hashBytes(data, vbytes + size_t(d->nidx) * 2, h);
+	}
+	uint32_t used = 0;
+	const uint32_t gen = rs.bp[BP_GENMODE], n = ((gen >> 10) & 15) + 1, nInd = (gen >> 16) & 7;
+	for (uint32_t st = 0; st < n; st++) {
+		const uint32_t o = (rs.bp[BP_TREF + (st >> 1)] >> ((st & 1) * 12)) & 0x3FF;
+		if ((o >> 6) & 1) used |= 1u << (o & 7);
+	}
+	for (uint32_t st = 0; st < nInd && st < 4; st++) used |= 1u << ((rs.bp[BP_RAS1_IREF] >> (6 * st)) & 7);
+	for (int m = 0; m < 8; m++) {
+		if (!(used & (1u << m))) continue;
+		const uint8_t* ptr = rs.texImage[m];
+		if (!ptr) continue;
+		if (const EfbCopy* c = findEfbCopy(ptr)) {  // a copy: which one
+			const uintptr_t at[2] = {uintptr_t(ptr), uintptr_t(c->clock)};
+			h = hashBytes(at, sizeof at, h);
+			continue;
+		}
+		const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, m)];
+		const uint32_t fmt = (img0 >> 20) & 15;
+		if (fmt >= 8 && fmt <= 10) return false;  // (a palette: not followed here)
+		if (s_mdUnbTexN >= 8) return false;
+		s_mdUnbTex[s_mdUnbTexN].ptr = ptr;
+		s_mdUnbTex[s_mdUnbTexN++].bytes = texLevelBytes(fmt, (img0 & 0x3FF) + 1, ((img0 >> 10) & 0x3FF) + 1);
+		h = hashBytes(&ptr, sizeof ptr, h);
+	}
+	s_mdUnbH[s_mdUnbN++] = h;
+	return true;
+}
+static bool mdZeroWriter() {
+	const uint32_t n = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
+	for (uint32_t st = 0; st < n; st++) {
+		const uint32_t ce = rs.bp[BP_TEV_COLOR_ENV + 2 * st] & 0xFFFFFF;
+		if ((ce & 0xFFFF) != 0xFFFF || ((ce >> 16) & 3) == 3) return false;  // a, b, c, d zero; no compare
+		if (((ce >> 16) & 3) != 0) return false;  // no bias
+	}
+	const uint32_t cm = rs.bp[BP_CMODE0];
+	if (cm & 2) return false;                                      // logic op
+	if ((cm & 1) && (((cm >> 5) & 7) != 0 || (cm & 0x800))) return false;  // blended: dst factor zero, adding
+	return true;
+}
+static void mdDraw(const DrawRec* d, const uint8_t* data, size_t vbytes) {
+	if (!s_mdOk) return;
+	// The EFB copy it samples, if any (one: the map's own last copy, drawn back)
+	const uint8_t* copy = nullptr;
+	int ncopy = 0;
+	for (int m = 0; m < 8; m++)
+		if (rs.texImage[m] && findEfbCopy(rs.texImage[m])) copy = rs.texImage[m], ncopy++;
+	const uint32_t cm = rs.bp[BP_CMODE0];
+	// replacing: no blending (or one times source plus zero), no logic op
+	const bool replace = !(cm & 2) && (!(cm & 1) || (((cm >> 8) & 7) == 1 && ((cm >> 5) & 7) == 0 && !(cm & 0x800)));
+	if (!s_mdBack && ncopy == 1 && replace && !d->nspans && !d->arena && !(d->fmt & VF_MTX) && d->count == 4) {
+		// the copy drawn back: from here on only later draws change the map
+		s_mdBack = true;
+		s_mdBackTex = copy;
+		s_mdN = 0;
+		if (!mdBackMode()) s_mdOk = false;
+		return;
+	}
+	s_mdRect[0] = s_mdRect[1] = INFINITY;
+	s_mdRect[2] = s_mdRect[3] = -INFINITY;
+	float P[6];
+	memcpy(P, &rs.xfReg[XFR_PROJ], sizeof P);
+	const bool ortho = rs.xfReg[XFR_PROJ + 6] & 1;
+	const float sx = xff(XFR_VIEWPORT), sy = xff(XFR_VIEWPORT + 1), ox = xff(XFR_VIEWPORT + 3) - 342.f,
+	            oy = xff(XFR_VIEWPORT + 4) - 342.f;
+	// a point through matrix m into s_mdRect; false: not bounded (behind the eye, not finite)
+	auto point = [&](const float* m, const float* p) {
+		const float vx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+		const float vy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+		const float vz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
+		float X, Y, W;
+		if (ortho) X = P[0] * vx + P[1], Y = P[2] * vy + P[3], W = 1.f;
+		else X = P[0] * vx + P[1] * vz, Y = P[2] * vy + P[3] * vz, W = -vz;
+		if (!(W > 1e-6f)) return false;
+		const float x = ox + sx * (X / W), y = oy + sy * (Y / W);
+		if (!(x > -1e6f && x < 1e6f && y > -1e6f && y < 1e6f)) return false;
+		s_mdRect[0] = std::min(s_mdRect[0], x), s_mdRect[1] = std::min(s_mdRect[1], y);
+		s_mdRect[2] = std::max(s_mdRect[2], x), s_mdRect[3] = std::max(s_mdRect[3], y);
+		return true;
+	};
+	// A draw that writes only zero (its colour stages all zero, blended over nothing of the map: a
+	// destination factor of zero) where its alpha test lets it: TPollutionCounterLayer::
+	// cleanProhibitArea, a quad over all of Delfino Plaza's map every frame, clearing the goop where
+	// a fixed mask forbids it. Drawn as in the frame before, it clears texels it cleared then, which
+	// stay clear unless this pass's earlier draws (bounded) changed them: it changes nothing more.
+	if (s_mdBack && data && !d->nspans && !d->arena && !(d->fmt & VF_MTX) && mdZeroWriter()) {
+		if (!mdUnbNote(d, data, vbytes)) s_mdOk = false;
+		return;
+	}
+	if (d->nspans || d->arena || (d->fmt & VF_MTX) || !data) {
+		if (!s_mdBack) {
+			s_mdOk = false;
+			return;
+		}
+		// A skinned resident mesh (Delfino Plaza's goop Piranha Plant, stamping the goop it sits in):
+		// bounded by its boxes (skinGeoFor, as tiny_skinned measures it), one per matrix around the
+		// vertices it moves, each box's corners through that matrix as it is now.
+		const SkinGeo* sg = d->arena && (d->fmt & VF_MTX) && r_nidx ? skinGeoFor() : nullptr;
+		if (sg && !sg->boxes.empty()) {
+			for (const SkinBox& b : sg->boxes) {
+				const float* m = xfMtx(uint32_t(b.pm) * 4);
+				for (int c = 0; c < 8; c++) {
+					const float p[3] = {c & 1 ? b.hi[0] : b.lo[0], c & 2 ? b.hi[1] : b.lo[1], c & 4 ? b.hi[2] : b.lo[2]};
+					if (!point(m, p)) {
+						s_mdOk = false;
+						return;
+					}
+				}
+			}
+		} else {
+			if (!mdUnbNote(d, data, vbytes)) s_mdOk = false;
+			return;
+		}
+	} else {
+		const float* m = xfMtx((rs.xfReg[XFR_MATIDX_A] & 63) * 4);
+		for (uint32_t i = 0; i < d->count; i++) {
+			float p[3];
+			memcpy(p, data + size_t(i) * d->stride, 12);
+			if (!point(m, p)) {
+				s_mdOk = false;
+				return;
+			}
+		}
+	}
+	if (!s_mdBack || !d->count) return;
+	// a rectangle a stamp; past 16, the rest grow the last one
+	if (s_mdN < 16) {
+		memcpy(s_mdRects[s_mdN++], s_mdRect, sizeof s_mdRect);
+	} else {
+		float* q = s_mdRects[15];
+		q[0] = std::min(q[0], s_mdRect[0]), q[1] = std::min(q[1], s_mdRect[1]);
+		q[2] = std::max(q[2], s_mdRect[2]), q[3] = std::max(q[3], s_mdRect[3]);
+	}
+}
+// At the map's copy: its changed rectangle for the readback (pica_efb_readback_rect), in GX pixels
+// with two pixels' margin (rasterising and filtering at the stamps' edges).
+// readback_rect_ab (profile runs): the rectangle on and off every 300 frames, an [ab] line at each switch.
+extern "C" int g_rectAb = 0;
+static void mdForCopy(const void* dest) {
+	if (g_rectAb) {
+		static int s_on = -1;
+		const int on = !((s_rFrames / 300) & 1);
+		if (on != s_on) s_on = on, fprintf(stderr, "[ab] frame %u readback_rect %s\n", s_rFrames, on ? "on" : "off");
+		if (!on) {
+			pica_efb_readback_rect(0, nullptr, 0, 0, 0);
+			return;
+		}
+	}
+	if (!s_mapOn || !s_mdOk || !s_mdBack || s_mdBackTex != dest) {
+		pica_efb_readback_rect(0, nullptr, 0, 0, 0);
+		return;
+	}
+	// the draws not bounded: as in this map's pass the frame before
+	MdPrev* pv = nullptr;
+	for (auto& e : s_mdPrev)
+		if (e.dest == dest) pv = &e;
+	if (!pv) {
+		pv = &s_mdPrev[0];
+		for (auto& e : s_mdPrev)
+			if (e.frame < pv->frame) pv = &e;
+		*pv = MdPrev{dest, 0, 0, -1, {}};
+	}
+	bool same = pv->frame + 1 == s_rFrames && pv->n == s_mdUnbN;
+	for (int i = 0; i < s_mdUnbN && same; i++) same = pv->h[i] == s_mdUnbH[i];
+	for (int i = 0; i < s_mdUnbTexN && same; i++) same = unwrittenSince(s_mdUnbTex[i].ptr, s_mdUnbTex[i].bytes, pv->clock);
+	pv->frame = s_rFrames, pv->clock = writeClock(), pv->n = s_mdUnbN;
+	memcpy(pv->h, s_mdUnbH, sizeof s_mdUnbH);
+	if (s_mdUnbN && !same) {
+		pica_efb_readback_rect(0, nullptr, 0, 0, 0);
+		return;
+	}
+	float r[16][4];
+	for (int i = 0; i < s_mdN; i++)
+		r[i][0] = s_mdRects[i][0] - 2.f, r[i][1] = s_mdRects[i][1] - 2.f, r[i][2] = s_mdRects[i][2] + 2.f,
+		r[i][3] = s_mdRects[i][3] + 2.f;
+	pica_efb_readback_rect(1, &r[0][0], s_mdN, s_mdLo, s_mdHi);
+}
 // After a map pass's draw: what it drew with, into the pass's hash.
 static void mpNoteDraw(const DrawRec* d, const uint8_t* data, size_t vbytes) {
 	if (s_mpBad) return;
@@ -9734,7 +10011,7 @@ static void renderDraw(const RecHdr* h) {
 	r_idx = d->nspans ? nullptr : reinterpret_cast<const uint16_t*>(data + vbytes);
 	if (!d->cut && !s_dropDraws.load(std::memory_order_relaxed)) drawBatch();  // (part 3 of a profile run: the target object's draws left out)
 	PICA_RZONE(RZ_MAP_NOTE);
-	if (s_mapOn) mpNoteDraw(d, data, vbytes);
+	if (s_mapOn) mdDraw(d, data, vbytes), mpNoteDraw(d, data, vbytes);
 	drawRecDone(h);
 }
 
@@ -9755,6 +10032,7 @@ static void mapPassDraw() {
 	if (!p.exact || p.x != x0 || p.y != y0 || p.x + p.w != x1 || p.y + p.h != y1) return;
 	s_mapOn = true;
 	mpBegin();
+	mdBegin();
 	s_mapX0 = x0, s_mapY0 = y0, s_mapX1 = x1, s_mapY1 = y1;
 	s_mapPasses++;
 	pica_efb_map_pass(float(x1), float(y1));
@@ -12326,6 +12604,7 @@ static void renderCopy(const CopyRec* cr) {
 				const int chan = cfmt == 7 ? 3 : cfmt == 9 ? 1 : cfmt == 10 ? 2 : cfmt == 1 && intensity ? 4 : 0;
 				// Tiles a row from the copy's width (BP_COPY_STRIDE holds bytes a texel row in sms-pc-port's
 				// front half, not the hardware's 32-byte tile units).
+				mdForCopy(d);
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
 				pica_efb_readback_tag(d, s_rFrames);
 				// readback_tiles (#79): converted only where the map changed, unless the game wrote its

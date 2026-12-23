@@ -50,6 +50,10 @@ void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
 void pica_set_readback_dumps(int on);
 void pica_set_readback_tiles(int on);
+void pica_set_readback_rect_check(int on);
+}
+extern "C" int g_rectAb;
+extern "C" {
 void pica_set_overlap(int on);
 void pica_set_big_ring(int on);
 void pica_set_copy_arena_kb(uint32_t kb);
@@ -995,6 +999,12 @@ static const char kDefaultSettings[] =
     "# The same shadow drawn with fewer passes over the screen: one a shell from inside it, and\n"
     "# from outside with the 3DS's stencil (on), or as the game draws it, four a shell (off).\n"
     "shine_shadow_one_pass = on\n"
+    "# [lossy] The screens' pictures in 16 bits a pixel (RGB565: 5, 6 and 5 of red, green and blue)\n"
+    "# rather than 24: about 500 KB more VRAM for textures and vertices, and lighter screen copies.\n"
+    "# Smooth gradients (the sky) may band a little; 24 for the full colours.\n"
+    "screen_bits = 16\n"
+    "# With screen_bits = 16: the top screen's picture dithered (a fine grain in place of bands).\n"
+    "screen_dither = on\n"
     "\n"
     "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
     "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
@@ -1305,6 +1315,8 @@ extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica
 extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void pica_set_screen_vram(int on);  // settings.txt screen_vram (pica_draw.c, #210)
 extern "C" void pica_set_screen_copy_one(int on);  // settings.txt screen_copy (pica_draw.c, #219)
+extern "C" void pica_set_screen_bits(int bits);  // settings.txt screen_bits (pica_draw.c)
+extern "C" void pica_set_screen_dither(int on);  // settings.txt screen_dither (pica_draw.c)
 extern "C" void GX3DS_SetHudTextures(int half, int rgba4);  // gx3ds_backend.cpp: settings.txt hud_textures, hud_texture_format
 extern "C" void GX3DS_SetHudScreen(int bottom);
 // #169: the disc files the game opens, so the texture pack can read their textures ahead
@@ -1508,7 +1520,7 @@ static const char* const k3dsSettings[] = {
 	"input_record", "list_refill", "long_frame_ms", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
-	"reset_textures_once", "screen_copy", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
+	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
 	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
@@ -2065,6 +2077,17 @@ static void* game_thread(void*)
 			pica_set_readback_tiles(0);
 			fprintf(stderr, "[3ds] autorun.txt: goop readbacks converted whole (readback_tiles)\n");
 		}
+		// autorun.txt readback_rect_check = on: each goop readback converted by its draws' rectangle is
+		// also compared on the GPU, and the changed tiles the rectangle missed counted (testing).
+		if (setting_value(kAutoPath, "readback_rect_ab", v, sizeof v) && strcmp(v, "on") == 0) {
+			g_rectAb = 1;
+			fprintf(stderr, "[3ds] autorun.txt: goop readbacks by rectangle on and off every 300 frames (readback_rect_ab)\n");
+		}
+		if (setting_value(kAutoPath, "readback_rect_check", v, sizeof v) && strcmp(v, "on") == 0) {
+			pica_set_readback_rect_check(1);
+			fprintf(stderr, "[3ds] autorun.txt: goop readbacks' rectangles checked against the GPU's comparison (readback_rect_check)\n");
+		}
+
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
 		if (setting_value(kAutoPath, "vram_placement", v, sizeof v)) {
@@ -2944,6 +2967,18 @@ int main()
 		// (a console tour, 12-22: frames 0.26 ms faster on average, resident vertices 230-430 KB fewer).
 		// screen_copy = one (the default); two: a transfer a screen.
 		pica_set_screen_copy_one(!(setting_value(s_settingsPath, "screen_copy", v, sizeof v) && strcmp(v, "two") == 0));
+		// [lossy] The screens' pictures and buffers in RGB565 rather than RGB8 (docs/LOSSY.md): about
+		// 506 KB of VRAM given to the texture pool (with screen_copy = one), and lighter screen
+		// transfers. screen_bits = 16 (the default); 24: RGB8. screen_dither = on (the default): the
+		// top screen's picture dithered as it is written, so gradients grain rather than band.
+		{
+			const bool bits24 = setting_value(s_settingsPath, "screen_bits", v, sizeof v) && strcmp(v, "24") == 0;
+			pica_set_screen_bits(bits24 ? 24 : 16);
+			const bool dither = !(setting_value(s_settingsPath, "screen_dither", v, sizeof v) && strcmp(v, "off") == 0);
+			pica_set_screen_dither(dither);
+			if (!bits24)
+				fprintf(stderr, "[3ds] the screens' pictures in RGB565%s (screen_bits, lossy)\n", dither ? ", dithered" : "");
+		}
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
 		s_healthAlways = hudBottom && !(setting_value(s_settingsPath, "health_meter", v, sizeof v) && strcmp(v, "hurt") == 0);
