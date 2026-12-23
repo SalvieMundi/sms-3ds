@@ -166,6 +166,9 @@ static uint8_t* s_spareAt[2];   /* colour, depth: the stretches' starts (the buf
 static uint32_t s_spareBytes;   /* each stretch's size (0: none, render_size as wide as the EFB) */
 static uint32_t s_spareRows;    /* the rows they are (picture columns from EFB_TEX_W - s_spareRows on) */
 static int s_spareLend;         /* lent now: no map pass of this stage has needed the rows */
+static int s_spareKept;         /* a map pass of this stage needed them: not lent until the next stage */
+static uint32_t s_spareFrom;    /* lent from this frame on (efb_spare_frame) */
+#define SPARE_WAIT 120          /* frames into a stage before they are lent */
 static DVLB_s* s_dvlb;
 static shaderProgram_s s_prog;
 /* Vertex shader uniforms (shaders/gx_pass.v.pica) and the vertex mode they are set up for. */
@@ -470,7 +473,9 @@ int pica_init(void)
 		s64 emu = 0;
 		if (R_SUCCEEDED(svcGetSystemInfo(&emu, 0x20000, 0)) && emu) s_spareAt[1] = NULL;
 	}
-	s_spareLend = s_spareBytes != 0 && s_efbTex.data && s_efb->frameBuf.depthBuf;
+	if (!s_efbTex.data || !s_efb->frameBuf.depthBuf) s_spareBytes = 0;
+	s_spareLend = 0;
+	s_spareFrom = SPARE_WAIT;
 	fprintf(stderr, "[pica] the EFB's spare rows: %lu, %lu KB at %p (colour) and %p (depth%s), lent to resident vertices\n",
 	        (unsigned long)s_spareRows, (unsigned long)(s_spareBytes >> 10), (void*)s_spareAt[0], (void*)s_spareAt[1],
 	        s_spareAt[1] ? "" : ": not in an emulator");
@@ -884,9 +889,15 @@ static int pool_find(const void* p)
  * draws there but a map pass wider than the picture (Ricco Harbor's, Pianta Village's and Delfino
  * Airstrip's goop maps), so until a stage draws one they are lent to copies of resident vertices,
  * and only to them: segments come and go whole, where textures would leave the stretch in pieces.
- * Taken back at that map pass (efb_spare_take): the segments there go back to FCRAM at once, and the
- * GPU, running its commands in order, has read them for every draw queued before the pass writes
- * there. Lent again at the next stage. The EFB's clears leave the lent rows alone (efb_clear). */
+ * Lent only once a stage has drawn SPARE_WAIT frames without such a pass: the stages that have one
+ * draw it each frame from the start, and keep their vertex copies where they would be without the
+ * rows. Lent from the start, the copies were laid out around them, and when a map pass took them
+ * back a few seconds in, the larger ones found no gap left in the pool (Sirena Beach: 1845 KB of
+ * copies, then 954 KB for good, where it held 1316 KB without the lending; console, 22 Dec).
+ * Taken back at that map pass all the same (efb_spare_take), should one come later: the segments
+ * there go back to FCRAM at once, and the GPU, running its commands in order, has read them for
+ * every draw queued before the pass writes there. The EFB's clears leave the lent rows alone
+ * (efb_clear). */
 static uint32_t s_spareUsed, s_spareTakes; /* (for [perf]) bytes lent now; take-backs so far */
 #define SPARE_BLKS 96
 typedef struct {
@@ -1794,9 +1805,11 @@ static void vm_check(void)
 	}
 }
 /* At a frame start, in the frame (its copies run before its draws). */
+static void efb_spare_frame(void);
 static void vm_frame(void)
 {
 	if (!s_pool || !s_ovl) return;
+	efb_spare_frame();
 	if (!s_vmReady) { /* (pg -1: a free slot) */
 		for (int i = 0; i < VM_SEGS; i++) s_vs[i].pg = -1;
 		s_vmReady = 1;
@@ -4210,11 +4223,18 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 void pica_vram_new_stage(void)
 {
 	s_lendBackReq = 1;
-	s_spareLend = s_spareBytes != 0; /* (efb_spare_take: the last stage's map passes are done) */
+	s_spareLend = s_spareKept = 0; /* (lent again SPARE_WAIT frames on: efb_spare_frame) */
+	s_spareFrom = s_frameNo + SPARE_WAIT;
+}
+/* At a frame start: lent once the stage has gone SPARE_WAIT frames without needing them. */
+static void efb_spare_frame(void)
+{
+	if (!s_spareLend && !s_spareKept && s_spareBytes && (int32_t)(s_frameNo - s_spareFrom) >= 0) s_spareLend = 1;
 }
 /* A map pass draws on the EFB's spare rows: the vertex segments there go, now (see s_spareAt). */
 static void efb_spare_take(void)
 {
+	s_spareKept = 1;
 	if (!s_spareLend) return;
 	s_spareLend = 0;
 	s_spareTakes++;
