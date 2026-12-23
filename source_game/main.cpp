@@ -984,9 +984,9 @@ static const char kDefaultSettings[] =
     "# each costs ([audio] lines). 0: stay.\n"
     "# audio_cycle = 10\n"
     "\n"
-    "# Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5). Each costs\n"
-    "# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.\n"
-    "shine_shadow_shells = 0\n"
+    "# [lossy] Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5, as the\n"
+    "# game). Each costs a pass over the screen or more; the 5 only step the shadow's edge.\n"
+    "shine_shadow_shells = 1\n"
     "# The same shadow drawn with fewer passes over the screen: one a shell from inside it, and\n"
     "# from outside with the 3DS's stencil (on), or as the game draws it, four a shell (off).\n"
     "shine_shadow_one_pass = on\n"
@@ -1413,7 +1413,7 @@ extern "C" void SMS3DS_AudioExit(void);
 // Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
 // game draws it).
 #ifndef SMS3DS_SHINE_SHELLS_DEFAULT
-#define SMS3DS_SHINE_SHELLS_DEFAULT 0
+#define SMS3DS_SHINE_SHELLS_DEFAULT 1  // lossy (docs/LOSSY.md)
 #endif
 extern "C" {
 int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
@@ -1771,8 +1771,10 @@ static void* game_thread(void*)
 		char v[16];
 		if (setting_value(kSettingsPath, "shine_shadow_shells", v, sizeof v)) SMS3DS_ShineShells = atoi(v);
 		if (setting_value(kSettingsPath, "shine_shadow_one_pass", v, sizeof v)) SMS3DS_ShineOnePass = strcmp(v, "off") != 0;
-		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5), %s (shine_shadow_one_pass)\n",
-		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s", SMS3DS_ShineOnePass ? "fewer passes" : "as the game draws it");
+		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5)%s, %s (shine_shadow_one_pass)\n",
+		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s",
+		        SMS3DS_ShineShells > 0 && SMS3DS_ShineShells < 5 ? ", lossy" : "",
+		        SMS3DS_ShineOnePass ? "fewer passes" : "as the game draws it");
 		int mips = SMS3DS_MIPS_DEFAULT;
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);
