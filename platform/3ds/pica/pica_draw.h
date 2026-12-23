@@ -263,6 +263,9 @@ void pica_vram_new_stage(void);
  * page's bytes [from, end) of arena generation gen: where to draw the page from (its copy or it). */
 void pica_set_vertex_vram(int on);
 const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end);
+/* The EFB's spare rows lent to resident vertices (pica_draw.c, s_spareAt): KB lent now (0 once a
+ * stage's map pass took them back), KB of copies there, take-backs so far. */
+void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB, uint32_t* takes);
 void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, uint32_t* copies, uint32_t* gaveTex,
                             uint32_t* gaveCopies, uint32_t* swaps);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
