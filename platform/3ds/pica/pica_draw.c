@@ -41,6 +41,12 @@ static uint32_t s_vringBytes = 3584u << 10;
  * the rotated top screen as one quad. */
 #define EFB_TEX_W 512
 #define EFB_TEX_H 256
+/* The EFB texture is stored sideways (#218): EFB_TEX_H texels wide, EFB_TEX_W rows, the picture's
+ * columns along its rows. A texture's memory runs its rows last first, so the rows past the
+ * picture's last column (400 of 512 at render_size 400x240) are the first bytes of its memory,
+ * which can be lent out on stages that never draw there. The EFB's texel (u across the picture,
+ * v up from its bottom row, as pica_efb_uv lays it) is the texture's column EFB_TEX_H - v and row
+ * u: a quarter turn, so triangles keep their facing. */
 
 static int s_ready, s_failed, s_in_frame;
 void pica_set_big_ring(int on) { if (!s_ready) s_vringBytes = (on ? 5120u : 3584u) << 10; }
@@ -184,8 +190,14 @@ static void efb_proj_make(void)
 {
 	if (s_botOn) /* the bottom screen, rotated as the top one's present pass draws it */
 		Mtx_OrthoTilt(&s_projEfb, 0.0f, (float)PICA_EFB_WIDTH, (float)PICA_EFB_HEIGHT, 0.0f, 0.0f, 1.0f, true);
-	else
+	else {
+		/* Upright, then turned onto the sideways texture: clip x from the upright clip y (the
+		 * viewport's columns run against the picture's rows), clip y from its clip x. */
 		Mtx_Ortho(&s_projEfb, 0.0f, efb_vw() / efb_kx(), efb_vh() / efb_ky(), 0.0f, 0.0f, 1.0f, true);
+		const C3D_FVec r0 = s_projEfb.r[0], r1 = s_projEfb.r[1];
+		s_projEfb.r[0] = FVec4_Scale(r1, -1.0f);
+		s_projEfb.r[1] = r0;
+	}
 	s_projEfb.r[2].x = 0.0f;
 	s_projEfb.r[2].y = 0.0f;
 	s_projEfb.r[2].z = 1.0f;
@@ -434,7 +446,7 @@ int pica_init(void)
 	for (int i = 0; i < C3D_FVUNIF_COUNT; i++) C3D_FVUnifSet(GPU_VERTEX_SHADER, i, 0.0f, 0.0f, 0.0f, 0.0f);
 	s_projShader = s_projWanted && s_uTQ >= 0 && s_uTQ1 >= 0;
 
-	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_W, EFB_TEX_H, GPU_RGBA8)) goto fail;
+	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_H, EFB_TEX_W, GPU_RGBA8)) goto fail;
 	s_efb = C3D_RenderTargetCreateFromTex(&s_efbTex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
 	if (!s_efb) goto fail;
 	/* Its depth buffer read as a texture (Z copies): D24S8 texels are laid out as RGBA8 ones. */
@@ -442,8 +454,8 @@ int pica_init(void)
 	s_efbDepthTex.data = s_efb->frameBuf.depthBuf;
 	s_efbDepthTex.fmt = GPU_RGBA8;
 	s_efbDepthTex.size = EFB_TEX_W * EFB_TEX_H * 4;
-	s_efbDepthTex.width = EFB_TEX_W;
-	s_efbDepthTex.height = EFB_TEX_H;
+	s_efbDepthTex.width = EFB_TEX_H;
+	s_efbDepthTex.height = EFB_TEX_W;
 	s_efbDepthTex.param = GPU_TEXTURE_MAG_FILTER(GPU_NEAREST) | GPU_TEXTURE_MIN_FILTER(GPU_NEAREST) |
 	                      GPU_TEXTURE_WRAP_S(GPU_CLAMP_TO_EDGE) | GPU_TEXTURE_WRAP_T(GPU_CLAMP_TO_EDGE);
 	C3D_TexSetFilter(&s_efbTex, GPU_LINEAR, GPU_LINEAR);
@@ -2475,7 +2487,7 @@ static void shot_save(int id)
 	const C3D_Tex* t = &s_efbTex;
 	/* The drawn part only (render_size): the first columns, and the rows ending at the texture's
 	 * last row in memory (the EFB's bottom). */
-	const int tw = t->width, w = s_efbW, h = s_efbH, row0 = t->height - s_efbH;
+	const int tw = t->width, w = s_efbW, h = s_efbH, col0 = EFB_TEX_H - s_efbH; /* (sideways) */
 	char path[48];
 	snprintf(path, sizeof path, "sdmc:/sms/shot-%d.ppm", id);
 	FILE* f = fopen(path, "wb");
@@ -2484,11 +2496,12 @@ static void shot_save(int id)
 	const uint8_t* src = (const uint8_t*)t->data;
 	uint8_t* row = (uint8_t*)malloc((size_t)w * 3);
 	for (int y = 0; row && y < h; y++) {
-		const int r = row0 + y;
+		const int c = col0 + y;
 		for (int x = 0; x < w; x++) {
-			const int ix = x & 7, iy = r & 7;
+			const int r = EFB_TEX_W - 1 - x; /* (memory rows from the texture's top) */
+			const int ix = c & 7, iy = r & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint8_t* p = src + (((size_t)(r >> 3) * (tw >> 3) + (x >> 3)) * 64 + m) * 4; /* A B G R */
+			const uint8_t* p = src + (((size_t)(r >> 3) * (tw >> 3) + (c >> 3)) * 64 + m) * 4; /* A B G R */
 			row[x * 3] = p[3];
 			row[x * 3 + 1] = p[2];
 			row[x * 3 + 2] = p[1];
@@ -2659,7 +2672,8 @@ static void draw_on(C3D_RenderTarget* t)
 		C3D_SetFrameBuf(&t->frameBuf);
 		C3D_SetViewport(0, 0, t->frameBuf.width, t->frameBuf.height);
 	}
-	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) C3D_SetViewport(0, 0, efb_vw(), efb_vh());
+	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) /* (sideways) */
+		C3D_SetViewport(EFB_TEX_H - efb_vh(), 0, efb_vh(), efb_vw());
 	if (t == s_hudRT && t) C3D_SetViewport(0, 0, 240, 320); /* (the bottom screen's picture in its corner) */
 	/* The other targets have no stencil (PicaState.stencil): nothing drawn there tests a mark. */
 	if (t != s_efb) {
@@ -3614,10 +3628,10 @@ static void apply_state(const PicaState* st, uint32_t same)
 			const float eb = ceilf(top - st->sc_y1 * ky - 0.5f), et = ceilf(top - st->sc_y0 * ky - 0.5f);
 			const u32 l = el < 0.0f ? 0 : (u32)el, b = eb < 0.0f ? 0 : (u32)eb;
 			const u32 r = er < (float)l ? l : (u32)er, t = et < (float)b ? b : (u32)et;
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, l, b, r, t);
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, EFB_TEX_H - t, l, EFB_TEX_H - b, r); /* (sideways) */
 		} else if (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H) {
 			/* Kept to the drawn part: the texels around it are read by filtering at its edges. */
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, efb_vw(), efb_vh());
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, EFB_TEX_H - efb_vh(), 0, EFB_TEX_H, efb_vw()); /* (sideways) */
 		} else {
 			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 		}
@@ -4037,8 +4051,10 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 
 void pica_efb_uv(float x, float y, float* s, float* t)
 {
-	*s = x * efb_kx() * (1.0f / EFB_TEX_W);
-	*t = (efb_top() - y * efb_ky()) * (1.0f / EFB_TEX_H);
+	/* u across the picture, v up from its bottom row; stored sideways (EFB_TEX_H) */
+	const float u = x * efb_kx(), v = efb_top() - y * efb_ky();
+	*s = (EFB_TEX_H - v) * (1.0f / EFB_TEX_H);
+	*t = u * (1.0f / EFB_TEX_W);
 }
 
 /* An EFB-copy texture's memory in the copies' region: a gap there, else textures lent it that no
@@ -4345,6 +4361,11 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 		memset(v[i].tc, 0, sizeof v[i].tc);
 		pica_efb_uv(x + corners[i][0] * (w / PICA_EFB_WIDTH), y + corners[i][1] * (h / PICA_EFB_HEIGHT), &v[i].tc[0][0],
 		            &v[i].tc[0][1]);
+		if (src != &s_efbTex && src != &s_efbDepthTex) { /* (a copy shown in its place, s_view: upright) */
+			const float ts = v[i].tc[0][0];
+			v[i].tc[0][0] = v[i].tc[0][1];
+			v[i].tc[0][1] = 1.0f - ts;
+		}
 		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
 	}
 	static const uint16_t q[6] = {0, 1, 2, 0, 2, 3};
