@@ -146,6 +146,20 @@ static int s_scrShown;                /* the buffer on the screen (2: both, a st
 static int s_scrSet;                  /* gspPresentBuffer's register set, in turn */
 static int s_scrNext[2];              /* each queue's: the buffer its frame went into (2: both) */
 void pica_set_screen_vram(int on) { if (!s_ready) s_scrVramWanted = on != 0; }
+/* settings.txt screen_copy = one (#219): both screens' pictures in one transfer. Each GSP job after the
+ * frame's first waits for GSP to get time on core 1 (the GX thread holds 80% of it): about 1.5 ms
+ * before the second screen's copy. With both pictures in one render target (the top's 400 rows, then
+ * the bottom's 320, both 240 wide and RGB8) and both screens' buffers in VRAM, each pair in one
+ * block, one transfer sends both. Costs about 525 KB of VRAM more (the bottom's buffers, its picture
+ * in RGB8). With screen_vram, overlapped frames and the HUD on the bottom without its cache
+ * (hud_redraw = always); a stereo frame (the 3D slider up) still sends the eyes and the bottom apart. */
+static int s_oneCopyWanted, s_oneCopy;
+static int s_botBuf;                  /* (s_oneCopy) the buffer the bottom screen shows: s_scrBuf[i]'s bottom part */
+static int s_botSet;                  /* its gspPresentBuffer register set, in turn */
+static int s_botNext[2];              /* each queue's: the buffer its bottom picture went into */
+#define ONE_TOP_BYTES (240u * 400u * 3u)
+#define ONE_BYTES (240u * 720u * 3u)
+void pica_set_screen_copy_one(int on) { if (!s_ready) s_oneCopyWanted = on != 0; }
 int pica_screen_vram(void) { return s_scrOn; }
 static C3D_RenderTarget* s_topR;      /* the right eye's top screen picture (stereo) */
 static int s_eyeR;                    /* pica_present_left done: this frame's present is the right eye's */
@@ -390,9 +404,20 @@ int pica_init(void)
 	s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1); /* no depth: the present pass needs none */
 	if (!s_top) goto fail;
 	C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+	if (s_oneCopyWanted && !(s_scrVramWanted && s_botWanted && !s_botCacheWanted))
+		fprintf(stderr, "[pica] screen_copy = one: needs screen_vram and the HUD on the bottom screen redrawn each "
+		                "frame (hud_redraw = always): two transfers\n");
+	else if (s_oneCopyWanted) { /* the top's picture moved to the front of a block that holds the bottom's after it */
+		uint8_t* const both = (uint8_t*)vramAlloc(ONE_BYTES);
+		if (both) {
+			vramFree(s_top->frameBuf.colorBuf);
+			s_top->frameBuf.colorBuf = both;
+			s_oneCopy = 1;
+		}
+	}
 	if (s_scrVramWanted) { /* (before the texture pool takes the rest of VRAM) */
-		s_scrBuf[0] = (uint8_t*)vramAlloc(240 * 400 * 3);
-		s_scrBuf[1] = s_scrBuf[0] ? (uint8_t*)vramAlloc(240 * 400 * 3) : NULL;
+		s_scrBuf[0] = (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : 240 * 400 * 3);
+		s_scrBuf[1] = s_scrBuf[0] ? (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : 240 * 400 * 3) : NULL;
 		s_scrOn = s_scrBuf[1] != NULL;
 		if (!s_scrOn && s_scrBuf[0]) vramFree(s_scrBuf[0]), s_scrBuf[0] = NULL;
 		fprintf(stderr, "[pica] the top screen's framebuffers: %s (screen_vram)\n",
@@ -412,8 +437,24 @@ int pica_init(void)
 		                       : "[pica] stereoscopic 3D: no VRAM for the right eye's picture, 3D off\n");
 	}
 	if (s_botWanted) { /* (before the texture pool takes the rest of VRAM) */
-		s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
-		if (s_bot) C3D_RenderTargetSetOutput(s_bot, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
+		if (s_oneCopy && !s_scrOn) { /* (no screen buffers: the block given back) */
+			uint8_t* const both = (uint8_t*)s_top->frameBuf.colorBuf;
+			s_top->frameBuf.colorBuf = vramAlloc(ONE_TOP_BYTES);
+			vramFree(both);
+			s_oneCopy = 0;
+		}
+		if (s_oneCopy && (s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB8, -1))) {
+			vramFree(s_bot->frameBuf.colorBuf);
+			s_bot->frameBuf.colorBuf = (uint8_t*)s_top->frameBuf.colorBuf + ONE_TOP_BYTES;
+		} else {
+			if (s_oneCopy) s_oneCopy = 0;
+			s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, -1);
+		}
+		if (s_bot && !s_oneCopy) C3D_RenderTargetSetOutput(s_bot, GFX_BOTTOM, GFX_LEFT, BOTTOM_TRANSFER_FLAGS);
+		if (s_oneCopyWanted)
+			fprintf(stderr, s_oneCopy ? "[pica] screen_copy = one: both screens in one transfer, their pictures and "
+			                            "buffers in VRAM together (about 525 KB more)\n"
+			                          : "[pica] screen_copy = one: no VRAM for it, two transfers\n");
 		if (s_bot && s_botCacheWanted) /* (hud_redraw = always never restores from it) */
 			s_botCache = (uint8_t*)vramAlloc(BOT_CACHE_BYTES);
 		s_botShown = s_bot != NULL; /* (so the first frame clears it: the screen's memory starts unset) */
@@ -436,8 +477,9 @@ int pica_init(void)
 			fprintf(stderr, s_hudLayer ? "[pica] the HUD's own layer, laid over the map: 256x320 RGBA4, 160 KB of VRAM\n"
 			                : !s_botCacheWanted ? "[pica] no HUD layer (hud_redraw = always): the HUD redrawn whole each frame\n"
 			                                    : "[pica] no VRAM for the HUD's layer: the HUD redrawn whole while a map is shown\n");
-		fprintf(stderr, s_bot ? "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n"
-		                      : "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n");
+		fprintf(stderr, !s_bot      ? "[pica] no VRAM for the bottom screen's picture: the HUD stays on the top screen\n"
+		                : s_oneCopy ? "[pica] the HUD drawn on the bottom screen (240x320 RGB8, after the top's picture)\n"
+		                            : "[pica] the HUD drawn on the bottom screen (240x320 RGB565, 150 KB of VRAM)\n");
 	}
 
 	s_dvlb = s_projWanted ? DVLB_ParseFile((u32*)gx_proj_shbin, gx_proj_shbin_size)
@@ -2483,7 +2525,13 @@ static void ovl_done(gxCmdQueue_s* q)
 			gfxScreenSwapBuffers(GFX_TOP, stereo);
 		}
 	}
-	if (s_ovSwapBot[i]) {
+	if (s_ovSwapBot[i] && s_oneCopy) { /* (as libctru presents the bottom screen: the format | 0x300) */
+		s_ovSwapBot[i] = 0;
+		const int b = s_botNext[i];
+		s_botSet ^= 1;
+		gspPresentBuffer(GFX_BOTTOM, s_botSet, s_scrBuf[b] + ONE_TOP_BYTES, s_scrBuf[b] + ONE_TOP_BYTES, 240 * 3, GSP_BGR8_OES | 0x300);
+		s_botBuf = b;
+	} else if (s_ovSwapBot[i]) {
 		s_ovSwapBot[i] = 0;
 		gfxScreenSwapBuffers(GFX_BOTTOM, false);
 	}
@@ -2655,7 +2703,8 @@ static void shot_save(int id)
 		fwrite(trow, 3, 240, f);
 	}
 	fclose(f);
-	/* The bottom screen's picture (the HUD there, pica_bottom_pass): 240 x 320 portrait, RGB565. */
+	/* The bottom screen's picture (the HUD there, pica_bottom_pass): 240 x 320 portrait, RGB565 (RGB8
+	 * with screen_copy = one). */
 	if (!s_bot || !s_botShown) return;
 	snprintf(path, sizeof path, "sdmc:/sms/shot-%d-bottom.ppm", id);
 	const uint16_t* bot = (const uint16_t*)s_bot->frameBuf.colorBuf;
@@ -2665,7 +2714,13 @@ static void shot_save(int id)
 		for (int x = 0; x < 240; x++) {
 			const int ix = x & 7, iy = y & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint16_t c = bot[((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m];
+			const size_t at = ((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m;
+			if (s_oneCopy) { /* (RGB8: blue, green, red in memory) */
+				const uint8_t* p = (const uint8_t*)bot + at * 3;
+				trow[x * 3] = p[2], trow[x * 3 + 1] = p[1], trow[x * 3 + 2] = p[0];
+				continue;
+			}
+			const uint16_t c = bot[at];
 			trow[x * 3] = (uint8_t)((c >> 11) * 255 / 31);
 			trow[x * 3 + 1] = (uint8_t)(((c >> 5) & 63) * 255 / 63);
 			trow[x * 3 + 2] = (uint8_t)((c & 31) * 255 / 31);
@@ -2720,6 +2775,22 @@ static void ovl_frame_end(void)
 		s_scrNext[s_ovb] = 2;
 	}
 	s_leftSent = 0;
+	/* (s_oneCopy) both pictures, into the buffer neither screen shows, in one transfer */
+	if (s_oneCopy && s_top->used && s_bot->used && s_scrShown == s_botBuf) {
+		const int b = s_scrShown == 0 ? 1 : 0;
+		s_top->used = s_bot->used = false;
+		GX_DisplayTransfer((u32*)s_top->frameBuf.colorBuf, GX_BUFFER_DIM(240, 720), (u32*)s_scrBuf[b],
+		                   GX_BUFFER_DIM(240, 720), DISPLAY_TRANSFER_FLAGS);
+		s_ovSwap[s_ovb] = 1, s_scrNext[s_ovb] = b;
+		s_ovSwapBot[s_ovb] = 1, s_botNext[s_ovb] = b;
+	}
+	if (s_oneCopy && s_bot->used) { /* the bottom's alone: into its part of the buffer it does not show */
+		const int b = s_botBuf == 0 ? 1 : 0;
+		s_bot->used = false;
+		GX_DisplayTransfer((u32*)s_bot->frameBuf.colorBuf, GX_BUFFER_DIM(240, 320), (u32*)(s_scrBuf[b] + ONE_TOP_BYTES),
+		                   GX_BUFFER_DIM(240, 320), DISPLAY_TRANSFER_FLAGS);
+		s_ovSwapBot[s_ovb] = 1, s_botNext[s_ovb] = b;
+	}
 	if (s_top->used && s_scrOn) { /* into our VRAM buffers: the one not shown; a stereo frame both */
 		const int stereo = s_topR && s_topR->used;
 		const int b = stereo ? 0 : s_scrShown == 0 ? 1 : 0;
