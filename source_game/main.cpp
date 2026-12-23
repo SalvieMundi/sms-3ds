@@ -50,6 +50,10 @@ void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
 void pica_set_readback_dumps(int on);
 void pica_set_readback_tiles(int on);
+void pica_set_readback_rect_check(int on);
+}
+extern "C" int g_rectAb;
+extern "C" {
 void pica_set_overlap(int on);
 void pica_set_big_ring(int on);
 void pica_set_copy_arena_kb(uint32_t kb);
@@ -2073,6 +2077,17 @@ static void* game_thread(void*)
 			pica_set_readback_tiles(0);
 			fprintf(stderr, "[3ds] autorun.txt: goop readbacks converted whole (readback_tiles)\n");
 		}
+		// autorun.txt readback_rect_check = on: each goop readback converted by its draws' rectangle is
+		// also compared on the GPU, and the changed tiles the rectangle missed counted (testing).
+		if (setting_value(kAutoPath, "readback_rect_ab", v, sizeof v) && strcmp(v, "on") == 0) {
+			g_rectAb = 1;
+			fprintf(stderr, "[3ds] autorun.txt: goop readbacks by rectangle on and off every 300 frames (readback_rect_ab)\n");
+		}
+		if (setting_value(kAutoPath, "readback_rect_check", v, sizeof v) && strcmp(v, "on") == 0) {
+			pica_set_readback_rect_check(1);
+			fprintf(stderr, "[3ds] autorun.txt: goop readbacks' rectangles checked against the GPU's comparison (readback_rect_check)\n");
+		}
+
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
 		if (setting_value(kAutoPath, "vram_placement", v, sizeof v)) {

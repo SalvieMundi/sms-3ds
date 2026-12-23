@@ -511,6 +511,8 @@ void pica_set_readback_pack(int on);
 /* Packed readbacks compared with the map's last on the GPU and converted only in the tiles that
  * changed (#79; on by default; off: converted whole, for A/B runs). */
 void pica_set_readback_tiles(int on);
+void pica_efb_readback_rect(int ok, const float* rects, int n, int lo, int hi);
+void pica_set_readback_rect_check(int on); /* autorun.txt readback_rect_check (testing) */
 /* The destination of this frame's readback was written by the CPU since its last readback (the
  * stage set it up again): it is converted whole, not only where the map changed. */
 void pica_efb_readback_full(const void* dest);
