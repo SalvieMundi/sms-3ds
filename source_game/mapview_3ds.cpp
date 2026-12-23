@@ -632,6 +632,10 @@ struct PaintState {
 	uint32_t fade;    // the fade over it: 0xRRGGBBAA (A 0: none)
 	uint32_t tint[4]; // the game's tints over its picture (TSunGlass, decomp patch 3ds-0085): 0xRRGGBBAA
 	int nTint;
+	// Delfino Plaza's Shine shadow (SMS3DS_MapEclipse): its lit circle at Mario's height, in world units
+	// (r < 0: Mario's height is outside the dome, all of it shadowed), and its colour 0xRRGGBBAA (A 0: none)
+	float eclX, eclZ, eclR;
+	uint32_t eclRgba;
 	int waterPat;     // the water's pattern (-1: none)
 	uint64_t waterMs; // its time (its scroll)
 	// each map's own stack over its blocks, [0] the one faded from, [1] the one shown: its goop (a
@@ -666,6 +670,36 @@ struct Tint {
 Tint s_tint[4];
 int s_nTint;
 bool s_tintAddSeen;
+// SMS3DS_MapEclipse's latest, and when (the shadow leaves the map a moment after the game stops drawing it)
+volatile float s_eclX, s_eclY, s_eclZ, s_eclR;
+volatile uint32_t s_eclRgba;
+volatile uint64_t s_eclAt;
+// the lit circle's mask: alpha 0 inside, 255 outside, over a couple of texels at its edge
+C3D_Tex s_eclTex;
+int s_eclTexOk;  // 0 not tried, 1 made, -1 no room
+constexpr int kEclTex = 64;
+bool eclipseTex() {
+	if (s_eclTexOk) return s_eclTexOk > 0;
+	s_eclTexOk = -1;
+	C3D_TexInitParams p{};
+	p.width = kEclTex, p.height = kEclTex, p.maxLevel = 0, p.format = GPU_RGBA8, p.type = GPU_TEX_2D, p.onVram = false;
+	if (!C3D_TexInitWithParams(&s_eclTex, nullptr, p)) return false;
+	C3D_TexSetFilter(&s_eclTex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&s_eclTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	uint32_t* dst = (uint32_t*)s_eclTex.data;
+	constexpr float c = kEclTex * 0.5f, edge = 1.5f;  // (texels: the circle's rim fades over about 3)
+	for (int y = 0; y < kEclTex; y++)
+		for (int x = 0; x < kEclTex; x++) {
+			const float d = sqrtf((x + 0.5f - c) * (x + 0.5f - c) + (y + 0.5f - c) * (y + 0.5f - c)) - (c - edge - 0.5f);
+			const float a = std::max(0.f, std::min(1.f, (d + edge) / (2.f * edge)));
+			uint32_t m = 0;
+			for (int b = 0; b < 3; b++) m |= ((x >> b) & 1u) << (2 * b) | ((y >> b) & 1u) << (2 * b + 1);
+			dst[(size_t(y >> 3) * (kEclTex >> 3) + size_t(x >> 3)) * 64 + m] = 0xFFFFFF00u | uint32_t(a * 255.f + 0.5f);
+		}
+	C3D_TexFlush(&s_eclTex);
+	s_eclTexOk = 1;
+	return true;
+}
 int32_t s_sig[18];
 int prepare() {
 	s_ps.on = false;
@@ -752,6 +786,12 @@ int prepare() {
 	s_ps.nTint = 0;
 	for (int i = 0; i < s_nTint; i++)
 		if (s_tint[i].rgba & 0xFF) s_ps.tint[s_ps.nTint++] = s_tint[i].rgba;
+	s_ps.eclRgba = 0;
+	// (signed: the game thread may stamp it after this frame's clock was read)
+	if (const uint64_t at = s_eclAt; at && int64_t(now - at) < 500 && (s_eclRgba & 0xFF)) {
+		const float dy = s_marioY - s_eclY, r2 = s_eclR * s_eclR - dy * dy;
+		s_ps.eclX = s_eclX, s_ps.eclZ = s_eclZ, s_ps.eclR = r2 > 0.f ? sqrtf(r2) : -1.f, s_ps.eclRgba = s_eclRgba;
+	}
 	s_ps.waterMs = now, s_ps.waterPat = s_waterPatOk ? 0 : -1;
 	bool anyWater = false;
 	s_ps.st[0].nGoop = s_ps.st[0].nSpot = s_ps.st[1].nGoop = s_ps.st[1].nSpot = 0;
@@ -1019,6 +1059,27 @@ void paintNow() {
 				}
 			}
 		}
+		// Delfino Plaza's Shine shadow: the map darkened outside the dome's lit circle at Mario's height
+		// (a mask over the circle's square, plain quads around it), under the markers as in the game
+		if (const uint32_t e = s_ps.eclRgba; e & 0xFF) {
+			const uint32_t rgba = (e & 0xFFFFFF00u) | (((e & 0xFF) * sa + 127) / 255);
+			const float W = kScreenW, H = kScreenH;
+			const float r = s_ps.eclR / L.upp, cx = (s_ps.eclX - L.x0) / L.upp - v.ox, cy = (s_ps.eclZ - L.z0) / L.upp - v.oy;
+			if (r <= 0.f || !eclipseTex()) quad(nullptr, 0, 0, W, H, rgba);
+			else {
+				const float x0 = cx - r, y0 = cy - r, x1 = cx + r, y1 = cy + r;
+				if (x1 > 0 && y1 > 0 && x0 < W && y0 < H) quad(&s_eclTex, x0, y0, 2 * r, 2 * r, rgba);
+				// around the square: above and below it full width, then left and right of it
+				const float ya = std::max(0.f, std::min(H, y0)), yb = std::max(0.f, std::min(H, y1));
+				if (ya > 0) quad(nullptr, 0, 0, W, ya, rgba);
+				if (yb < H) quad(nullptr, 0, yb, W, H - yb, rgba);
+				if (yb > ya) {
+					const float xa = std::max(0.f, std::min(W, x0)), xb = std::max(0.f, std::min(W, x1));
+					if (xa > 0) quad(nullptr, 0, ya, xa, yb - ya, rgba);
+					if (xb < W) quad(nullptr, xb, ya, W - xb, yb - ya, rgba);
+				}
+			}
+		}
 		// the game's tint over its picture (lighter as shines are collected): over the map's world, under
 		// its markers
 		for (int i = 0; i < s_ps.nTint; i++) {
@@ -1050,6 +1111,13 @@ void paintNow() {
 }  // namespace
 
 // The game thread, as a stage's scene archive is chosen ("dolpic9.szs"): its map read for the bottom screen
+// The game thread, each frame Delfino Plaza's Shine shadow is drawn (decomp patch 3ds-0086): the dome's
+// centre and radius (world units), and the colour it darkens toward with its full strength in A
+extern "C" void SMS3DS_MapEclipse(float x, float y, float z, float r, uint32_t rgba) {
+	s_eclX = x, s_eclY = y, s_eclZ = z, s_eclR = r, s_eclRgba = rgba;
+	s_eclAt = osGetTime();
+}
+
 extern "C" void SMS3DS_MapTint(const void* who, uint32_t rgba, int additive) {
 	if (additive) {
 		if (!s_tintAddSeen) s_tintAddSeen = true, fprintf(stderr, "[map] an additive tint (0x%08lX) left off the map\n", (unsigned long)rgba);
@@ -1066,6 +1134,7 @@ extern "C" void SMS3DS_MapTint(const void* who, uint32_t rgba, int additive) {
 }
 extern "C" void SMS3DS_MapStage(const char* arcName) {
 	s_nTint = 0;
+	s_eclAt = 0;
 	char scene[32] = {};
 	for (size_t i = 0; i + 1 < sizeof scene && arcName[i] && arcName[i] != '.'; i++) scene[i] = arcName[i];
 	s_bridgeHold = strncmp(scene, "monte", 5) == 0;

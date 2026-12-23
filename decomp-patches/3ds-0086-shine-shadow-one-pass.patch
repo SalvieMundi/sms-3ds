@@ -1,18 +1,23 @@
---- a/src/Player/ModelWaterManager.cpp
-+++ b/src/Player/ModelWaterManager.cpp
-@@ -1814,6 +1814,8 @@
+--- a/src/Player/ModelWaterManager.cpp	2026-12-22 18:35:58.872630510 -0500
++++ b/src/Player/ModelWaterManager.cpp	2026-12-22 19:28:14.777078699 -0500
+@@ -1814,6 +1814,9 @@
  
  #if defined(__3DS__)
  extern "C" int SMS3DS_ShineShells;  // source_game/main.cpp (settings.txt shine_shadow_shells)
-+extern "C" int SMS3DS_ShineOnePass;  // source_game/main.cpp (settings.txt shine_shadow_one_pass)
++extern "C" int SMS3DS_ShineOnePass;
++extern "C" void SMS3DS_MapEclipse(f32 x, f32 y, f32 z, f32 r, u32 rgba);  // source_game/main.cpp (settings.txt shine_shadow_one_pass)
 +extern "C" void GXPC_StencilMode(u32 mode);  // sms-port patch 0074 (PICA_STENCIL_*)
  #endif
  
  static void* sphere_glist_p;
-@@ -1880,6 +1882,101 @@
+@@ -1880,6 +1883,105 @@
  				f30 = unk5E40 / f32(r31 - 1);
  			}
  		}
++		// 3DS: the bottom screen's map darkens the same way outside the dome (mapview_3ds.cpp), at the
++		// band's middle and with the full darkening.
++		SMS3DS_MapEclipse(shinePos.x, shinePos.y, shinePos.z, unk5E0C + unk5E40 * 0.5f,
++		                  u32(unk5E47) << 24 | u32(unk5E48) << 16 | u32(unk5E49) << 8 | u32(255 - unk5E45));
 +		// 3DS: with the camera inside the volume (Delfino Plaza's usual view), one pass a shell.
 +		// The game marks the points inside each shell in destination alpha (a full-screen clear,
 +		// the shell's back faces added and its front faces taken away, behind the scene's depth),
