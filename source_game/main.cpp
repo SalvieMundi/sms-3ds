@@ -424,6 +424,7 @@ extern "C" void SMS3DS_StageReady(void)
 	GXPC_CullOff = 1;
 }
 extern "C" void SMS3DS_MapMario(const float* p, int deg);  // mapview_3ds.cpp
+extern "C" void SMS3DS_MapEarly(const float* p);  // mapview_3ds.cpp
 extern "C" void SMS3DS_MapFade(u32 rgb, int cover, u32 appRgb);  // mapview_3ds.cpp
 extern "C" void pica_set_bottom_skip(int on);                // pica_draw.c
 extern "C" int SMS3DS_ScreenFade(u32* rgb, u32* appRgb);               // decomp patch 3ds-0076
@@ -603,6 +604,10 @@ extern "C" void SMS3DS_StageFrame(void)
 			static char moverModel[256][32];
 			const int nm = SMS3DS_MapMoverPlaces(moverXz, moverModel, 256);
 			SMS3DS_MapMoversLive(moverLive, SMS3DS_MapMovers(moverXz, moverModel, nm, moverLive));
+		} else if (read_scene().state == 5 && mario_where(p, &deg)) {
+			// the stage's opening: where he starts, so the map reads its first screen before free play
+			// rather than in its first frames, beside the stage's own reads (#250)
+			SMS3DS_MapEarly(p);
 		}
 		// and the screen's fade, which the map follows (once shown, it stays through a pause, a save
 		// dialog or a cutscene, and fades as the top screen does)

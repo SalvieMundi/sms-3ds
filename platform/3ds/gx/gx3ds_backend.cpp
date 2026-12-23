@@ -12443,12 +12443,13 @@ float efbScale() { return 1.0f; }
 // they spent their time on. 0 (the default) is off. At most kLongPerWindow lines each 60 frames, so
 // a stage load does not flood the log.
 static uint32_t s_longFrameMs;
+extern "C" volatile uint64_t SMS3DS_MapIoTicks, SMS3DS_MapIoBytes;  // (mapview_3ds.cpp's loader: part of the files)
 static void longFrameCheck(uint64_t now) {
 	// The threads' busy time as the frame less their idle time: credited busy time comes in lumps (the
 	// render thread's per pass over its queue, the GX thread's when it next goes idle), idle time
 	// does not. This runs on the render thread, whose idle up to now is all credited; the GX
 	// thread's counts an idle stretch still going up to now.
-	static uint64_t last, s0, r0, w0, m0, io0, iob0;
+	static uint64_t last, s0, r0, w0, m0, io0, iob0, mio0, miob0;
 	static double gpu0;
 	static uint32_t up0, cp0, rb0, frame, printed, unprinted, windowEnd;
 	frame++;
@@ -12461,6 +12462,7 @@ static void longFrameCheck(uint64_t now) {
 	const uint64_t r = s_rIdle;
 	const uint64_t w = pica_wait_ticks();
 	const uint64_t m = GX3DS_MainBusyTicks, io = SMS3DS_IoTicks, iob = SMS3DS_IoBytes;
+	const uint64_t mio = SMS3DS_MapIoTicks, miob = SMS3DS_MapIoBytes;
 	const double gpu = pica_gpu_ms_sum();
 	const uint32_t up = s_texUploads, cp = pica_copies(), rb = pica_readbacks();
 	if (last) {
@@ -12477,15 +12479,16 @@ static void longFrameCheck(uint64_t now) {
 			auto busy = [&](uint64_t idle) { return idle >= now - last ? 0.0 : tm(now - last - idle); };
 			fprintf(stderr,
 			        "[long] presented frame %u: %.1f ms | busy: GX thread %.1f, render thread %.1f (of it waiting "
-			        "for the GPU %.1f), main thread %.1f | GPU %.1f | files %.1f ms, %llu KB read and written | "
-			        "%u texture uploads, %u VRAM copies, %u readbacks\n",
+			        "for the GPU %.1f), main thread %.1f | GPU %.1f | files %.1f ms, %llu KB read and written (of "
+			        "them the map's %.1f ms, %llu KB) | %u texture uploads, %u VRAM copies, %u readbacks\n",
 			        frame, ms, busy(s - s0), busy(r - r0), tm(w - w0), tm(m - m0), gpu - gpu0,
-			        tm(io - io0), (unsigned long long)((iob - iob0) >> 10), up - up0, cp - cp0, rb - rb0);
+			        tm(io - io0), (unsigned long long)((iob - iob0) >> 10), tm(mio - mio0),
+			        (unsigned long long)((miob - miob0) >> 10), up - up0, cp - cp0, rb - rb0);
 		} else if (ms > s_longFrameMs) {
 			unprinted++;
 		}
 	}
-	last = now, s0 = s, r0 = r, w0 = w, m0 = m, io0 = io, iob0 = iob, gpu0 = gpu;
+	last = now, s0 = s, r0 = r, w0 = w, m0 = m, io0 = io, iob0 = iob, mio0 = mio, miob0 = miob, gpu0 = gpu;
 	up0 = up, cp0 = cp, rb0 = rb;
 }
 

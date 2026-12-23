@@ -257,6 +257,7 @@ std::vector<MapData*> s_retired;
 volatile float s_marioX, s_marioY, s_marioZ;
 volatile int s_marioDeg;
 volatile uint64_t s_marioAt;  // osGetTime of the last update
+volatile uint64_t s_earlyAt;  // (SMS3DS_MapEarly: his place known in the stage's opening)
 volatile bool s_live;         // free play has begun in this stage (its opening shows no map)
 volatile uint32_t s_fadeRgb;  // the screen's fade: its colour, and how far it covers (0 to 255)
 volatile int s_fadeCover;
@@ -327,6 +328,32 @@ bool s_asked;  // (the render thread's: a request queued this frame, the loader 
 // the threads beside it in priority: it waits on the SD card nearly all the time, and a block waiting for
 // the main thread's frame to end before its read is what showed the map tiling in.
 constexpr int kRunMax = 16;
+// A water mask (32 x 32 of 4-bit grey, rows top first) into the PICA's 4-bit texture: 8x8 tiles, Morton
+// order, the even texel in the low nibble
+void waterToTex(const uint8_t* m, C3D_Tex& tex) {
+	uint8_t* dst = static_cast<uint8_t*>(tex.data);
+	memset(dst, 0, kWaterBytes);
+	constexpr int S = kB / 2;
+	for (int y = 0; y < S; y++)
+		for (int x = 0; x < S; x++) {
+			const uint32_t v = (m[(size_t(y) * S + size_t(x)) / 2] >> ((x & 1) * 4)) & 15u;
+			uint32_t mo = 0;
+			for (int b = 0; b < 3; b++) mo |= ((uint32_t(x) >> b) & 1u) << (2 * b) | ((uint32_t(y) >> b) & 1u) << (2 * b + 1);
+			const size_t ti = (size_t(y >> 3) * (S >> 3) + size_t(x >> 3)) * 64 + mo;
+			dst[ti / 2] |= uint8_t(v << ((ti & 1) * 4));
+		}
+	C3D_TexFlush(&tex);
+}
+}  // namespace
+// The loader's own reads (their part of SMS3DS_IoTicks/Bytes): the long_frame_ms lines (#83, #250)
+extern "C" {
+volatile uint64_t SMS3DS_MapIoTicks, SMS3DS_MapIoBytes;
+}
+namespace {
+void mapIo(uint64_t t0, uint32_t bytes) {
+	__atomic_add_fetch(&SMS3DS_MapIoTicks, svcGetSystemTick() - t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&SMS3DS_MapIoBytes, uint64_t(bytes), __ATOMIC_RELAXED);
+}
 void loaderMain(void*) {
 	FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb");
 	if (f) setvbuf(f, nullptr, _IONBF, 0);
@@ -351,21 +378,11 @@ void loaderMain(void*) {
 			for (int i = 0; i < nw; i++) {
 				Slot& sl = s_wslots[wtake[i]];
 				uint8_t m[kWaterBytes];
+				const uint64_t t0 = svcGetSystemTick();
 				const bool ok = f && fseek(f, long(s_reqOffset[kSlots + wtake[i]]), SEEK_SET) == 0 && fread(m, kWaterBytes, 1, f) == 1;
-				if (ok) {
-					uint8_t* dst = static_cast<uint8_t*>(sl.tex.data);
-					memset(dst, 0, kWaterBytes);
-					constexpr int S = kB / 2;
-					for (int y = 0; y < S; y++)
-						for (int x = 0; x < S; x++) {
-							const uint32_t v = (m[(size_t(y) * S + size_t(x)) / 2] >> ((x & 1) * 4)) & 15u;
-							uint32_t mo = 0;
-							for (int b = 0; b < 3; b++) mo |= ((uint32_t(x) >> b) & 1u) << (2 * b) | ((uint32_t(y) >> b) & 1u) << (2 * b + 1);
-							const size_t ti = (size_t(y >> 3) * (S >> 3) + size_t(x >> 3)) * 64 + mo;
-							dst[ti / 2] |= uint8_t(v << ((ti & 1) * 4));
-						}
-					C3D_TexFlush(&sl.tex);
-				} else
+				mapIo(t0, kWaterBytes);
+				if (ok) waterToTex(m, sl.tex);
+				else
 					sl.hash = 0;
 				sl.state.store(ok ? kReady : kFree);
 			}
@@ -375,7 +392,9 @@ void loaderMain(void*) {
 				int k = 1;
 				while (i + k < n && k < kRunMax && s_reqOffset[take[i + k]] == s_reqOffset[take[i]] + uint32_t(k) * kEtcBytes) k++;
 				const uint32_t off = s_reqOffset[take[i]];
+				const uint64_t t0 = svcGetSystemTick();
 				const bool ok = f && run && fseek(f, long(off), SEEK_SET) == 0 && fread(run, kEtcBytes, size_t(k), f) == size_t(k);
+				mapIo(t0, kEtcBytes * uint32_t(k));
 				reads++;
 				for (int j = 0; j < k; j++) {
 					Slot& sl = s_slots[take[i + j]];
@@ -395,6 +414,20 @@ void loaderMain(void*) {
 	}
 }
 
+// The blocks around where Mario starts, read with the stage (SMS3DS_MapEarly, the game thread) in a few
+// reads, so the map's first screen does not read the SD card in free play's first frames beside the game's
+// own reads (#250); the render thread takes from it and frees it once free play has run kPreKeepMs
+struct Preload {
+	std::vector<uint64_t> hash;  // sorted
+	std::vector<uint32_t> at;    // each one's bytes in data
+	std::vector<uint8_t> data;
+};
+std::atomic<Preload*> s_pre{nullptr};
+const void* s_preFor;  // (the map it was read for)
+constexpr uint64_t kPreKeepMs = 3000;
+constexpr int kPrePad = 2;  // blocks around the first screen
+volatile uint64_t s_liveAt;
+
 // The render thread: the block's texture if it is in, else asks for it (null until it is read): a map
 // block (water false: ETC1) or a water mask (true: 4-bit grey)
 C3D_Tex* blockTex(uint64_t hash, bool draw, bool water = false) {
@@ -412,6 +445,17 @@ C3D_Tex* blockTex(uint64_t hash, bool draw, bool water = false) {
 	}
 	const MapprepBlock* b = lru >= 0 ? findBlock(hash) : nullptr;
 	if (!b || b->kind != (water ? 1 : 0) || b->bytes != (water ? kWaterBytes : kEtcBytes)) return nullptr;
+	if (const Preload* p = s_pre.load()) {  // read with the stage (#250): from memory, no request
+		auto it = std::lower_bound(p->hash.begin(), p->hash.end(), hash);
+		if (it != p->hash.end() && *it == hash) {
+			Slot& sl = slots[lru];
+			const uint8_t* src = p->data.data() + p->at[size_t(it - p->hash.begin())];
+			if (water) waterToTex(src, sl.tex);
+			else memcpy(sl.tex.data, src, kEtcBytes), C3D_TexFlush(&sl.tex);
+			sl.hash = hash, sl.usedFrame = s_frame, sl.state.store(kReady);
+			return draw ? &sl.tex : nullptr;
+		}
+	}
 	if (s_head.load() - s_tail.load() >= uint32_t(kRing - 1)) return nullptr;
 	Slot& sl = slots[lru];
 	sl.hash = hash, sl.usedFrame = s_frame, sl.state.store(kLoading);
@@ -725,6 +769,7 @@ int prepare() {
 	const int32_t none[18] = {};
 	if (!d || d->layers.empty() || !s_slotCount) return changed(none);
 	if (!s_live) return changed(none);  // (the stage's opening)
+	if (s_pre.load() && (d != s_preFor || now - s_liveAt > kPreKeepMs)) delete s_pre.exchange(nullptr);
 	s_frame++;
 	s_asked = false;
 	float pan = 1.f;
@@ -1167,6 +1212,7 @@ extern "C" void SMS3DS_MapStage(const char* arcName) {
 	}
 	s_haveMap = d != nullptr;
 	s_live = false;  // (until its free play begins)
+	s_earlyAt = 0;
 	s_layer = 0;  // (a pending change of layer left from the last stage is dropped at its next frame)
 	if (MapData* old = s_pending.exchange(d ? d : kNone); old && old != kNone) delete old;  // (never shown: no textures)
 }
@@ -1223,9 +1269,63 @@ extern "C" void SMS3DS_MapGoopSet(const float* geo, const int* dims, const uint8
 	}
 	s_goopN.store(n);
 }
+// The game thread, each frame of a stage's opening: where Mario starts (read ahead, #250)
+extern "C" void SMS3DS_MapEarly(const float* p) {
+	if (s_live) return;
+	s_marioX = p[0], s_marioY = p[1], s_marioZ = p[2];
+	if (s_earlyAt) return;
+	s_earlyAt = osGetTime();
+	MapData* d = s_pending.load();
+	if (!d || d == kNone) d = s_shown;
+	if (!d || d == kNone || d->layers.empty() || !s_pack || s_pre.load()) return;
+	// the first screen and a ring around it, the map's blocks and its water masks: one read per stretch of
+	// the pack (gaps under 16 KB read through: the blocks were written in the map's order)
+	const uint64_t t0 = osGetTime();
+	const Layer& L = d->layers[0];
+	const View v = viewOf(L, 0.f, 0.f);
+	std::vector<const MapprepBlock*> want;
+	for (int by = std::max(0, v.by0 - kPrePad); by <= std::min(int(L.ny) - 1, v.by1 + kPrePad); by++)
+		for (int bx = std::max(0, v.bx0 - kPrePad); bx <= std::min(int(L.nx) - 1, v.bx1 + kPrePad); bx++) {
+			const size_t i = size_t(by) * L.nx + bx;
+			if (!(L.grid[i] & MAPPREP_SOLID))
+				if (const MapprepBlock* b = findBlock(L.grid[i])) want.push_back(b);
+			if (i < L.water.size() && L.water[i] > 1)
+				if (const MapprepBlock* b = findBlock(L.water[i])) want.push_back(b);
+		}
+	std::sort(want.begin(), want.end(), [](const MapprepBlock* x, const MapprepBlock* y) { return x->offset < y->offset; });
+	want.erase(std::unique(want.begin(), want.end()), want.end());
+	if (want.empty()) return;
+	Preload* pre = new Preload;
+	std::vector<std::pair<uint64_t, uint32_t>> idx;
+	std::vector<uint8_t> run;
+	uint32_t reads = 0;
+	for (size_t i = 0; i < want.size();) {
+		size_t j = i + 1;
+		while (j < want.size() && want[j]->offset <= want[j - 1]->offset + want[j - 1]->bytes + 16384) j++;
+		const uint32_t from = want[i]->offset, to = want[j - 1]->offset + want[j - 1]->bytes;
+		run.resize(to - from);
+		reads++;
+		if (fseek(s_pack, long(from), SEEK_SET) != 0 || fread(run.data(), 1, run.size(), s_pack) != run.size()) {
+			delete pre;
+			return;
+		}
+		for (size_t k = i; k < j; k++) {
+			idx.push_back({want[k]->hash, uint32_t(pre->data.size())});
+			pre->data.insert(pre->data.end(), run.begin() + (want[k]->offset - from), run.begin() + (want[k]->offset - from + want[k]->bytes));
+		}
+		i = j;
+	}
+	std::sort(idx.begin(), idx.end());
+	for (auto& e : idx) pre->hash.push_back(e.first), pre->at.push_back(e.second);
+	s_preFor = d;
+	s_pre.store(pre);
+	fprintf(stderr, "[map] read with the stage: %u blocks around Mario's start, %u KB in %u reads, %u ms\n", unsigned(want.size()),
+	        unsigned(pre->data.size() >> 10), unsigned(reads), unsigned(osGetTime() - t0));
+}
 extern "C" void SMS3DS_MapMario(const float* p, int deg) {
 	s_marioX = p[0], s_marioY = p[1], s_marioZ = p[2], s_marioDeg = deg;
 	s_marioAt = osGetTime();
+	if (!s_live) s_liveAt = s_marioAt;
 	s_live = true;
 	// the layer: the narrowest height range he is in whose map covers where he stands (Delfino Plaza's two
 	// rooms share their heights and lie apart); the render thread reads s_shown, this the map it will show
