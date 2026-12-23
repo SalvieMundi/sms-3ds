@@ -146,7 +146,7 @@ static int s_scrShown;                /* the buffer on the screen (2: both, a st
 static int s_scrSet;                  /* gspPresentBuffer's register set, in turn */
 static int s_scrNext[2];              /* each queue's: the buffer its frame went into (2: both) */
 void pica_set_screen_vram(int on) { if (!s_ready) s_scrVramWanted = on != 0; }
-/* settings.txt screen_copy = one (#219): both screens' pictures in one transfer. Each GSP job after the
+/* settings.txt screen_copy = one (#219, the default): both screens' pictures in one transfer. Each GSP job after the
  * frame's first waits for GSP to get time on core 1 (the GX thread holds 80% of it): about 1.5 ms
  * before the second screen's copy. With both pictures in one render target (the top's 400 rows, then
  * the bottom's 320, both 240 wide and RGB8) and both screens' buffers in VRAM, each pair in one

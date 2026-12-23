@@ -2940,9 +2940,10 @@ int main()
 		// off: libctru's, in FCRAM.
 		if (setting_value(s_settingsPath, "screen_vram", v, sizeof v) && strcmp(v, "off") == 0) pica_set_screen_vram(0);
 		// Both screens' pictures sent in one transfer (#219): each GSP job after the frame's first waits
-		// for GSP's turn on core 1, about 1.5 ms before the second screen's. Costs about 525 KB of VRAM.
-		// screen_copy = one; two (the default): a transfer a screen.
-		if (setting_value(s_settingsPath, "screen_copy", v, sizeof v) && strcmp(v, "one") == 0) pica_set_screen_copy_one(1);
+		// for GSP's turn on core 1, about 1.5 ms before the second screen's. Costs about 525 KB of VRAM
+		// (a console tour, 12-22: frames 0.26 ms faster on average, resident vertices 230-430 KB fewer).
+		// screen_copy = one (the default); two: a transfer a screen.
+		pica_set_screen_copy_one(!(setting_value(s_settingsPath, "screen_copy", v, sizeof v) && strcmp(v, "two") == 0));
 		fprintf(stderr, "[3ds] HUD on the %s screen (hud_screen)\n", hudBottom ? "bottom" : "top");
 		s_touchFludd = hudBottom && !(setting_value(s_settingsPath, "touch_fludd", v, sizeof v) && strcmp(v, "off") == 0);
 		s_healthAlways = hudBottom && !(setting_value(s_settingsPath, "health_meter", v, sizeof v) && strcmp(v, "hurt") == 0);
