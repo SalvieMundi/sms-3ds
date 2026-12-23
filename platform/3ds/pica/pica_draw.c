@@ -2661,6 +2661,11 @@ static void draw_on(C3D_RenderTarget* t)
 	}
 	if (t == s_efb && (efb_vw() != EFB_TEX_W || efb_vh() != EFB_TEX_H)) C3D_SetViewport(0, 0, efb_vw(), efb_vh());
 	if (t == s_hudRT && t) C3D_SetViewport(0, 0, 240, 320); /* (the bottom screen's picture in its corner) */
+	/* The other targets have no stencil (PicaState.stencil): nothing drawn there tests a mark. */
+	if (t != s_efb) {
+		C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0);
+		s_last_valid = 0;
+	}
 }
 
 static void frame_end(void)
@@ -3390,7 +3395,7 @@ static int effect_same(const PicaState* a, const PicaState* b)
 	       a->depth_write == b->depth_write && a->write_mask == b->write_mask && a->blend == b->blend &&
 	       a->blend_eq == b->blend_eq && a->blend_src == b->blend_src && a->blend_dst == b->blend_dst &&
 	       a->blend_aeq == b->blend_aeq && a->blend_asrc == b->blend_asrc && a->blend_adst == b->blend_adst &&
-	       a->blend_color == b->blend_color;
+	       a->blend_color == b->blend_color && a->stencil == b->stencil;
 }
 
 /* What each unit's operands read (4 bits a unit): 0 as they say, 1 red for alpha (an intensity
@@ -3625,6 +3630,22 @@ static void apply_state(const PicaState* st, uint32_t same)
 		else
 			C3D_DepthTest(st->depth_test, (GPU_TESTFUNC)depth_func_rev(st->depth_func),
 			              (GPU_WRITEMASK)((st->write_mask & GPU_WRITE_COLOR) | (st->depth_write ? GPU_WRITE_DEPTH : 0)));
+		/* The stencil byte (the EFB is D24S8, cleared with the depth): marks a pass leaves for a later
+		 * one (decomp patch 3ds-0086, the Shine's shadow seen from outside). A mark or unmark is
+		 * written where the draw passes the depth test; the last pass draws where nothing is marked
+		 * and clears the marks it finds, so the byte is 0 again after it. */
+		switch (s_botOn ? PICA_STENCIL_OFF : st->stencil) {
+		case PICA_STENCIL_MARK:
+		case PICA_STENCIL_UNMARK:
+			C3D_StencilTest(true, GPU_ALWAYS, st->stencil == PICA_STENCIL_MARK ? 1 : 0, 0xFF, 0xFF);
+			C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+			break;
+		case PICA_STENCIL_UNMARKED:
+			C3D_StencilTest(true, GPU_NOTEQUAL, 1, 0xFF, 0xFF);
+			C3D_StencilOp(GPU_STENCIL_ZERO, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+			break;
+		default: C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0); break;
+		}
 		if (s_botOn && s_hudLayer) {
 			/* Into the HUD's layer: its alpha the coverage the screen gets (premultiplied: over the map,
 			 * colour + map * (1 - alpha)). Alpha is written whatever the game asks; a blended draw adds

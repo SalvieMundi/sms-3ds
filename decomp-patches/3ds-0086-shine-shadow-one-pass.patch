@@ -1,0 +1,113 @@
+--- a/src/Player/ModelWaterManager.cpp
++++ b/src/Player/ModelWaterManager.cpp
+@@ -1814,6 +1814,8 @@
+ 
+ #if defined(__3DS__)
+ extern "C" int SMS3DS_ShineShells;  // source_game/main.cpp (settings.txt shine_shadow_shells)
++extern "C" int SMS3DS_ShineOnePass;  // source_game/main.cpp (settings.txt shine_shadow_one_pass)
++extern "C" void GXPC_StencilMode(u32 mode);  // sms-port patch 0074 (PICA_STENCIL_*)
+ #endif
+ 
+ static void* sphere_glist_p;
+@@ -1880,6 +1882,101 @@
+ 				f30 = unk5E40 / f32(r31 - 1);
+ 			}
+ 		}
++		// 3DS: with the camera inside the volume (Delfino Plaza's usual view), one pass a shell.
++		// The game marks the points inside each shell in destination alpha (a full-screen clear,
++		// the shell's back faces added and its front faces taken away, behind the scene's depth),
++		// then blends the whole screen toward its colour by that alpha: four passes over most of
++		// the screen for one shell. From inside, no front face is in view, and a point is outside
++		// a shell exactly where the shell's back faces are drawn in front of it: so each shell's
++		// back faces alone, depth-tested in front of the scene, blend toward the colour directly.
++		// Step j's strength makes the steps add up as the game's alpha does: outside m of the N
++		// shells, a fraction m/N of the full darkening (1 - unk5E45 / 255).
++		if (SMS3DS_ShineOnePass) {
++			const f32 cx = -(param_1[0][0] * param_1[0][3] + param_1[1][0] * param_1[1][3] + param_1[2][0] * param_1[2][3]);
++			const f32 cy = -(param_1[0][1] * param_1[0][3] + param_1[1][1] * param_1[1][3] + param_1[2][1] * param_1[2][3]);
++			const f32 cz = -(param_1[0][2] * param_1[0][3] + param_1[1][2] * param_1[1][3] + param_1[2][2] * param_1[2][3]);
++			const f32 dx = cx - shinePos.x, dy = cy - shinePos.y, dz = cz - shinePos.z;
++			// (the sphere's faces lie inside its radius, and the near plane is in front of the camera)
++			const f32 inner = f31 * 0.9f;
++			const bool in = dx * dx + dy * dy + dz * dz < inner * inner;
++			{
++				ReInitializeGX();
++				GXClearVtxDesc();
++				GXSetVtxDesc(GX_VA_POS, GX_INDEX16);
++				GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_CLR_RGBA, GX_RGBA4, 15);
++				GXSetArray(GX_VA_POS, sphere_pos_t, 6);
++				GXSetNumChans(1);
++				GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, 0, GX_DF_NONE, GX_AF_NONE);
++				GXSetChanCtrl(GX_COLOR1A1, GX_FALSE, GX_SRC_REG, GX_SRC_REG, 0, GX_DF_NONE, GX_AF_NONE);
++				GXSetNumTexGens(0);
++				GXSetNumTevStages(1);
++				GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
++				GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0);
++				GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
++				GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A0);
++				GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
++				GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
++				GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
++				GXSetAlphaUpdate(GX_FALSE);
++				GXSetDstAlpha(GX_FALSE, 0);
++				Mtx scale, both, ident;
++				MTXIdentity(scale);
++				MTXIdentity(ident);
++				scale[0][3] = shinePos.x, scale[1][3] = shinePos.y, scale[2][3] = shinePos.z;
++				const f32 full = 1.0f - f32(unk5E45) / 255.0f;
++				for (int j = 0; j < r31; j++) {
++					const f32 before = 1.0f - full * f32(j) / f32(r31), after = 1.0f - full * f32(j + 1) / f32(r31);
++					GXColor c = {unk5E47, unk5E48, unk5E49, u8((1.0f - after / before) * 255.0f + 0.5f)};
++					GXSetTevColor(GX_TEVREG0, c);
++					scale[0][0] = scale[1][1] = scale[2][2] = j * f30 + f31;
++					MTXConcat(param_1, scale, both);
++					GXLoadPosMtxImm(both, GX_PNMTX0);
++					if (in) {
++						GXSetColorUpdate(GX_TRUE);
++						GXSetZMode(GX_TRUE, GX_LESS, GX_FALSE);
++						GXSetCullMode(GX_CULL_FRONT);  // the back faces, as the game's adding pass
++						GXCallDisplayList(sphere_glist_p, 0x760);
++						continue;
++					}
++					// Otherwise (outside, or inside near the shell), the game's own tests, with the
++					// 3DS's stencil for its alpha: marked where a far face lies behind the scene (the
++					// scene may be inside), unmarked where a near face does too (the scene is in front of
++					// the shell), both over the shell's own outline only; then one pass over the screen
++					// where nothing is marked, which clears the marks. Like the game's, these tests hold
++					// from anywhere: a near face the camera's near plane cuts away would lie in front of
++					// the scene, and inside there is none.
++					GXSetColorUpdate(GX_FALSE);
++					GXSetZMode(GX_TRUE, GX_GREATER, GX_FALSE);
++					GXPC_StencilMode(1);
++					GXSetCullMode(GX_CULL_FRONT);  // the far faces, as the game's adding pass
++					GXCallDisplayList(sphere_glist_p, 0x760);
++					GXPC_StencilMode(2);
++					GXSetCullMode(GX_CULL_BACK);  // the near faces, as its subtracting pass
++					GXCallDisplayList(sphere_glist_p, 0x760);
++					GXPC_StencilMode(3);
++					GXSetColorUpdate(GX_TRUE);
++					GXSetZMode(GX_TRUE, GX_ALWAYS, GX_FALSE);  // (tested, so the stencil's own test decides)
++					GXSetCullMode(GX_CULL_NONE);
++					GXClearVtxDesc();
++					GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++					GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_S16, 0);
++					GXLoadPosMtxImm(ident, GX_PNMTX0);
++					GXBegin(GX_QUADS, GX_VTXFMT0, 4);  // the game's own full-screen quad
++					GXPosition3s16(-1000, 1000, -200);
++					GXPosition3s16(1000, 1000, -200);
++					GXPosition3s16(1000, -1000, -200);
++					GXPosition3s16(-1000, -1000, -200);
++					GXEnd();
++					GXPC_StencilMode(0);
++					GXClearVtxDesc();
++					GXSetVtxDesc(GX_VA_POS, GX_INDEX16);
++					GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_CLR_RGBA, GX_RGBA4, 15);
++				}
++				GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
++				GXSetCullMode(GX_CULL_BACK);
++				return;
++			}
++		}
+ #endif
+ 
+ 		GXColor local_2C;

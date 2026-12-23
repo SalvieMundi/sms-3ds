@@ -1146,9 +1146,13 @@ static const uint8_t kBlendDst[8] = {0, 1, 2, 3, 6, 7, 8, 9};  // ZERO ONE SRCCL
 
 // Depth (BP 0x40), blending and write masks (0x41, and 0x42's constant destination alpha), as
 // sms-pc-port's renderer maps them (gx_render.cpp). Logic ops are not mapped (drawn unblended).
+// BP 0x6F, a register GX leaves unused: the 3DS's stencil use for the draws after it
+// (PICA_STENCIL_*; GXPC_StencilMode, sms-port patch 0074).
+static const uint32_t BP_3DS_STENCIL = 0x6F;
 static void currentPicaState(PicaState& st) {
 	enum { EQ_ADD = 0, EQ_REVSUB = 2, F_ZERO = 0, F_ONE = 1, F_DSTA = 8, F_INVDSTA = 9, F_CONSTA = 12 };
 	const uint32_t z = rs.bp[BP_ZMODE], c = rs.bp[BP_CMODE0], c1 = rs.bp[BP_CMODE1];
+	st.stencil = uint8_t(rs.bp[BP_3DS_STENCIL] & 3);
 	st.depth_test = z & 1;
 	st.depth_func = kTestFunc[(z >> 1) & 7];
 	st.depth_write = (z & 1) && ((z >> 4) & 1);
@@ -5861,7 +5865,8 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	                      rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
 	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
 	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
-	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24 | uint32_t(s_mapOn) << 25};
+	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24 | uint32_t(s_mapOn) << 25,
+	                      rs.bp[BP_3DS_STENCIL]};
 	h = hashBytes(m, sizeof m, h);
 	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
 		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
