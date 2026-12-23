@@ -432,13 +432,13 @@ extern "C" void SMS3DS_MapEarly(const float* p);  // mapview_3ds.cpp
 extern "C" void SMS3DS_MapFade(u32 rgb, int cover, u32 appRgb);  // mapview_3ds.cpp
 extern "C" void pica_set_bottom_skip(int on);                // pica_draw.c
 extern "C" int SMS3DS_ScreenFade(u32* rgb, u32* appRgb);               // decomp patch 3ds-0076
-// settings.txt cull_move (#195, lossy, off by default while it is tried): an actor the game has
+// settings.txt cull_move (#195, lossy, on by default, docs/LOSSY.md): an actor the game has
 // culled (off screen, so neither posed nor drawn) and more than cull_move_dist units from Mario
 // moves every other frame, with a doubled step (decomp patch 3ds-0082), in free play only. Each
 // actor alternates by its own moves (cull_turn). Its own timers and states advance once for two frames.
 static bool s_cullMove;
 static float s_cullMoveDist2 = 3000.f * 3000.f;
-// settings.txt far_move (#195 D14, lossy, off by default while it is tried): the same for actors on
+// settings.txt far_move (#195 D14, lossy, on by default): the same for actors on
 // screen (not culled) more than far_move_dist units from Mario.
 static bool s_farMove;
 static float s_farMoveDist2 = 3000.f * 3000.f;
@@ -480,9 +480,8 @@ static int cull_turn(CullTurn* e)
 	e->doubled = !e->doubled;
 	return e->doubled ? 2 : 1;
 }
-// settings.txt cull_sound, cull_clock, cull_shadow (#195 B, lossy, off by default while they are
-// tried): an actor culled and more than cull_move_dist from Mario (as cull_move judges it, whether or
-// not cull_move is on) plays no animation sounds, advances its animation clock on every other frame
+// settings.txt cull_sound, cull_clock, cull_shadow (#195 B, lossy, on by default): an actor
+// culled and more than cull_move_dist from Mario (as cull_move judges it, whether or not cull_move is on) plays no animation sounds, advances its animation clock on every other frame
 // only (its animations at half speed while out of sight), or asks for no shadow (decomp patch 3ds-0082).
 static bool s_cullSound, s_cullClock, s_cullShadow;
 static u32 s_cullSkips[4];
@@ -536,7 +535,7 @@ extern "C" int SMS3DS_CullMove(const void* actor, const float* pos, const float*
 	return s_cullDoubled++, 2;
 }
 
-// settings.txt far_pose (#195 D13, lossy, off by default while it is tried): an actor on screen more
+// settings.txt far_pose (#195 D13, lossy, on by default): an actor on screen more
 // than far_pose_dist units from Mario (to its edge) is posed (its animation and skeleton calculated)
 // on every other frame, its last pose kept between; its view and draw still every frame (decomp patch
 // 3ds-0082). Left alone as far_move leaves them: outside free play, with collision, with no size.
@@ -982,9 +981,9 @@ static const char kDefaultSettings[] =
     "# (the game's sound driver runs and nothing plays, to measure). on and software need\n"
     "# sdmc:/3ds/dspfirm.cdc (made once by the DSP1 homebrew); without it the game runs without sound.\n"
     "audio = on\n"
-    "# JAudio updates each voice every N subframes of 2.5 ms: 1 (the game's own) or 2 (about half the\n"
-    "# work, the same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway).\n"
-    "audio_update_interval = 1\n"
+    "# [lossy] JAudio updates each voice every N subframes of 2.5 ms: 2 (about half the work, the same\n"
+    "# sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway) or 1 (the game's).\n"
+    "audio_update_interval = 2\n"
     "# Where JAudio's sequencer and voice updates run: game (JAudio's own audio thread, taking turns\n"
     "# with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart\n"
     "# from it by a lock, as the GameCube kept them apart by interrupts).\n"
@@ -996,6 +995,16 @@ static const char kDefaultSettings[] =
     "# [lossy] Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5, as the\n"
     "# game). Each costs a pass over the screen or more; the 5 only step the shadow's edge.\n"
     "shine_shadow_shells = 1\n"
+    "# [lossy] Actors (enemies, NPCs, objects) far from Mario (over 3000 units) do less work, each off\n"
+    "# for the game's own way: far_move and cull_move move them every other frame with a doubled step\n"
+    "# (on screen and off); far_pose poses those on screen every other frame; cull_sound, cull_clock\n"
+    "# and cull_shadow give those off screen no animation sounds, half-speed animations and no shadow.\n"
+    "far_move = on\n"
+    "cull_move = on\n"
+    "far_pose = on\n"
+    "cull_sound = on\n"
+    "cull_clock = on\n"
+    "cull_shadow = on\n"
     "# The same shadow drawn with fewer passes over the screen: one a shell from inside it, and\n"
     "# from outside with the 3DS's stencil (on), or as the game draws it, four a shell (off).\n"
     "shine_shadow_one_pass = on\n"
@@ -1420,7 +1429,7 @@ extern "C" void SMS3DS_ProfSetLowTouch(int part);  // prof_3ds.cpp (settings.txt
 // own, 1, unless settings.txt asks for 2, which halves most of that work in Delfino Plaza (0.5-0.6 ms
 // a frame) and sounded the same.
 #ifndef SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT
-#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 1
+#define SMS3DS_AUDIO_UPDATE_INTERVAL_DEFAULT 2
 #endif
 extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
 extern "C" void SMS3DS_AudioBenchFull(int on);
@@ -1812,26 +1821,26 @@ static void* game_thread(void*)
 			fprintf(stderr, "[3ds] animated objects within %.1f pixels of their middle (about %.0f across) left out (tiny_skinned, lossy)\n",
 			        double(tinySkinPx), double(2.f * tinySkinPx));
 		else fprintf(stderr, "[3ds] tiny animated objects: all drawn (tiny_skinned = 0)\n");
-		s_cullMove = setting_value(kSettingsPath, "cull_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		s_cullMove = !setting_value(kSettingsPath, "cull_move", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "cull_move_dist", v, sizeof v)) s_cullMoveDist2 = float(atof(v)) * float(atof(v));
 		if (setting_value(kSettingsPath, "cull_far", v, sizeof v)) s_cullFar = float(atof(v));  // lossy (#195)
 		if (setting_value(kSettingsPath, "cull_far_objects", v, sizeof v)) s_cullFarObjects = float(atof(v));
 		if (s_cullFar != 1.f || s_cullFarObjects != 1.f)
 			fprintf(stderr, "[3ds] actors culled past %.2f of the game's far distance, map objects past %.2f (cull_far, lossy)\n",
 			        double(s_cullFar), double(s_cullFarObjects));
-		s_cullSound = setting_value(kSettingsPath, "cull_sound", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
-		s_cullClock = setting_value(kSettingsPath, "cull_clock", v, sizeof v) && strcmp(v, "on") == 0;
-		s_cullShadow = setting_value(kSettingsPath, "cull_shadow", v, sizeof v) && strcmp(v, "on") == 0;
+		s_cullSound = !setting_value(kSettingsPath, "cull_sound", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (#195)
+		s_cullClock = !setting_value(kSettingsPath, "cull_clock", v, sizeof v) || strcmp(v, "off") != 0;
+		s_cullShadow = !setting_value(kSettingsPath, "cull_shadow", v, sizeof v) || strcmp(v, "off") != 0;
 		if (s_cullSound || s_cullClock || s_cullShadow)
 			fprintf(stderr, "[3ds] culled actors far from Mario: %s%s%s (cull_sound/clock/shadow, lossy)\n",
 			        s_cullSound ? "no animation sounds; " : "", s_cullClock ? "animation clock every other frame; " : "",
 			        s_cullShadow ? "no shadow" : "");
-		s_farPose = setting_value(kSettingsPath, "far_pose", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		s_farPose = !setting_value(kSettingsPath, "far_pose", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "far_pose_dist", v, sizeof v)) s_farPoseDist2 = float(atof(v)) * float(atof(v));
 		if (s_farPose)
 			fprintf(stderr, "[3ds] actors on screen over %.0f units from Mario posed every other frame (far_pose, lossy)\n",
 			        double(__builtin_sqrtf(s_farPoseDist2)));
-		s_farMove = setting_value(kSettingsPath, "far_move", v, sizeof v) && strcmp(v, "on") == 0;  // lossy (#195)
+		s_farMove = !setting_value(kSettingsPath, "far_move", v, sizeof v) || strcmp(v, "off") != 0;  // lossy (#195)
 		if (setting_value(kSettingsPath, "far_move_dist", v, sizeof v)) s_farMoveDist2 = float(atof(v)) * float(atof(v));
 		if (s_farMove)
 			fprintf(stderr, "[3ds] actors on screen over %.0f units from Mario move every other frame, a doubled step (far_move, lossy)\n",

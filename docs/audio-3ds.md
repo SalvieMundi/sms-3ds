@@ -370,7 +370,7 @@ About 780,000 JAudio calls a second, ~2,000 a subframe, spread over many small f
 hot spot, no slow library calls (JAudio's sines are tables). Rewriting them one by one would give little
 for its risk. The one large lever is how often each voice is updated: SMS leaves JAudio's
 `JAS_UPDATE_INTERVAL` at 1, every subframe, but the 3DS DSP takes a voice's state only once per 4.9 ms
-frame. `settings.txt audio_update_interval = 2` (default 1, the game's own) updates voices every second
+frame. `settings.txt audio_update_interval = 2` (the default since #195's tours; 1 is the game's own) updates voices every second
 subframe; JAudio divides its envelope and slide rates by the interval, so their timing holds.
 
 Measured (`log-audio-6.txt`, interval 2, against `log-audio-5.txt`, interval 1; Plaza, per frame): channel
