@@ -19,6 +19,12 @@ extern "C" {
 #define PICA_EFB_WIDTH  640
 #define PICA_EFB_HEIGHT 448
 
+/* PicaState.stencil: the 3DS's stencil byte, which GX lacks (decomp patch 3ds-0086). */
+#define PICA_STENCIL_OFF      0
+#define PICA_STENCIL_MARK     1 /* where the draw passes the depth test, marked */
+#define PICA_STENCIL_UNMARK   2 /* ...unmarked */
+#define PICA_STENCIL_UNMARKED 3 /* drawn where nothing is marked; marks found are cleared */
+
 #define PICA_MAX_TEX    3 /* texture units with their own coordinates (TEXTURE0-2) */
 #define PICA_MAX_STAGES 6 /* texture combiner stages */
 
@@ -46,6 +52,7 @@ typedef struct {
  * PICA side compares states bytewise: zero the whole struct before filling it. */
 typedef struct {
 	uint8_t depth_test, depth_func, depth_write;
+	uint8_t stencil;                                  /* 3DS-only stencil use (PICA_STENCIL_*; GX has none) */
 	uint8_t blend, blend_eq, blend_src, blend_dst;     /* colour: GPU_BLENDEQUATION, GPU_BLENDFACTOR */
 	uint8_t blend_aeq, blend_asrc, blend_adst;        /* alpha */
 	uint32_t blend_color;                             /* constant (0xAABBGGRR) */

@@ -984,9 +984,12 @@ static const char kDefaultSettings[] =
     "# each costs ([audio] lines). 0: stay.\n"
     "# audio_cycle = 10\n"
     "\n"
-    "# Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5). Each costs\n"
-    "# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.\n"
-    "shine_shadow_shells = 0\n"
+    "# [lossy] Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5, as the\n"
+    "# game). Each costs a pass over the screen or more; the 5 only step the shadow's edge.\n"
+    "shine_shadow_shells = 1\n"
+    "# The same shadow drawn with fewer passes over the screen: one a shell from inside it, and\n"
+    "# from outside with the 3DS's stencil (on), or as the game draws it, four a shell (off).\n"
+    "shine_shadow_one_pass = on\n"
     "\n"
     "# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3\n"
     "# with black bars at the sides (4:3), or the 3D view widened to fill the screen without\n"
@@ -1410,10 +1413,12 @@ extern "C" void SMS3DS_AudioExit(void);
 // Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
 // game draws it).
 #ifndef SMS3DS_SHINE_SHELLS_DEFAULT
-#define SMS3DS_SHINE_SHELLS_DEFAULT 0
+#define SMS3DS_SHINE_SHELLS_DEFAULT 1  // lossy (docs/LOSSY.md)
 #endif
 extern "C" {
 int SMS3DS_ShineShells = SMS3DS_SHINE_SHELLS_DEFAULT;
+// ...drawn with fewer passes over the screen (decomp patch 3ds-0086).
+int SMS3DS_ShineOnePass = 1;
 extern "C" int SMS3DS_GrassLists;  // decomp patch 3ds-0060 (settings.txt grass_matrices)
 int SMS3DS_GrassLists = 1;
 }
@@ -1497,7 +1502,7 @@ static const char* const k3dsSettings[] = {
 	"input_record", "list_refill", "long_frame_ms", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
-	"reset_textures_once", "screen_vram", "sea_precomputed", "shine_shadow_shells", "stage_warmup", "stereo",
+	"reset_textures_once", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
 	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
@@ -1765,8 +1770,11 @@ static void* game_thread(void*)
 	{
 		char v[16];
 		if (setting_value(kSettingsPath, "shine_shadow_shells", v, sizeof v)) SMS3DS_ShineShells = atoi(v);
-		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5)\n",
-		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s");
+		if (setting_value(kSettingsPath, "shine_shadow_one_pass", v, sizeof v)) SMS3DS_ShineOnePass = strcmp(v, "off") != 0;
+		fprintf(stderr, "[3ds] Delfino Plaza's Shine shadow: %d shell%s (shine_shadow_shells; 0: all 5)%s, %s (shine_shadow_one_pass)\n",
+		        SMS3DS_ShineShells, SMS3DS_ShineShells == 1 ? "" : "s",
+		        SMS3DS_ShineShells > 0 && SMS3DS_ShineShells < 5 ? ", lossy" : "",
+		        SMS3DS_ShineOnePass ? "fewer passes" : "as the game draws it");
 		int mips = SMS3DS_MIPS_DEFAULT;
 		if (setting_value(kSettingsPath, "mipmaps", v, sizeof v)) mips = !strcmp(v, "off") ? 0 : !strcmp(v, "small") ? 1 : 2;
 		GX3DS_SetMips(mips);

@@ -199,3 +199,21 @@ that is saved, in memory and in the bytes the GPU reads.
 **Checked:** in Azahar, screenshots of the same moments with `exact` and `rgba4` (see the PR).
 
 **Turn it off:** `texture_rgb5a3 = exact`.
+
+## `shine_shadow_shells = 1`
+
+**What changes:** Delfino Plaza's Shine shadow (a dome of light over the Shine Gate, with
+everything outside it darkened) is drawn as one shell instead of the game's five. The game's five
+shells, 25 units apart at a radius of about 8,000, step the darkening in at the dome's wall; one
+shell, in the middle of that band, gives the same light and darkness with a single hard edge.
+
+**Why it should not show:** the five steps span 100 units at the far side of a dome 16,000 units
+across: a band of a few pixels at the shadow's edge. Away from that band every pixel is the same.
+
+**What it gains:** on a New 3DS in Delfino Plaza at Mario's start, standing still, drawn as the game
+draws it (`shine_shadow_one_pass = off`), alternating in one run: the frame from 44.0 to 41.5 ms.
+Each shell costs a pass over the screen or more however the shadow is drawn
+(`shine_shadow_one_pass`), so fewer shells save time either way.
+
+**Checked:** played by hand in Azahar across Delfino Plaza, inside and outside the dome and along its
+wall, with one shell and with five.
