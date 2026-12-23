@@ -246,3 +246,45 @@ it has not been timed on its own.
 skyboxes and large, smoothly transparent effects, less intrusive on the 3DS's screen than on a
 monitor. In Azahar with the dither, across Delfino Plaza: the banding was gone except when staring
 straight at the sky in first person, and much reduced even then.
+
+## `audio_update_interval = 2`
+
+**What changes:** JAudio updates each playing voice (its volume, pitch and pan envelopes) every
+second 2.5 ms subframe instead of every one. JAudio divides its envelope and slide rates by the
+interval, so their timing holds; only the steps between updates are twice as long.
+
+**Why it should not show:** the 3DS's DSP takes a voice's state once per 4.9 ms frame, so updates
+every 2.5 ms were already partly thrown away.
+
+**What it gains:** about half of JAudio's voice work: 0.5-0.6 ms a frame less in Delfino Plaza on a
+New 3DS (docs/audio-3ds.md).
+
+**Checked:** on a New 3DS through a nine-stage tour: no audible difference.
+
+## `far_move`, `cull_move`, `far_pose`, `cull_sound`, `cull_clock`, `cull_shadow` = on
+
+**What changes:** actors (enemies, NPCs, map objects) more than 3000 units from Mario do less work
+in free play (decomp patch 3ds-0082):
+
+- `far_move` (on screen) and `cull_move` (culled by the game: off screen or past its far distance)
+  move them every other frame, each step doubled, so they cover the same ground;
+- `far_pose` calculates the animation and skeleton of those on screen every other frame, the last
+  pose kept between;
+- `cull_sound`, `cull_clock` and `cull_shadow` give culled ones no animation sounds, an animation
+  clock that advances every other frame, and no shadow request.
+
+Bosses, actors with collision others stand on (Bowser's bath, platforms), actors with no size, and
+cutscenes are left alone. `far_move_dist`, `cull_move_dist` and `far_pose_dist` set the distance.
+
+**Why it should not show:** at 3000 units an actor is a few pixels tall, and a pose or position
+held for one 30 fps frame is not seen at that size. The culled ones are not drawn at all, and their
+sounds are too far away to hear.
+
+**What it gains:** on a New 3DS, in a nine-stage tour against all of them off: the game thread 0.8
+ms a frame less and the GX thread 1.2 ms less on average, the frame 0.5 ms less (Pinna Park 48.2 to
+45.6, Pianta Village 40.7 to 39.7, Sirena Beach 36.4 to 35.6, with audio_update_interval = 2 on
+too). The GPU drew 0.1 ms more on average.
+
+**Checked:** in Azahar by hand in Delfino Plaza, Bianco Hills' first episode with its intro, and
+the Bowser fight; on a New 3DS through the nine-stage tour. `cull_far` (culling actors sooner)
+stays at 1: below it, Pianta Village's Chain Chomps and Delfino Plaza's objects popped in and out.
