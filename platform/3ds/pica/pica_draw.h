@@ -482,6 +482,8 @@ void pica_set_stereo(int on);
  * FCRAM); pica_screen_vram: whether they were taken. */
 void pica_set_screen_vram(int on);
 void pica_set_screen_copy_one(int on);
+void pica_set_screen_bits(int bits); /* settings.txt screen_bits: 16 = RGB565 screens [lossy] */
+void pica_set_screen_dither(int on); /* settings.txt screen_dither (with screen_bits = 16) */
 int pica_screen_vram(void);
 int pica_stereo_ready(void);
 float pica_slider_3d(void); /* the 3D slider, 0 to 1 (osGet3DSliderState) */

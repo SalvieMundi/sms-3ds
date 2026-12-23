@@ -20,10 +20,48 @@
 	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 /* The top screen's picture (s_top), RGB8 as the screen is: nothing reads its alpha (one opaque
  * quad of the EFB texture over it), so RGBA8 only cost 94 KB more of VRAM. */
-#define DISPLAY_TRANSFER_FLAGS                                                                     \
+#define DISPLAY_TRANSFER_FLAGS8                                                                    \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |                 \
 	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
 	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+/* settings.txt screen_bits = 16 [lossy] (pica_set_screen_bits): the top screen's picture and
+ * buffers in RGB565, as the bottom screen's already were (and with screen_copy = one, the bottom's
+ * in RGB565 again rather than RGB8). A third less of each in VRAM, about 506 KB with screen_copy =
+ * one, given to the texture pool; each screen transfer moves a third fewer bytes. The picture keeps
+ * 5, 6 and 5 bits of red, green and blue: gradients (the sky) may band. Set before pica_init. */
+static int s_scr16 = 1;
+void pica_set_screen_bits(int bits) { s_scr16 = bits == 16; }
+/* (s_scr16) The present quad dithered: an 8x8 ordered pattern, half a step of RGB565 either way,
+ * added as the EFB's RGBA8 picture is written into the 16-bit one, so smooth gradients (the sky)
+ * show a fine grain rather than bands. One texture stage on one quad a frame. */
+static C3D_Tex s_ditherTex;
+static int s_ditherOk, s_presentDither, s_dither = 1;
+void pica_set_screen_dither(int on) { s_dither = on != 0; }
+static void dither_init(void)
+{
+	static const uint8_t bayer[8][8] = {{0, 32, 8, 40, 2, 34, 10, 42},  {48, 16, 56, 24, 50, 18, 58, 26},
+	                                    {12, 44, 4, 36, 14, 46, 6, 38},  {60, 28, 52, 20, 62, 30, 54, 22},
+	                                    {3, 35, 11, 43, 1, 33, 9, 41},   {51, 19, 59, 27, 49, 17, 57, 25},
+	                                    {15, 47, 7, 39, 13, 45, 5, 37},  {63, 31, 55, 23, 61, 29, 53, 21}};
+	if (!C3D_TexInit(&s_ditherTex, 8, 8, GPU_RGBA8)) return;
+	uint8_t* d = (uint8_t*)s_ditherTex.data;
+	for (int y = 0; y < 8; y++)
+		for (int x = 0; x < 8; x++) {
+			const int m = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
+			const float t = (bayer[y][x] + 0.5f) / 64.0f - 0.5f; /* -0.5 .. 0.5 */
+			uint8_t* p = d + (size_t)m * 4;                     /* A B G R */
+			p[0] = 255;
+			p[1] = (uint8_t)(128 + (int)lroundf(t * 8.0f)); /* blue: 5 bits, a step of 8 */
+			p[2] = (uint8_t)(128 + (int)lroundf(t * 4.0f)); /* green: 6 bits, a step of 4 */
+			p[3] = (uint8_t)(128 + (int)lroundf(t * 8.0f)); /* red */
+		}
+	C3D_TexFlush(&s_ditherTex);
+	C3D_TexSetFilter(&s_ditherTex, GPU_NEAREST, GPU_NEAREST);
+	C3D_TexSetWrap(&s_ditherTex, GPU_REPEAT, GPU_REPEAT);
+	s_ditherOk = 1;
+}
+#define SCR_BPP (s_scr16 ? 2u : 3u)
+#define DISPLAY_TRANSFER_FLAGS (s_scr16 ? BOTTOM_TRANSFER_FLAGS : DISPLAY_TRANSFER_FLAGS8)
 
 /* A frame's vertices and indices live in one half of each ring; the other half belongs to the
  * frame the GPU may still be drawing. */
@@ -157,8 +195,8 @@ static int s_oneCopyWanted, s_oneCopy;
 static int s_botBuf;                  /* (s_oneCopy) the buffer the bottom screen shows: s_scrBuf[i]'s bottom part */
 static int s_botSet;                  /* its gspPresentBuffer register set, in turn */
 static int s_botNext[2];              /* each queue's: the buffer its bottom picture went into */
-#define ONE_TOP_BYTES (240u * 400u * 3u)
-#define ONE_BYTES (240u * 720u * 3u)
+#define ONE_TOP_BYTES (240u * 400u * SCR_BPP)
+#define ONE_BYTES (240u * 720u * SCR_BPP)
 void pica_set_screen_copy_one(int on) { if (!s_ready) s_oneCopyWanted = on != 0; }
 int pica_screen_vram(void) { return s_scrOn; }
 static C3D_RenderTarget* s_topR;      /* the right eye's top screen picture (stereo) */
@@ -401,7 +439,7 @@ int pica_init(void)
 	if (!C3D_Init(CMDBUF_BYTES)) goto fail;
 	svcGetThreadId(&s_initThread, CUR_THREAD_HANDLE);
 	aptHook(&s_aptCookie, pica_apt_hook, NULL);
-	s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1); /* no depth: the present pass needs none */
+	s_top = C3D_RenderTargetCreate(240, 400, s_scr16 ? GPU_RB_RGB565 : GPU_RB_RGB8, -1); /* no depth: the present pass needs none */
 	if (!s_top) goto fail;
 	C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 	if (s_oneCopyWanted && !(s_scrVramWanted && s_botWanted && !s_botCacheWanted))
@@ -416,19 +454,22 @@ int pica_init(void)
 		}
 	}
 	if (s_scrVramWanted) { /* (before the texture pool takes the rest of VRAM) */
-		s_scrBuf[0] = (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : 240 * 400 * 3);
-		s_scrBuf[1] = s_scrBuf[0] ? (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : 240 * 400 * 3) : NULL;
+		s_scrBuf[0] = (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : ONE_TOP_BYTES);
+		s_scrBuf[1] = s_scrBuf[0] ? (uint8_t*)vramAlloc(s_oneCopy ? ONE_BYTES : ONE_TOP_BYTES) : NULL;
 		s_scrOn = s_scrBuf[1] != NULL;
 		if (!s_scrOn && s_scrBuf[0]) vramFree(s_scrBuf[0]), s_scrBuf[0] = NULL;
 		fprintf(stderr, "[pica] the top screen's framebuffers: %s (screen_vram)\n",
-		        s_scrOn ? "two in VRAM, 562 KB (2D: shown in turn; 3D: one an eye)" : "libctru's, in FCRAM");
+		        s_scrOn ? (s_scr16 ? "two in VRAM, 375 KB, RGB565 (screen_bits = 16) (2D: shown in turn; 3D: one an eye)"
+		                           : "two in VRAM, 562 KB (2D: shown in turn; 3D: one an eye)")
+		                : "libctru's, in FCRAM");
+		if (!s_scrOn && s_scr16) gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
 	}
 	if (s_stereoWanted && s_scrOn) { /* the right eye drawn into s_top too (s_topShared) */
 		s_topShared = 1;
 		gfxSet3D(true);
 		fprintf(stderr, "[pica] stereoscopic 3D: the right eye drawn into the top screen's picture after the left's is sent (screen_vram)\n");
 	} else if (s_stereoWanted) { /* (before the texture pool takes the rest of VRAM, as the bottom screen's) */
-		s_topR = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, -1);
+		s_topR = C3D_RenderTargetCreate(240, 400, s_scr16 ? GPU_RB_RGB565 : GPU_RB_RGB8, -1);
 		if (s_topR) {
 			C3D_RenderTargetSetOutput(s_topR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
 			gfxSet3D(true);
@@ -443,7 +484,7 @@ int pica_init(void)
 			vramFree(both);
 			s_oneCopy = 0;
 		}
-		if (s_oneCopy && (s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB8, -1))) {
+		if (s_oneCopy && (s_bot = C3D_RenderTargetCreate(240, 320, s_scr16 ? GPU_RB_RGB565 : GPU_RB_RGB8, -1))) {
 			vramFree(s_bot->frameBuf.colorBuf);
 			s_bot->frameBuf.colorBuf = (uint8_t*)s_top->frameBuf.colorBuf + ONE_TOP_BYTES;
 		} else {
@@ -496,6 +537,7 @@ int pica_init(void)
 	for (int i = 0; i < C3D_FVUNIF_COUNT; i++) C3D_FVUnifSet(GPU_VERTEX_SHADER, i, 0.0f, 0.0f, 0.0f, 0.0f);
 	s_projShader = s_projWanted && s_uTQ >= 0 && s_uTQ1 >= 0;
 
+	if (s_scr16) dither_init();
 	if (!C3D_TexInitVRAM(&s_efbTex, EFB_TEX_H, EFB_TEX_W, GPU_RGBA8)) goto fail;
 	s_efb = C3D_RenderTargetCreateFromTex(&s_efbTex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
 	if (!s_efb) goto fail;
@@ -2517,9 +2559,9 @@ static void ovl_done(gxCmdQueue_s* q)
 		s_ovSwap[i] = 0;
 		if (s_scrOn) {
 			const int b = s_scrNext[i];
-			const u32 mode = GSP_BGR8_OES | (gfxIs3D() ? 0x20 : 0x40) | 0x300;
+			const u32 mode = (s_scr16 ? GSP_RGB565_OES : GSP_BGR8_OES) | (gfxIs3D() ? 0x20 : 0x40) | 0x300;
 			s_scrSet ^= 1;
-			gspPresentBuffer(GFX_TOP, s_scrSet, s_scrBuf[b == 2 ? 0 : b], s_scrBuf[b == 2 ? 1 : b], 240 * 3, mode);
+			gspPresentBuffer(GFX_TOP, s_scrSet, s_scrBuf[b == 2 ? 0 : b], s_scrBuf[b == 2 ? 1 : b], 240 * SCR_BPP, mode);
 			s_scrShown = b;
 		} else {
 			gfxScreenSwapBuffers(GFX_TOP, stereo);
@@ -2529,7 +2571,7 @@ static void ovl_done(gxCmdQueue_s* q)
 		s_ovSwapBot[i] = 0;
 		const int b = s_botNext[i];
 		s_botSet ^= 1;
-		gspPresentBuffer(GFX_BOTTOM, s_botSet, s_scrBuf[b] + ONE_TOP_BYTES, s_scrBuf[b] + ONE_TOP_BYTES, 240 * 3, GSP_BGR8_OES | 0x300);
+		gspPresentBuffer(GFX_BOTTOM, s_botSet, s_scrBuf[b] + ONE_TOP_BYTES, s_scrBuf[b] + ONE_TOP_BYTES, 240 * SCR_BPP, (s_scr16 ? GSP_RGB565_OES : GSP_BGR8_OES) | 0x300);
 		s_botBuf = b;
 	} else if (s_ovSwapBot[i]) {
 		s_ovSwapBot[i] = 0;
@@ -2695,7 +2737,14 @@ static void shot_save(int id)
 		for (int x = 0; x < 240; x++) {
 			const int ix = x & 7, iy = y & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
-			const uint8_t* p = top + (((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m) * 3; /* B G R */
+			const size_t at = ((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m;
+			if (s_scr16) { /* (RGB565, screen_bits = 16) */
+				const uint16_t c = ((const uint16_t*)top)[at];
+				trow[x * 3] = (uint8_t)((c >> 11) << 3), trow[x * 3 + 1] = (uint8_t)(((c >> 5) & 63) << 2);
+				trow[x * 3 + 2] = (uint8_t)((c & 31) << 3);
+				continue;
+			}
+			const uint8_t* p = top + at * 3; /* B G R */
 			trow[x * 3] = p[2];
 			trow[x * 3 + 1] = p[1];
 			trow[x * 3 + 2] = p[0];
@@ -2715,7 +2764,7 @@ static void shot_save(int id)
 			const int ix = x & 7, iy = y & 7;
 			const int m = (ix & 1) | (iy & 1) << 1 | (ix & 2) << 1 | (iy & 2) << 2 | (ix & 4) << 2 | (iy & 4) << 3;
 			const size_t at = ((size_t)(y >> 3) * 30 + (x >> 3)) * 64 + m;
-			if (s_oneCopy) { /* (RGB8: blue, green, red in memory) */
+			if (s_oneCopy && !s_scr16) { /* (RGB8: blue, green, red in memory) */
 				const uint8_t* p = (const uint8_t*)bot + at * 3;
 				trow[x * 3] = p[2], trow[x * 3 + 1] = p[1], trow[x * 3 + 2] = p[0];
 				continue;
@@ -4590,6 +4639,10 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 			v[i].tc[0][1] = 1.0f - ts;
 		}
 		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
+		if (s_presentDither) { /* the pattern once every 8 of the top screen's pixels */
+			v[i].tc[1][0] = corners[i][0] * (400.0f / 8.0f / PICA_EFB_WIDTH);
+			v[i].tc[1][1] = corners[i][1] * (240.0f / 8.0f / PICA_EFB_HEIGHT);
+		}
 	}
 	static const uint16_t q[6] = {0, 1, 2, 0, 2, 3};
 	memcpy(idx, q, sizeof q);
@@ -4621,7 +4674,18 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 		C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR, 0, 0);
 		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, 0, 0);
 	}
-	passthrough_from(1);
+	if (s_presentDither) { /* (pica_present, screen_bits = 16) the pattern added, centred on 0.5 */
+		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+		C3D_TexEnvInit(e1);
+		C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, 0);
+		C3D_TexEnvFunc(e1, C3D_RGB, GPU_ADD_SIGNED);
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+		passthrough_from(2);
+		C3D_TexBind(1, &s_ditherTex);
+	} else {
+		passthrough_from(1);
+	}
 	C3D_TexBind(0, src);
 	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 	C3D_CullFace(GPU_CULL_NONE);
@@ -4802,7 +4866,9 @@ void pica_present(void)
 	set_cpu_proj(&s_projTop);
 	C3D_Tex* show = &s_efbTex;
 	if (s_view > 0 && s_view <= s_nLastFrameCopies) show = &s_lastFrameCopies[s_view - 1]->tex;
+	s_presentDither = s_scr16 && s_ditherOk && s_dither;
 	if (!s_presentHide && !test_skips(SKIP_PRESENT)) draw_efb_quad(1, show);
+	s_presentDither = 0;
 	end_mark(PICA_END_PASS);
 	/* No ring flush: the frame's end writes back the whole linear heap (ovl_frame_end, and
 	 * C3D_FrameEnd(0) without overlap), rings included. Flushed again here by range, the ring's
