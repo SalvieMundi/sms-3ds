@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in the game is wrong, missing, slow or crashes.
+title: "[Bug] "
+labels: ["🙋 Issue 🐛 Bug"]
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please search the open issues first: if yours is there, add what you know to it.
+        Please don't attach anything from the game's disc (no disc files, extracted textures or music).
+  - type: input
+    id: version
+    attributes:
+      label: Game version
+      description: The release you downloaded, as on its release page, or the commit you built. Newer builds show it on the file select screen's settings.
+      placeholder: SMS-3DS v0.2.0a
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Where you play
+      options:
+        - New 3DS
+        - New 3DS XL
+        - New 2DS XL
+        - Azahar (emulator)
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: How you start the game
+      options:
+        - Homebrew Launcher (.3dsx)
+        - HOME Menu (.cia)
+    validations:
+      required: true
+  - type: input
+    id: area
+    attributes:
+      label: Stage or area
+      description: The stage and episode, or the menu or movie, and roughly where in it.
+      placeholder: Bianco Hills, episode 1, by the windmill
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The steps from starting the game, and whether it happens every time or only sometimes.
+      placeholder: |
+        1. Load a save with ...
+        2. Go to ...
+        3. ...
+        Happens every time / about 1 try in 5.
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots or video
+      description: For anything you can see. Drag the files in here.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log and crash dump
+      description: |
+        Attach SD:/sms/log.txt (or log-prev.txt if the game has been started again since). For a crash, also the newest file in SD:/luma/dumps/arm11/; in Azahar, paste its crash report. If you changed SD:/sms/settings.txt, attach it too.

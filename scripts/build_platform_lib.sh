@@ -48,7 +48,7 @@ GC_ABI="-fno-short-enums -fsigned-char"
 # SAMPLE=1: see build_game_lib.sh; sms-pc-port's units only (the @3ds ones hold the hooks), less
 # the audio, which runs on its own thread. SMS3DS_SAMPLE doubles the host threads' stacks
 # (os_thread.cpp, patch 0029): every instrumented frame is bigger.
-INSTR=""; [ -n "${SAMPLE:-}" ] && INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h -DSMS3DS_SAMPLE=1"
+INSTR=""; [ -n "${SAMPLE:-}" ] && INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h,.inc -DSMS3DS_SAMPLE=1"
 # SAMPLE_ONLY (build_game_lib.sh): the game's units alone are instrumented; their threads still get
 # the bigger stacks.
 [ -z "$INSTR" ] && [ -n "${SAMPLE_ONLY:-}" ] && INSTR="-DSMS3DS_SAMPLE=1"
@@ -57,7 +57,7 @@ export CXXF="$COMMON -std=gnu++11"
 export CF="$COMMON -std=gnu99 -fcommon"
 
 # 3DS-side units (shims + pad) live in platform/3ds and need libctru headers.
-for f in posix_shims.cpp pad_sdk.cpp stubs_3ds.cpp game_new_3ds.cpp pad_3ds.c prof_3ds.cpp thp_3ds.cpp audio_3ds.cpp; do echo "@3ds/$f" >> "$ROOT/build/platform_units.txt"; done
+for f in posix_shims.cpp pad_sdk.cpp stubs_3ds.cpp game_new_3ds.cpp pad_3ds.c prof_3ds.cpp thp_3ds.cpp audio_3ds.cpp prompts_3ds.cpp; do echo "@3ds/$f" >> "$ROOT/build/platform_units.txt"; done
 CTRU="-I$DEVKITPRO/libctru/include"
 export CTRU
 

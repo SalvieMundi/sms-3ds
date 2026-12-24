@@ -5,9 +5,9 @@
 # often, which the 3DS cannot keep up with.
 frame_rate = 30
 
-# The heat-wave shimmer in sunny places (a screen copy and a full-screen pass each frame):
-# on or off. Off on the 3DS for speed.
-heat_haze = off
+# The heat-wave shimmer in sunny places, as the game draws it (on), or left out (off: faster,
+# saving a screen copy and a full-screen pass each frame there).
+heat_haze = on
 
 # Skip the game's movies: on or off.
 skip_movies = off
@@ -17,9 +17,8 @@ skip_movies = off
 # (the game's sound driver runs and nothing plays, to measure). on and software need
 # sdmc:/3ds/dspfirm.cdc (made once by the DSP1 homebrew); without it the game runs without sound.
 audio = on
-# JAudio updates each voice every N subframes of 2.5 ms: 2 (the default: about half the work, the
-# same sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway) or 1 (the
-# game's own).
+# [lossy] JAudio updates each voice every N subframes of 2.5 ms: 2 (about half the work, the same
+# sound to the ear, since the 3DS's DSP takes a voice's state every 4.9 ms anyway) or 1 (the game's).
 audio_update_interval = 2
 # Where JAudio's sequencer and voice updates run: game (JAudio's own audio thread, taking turns
 # with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart
@@ -29,13 +28,132 @@ audio_update_interval = 2
 # each costs ([audio] lines). 0: stay.
 # audio_cycle = 10
 
-# Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5). Each costs
-# about 1 ms a frame; they only soften the shadow's edge over a pixel or two.
+# [lossy] Delfino Plaza's Shine shadow: how many of its 5 shells to draw (0: all 5, as the
+# game). Each costs a pass over the screen or more; the 5 only step the shadow's edge.
 shine_shadow_shells = 1
+# [lossy] Actors (enemies, NPCs, objects) far from Mario (over 3000 units) can do less work, each on
+# for the game's own way: far_move and cull_move move them every other frame with a doubled step
+# (on screen and off); far_pose poses those on screen every other frame; cull_sound, cull_clock
+# and cull_shadow give those off screen no animation sounds, half-speed animations and no shadow.
+# All off: skipping steps broke a scripted Shine (Bianco Hills 1), and each gains little.
+far_move = off
+cull_move = off
+far_pose = off
+cull_sound = off
+cull_clock = off
+cull_shadow = off
+# The same shadow drawn with fewer passes over the screen: one a shell from inside it, and
+# from outside with the 3DS's stencil (on), or as the game draws it, four a shell (off).
+shine_shadow_one_pass = on
+# [lossy] The screens' pictures in 16 bits a pixel (RGB565: 5, 6 and 5 of red, green and blue)
+# rather than 24: about 500 KB more VRAM for textures and vertices, and lighter screen copies.
+# Smooth gradients (the sky) may band a little; 24 for the full colours.
+screen_bits = 16
+# With screen_bits = 16: the top screen's picture dithered (a fine grain in place of bands).
+screen_dither = on
 
-# Small mipmapped textures drawn with their smaller levels, as the GameCube does (on), or
-# at full size everywhere (off). On is faster and shimmers less in the distance.
-mipmaps = on
+# The picture on the top screen: stretched over its width (stretch), at the GameCube's 4:3
+# with black bars at the sides (4:3), or the 3D view widened to fill the screen without
+# stretching it (wide, the default: more of the world at the sides; the HUD stays stretched).
+aspect = wide
+# The movies' shape: all at the widescreen movies' 1.87:1 (wide), all at 4:3 (4:3), all filling
+# the whole screen (stretch, the default; a 4:3 movie's baked-in bars are cropped), or each at
+# its own file's shape (original).
+# movie_aspect = stretch
+# The pixels the game draws, at most 512x256. Fewer are less work for the GPU, but less
+# detail, and screen copies (the water's, FLUDD's) come out coarser. 400x240 (the default) is
+# 1:1 with the screen with aspect = wide or stretch; 320x240 with aspect = 4:3.
+render_size = 400x240
+
+# Mipmapped textures drawn with their smaller levels, as the GameCube does (all), only the
+# small ones (small: at most 256x256 with 3 levels or more, a little less memory), or at full
+# size everywhere (off: shimmers in the distance, and slower).
+mipmaps = all
+
+# [lossy] Large textures kept at half or a quarter size while they are drawn too far away for
+# the difference to show (auto, the default: frees VRAM, so more textures fit there and the GPU
+# draws faster), or at full size as the GameCube does (off). Also: mipmapped textures without
+# their largest level (mips: close-up surfaces lose detail), and large textures without levels
+# at half size too (all). docs/LOSSY.md lists the defaults that are not exact.
+texture_reduce = auto
+
+# [lossy] Objects so small on screen that they could only be a speck left out, saving the time
+# each draw costs: the number is their size in pixels from middle to edge (2: about 4 pixels
+# across; 4 saves more, but pop-in far away can be seen when looked for). 0: none left out.
+tiny_draws = 2
+
+# [lossy] The same for animated objects (characters, enemies), with a smaller size of its own
+# as a moving thing popping is easier to see (1: about 2 pixels across). 0: none left out.
+tiny_skinned = 1
+
+# [lossy] Grass blades (Pianta Village) kept in video memory and moved each frame by a few
+# matrices (on: much less work for the processor, positions rounded a fraction of a unit
+# differently), or sent vertex by vertex every frame as the GameCube does (off).
+grass_matrices = on
+
+# [lossy] The game's compressed textures kept compressed as ETC1 (on: a quarter of the video
+# memory and of what the GPU reads for them, read from sms/etc1/etc1.pak, made from the disc
+# ahead), or decoded to 16 bits a texel (off).
+etc1_textures = on
+# Textures ETC1 holds badly can stay decoded: those whose encode is under this many dB against
+# the disc's colours (0: none, all ETC1; 28 keeps 9 of Pianta Village's 64 decoded, about 600 KB
+# more video memory).
+etc1_min_quality = 0
+
+# The 3D models' vertices the GPU reads most copied into the VRAM the textures leave free (on:
+# the GPU reads them faster while the processor uses memory, as it always does in play), or
+# read from main memory only (off). The same picture either way.
+vertex_vram = on
+
+# Maps the game draws and copies back each frame (the goop's, one byte a texel) of one size
+# kept together, one in each colour channel of a shared texture (on: less video memory, the
+# same picture), or each in a texture of its own (off).
+goop_pack = on
+
+# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as
+# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did
+# before).
+map_passes = full
+
+# The HUD's and menus' pictures (not the fonts), made for 640x480: at half size (half, the
+# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).
+hud_textures = half
+
+# Where the HUD is drawn: on the bottom screen (bottom, the default: the shines, coins and lives
+# then stay shown, and the status text there is not), or over the picture on the top screen, as
+# the GameCube shows it (top).
+hud_screen = bottom
+
+# With the HUD on the bottom screen: all of it redrawn every frame (always, the default) or only
+# where it changed (changes: less work, but 224 KB less video memory for the stage, slower where
+# that memory is short, such as Delfino Plaza).
+hud_redraw = always
+
+# Those pictures in 16 bits a texel (rgba4, the default: half the memory of 32, 4-bit colour
+# steps) or exact (exact: 32 bits where 16 do not hold them).
+hud_texture_format = rgba4
+
+# Textures in 16 bits a texel whatever they hold (on: less memory and more of them in VRAM, with
+# banding in smooth colours, as the 3DS port drew them before), only the compressed (CMPR) ones
+# (cmpr, the default: the colours between each block's two are off by at most 4 of 255, the rest
+# exact, for ~0.2 MB more in Delfino Plaza), or none (off: every texel exact, in 24 or 32 bits
+# where 16 do not hold it: ~2.4 MB more there).
+texture_16bit = cmpr
+
+# RGB5A3 textures that mix opaque and see-through texels in 16 bits a texel (rgba4, the default:
+# half the memory; the see-through texels exact, the opaque ones with 16 shades a channel instead
+# of 32), or exactly in 32 bits (exact).
+texture_rgb5a3 = rgba4
+
+# Textures taken ready-made from the texture pack (sms/etc1/etc1.pak) instead of converted while
+# the game runs (on, the default; the same texels), or converted here (off).
+pack_textures = on
+
+# Grey textures in 4-bit steps (the game's I4 data and the like) in 4 bits a texel in main memory
+# (on, the default: every texel exact, half the memory of 8 bits; a copy in GPU memory is 8 bits,
+# as the GPU breaks down reading 4-bit ones there), or in 8 bits everywhere (off: as fast, more
+# memory).
+texture_4bit = on
 
 # The game's GX state resets written as precomputed blocks (on), with the same result as its
 # own calls (off), which cost several ms a frame. Off is for comparing the two.
@@ -83,6 +201,48 @@ sea_precomputed = on
 # GameCube's arithmetic (on), or drawn as translated (off).
 tev_compiler = on
 
+# Texture data and display lists nothing reported writing to are hashed again, in case something
+# did: textures every 120 frames and display lists never (textures; no such write was caught in a
+# stage tour), both every 120 frames (seldom), or textures every 8 and display lists every 30 as
+# sms-pc-port does (often: about 400 KB more hashing a frame; it once caught a texture Delfino Plaza
+# changes when a movie starts, which the write stamps now see).
+write_check = textures
+
+# Indirect texturing: one texture moving another's lookup per pixel, which the 3DS cannot do;
+# drawn instead by offsetting at the vertices of finely split triangles (on), or left out (off:
+# faster). Shadow Mario's colours: on (offsets worked out at his vertices on the CPU, the rest of
+# him drawn by the GPU), split (all of him on the CPU path, triangles split finer) or off:
+indirect_shadow_mario = on
+# The heat haze's shimmer (with heat_haze on): on (drawn on the GPU), split (as water, on the
+# CPU path) or off:
+indirect_heat_haze = on
+# How the GPU draws the haze: steps through its shimmer (1-4; fewer blur and double what it
+# moves, each costs the GPU about 0.8 ms a frame), sharp (on: each step's blend kept short, so
+# edges stay whole, as on the GameCube), and how far it moves things, in percent of the
+# GameCube's. With headroom, steps 4, sharp on and warp 50 are the closest to the GameCube that
+# still looked right on the 3DS's screen (its full warp looks busy there).
+indirect_heat_haze_steps = 2
+indirect_heat_haze_sharp = off
+indirect_heat_haze_warp = 100
+# Water's ripples (off by default: their draws then take the CPU path, which transforms and
+# lights their many vertices on the CPU; about 30 ms a frame in Bianco Hills in Azahar). The
+# warp gates' wobble in Delfino Plaza is drawn either way (4 vertices, cheap):
+indirect_water = off
+# How finely the heat haze and water are split for it: pieces of at least this many pixels of
+# the GameCube's 640x448 screen (4, 8, 16, 32, 64 or 128: smaller is closer to the GameCube and
+# costs more), and at most this many vertices a frame added by it (past them, offset at the
+# draws' own vertices only).
+indirect_heat_haze_piece = 8
+indirect_heat_haze_vertices = 6000
+indirect_water_piece = 32
+indirect_water_vertices = 4000
+
+# Draws with projective texgens (lookups of the screen or of a projected texture: shadows, the
+# sea, Bowser's hot tub) on the GPU path through a second shader (on, the default), or on the
+# CPU path, which transforms their vertices on the CPU (off). The same picture either way; on,
+# Bowser's fight ran about 2.5 times as fast in Azahar.
+gpu_projective = on
+
 # The news ticker's glyphs wholly outside its window left out (on), or every glyph of the
 # message drawn each frame as the original (off). The same pixels: the window's scissor
 # leaves nothing of a glyph outside it.
@@ -100,35 +260,94 @@ name_cache = on
 # timed.
 # perf_timers = off
 
+# A [long] line in the log for each frame that takes longer than this many ms, with what that
+# frame spent its time on (the threads, the GPU, file reads and writes, texture uploads), to find
+# single hitches the [perf] averages hide. 0 is off.
+# long_frame_ms = 0
+
+# The queue of GX commands from the game thread to the GX thread, in KB (256 to 2048). A bigger
+# one lets the game run further ahead while the GX thread catches up, using more main memory.
+# gx_queue_kb = 1024
+# The queue from the GX thread to the render thread, in KB (1024, 2048, 4096 or 8192). Bigger
+# helps only if the [perf] lines show the GX thread waiting on a full queue.
+# render_queue_kb = 1024
+
+# Movies. movie_overlap (on): a frame's decoding starts at once, and only its last step, which
+# writes the picture, waits for the frame before to finish drawing (off: the whole decoding waits).
+# movie_upload: how each frame's planes become textures: direct (the decoder writes them in
+# the GPU's layout itself), pad (copied as they are into a larger texture), stretch (resampled
+# up to the next power of two, as before) or half (lossy: resampled down to the power of two
+# below, some rows and columns left out).
+# movie_decode = half [lossy] (with direct): each frame decoded at half its size, about the size
+# the movies are drawn at on the top screen, and drawn bilinear: full speed, and a little softer.
+# full decodes them at their own size (docs/LOSSY.md).
+# movie_overlap = on
+# movie_upload = direct
+# movie_decode = half
+
 # The port's debug and test controls (on): touching the screen (the top half shows the frame's
 # copies on the top screen; the bottom half traces a frame, switches between the GPU and CPU
-# vertex paths or starts a profile run), L + SELECT (cycles the colours) and buttons held at
-# launch (test modes, named in the log). Off: the port's only controls are SELECT (R's press)
-# and START + SELECT (quit).
+# vertex paths or starts a profile run) and buttons held at launch (test modes, named in the
+# log). Off: the port's only own control is START + SELECT (quit).
 debug_input = off
 
 # The R button as a soft press (soft: FLUDD sprays while Mario moves) or a hard one (hard: Mario
-# stops to aim, as the GameCube's R pushed all the way). SELECT switches between them in play.
+# stops to aim, as the GameCube's R pushed all the way).
 r_press = hard
 
-# ZR: always the soft press (soft), or whichever press R is not (opposite: hard once SELECT has
-# made R soft).
+# ZR: always the soft press (soft), or whichever press R is not (opposite: hard when r_press is
+# soft).
 zr_press = soft
 
-# The Circle Pad's and the C-stick's dead zone, out of about 156 to the edge: within it a stick
-# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.
+# The Circle Pad's (stick_deadzone) and the C-stick's (cstick_deadzone) dead zone, out of about 156
+# to the edge: within it a stick reads centred, for pads that don't rest exactly in the middle.
+# Raise it if Mario drifts or the camera creeps; 0: none.
 stick_deadzone = 15
+cstick_deadzone = 15
+
+# How sensitive the sticks are, 0 to 100: higher, a small push counts for more (100: any push is a
+# full one, so Mario runs at once); lower, more travel before Mario runs (0: only a full push
+# counts). 70 is how the port answered before this setting.
+stick_sensitivity = 50
+cstick_sensitivity = 70
+
+# The camera (C-stick): off, horizontal, vertical or both inverted. Off: pushing right turns right
+# and pushing up looks up. Horizontal is the GameCube game's.
+invert_camera = horizontal
+
+# Aiming (the Circle Pad with R held and the spray nozzle on, in first person and on the coaster):
+# off, horizontal, vertical or both inverted. Off: pushing right aims right and pushing up aims up.
+# Vertical is the GameCube game's.
+invert_aim = vertical
+
+# A stage's first frames, slow while everything in view is seen for the first time, spent with the
+# stage frozen before its opening starts (on/off).
+stage_warmup = on
+
+# Tapping FLUDD's tank on the bottom screen switches nozzles, as X does (on/off; with the HUD on
+# the bottom screen).
+touch_fludd = on
+
+# The touch screen (on/off). off: in the stages the bottom screen is left dark (no map, no HUD,
+# no touch), and the HUD is drawn on the top screen as the GameCube drew it; the title and the
+# file select keep it, for the settings panel there.
+touch_screen = on
+
+# The health meter: always shown in its corner (always), or only while Mario is hurt, as on the
+# GameCube (hurt). With the HUD on the bottom screen.
+health_meter = always
+
+# Aiming with the gyroscope, in first person and with R held: turning the console turns the aim
+# (on/off), as far as the console turns times the sensitivity, side to side (_h) and up and down
+# (_v); 1.0 is one to one.
+gyro = on
+gyro_sensitivity_h = 0.7
+gyro_sensitivity_v = 0.67
+# Turns slower than this, in degrees a second, count as the console held still (the sensor's
+# noise); raise it if the aim creeps, lower it for finer aiming.
+gyro_deadzone = 1.0
 
 # What touching the bottom right of the bottom screen low down runs (debug_input = on): the game
 # thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole
 # profile run.
 profile_low_touch = steps
-
-# Console speed trades (lite = plus: Mario's and Yoshi's shadows only, a quarter of the particles,
-# the sea's grid every 2, no mirror or Shine shadow; Bianco Hills drawn to 20000).
-lite = plus
-# JAudio on its own thread on core 2.
-audio_thread = core2
-# CMPR textures as ETC1: less memory, more of them in VRAM (Bianco Hills ~7 ms a frame faster on a
-# New 3DS, Delfino Plaza ~3), a little colour loss, about a second more per stage load.
-etc1_textures = on

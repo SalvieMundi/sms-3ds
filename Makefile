@@ -16,7 +16,7 @@ BUILD       := build3ds
 # (needs scripts/build_game_lib.sh, build_platform_lib.sh, build_gx_lib.sh, link_test.sh first).
 MODE        ?= stage0
 ifeq ($(MODE),game)
-SOURCES     := source_game platform/3ds/pica
+SOURCES     := source_game platform/3ds/pica platform/3ds/texprep platform/3ds/mapprep
 else
 SOURCES     := source platform/3ds
 endif
@@ -65,9 +65,16 @@ endif
 ifeq ($(HEAPCHECK),1)
 CFLAGS   += -DSMS3DS_HEAPCHECK=1
 endif
-# ETC1=1: CMPR textures as ETC1 unless settings.txt says etc1_textures = off (a test build's default).
-ifeq ($(ETC1),1)
-CFLAGS   += -DSMS3DS_ETC1_DEFAULT=1
+# HEAPMAP=1: each growth of the heap's arena logged with the request and its caller
+# (source_game/heapmap_3ds.cpp). A debugging build.
+ifeq ($(HEAPMAP),1)
+CFLAGS   += -DSMS3DS_HEAPMAP=1
+endif
+# ZONES=1: pica_draw.c marks the render thread's zones inside submit and present (pica_draw.h's
+# PicaRenderZone), for autorun.txt gx_zones in a profile build; pair it with a GX library built
+# with GX_ZONES=1 (scripts/build_gx_lib.sh's OPT), which marks the rest.
+ifeq ($(ZONES),1)
+CFLAGS   += -DGX_ZONES=1
 endif
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS  := -g $(ARCH)
@@ -78,6 +85,11 @@ ifeq ($(MODE),game)
 SMSLIBS  := -Wl,--wrap=__sms_game_new -Wl,--wrap=__sms_game_new_array
 # Movie frames decode on core 2 (platform/3ds/thp_3ds.cpp).
 SMSLIBS  += -Wl,--wrap=THPVideoDecode
+# Files opened, read, written and closed timed on every thread, for settings.txt long_frame_ms
+# (source_game/main.cpp).
+SMSLIBS  += -Wl,--wrap=fread -Wl,--wrap=fwrite -Wl,--wrap=fopen -Wl,--wrap=fclose
+# #169: the disc files the game opens, so the texture pack can read their textures ahead.
+SMSLIBS  += -Wl,--wrap=DVDConvertPathToEntrynum -Wl,--wrap=DVDOpen
 # Before the game rewrites a display list in place, wait while the GX thread has yet to read it
 # (platform/3ds/gx/gx3ds_backend.cpp).
 SMSLIBS  += -Wl,--wrap=GDInitGDLObj
@@ -96,13 +108,37 @@ SMSLIBS  += -Wl,--wrap=GPUCMD_Add
 # The game, GX and pc-port platform units use 4-byte enums (GameCube ABI); libctru, newlib
 # and libstdc++ use variable-size ones. Expected, and checked where structs cross over.
 SMSLIBS  += -Wl,--no-enum-size-warning
+ifeq ($(HEAPMAP),1)
+ifeq ($(HEAPCHECK),1)
+$(error HEAPMAP=1 and HEAPCHECK=1 both wrap free: build one at a time)
+endif
+SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memalign -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj
+SMSLIBS  += -Wl,--wrap=_sbrk_r -Wl,--wrap=free
+SMSLIBS  += -Wl,--wrap=linearAlloc -Wl,--wrap=linearMemAlign -Wl,--wrap=linearFree
+endif
+# Blocks of up to 512 bytes from a region of their own (source_game/smallheap_3ds.cpp, #222); HEAPMAP=1
+# builds wrap these already (their wrappers call the region first), HEAPCHECK=1 builds go without it.
+ifneq ($(HEAPMAP),1)
+ifneq ($(HEAPCHECK),1)
+SMSLIBS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=calloc
+endif
+endif
 ifeq ($(HEAPCHECK),1)
 SMSLIBS  += -Wl,--wrap=free -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvj -Wl,--wrap=_ZdaPvj
 endif
 SMSLIBS  += -Wl,--whole-archive $(TOPDIR)/build/libsms_game.a $(TOPDIR)/build/libsms_platform.a $(TOPDIR)/build/libsms_gx.a -Wl,--no-whole-archive $(TOPDIR)/build/linktest/gx_stubs.o
 endif
-LIBS     := $(SMSLIBS) -lcitro3d -lctru -lm
-LIBDIRS  := $(PORTLIBS) $(CTRULIB)
+# citro3d: our build of the pinned submodule (scripts/build_citro3d.sh), not the system's.
+C3DLIB   := $(TOPDIR)/build/citro3d/lib/libcitro3d.a
+ifeq ($(wildcard $(C3DLIB)),)
+$(error $(C3DLIB) missing: run scripts/build_citro3d.sh)
+endif
+LIBS     := $(SMSLIBS) $(C3DLIB) -lctru -lm
+# PGO=gen (scripts/build_game_lib.sh): the profile's run time, which writes the counts at the quit.
+ifeq ($(PGO),gen)
+LIBS     := $(SMSLIBS) -lgcov $(C3DLIB) -lctru -lm
+endif
+LIBDIRS  := $(TOPDIR)/build/citro3d $(PORTLIBS) $(CTRULIB)
 
 #---------------------------------------------------------------------------------
 ifneq ($(BUILD),$(notdir $(CURDIR)))
@@ -112,6 +148,15 @@ export VPATH  := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
                  $(foreach dir,$(GRAPHICS),$(CURDIR)/$(dir)) \
                  $(foreach dir,$(DATA),$(CURDIR)/$(dir))
 export DEPSDIR := $(CURDIR)/$(BUILD)
+
+# The version the game logs and its settings panel shows: on a release tag "v0.2.0a" (-alpha shown as
+# a, -beta as b, as in the release's title), on any other build git's description as it is
+# ("v0.2.0-alpha-5-gabc1234": 5 commits after that tag; a commit id before the first tag; "-dirty" with
+# uncommitted changes). VERSION=v0.2.0-alpha sets it by hand. In $(BUILD)/sms3ds_version.h, rewritten
+# only when it changes, so that main.cpp is compiled again exactly then.
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null)
+VERSION_TEXT := $(if $(strip $(VERSION)),v$(shell echo '$(VERSION)' | sed -e 's/^v//' -e 's/-*alpha$$/a/' -e 's/-*beta$$/b/'),$(shell git describe --tags --always --dirty 2>/dev/null || echo unknown))
+$(shell mkdir -p $(BUILD); l='#define SMS3DS_VERSION "$(VERSION_TEXT)"'; [ "$$(cat $(BUILD)/sms3ds_version.h 2>/dev/null)" = "$$l" ] || echo "$$l" > $(BUILD)/sms3ds_version.h)
 
 CFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES  := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
@@ -151,8 +196,14 @@ ifeq ($(strip $(NO_SMDH)),)
 endif
 
 .PHONY: all clean cia
-all: $(BUILD)
+all: $(BUILD) $(if $(filter game,$(MODE)),$(BUILD)/mapobj_table.inc)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+# The map objects' table platform/3ds/mapprep builds in (#89), from the decompilation's MapObjInit.cpp, by a
+# generator built for this machine (HOSTCXX) with the same parser the PC tool uses.
+HOSTCXX ?= g++
+$(BUILD)/mapobj_table.inc: decomp/src/MoveBG/MapObjInit.cpp tools/mapprep/objtable_gen.cpp platform/3ds/mapprep/mapobjtable.h | $(BUILD)
+	@$(HOSTCXX) -O1 -std=c++17 -o $(BUILD)/objtable_gen tools/mapprep/objtable_gen.cpp
+	@$(BUILD)/objtable_gen $< $@
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf

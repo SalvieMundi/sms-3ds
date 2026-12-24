@@ -1,0 +1,219 @@
+--- a/src/System/MovieDirector.cpp	2026-12-22 02:51:02.964343457 -0500
++++ b/src/System/MovieDirector.cpp	2026-12-22 03:14:06.184418611 -0500
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #include <System/MovieDirector.hpp>
+ #include "sms3ds_names.h"  // 3DS port: decomp patch 3ds-0029 (the name tree's changes counted)
+ #include <THPPlayer/THPPlayer.h>
+@@ -247,6 +248,18 @@
+ // SMS3DS_MovieSkipPromptDraw), so a wipe does not cover it; the director whose prompt it is.
+ static const TMovieDirector* s_skipPromptDirector;
+ static void drawSkipPrompt(const TMovieDirector* director, J2DOrthoGraph& graph);
++// 3DS port (decomp patch 3ds-0056): with the HUD on the bottom screen (hud_screen = bottom), the
++// prompt is a button there instead, in the middle of the black screen, which a tap presses
++// (main.cpp: A for a frame). SMS3DS_SkipBox: [0] counts its draws, [1..4] its box in touch-screen
++// pixels (x0, y0, x1, y1).
++extern "C" int SMS3DS_HudAlways(void);
++extern "C" void SMS3DS_HudScreen(int mode);
++extern "C" volatile int SMS3DS_SkipBox[5];
++extern "C" u32 VIGetRetraceCount(void);
++extern "C" void SMS3DS_MapMovie(void);  // the bottom screen's map stops during movies (#239)
++static bool s_skipFadeAgain = true;  // a movie was opened: its skip button fades in afresh (#239)
++extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes);
++static void drawSkipButton(J2DOrthoGraph& graph, const JDrama::TRect& screen);
+ 
+ void TMovieSkipPrompt::perform(u32, JDrama::TGraphics*) { s_skipPromptDirector = mDirector; }
+ 
+@@ -259,9 +272,181 @@
+ 	// Hx_CameraInit), which drew the prompt flipped off the top of the screen.
+ 	J2DOrthoGraph graph(screen.x1, screen.y1, screen.x2 - screen.x1, screen.y2 - screen.y1);
+ 	graph.setPort();
++	if (SMS3DS_HudAlways()) {
++		SMS3DS_HudScreen(1);
++		drawSkipButton(graph, screen);
++		SMS3DS_HudScreen(0);
++		return;
++	}
+ 	drawSkipPrompt(director, graph);
+ }
+ 
++// The button's box: a rounded frame drawn as one 32x32 RGB5A3 texture made here (a light blue edge
++// round a dark blue fill, as the file select screen frames its choices), in nine pieces so the
++// corners keep their shape at any size. The corners are drawn one texel to a bottom-screen pixel
++// (the box placed on whole bottom-screen pixels: 640x448 units are 2 x 448/240 of them), sampled
++// nearest, so they are neither magnified nor blurred; the texture's own alpha smooths the edge.
++enum { kBoxTex = 32, kCornerPx = kBoxTex / 2 };
++static u16 s_boxTex[kBoxTex * kBoxTex] __attribute__((aligned(32)));
++static bool s_boxTexMade;
++
++static void makeBoxTex()
++{
++	const float r = 10.0f, edge = 2.5f, half = kBoxTex / 2;
++	const float edgeC[3] = {120, 170, 255}, fillC[3] = {18, 36, 104};
++	const float fillA = 0.9f;
++	u8* out = (u8*)s_boxTex;
++	for (int y = 0; y < kBoxTex; y++)
++		for (int x = 0; x < kBoxTex; x++) {
++			const float px = x + 0.5f, py = y + 0.5f;
++			const float qx = px < half ? px : kBoxTex - px, qy = py < half ? py : kBoxTex - py;
++			float d;
++			if (qx < r && qy < r) {
++				const float dx = r - qx, dy = r - qy;
++				d = r - sqrtf(dx * dx + dy * dy);
++			} else {
++				d = qx < qy ? qx : qy;
++			}
++			float a = d < 0 ? 0 : d > 1 ? 1 : d;  // the outer edge, smoothed
++			float t = d - edge + 0.5f;
++			t = t < 0 ? 0 : t > 1 ? 1 : t;  // 0 in the edge, 1 in the fill
++			const float alpha = a * (1 - t + t * fillA);
++			float c[3];
++			for (int k = 0; k < 3; k++) c[k] = edgeC[k] + (fillC[k] - edgeC[k]) * t;
++			u16 v;
++			if (alpha >= 0.999f)
++				v = 0x8000 | ((int)c[0] >> 3) << 10 | ((int)c[1] >> 3) << 5 | ((int)c[2] >> 3);
++			else
++				v = ((int)(alpha * 7.0f + 0.5f)) << 12 | ((int)c[0] >> 4) << 8 | ((int)c[1] >> 4) << 4 | ((int)c[2] >> 4);
++			// RGB5A3 in 4x4 texel tiles, big-endian as the GameCube's
++			const int tile = (y / 4) * (kBoxTex / 4) + x / 4, i = tile * 16 + (y % 4) * 4 + x % 4;
++			out[i * 2] = (u8)(v >> 8);
++			out[i * 2 + 1] = (u8)v;
++		}
++	DCStoreRange(s_boxTex, sizeof s_boxTex);
++	// Kept at full size and format, as the fonts are: the port halves 2D pictures and stores them
++	// as RGBA4 (hud_textures), which made the edge blocky.
++	GX3DS_FontSheets(s_boxTex, sizeof s_boxTex);
++	s_boxTexMade = true;
++}
++
++// The bottom screen behind the button made black (#239): a movie can follow another screen
++// straight away, and the button would be drawn over what that screen left there.
++static void fillBlack()
++{
++	GXClearVtxDesc();
++	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++	GXSetNumChans(1);
++	GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
++	const GXColor black = {0, 0, 0, 255};
++	GXSetChanMatColor(GX_COLOR0A0, black);
++	GXSetNumTexGens(0);
++	GXSetNumTevStages(1);
++	GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
++	GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
++	GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_NOOP);
++	GXBegin(GX_QUADS, GX_VTXFMT1, 4);
++	GXPosition3f32(0, 0, 0);
++	GXPosition3f32(640, 0, 0);
++	GXPosition3f32(640, 448, 0);
++	GXPosition3f32(0, 448, 0);
++	GXEnd();
++}
++
++static void drawBox(int px0, int py0, int px1, int py1, u8 shown)  // bottom-screen pixels
++{
++	if (!s_boxTexMade)
++		makeBoxTex();
++	GXTexObj tex;
++	GXInitTexObj(&tex, s_boxTex, kBoxTex, kBoxTex, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
++	GXInitTexObjLOD(&tex, GX_NEAR, GX_NEAR, 0.0f, 0.0f, 0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
++	GXLoadTexObj(&tex, GX_TEXMAP0);
++	GXClearVtxDesc();
++	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++	GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
++	GXSetNumChans(0);
++	GXSetNumTexGens(1);
++	GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
++	GXSetNumTevStages(1);
++	GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
++	// the texture's colour times the fade (on black, darker is fainter), its own alpha
++	const GXColor k = {shown, shown, shown, 255};
++	GXSetTevKColor(GX_KCOLOR0, k);
++	GXSetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K0);
++	GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
++	GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
++	GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
++	GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
++	GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
++	const f32 sx = 2.0f, sy = 448.0f / 240.0f;
++	const f32 xs[4] = {px0 * sx, (px0 + kCornerPx) * sx, (px1 - kCornerPx) * sx, px1 * sx};
++	const f32 ys[4] = {py0 * sy, (py0 + kCornerPx) * sy, (py1 - kCornerPx) * sy, py1 * sy};
++	const f32 uv[4] = {0.0f, 0.5f, 0.5f, 1.0f};
++	GXBegin(GX_QUADS, GX_VTXFMT1, 36);
++	for (int j = 0; j < 3; j++)
++		for (int i = 0; i < 3; i++) {
++			GXPosition3f32(xs[i], ys[j], 0);
++			GXTexCoord2f32(uv[i], uv[j]);
++			GXPosition3f32(xs[i + 1], ys[j], 0);
++			GXTexCoord2f32(uv[i + 1], uv[j]);
++			GXPosition3f32(xs[i + 1], ys[j + 1], 0);
++			GXTexCoord2f32(uv[i + 1], uv[j + 1]);
++			GXPosition3f32(xs[i], ys[j + 1], 0);
++			GXTexCoord2f32(uv[i], uv[j + 1]);
++		}
++	GXEnd();
++}
++
++// "Skip" in that box (no A button mark: it is a touch button; A still skips). The bottom screen
++// shows the 640x448 frame at half width and 240/448 height, so the text is drawn at twice the top
++// screen's size to read the same.
++static void drawSkipButton(J2DOrthoGraph& graph, const JDrama::TRect& screen)
++{
++	// Faded in from black over half a second on each movie (#239): its first draw after the movie
++	// was opened starts the fade (a movie's own stalls do not).
++	static u32 s_fadeStart;
++	const u32 now = VIGetRetraceCount();
++	if (s_skipFadeAgain) {
++		s_skipFadeAgain = false;
++		s_fadeStart = now;
++	}
++	const u32 age = now - s_fadeStart;
++	const u8 shown = (u8)(age >= 30 ? 255 : age * 255 / 30);
++	graph.setup2D();
++	fillBlack();
++	graph.setup2D();
++	const int size = 44, padX = 48, padY = 26;
++	const JUtility::TColor white(shown, shown, shown, 255);
++	J2DPrint text(gpSystemFont, 0, -0x80000000, white, white);
++	text.setFontSize(size, size);
++	// getWidth measures at unk34/unk38, which only print sets (from the font size): set them
++	// first, or the width is measured at whatever they held.
++	text.unk34 = text.unk38 = size;
++	const int textW = (int)text.getWidth("Skip");
++	const int w = textW + 2 * padX, h = size + 2 * padY;
++	const int sw = screen.x2 - screen.x1, sh = screen.y2 - screen.y1;
++	// on whole bottom-screen pixels (drawBox)
++	const int pw = w / 2, ph = h * 240 / 448, px0 = (320 - pw) / 2, py0 = (240 - ph) / 2;
++	drawBox(px0, py0, px0 + pw, py0 + ph, shown);
++	const int x0 = px0 * sw / 320, y0 = py0 * sh / 240;
++	// J2DPrint sets the font's vertex format when it is made, not when it prints: the box's
++	// format in its place had the text's vertices read at the wrong size, which on the port
++	// desyncs the GX stream and stops the game.
++	graph.setup2D();
++	text.initiate();
++	// print's y is the text's baseline; the glyphs (descender included) centred in the box
++	const int glyphsH = size * (gpSystemFont->getAscent() + gpSystemFont->getDescent()) / gpSystemFont->getHeight();
++	text.print(x0 + padX, y0 + (h - glyphsH) / 2 + size * gpSystemFont->getAscent() / gpSystemFont->getHeight() - 4, "Skip");
++	SMS3DS_SkipBox[1] = px0;
++	SMS3DS_SkipBox[2] = py0;
++	SMS3DS_SkipBox[3] = px0 + pw;
++	SMS3DS_SkipBox[4] = py0 + ph;
++	SMS3DS_SkipBox[0]++;
++}
++
+ static void drawSkipPrompt(const TMovieDirector*, J2DOrthoGraph& graph)
+ {
+ #else
+@@ -453,6 +638,10 @@
+ 
+ 	THPPlayerInit(0);
+ 	THPPlayerOpen(movie, 0);
++#ifdef __3DS__
++	SMS3DS_MapMovie();
++	s_skipFadeAgain = true;
++#endif
+ 	u32 mem = THPPlayerCalcNeedMemory();
+ 	THPPlayerSetBuffer(new (0x20) u8[mem]);
+ 

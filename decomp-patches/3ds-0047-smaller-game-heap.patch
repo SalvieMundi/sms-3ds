@@ -1,0 +1,22 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -345,9 +345,16 @@
+ 
+ 	JKRHeap* prevHeap = JKRGetCurrentHeap();
+ 
+-	spGameHeapBlock = new (-0x20) u8[PORT_HEAP64(0x500000)];
+-	mHeap = JKRExpHeap::create(spGameHeapBlock, PORT_HEAP64(0x500000), JKRGetCurrentHeap(),
+-	                           true);
++#if defined(__3DS__)
++	// 3DS port: 2 MB, not 5. Measured over play (HEAPMAP=1 builds, decomp patch 0046): about 0.7 MB
++	// of it is used, all at boot (the ROM font among it); title, menus, movies and stages never add to
++	// it. Main memory is 3 MB smaller to match (sms-port patch 0059), which the 3DS's heap needs more.
++	static const u32 kGameHeapSize = 0x200000;
++#else
++	static const u32 kGameHeapSize = PORT_HEAP64(0x500000);
++#endif
++	spGameHeapBlock = new (-0x20) u8[kGameHeapSize];
++	mHeap = JKRExpHeap::create(spGameHeapBlock, kGameHeapSize, JKRGetCurrentHeap(), true);
+ 
+ 	gpRomFont = new JUTRomFont(JKRGetCurrentHeap());
+ 	prevHeap->becomeCurrentHeap();

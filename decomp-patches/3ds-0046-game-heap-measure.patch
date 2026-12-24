@@ -1,0 +1,68 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -1026,6 +1026,57 @@
+ // the game's own stage changes do, as the PC port's warp menu's (ApplicationWarpFrame), once the
+ // stage is in play with no change pending. SMS3DS_WarpStage -1: none asked for.
+ extern "C" volatile int SMS3DS_WarpStage, SMS3DS_WarpEpisode;
++// 3DS port, HEAPMAP=1 builds (main.cpp sets SMS3DS_GameHeapMeasure): the least free space each of
++// the heaps directly under the root heap reaches, and where, so main memory's size can be set from
++// what play really uses (24 MB on the GameCube, carried over as it was). Sampled every 4 frames;
++// logged at each change of area and every ~1800 frames.
++extern "C" int SMS3DS_GameHeapMeasure;
++struct GameHeapLeast {
++	void* start;
++	u32 size;
++	s32 least;
++	u8 stage, scenario;
++};
++static void GameHeapMeasure3DS(TApplication* app)
++{
++	static GameHeapLeast s_h[16];
++	static int s_n;
++	static u32 s_tick;
++	static u16 s_area = 0xFFFF;
++	if (!SMS3DS_GameHeapMeasure) return;
++	const u16 area = (u16)((app->mCurrArea.getStage() << 8) | app->mCurrArea.getScenario());
++	const bool areaChanged = area != s_area;
++	s_area = area;
++	if (++s_tick % 4 && !areaChanged) return;
++	JKRHeap* root = JKRHeap::getRootHeap();
++	if (!root) return;
++	const JSUTree<JKRHeap>& t = root->getHeapTree();
++	for (JSUTree<JKRHeap>* c = t.getFirstChild(); c != t.getEndChild(); c = c->getNextChild()) {
++		JKRHeap* h = c->getObject();
++		int i;
++		for (i = 0; i < s_n; i++)
++			if (s_h[i].start == h->getStartAddr() && s_h[i].size == h->getHeapSize()) break;
++		if (i == s_n) {
++			if (s_n == 16) continue;
++			s_h[i].start = h->getStartAddr();
++			s_h[i].size = h->getHeapSize();
++			s_h[i].least = 0x7FFFFFFF;
++			s_n++;
++		}
++		const s32 fr = h->getTotalFreeSize();
++		if (fr < s_h[i].least) {
++			s_h[i].least = fr;
++			s_h[i].stage = app->mCurrArea.getStage();
++			s_h[i].scenario = app->mCurrArea.getScenario();
++		}
++	}
++	if (!areaChanged && s_tick % 1800) return;
++	const u8* base = (const u8*)root->getStartAddr();
++	for (int i = 0; i < s_n; i++)
++		OSReport("[gameheap] heap at +%lu KB, %lu KB: least free %ld KB (in %d-%d)\n",
++		         (unsigned long)(((const u8*)s_h[i].start - base) >> 10), (unsigned long)(s_h[i].size >> 10),
++		         (long)(s_h[i].least >> 10), s_h[i].stage, s_h[i].scenario);
++}
+ static void ApplicationWarp3DS(TApplication* app)
+ {
+ 	if (SMS3DS_WarpStage < 0)
+@@ -1434,6 +1485,7 @@
+ #endif
+ #if defined(__3DS__)
+ 		ApplicationWarp3DS(this);
++		GameHeapMeasure3DS(this);
+ #endif
+ 		TTimeRec::endTimer();
+ 		SMS3DS_PROF_PHASE(15);  // end rendering

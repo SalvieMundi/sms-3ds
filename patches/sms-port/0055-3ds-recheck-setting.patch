@@ -1,0 +1,34 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -2039,7 +2039,11 @@
+ 
+ // Lists are compared by hash at least this often (texture data: kRecheckFrames).
+ #if defined(__3DS__)
+-enum { kDlRecheckFrames = 120 };  // 3DS port: see kRecheckFrames
++uint32_t kRecheckFrames = 8, kDlRecheckFrames = 30;  // 3DS port: see gx_internal.h
++extern "C" void GXPC_SetRecheckFrames(uint32_t textures, uint32_t lists) {
++    kRecheckFrames = textures ? textures : 1;
++    kDlRecheckFrames = lists ? lists : 1;
++}
+ #else
+ enum { kDlRecheckFrames = 30 };
+ #endif
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -113,10 +113,12 @@
+ bool unwrittenSince(const void* p, size_t n, uint32_t since);
+ bool trustWriteStamps();
+ #if defined(__3DS__)
+-// 3DS port: data no write stamp touched is hashed again every 120 frames, not 8 (display lists:
+-// kDlRecheckFrames, also 120): the safety net for writes nothing reported cost Delfino Plaza's
+-// threads ~150 KB (textures) and ~230 KB (lists) of hashing a frame, on cores that are all busy.
+-enum { kRecheckFrames = 120 };
++// 3DS port: data no write stamp touched is hashed again every kRecheckFrames frames (display lists:
++// kDlRecheckFrames), 8 and 30 as here unless settings.txt write_check asks for 120 for both
++// (GXPC_SetRecheckFrames, gx_fifo.cpp): that saves ~150 KB (textures) and ~230 KB (lists) of hashing
++// a frame in Delfino Plaza, and leaves a write nothing reported unseen for up to 120 frames (a
++// texture Delfino Plaza changes as a movie starts was the one such write found).
++extern uint32_t kRecheckFrames, kDlRecheckFrames;
+ #else
+ enum { kRecheckFrames = 8 };
+ #endif

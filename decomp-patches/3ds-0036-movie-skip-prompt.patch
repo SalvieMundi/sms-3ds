@@ -1,0 +1,20 @@
+--- a/src/System/MovieDirector.cpp
++++ b/src/System/MovieDirector.cpp
+@@ -247,10 +247,17 @@
+ 	buttonText.setFontSize(size, size);
+ 	labelText.setFontSize(size, size);
+ 
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0036): the 3DS shows the 640-wide frame stretched over its screen,
++	// not centred in a wider one (settings.txt aspect = wide widens only the camera), so the corner
++	// is the frame's own.
++	f32 wide = 1.0f;
++#else
+ 	// sms_gx centres 2D like this in a widescreen frame, which reaches
+ 	// past both sides of the 4:3 one by half its extra width: the corner is
+ 	// that far out.
+ 	f32 wide  = port_widescreen > 1.0f ? port_widescreen : 1.0f;
++#endif
+ 	f32 right = SMSGetGameRenderWidth() * (1.0f + wide) * 0.5f - margin;
+ 	f32 buttonW = buttonText.getWidth("@");
+ 	f32 labelW  = labelText.getWidth(" Skip");

@@ -1,0 +1,60 @@
+--- a/src/Enemy/BathtubBinder.cpp
++++ b/src/Enemy/BathtubBinder.cpp
+@@ -22,6 +22,10 @@
+ 	return BathtubInnerRadius(data);
+ }
+ 
++#if defined(__3DS__)
++extern bool SMS3DS_BathHeightReady;  // BathWaterManager.cpp: the first depth copy has arrived
++#endif
++
+ TBathtubBinder::TBathtubBinder()
+     : TBinder()
+ {
+@@ -134,6 +138,10 @@
+ {
+ 	if (mWater == nullptr)
+ 		return;
++#if defined(__3DS__)
++	if (!SMS3DS_BathHeightReady)
++		return;
++#endif
+ 
+ 	JGeometry::TVec3<f32> front;
+ 	JGeometry::TVec3<f32> back;
+--- a/src/Map/BathWaterManager.cpp
++++ b/src/Map/BathWaterManager.cpp
+@@ -1677,8 +1677,18 @@
+ // 51.30, the unit 96.99 -> 86.43), even though all three are far larger than
+ // this one. So the lever for the remaining three linkage errors is render()'s
+ // inlining budget, not their declaration.
++#if defined(__3DS__)
++// 3DS port: whether a depth copy has arrived since the height map was cleared. The port reads EFB
++// copies back two frames late, so a stage's first two maps decode an empty copy, which reads as the
++// top of the bath: Bowser Jr. and Peach, eased toward it several times a frame, shot up and fell
++// back. Until then TBathtubBinder leaves them where they were placed.
++bool SMS3DS_BathHeightReady;
++#endif
+ inline void TBathWaterMeshRenderer::clearHeightMap()
+ {
++#if defined(__3DS__)
++	SMS3DS_BathHeightReady = false;
++#endif
+ 	for (int i = 0; i < 128; ++i)
+ 		for (int j = 0; j < 128; ++j)
+ 			unk20[i][j].y = 0;
+@@ -1696,6 +1706,14 @@
+ 
+ void TBathWaterMeshRenderer::makeHeightMap(f32 h)
+ {
++#if defined(__3DS__)
++	if (!SMS3DS_BathHeightReady) {
++		// a copy of real depth is never all zero (zero is the near plane, the top of the bath)
++		const u16* b = (const u16*)unk800A4;
++		for (int k = 0, n = unk800AC * unk800AC * 2; k < n && !SMS3DS_BathHeightReady; k++)
++			SMS3DS_BathHeightReady = b[k] != 0;
++	}
++#endif
+ 	// GX_TF_Z24X8 depth texture (unk800AC^2 texels, 0x10000 buf): prerender
+ 	// copies the drop-ball Z-buffer here; makeHeightMap decodes it (raw 4x4
+ 	// GX tile layout: 64B/tile, two u16 planes) into the height field.

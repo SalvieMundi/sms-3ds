@@ -1,0 +1,52 @@
+--- a/src/System/MovieDirector.cpp
++++ b/src/System/MovieDirector.cpp
+@@ -160,8 +160,20 @@
+ };
+ #endif
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0040): autorun.txt test_movie = N (testing) plays movie N in place of
++// the first one asked for (-1: none); settings.txt movie_aspect (0 original, 1 wide, 2 4:3,
++// 3 stretch) and the shape the game's frame is shown at (main.cpp).
++extern "C" int SMS3DS_TestMovie, SMS3DS_MovieAspect;
++extern "C" double SMS3DS_MovieFrameShape(void);
++#endif
++
+ const char* TMovieDirector::getStreamMovieName(u32 idx)
+ {
++#if defined(__3DS__)
++	if (SMS3DS_TestMovie >= 0 && SMS3DS_TestMovie < 20)
++		idx = SMS3DS_TestMovie, SMS3DS_TestMovie = -1;
++#endif
+ #ifdef TARGET_PC
+ 	{ // replaced by a code mod (retail 0x802B70B4)
+ 		void* sms_mod_t_ = SMS_MOD_SITE(0x802B70B4);
+@@ -432,7 +444,27 @@
+ 
+ 	THPVideoInfo videoInfo;
+ 	THPPlayerGetVideoInfo(&videoInfo);
+-#ifdef TARGET_PC
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0040): settings.txt movie_aspect. The game's frame is shown on the
++	// top screen at 5:3 (aspect = wide or stretch) or 4:3 (aspect = 4:3), so a movie meant to be seen
++	// at shape A takes A / frame's shape of its width. The GameCube shows a 640x448 movie at 4:3, so
++	// a file's own shape is its width over height times 448/640 times 4/3 (640x320: 1.87:1).
++	{
++		const f64 frame = SMS3DS_MovieFrameShape();
++		f64 shape;
++		switch (SMS3DS_MovieAspect) {
++		case 1: shape = 4.0 / 3.0 * 448.0 / 320.0; break;  // wide: every movie as the widescreen ones
++		case 2: shape = 4.0 / 3.0; break;
++		case 3: shape = frame; break;  // stretch: the whole screen
++		default:  // original: the file's own shape
++			shape = (f64)videoInfo.xSize / videoInfo.ySize * (448.0 / 640.0) * (4.0 / 3.0);
++			break;
++		}
++		const f64 fw = shape < frame ? shape / frame : 1.0, fh = shape < frame ? 1.0 : frame / shape;
++		videoInfo.xSize = (u32)(SMSGetGameRenderWidth() * fw + 0.5);
++		videoInfo.ySize = (u32)(SMSGetGameRenderHeight() * fh + 0.5);
++	}
++#elif defined(TARGET_PC)
+ 	// Full-frame movies (the originals and HD overrides) fit the displayed
+ 	// frame, widened by port_widescreen, keeping their shape: without
+ 	// widescreen an HD movie keeps the original's footprint. TTHPRender has

@@ -1,0 +1,103 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -17,6 +17,13 @@
+ #include <map>
+ #include <unordered_map>
+ 
++// 3DS port: how often each fixed-number guard fires (#101), for the [perf] lines: list back-offs
++// begun, calls run uncached by a back-off, compiled shapes banned, calls refused by a ban, epoch
++// bumps from a compiled shape's list recorded again, hash-always flags set, cache-full clears,
++// byte-order changes.
++extern "C" uint32_t GXPC_GuardStats[8];
++uint32_t GXPC_GuardStats[8];
++
+ #if defined(__3DS__)
+ // 3DS port: draw-sync callbacks (writeBP) for the renderer's [perf] lines.
+ extern "C" {
+@@ -1306,6 +1313,9 @@
+     if (size) s_beRanges[a] = a + size;
+     else s_beRanges.erase(a);
+     s_beGen++;
++#if defined(__3DS__)
++    GXPC_GuardStats[7]++;
++#endif
+     s_beHitLo = 1;
+     s_beHitHi = 0;
+ }
+@@ -2480,7 +2490,7 @@
+ #if defined(__3DS__)
+         if (listSame && !copy && !e.pinned && !e.stateOnly && GXPC_DlRefillOn) e.arrayMiss = true;
+ #endif
+-        if (unwritten) e.hashAlways = true;  // changed behind the write stamps' back
++        if (unwritten && !e.hashAlways) e.hashAlways = true, GXPC_GuardStats[5]++;  // changed behind the write stamps' back
+         return DL_FAIL(6);
+     }
+     if (copy) return true;
+@@ -2765,6 +2775,9 @@
+         GX_ZONE_SET(GZ_DL_UNCACHED);
+         GXPC_DL_TO(dlt, 3);
+         GXPC_DL_COUNT(GXPC_DlUncached++);
++#if defined(__3DS__)
++        if (e.skip != ~0u) GXPC_GuardStats[1]++;
++#endif
+         e.skip--;
+         GXPC_DL_COUNT(s_uncachedDepth++);
+         runCommands(data, size);
+@@ -2844,7 +2857,7 @@
+     uint32_t misses = e.misses;
+     bool hashAlways = e.hashAlways;
+ #if defined(__3DS__)
+-    if (e.pinned) s_dlEpoch++;  // its runs are about to go
++    if (e.pinned) s_dlEpoch++, GXPC_GuardStats[4]++;  // its runs are about to go
+ #endif
+ #if defined(__3DS__)
+     const bool arrayMiss = e.arrayMiss, refillTried = e.refillTried;
+@@ -2858,6 +2871,7 @@
+     // to 1024. Upstream's three free misses, reset by every successful reuse, let lists that
+     // change every frame or two be recorded again and again (35-40 ms a frame on Delfino Airstrip).
+     if (misses >= 1) e.skip = 32u << (misses - 1 < 5 ? misses - 1 : 5);
++    const bool backOff = misses >= 1;
+     // one whose arrays alone changed is recorded again at once, for refilling (only the first time:
+     // if that does not hold, it backs off as above)
+     e.arrayMiss = arrayMiss;
+@@ -2867,12 +2881,13 @@
+         if (!refillTried) e.skip = 0;
+         e.refillTried = true;
+     }
++    if (backOff && e.skip) GXPC_GuardStats[0]++;
+ #else
+     if (misses >= 3) e.skip = 4u << (misses - 3 < 8 ? misses - 3 : 8);
+ #endif
+ #if defined(__3DS__)
+     if (s_dlCacheBytes > GXPC_DlCacheMax) {  // keep the cache bounded: start over
+-        if (s_dlActive == 1) dlClear();  // (not while a list that called this one is replayed)
++        if (s_dlActive == 1) dlClear(), GXPC_GuardStats[6]++;  // (not while a list that called this one is replayed)
+ #else
+     if (s_dlCacheBytes > (size_t(96) << 20)) {  // keep the cache bounded: start over
+         dlClear();
+@@ -3069,7 +3084,7 @@
+     if (unwritten && g_displayFrames - c.frame < kDlRecheckFrames) return true;
+     const uint32_t clock = writeClock();
+     if (GXPC_HASH(p, n) != c.hash) {
+-        if (unwritten) c.hashAlways = true;
++        if (unwritten && !c.hashAlways) c.hashAlways = true, GXPC_GuardStats[5]++;
+         return false;
+     }
+     c.clock = clock;
+@@ -3647,7 +3662,7 @@
+     if (!trustWriteStamps() || s.check.hashAlways || !arenaEnabled() || traceFile()) return;
+     // One whose block keeps failing (a page it spans written every frame, say) is left to the
+     // stage-1 path for a while rather than made again on every draw.
+-    if (int32_t(g_displayFrames - s.pkgSkipUntil) < 0) return;
++    if (int32_t(g_displayFrames - s.pkgSkipUntil) < 0) { GXPC_GuardStats[3]++; return; }
+     if (!s_pkgOwnFault) {
+         s.pkgRecent = 0;
+     } else if (s.pkgMade && g_displayFrames - s.pkgMade < 60) {
+@@ -3655,6 +3670,7 @@
+             s.pkgRecent = 0;
+             s.pkgSkipUntil = g_displayFrames + 1024;
+             GXPC_J3DPkgStats[2]++;
++            GXPC_GuardStats[2]++;
+             return;
+         }
+     } else {

@@ -1,0 +1,205 @@
+--- a/libs/JSystem/include/JSystem/JAudio/JASystem/JASTrack.hpp
++++ b/libs/JSystem/include/JSystem/JAudio/JASystem/JASTrack.hpp
+@@ -265,6 +265,27 @@
+ 	// From tww
+ 	TTrack* getParent() { return mParent; }
+ 	TTrack* getChild(int index) { return mChildren[index]; }
++	void timedSync(int index)
++	{
++		if (mTimedParam.mMoveParams[index].mMoveTime > 0.0f)
++			mTimedMask |= 1u << index;
++		else
++			mTimedMask &= ~(1u << index);
++	}
++	void setChild(int index, TTrack* track)
++	{
++		mChildren[index] = track;
++		if (track)
++			mChildMask |= 1 << index;
++		else
++			mChildMask &= ~(1 << index);
++	}
++	// The first set slot from index on, or 16 (read again at each step, as the loops read mChildren).
++	int nextChild(int index) const
++	{
++		u32 m = (u32)mChildMask >> index;
++		return m ? index + __builtin_ctz(m) : 16;
++	}
+ 	TOuterParam* getOuterParam() { return mOuterParam; }
+ 	TSeqCtrl* getSeq() { return &mSeqCtrl; }
+ 
+@@ -287,7 +308,14 @@
+ 	/* 0xEC */ TChannelMgr mChannelUpdater;
+ 	/* 0x160 */ TimedParam_ mTimedParam;
+ 	/* 0x280 */ TRegisterParam mRegisterParam;
+-	/* 0x2B0 */ char unk2B0[0x2C0 - 0x2B0];
++	// 3DS: which of mChildren are set (bit i: mChildren[i] != nullptr), kept with every write to them
++	// (setChild), so that the walks made every subframe skip the empty slots; this was padding.
++	/* 0x2B0 */ u16 mChildMask;
++	/* 0x2B2 */ u16 unk2B2;
++	// 3DS: which of mTimedParam's entries are moving (bit i: mMoveParams[i].mMoveTime > 0), kept with
++	// every write to a move time (timedSync), so that mainProc and cmdFinish skip the still ones.
++	/* 0x2B4 */ u32 mTimedMask;
++	/* 0x2B8 */ char unk2B8[0x2C0 - 0x2B8];
+ 	/* 0x2C0 */ TTrack* mParent;
+ 	/* 0x2C4 */ TTrack* mChildren[16];
+ 	/* 0x304 */ TOuterParam* mOuterParam;
+--- a/libs/JSystem/src/JAudio/JASystem/JASTrack.cpp
++++ b/libs/JSystem/src/JAudio/JASystem/JASTrack.cpp
+@@ -68,6 +68,7 @@
+ 
+ 	for (int i = 0; i < 16; ++i)
+ 		mChildren[i] = nullptr;
++	mChildMask = 0;
+ 
+ 	for (int i = 0; i < 3; ++i)
+ 		mPanSwitchParent[i] = mPanSwitchExt[i] = 0;
+@@ -83,6 +84,7 @@
+ 	mChannelUpdater.init();
+ 
+ 	Calc::bzero(&mTimedParam, sizeof(mTimedParam));
++	mTimedMask = 0;
+ 
+ 	for (int i = 0; i < 2; ++i)
+ 		mOscillators[i].setOsc(&mOscData[i]);
+@@ -171,6 +173,7 @@
+ 
+ void TTrack::initTimed()
+ {
++	mTimedMask = 0;
+ 	for (u8 i = 0; i < 18; i++) {
+ 		mTimedParam.mMoveParams[i].mMoveTime     = 0.0f;
+ 		mTimedParam.mMoveParams[i].mCurrentValue = JAS_TRACK_ONE;
+@@ -721,9 +724,9 @@
+ 		updateTrack(uVar3);
+ 	}
+ 
+-	for (int i = 0; i < 16; ++i) {
++	for (int i = nextChild(0); i < 16; i = nextChild(i + 1)) {
+ 		TTrack* track = mChildren[i];
+-		if (track && track->mSeqState) {
++		if (track->mSeqState) {
+ 			if (param_2)
+ 				track->updateSeq(uVar3, param_2);
+ 			else
+@@ -738,9 +741,8 @@
+ 		if (mOscMode[i] == 0xE)
+ 			mOscillators[i].getOffset();
+ 
+-	for (int i = 0; i < 16; ++i)
+-		if (mChildren[i])
+-			mChildren[i]->incSelfOsc();
++	for (int i = nextChild(0); i < 16; i = nextChild(i + 1))
++		mChildren[i]->incSelfOsc();
+ }
+ 
+ s8 TTrack::mainProc()
+@@ -799,11 +801,13 @@
+ 	} while (retcode == -2);
+ 
+ 	r31 = 0;
+-	for (int i = 0; i != TIMED_Count; ++i) {
++	for (u32 moving = mTimedMask; moving; moving &= moving - 1) {
++		const int i       = __builtin_ctz(moving);
+ 		MoveParam_* param = &mTimedParam.mMoveParams[i];
+-		if (param->mMoveTime > 0.0f) {
++		{
+ 			param->mCurrentValue += param->mMoveAmount;
+ 			param->mMoveTime -= JAS_TRACK_ONE;
++			timedSync(i);
+ 			if (i <= TIMED_Unk5 || i >= TIMED_Osc1_Vertex) {
+ 				r31 |= 1 << i;
+ 			} else {
+@@ -841,12 +845,12 @@
+ 
+ 	updateSeq(0, false);
+ 
+-	for (int i = 0; i < 16; ++i) {
++	for (int i = nextChild(0); i < 16; i = nextChild(i + 1)) {
+ 		TTrack* child = mChildren[i];
+-		if (child && child->mSeqState) {
++		if (child->mSeqState) {
+ 			if (child->mainProc() == -1) {
+ 				child->closeTrack();
+-				mChildren[i] = nullptr;
++				setChild(i, nullptr);
+ 			}
+ 		}
+ 	}
+@@ -922,6 +926,7 @@
+ 		    = (moveParam->mTargetValue - moveParam->mCurrentValue) / iVar7;
+ 		moveParam->mMoveTime = iVar7;
+ 	}
++	timedSync(bVar1);
+ }
+ 
+ // Header round: the two switch-case operand reads go through the header
+@@ -1207,7 +1212,7 @@
+ 	for (u8 i = 0; i < 16; ++i)
+ 		if (mChildren[i]) {
+ 			mChildren[i]->closeTrack();
+-			mChildren[i] = nullptr;
++			setChild(i, nullptr);
+ 		}
+ 
+ 	mMute = 0;
+@@ -1293,6 +1298,7 @@
+ 
+ 	for (u8 i = 0; i < 16; ++i)
+ 		mChildren[i] = nullptr;
++	mChildMask = 0;
+ 
+ 	mOscData[0] = Player::sEnvelopeDef;
+ 	mOscMode[0] = 0xf;
+@@ -1331,7 +1337,7 @@
+ 	if (!newTrack)
+ 		return nullptr;
+ 
+-	mChildren[param] = newTrack;
++	setChild(param, newTrack);
+ 	return newTrack;
+ }
+ 
+--- a/libs/JSystem/src/JAudio/JASystem/JASSeqParser.cpp
++++ b/libs/JSystem/src/JAudio/JASystem/JASSeqParser.cpp
+@@ -343,7 +343,7 @@
+ 		return 0;
+ 
+ 	child->closeTrack();
+-	track->mChildren[i] = nullptr;
++	track->setChild(i, nullptr);
+ 
+ 	return 0;
+ }
+@@ -481,11 +481,13 @@
+ int TSeqParser::cmdFinish(TTrack* track, u32* args)
+ {
+ 	u32 mask = 0;
+-	for (u8 i = 0; i < 18; ++i) {
++	for (u32 moving = track->mTimedMask; moving; moving &= moving - 1) {
++		const u8 i                = __builtin_ctz(moving);
+ 		TTrack::MoveParam_* param = &track->mTimedParam.mMoveParams[i];
+-		if (param->mMoveTime > 0.0f) {
++		{
+ 			param->mCurrentValue += param->mMoveAmount;
+ 			param->mMoveTime -= 1.0f;
++			track->timedSync(i);
+ 			if (i <= 5 || i >= 11)
+ 				mask = mask | 1 << i;
+ 			else
+@@ -517,6 +519,7 @@
+ 		iir->mCurrentValue      = iir->mTargetValue;
+ 		iir->mMoveAmount        = 0.0f;
+ 		iir->mMoveTime          = 1.0f;
++		track->timedSync(TTrack::TIMED_IIR_Unk0 + i);
+ 	}
+ 	return 0;
+ }
+@@ -582,6 +585,7 @@
+ 		iir->mCurrentValue      = iir->mTargetValue;
+ 		iir->mMoveAmount        = 0.0f;
+ 		iir->mMoveTime          = 1.0f;
++		track->timedSync(iirIndex);
+ 	}
+ 	return 0;
+ }

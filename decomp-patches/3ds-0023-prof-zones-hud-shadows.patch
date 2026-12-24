@@ -42,9 +42,18 @@
  
  	if (console->unk44 && !console->unk43 && !console->unk42
  	    && console->unk520->getPane()->isVisible()) {
-@@ -4901,6 +4908,8 @@
- 	if (flags & 2)
+@@ -4898,9 +4905,15 @@
+-	if (flags & 1)
++	if (flags & 1) {
++		SMS3DS_ZONE(60);
+ 		updateConsole(this);
++	}
+ 
+-	if (flags & 2)
++	if (flags & 2) {
++		SMS3DS_ZONE(61);
  		updateBalloon(this);
++	}
  
 -	if (flags & 8)
 +	if (flags & 8) {

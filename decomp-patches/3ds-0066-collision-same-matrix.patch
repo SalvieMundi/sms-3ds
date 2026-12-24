@@ -1,0 +1,93 @@
+--- a/include/Map/MapCollisionEntry.hpp
++++ b/include/Map/MapCollisionEntry.hpp
+@@ -84,6 +84,11 @@
+ 		FLAG_NEEDS_SETUP = 0x1,
+ 		FLAG_UNK4000     = 0x4000,
+ 		FLAG_UNK8000     = 0x8000,
++#if defined(__3DS__)
++		// 3DS port (#191): the check data hold the triangles as last worked out from
++		// TMapCollisionMove::mDoneMtx (cleared by anything else that writes them).
++		FLAG_3DS_DONE = 0x0100,
++#endif
+ 	};
+ 
+ 	/* 0x4 */ TBGCheckData* mCheckDatas;
+@@ -167,6 +172,11 @@
+ 	void init(u32, u16 bg_type, s16 data, const TLiveActor* actor);
+ 	void move();
+ 	void setList();
++
++#if defined(__3DS__)
++	// 3DS port (#191): the matrix the check data were last worked out from (FLAG_3DS_DONE).
++	Mtx mDoneMtx;
++#endif
+ };
+ 
+ #endif
+--- a/src/Map/MapCollisionEntry.cpp
++++ b/src/Map/MapCollisionEntry.cpp
+@@ -15,6 +15,9 @@
+                                       const JGeometry::TVec3<f32>& param_3,
+                                       const JGeometry::TVec3<f32>& param_4)
+ {
++#if defined(__3DS__)
++	offFlag(FLAG_3DS_DONE);  // #191: the triangles no longer those of mDoneMtx
++#endif
+ 	mCheckDatas[param_1].setVertex(param_2, param_3, param_4);
+ 	gpMapCollisionData->addCheckDataToGrid(&mCheckDatas[param_1], getUnk8());
+ }
+@@ -154,6 +157,24 @@
+ 	}
+ 
+ 	bool translationOnly = checkFlag(FLAG_UNK8000);
++#if defined(__3DS__)
++	// 3DS port (#191): a moving collision is moved in each of the frame's four movement ticks
++	// (the grid of moving triangles is emptied before each), most often by the same matrix as
++	// last time (the grip of Bowser's tub nearest Mario: 22 meshes a tick, all standing still).
++	// The same matrix (bit for bit) gives the same triangles, so they are put back on the grid
++	// as they are, as setList does for the game's own fixed ones, without working them out again.
++	if (!translationOnly && mKind != 3) {
++		if (checkFlag(FLAG_3DS_DONE) && memcmp(unk20, mDoneMtx, sizeof(Mtx)) == 0) {
++			setList();
++			return;
++		}
++		TMapCollisionBase::update();
++		memcpy(mDoneMtx, unk20, sizeof(Mtx));
++		onFlag(FLAG_3DS_DONE);
++		return;
++	}
++	offFlag(FLAG_3DS_DONE);
++#endif
+ 	if (translationOnly) {
+ 		JGeometry::TVec3<f32> local_18;
+ 		local_18.x = unk20[0][3];
+@@ -175,6 +196,9 @@
+ 		return;
+ 	}
+ 
++#if defined(__3DS__)
++	offFlag(FLAG_3DS_DONE);  // #191
++#endif
+ 	TMapCollisionBase::updateTrans(param_1);
+ }
+ 
+@@ -188,6 +212,9 @@
+                              const TLiveActor* actor)
+ {
+ 	mKind         = 1;
++#if defined(__3DS__)
++	offFlag(FLAG_3DS_DONE);  // #191
++#endif
+ 	mCheckDataNum = param_1;
+ 	mCheckDatas   = gpMapCollisionData->allocCheckData(getUnkC());
+ 	for (int i = 0; i < getUnkC(); ++i) {
+@@ -202,6 +229,9 @@
+ {
+ 	TMapCollisionBase::init(param_1, param_2, param_3);
+ 	mKind = 1;
++#if defined(__3DS__)
++	offFlag(FLAG_3DS_DONE);  // #191
++#endif
+ 	TMapCollisionBase::initCheckData(-9999, param_2 | 2, param_3);
+ 	onFlag(FLAG_NEEDS_SETUP);
+ }

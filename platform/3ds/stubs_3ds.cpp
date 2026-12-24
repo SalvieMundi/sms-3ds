@@ -21,6 +21,4 @@ void SaveStateMenuMove(TMarioGamePad*) {}
 void SaveStateMenuSetAlpha(unsigned char) {}
 void SaveStateMenuDraw(const JDrama::TRect&) {}
 
-// platform/gx/src/gx_prompts.cpp draws controller-button images over the system font; null
-// keeps the font's own glyphs (JUTResFont.cpp and platform/savestate treat null as "none").
-extern "C" const void* port_button_glyph(int) { return nullptr; }
+// port_button_glyph (the system font's button images): prompts_3ds.cpp.

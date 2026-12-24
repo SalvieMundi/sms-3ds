@@ -1,0 +1,171 @@
+--- a/src/Map/MapCheck.cpp
++++ b/src/Map/MapCheck.cpp
+@@ -6,6 +6,47 @@
+ #include <MSound/MSSetSound.hpp>
+ #include <MSound/MSoundBGM.hpp>
+ #include <sms_modhook.h>
++#if defined(__3DS__)
++#include <string.h>
++// 3DS port (#191, decomp patch 3ds-0070): the static grid's answers, kept.
++// Most ground and wall checks ask what they asked last time: actors standing still, culled ones
++// whose positions repeat, one actor asking twice in a tick. The static grid (unk14) changes
++// only through addCheckDataToGrid (static and warp kinds) and removeCheckListData, which move
++// g3dsMapStaticGen on (MapMakeList.cpp); an answer is used only while that generation and the
++// question, compared bit for bit, are the same. The moving grid, the ground plane (its
++// triangles are rewritten in place) and the roof checks are walked as before. Checked in Azahar
++// over a six-stage tour by walking the list on every answer kept: none different.
++u32 g3dsMapStaticGen = 1;
++namespace {
++struct TGround3ds {
++	const void* map;
++	u32 gen, x, y, z, flags;
++	f32 height;
++	const TBGCheckData* data;
++};
++struct TWalls3ds {
++	const void* map;
++	u32 gen, x, y, z, radius, flags, max, before;
++	u32 outX, outZ, added;
++	TBGCheckData* walls[4];
++};
++TGround3ds g3dsGround[512];
++TWalls3ds g3dsWalls[512];
++
++inline u32 MapBits3ds(f32 v)
++{
++	u32 u;
++	memcpy(&u, &v, 4);
++	return u;
++}
++
++inline u32 MapSlot3ds(u32 a, u32 b, u32 c, u32 d)
++{
++	u32 h = a * 2654435761u ^ b * 40503u ^ c * 2246822519u ^ d * 3266489917u;
++	return (h ^ (h >> 15)) & 511;
++}
++} // namespace
++#endif
+ 
+ // fabricated
+ static inline f32 skewProduct(f32 x1, f32 y1, f32 x2, f32 y2)
+@@ -175,6 +216,42 @@
+ 	if (iVar6 >= param_1->mMaxResults)
+ 		return iVar6;
+ 
++#if defined(__3DS__)
++	{
++		const u32 x = MapBits3ds(param_1->mCenter.x), y = MapBits3ds(param_1->mCenter.y),
++		          z = MapBits3ds(param_1->mCenter.z), r = MapBits3ds(param_1->mRadius);
++		const u32 before = param_1->mResultWallsNum;
++		TWalls3ds& e     = g3dsWalls[MapSlot3ds(x, y, z, r ^ param_1->mFlags * 31u ^ before * 7u)];
++		if (param_1->mMaxResults <= 4 && e.map == this && e.gen == g3dsMapStaticGen && e.x == x
++		    && e.y == y && e.z == z && e.radius == r && e.flags == param_1->mFlags
++		    && e.max == (u32)param_1->mMaxResults && e.before == before) {
++			for (u32 i = 0; i < e.added; ++i)
++				param_1->mResultWalls[before + i] = e.walls[i];
++			param_1->mResultWallsNum = before + e.added;
++			memcpy(&param_1->mCenter.x, &e.outX, 4);
++			memcpy(&param_1->mCenter.z, &e.outZ, 4);
++			return iVar6 + e.added;
++		}
++		const int n = checkWallList(getGridRoot14(gridX, gridZ).getWallList(), param_1);
++		if (param_1->mMaxResults <= 4) {
++			e.map    = this;
++			e.gen    = g3dsMapStaticGen;
++			e.x      = x;
++			e.y      = y;
++			e.z      = z;
++			e.radius = r;
++			e.flags  = param_1->mFlags;
++			e.max    = param_1->mMaxResults;
++			e.before = before;
++			e.outX   = MapBits3ds(param_1->mCenter.x);
++			e.outZ   = MapBits3ds(param_1->mCenter.z);
++			e.added  = n;
++			for (int i = 0; i < n; ++i)
++				e.walls[i] = param_1->mResultWalls[before + i];
++		}
++		return iVar6 + n;
++	}
++#endif
+ 	iVar6 += checkWallList(getGridRoot14(gridX, gridZ).getWallList(), param_1);
+ 	return iVar6;
+ }
+@@ -362,8 +439,32 @@
+ 	                           &local_60);
+ 
+ 	const TBGCheckData* local_64;
++#if defined(__3DS__)
++	f32 dVar6;
++	{
++		const u32 bx = MapBits3ds(x), by = MapBits3ds(y), bz = MapBits3ds(z);
++		TGround3ds& e = g3dsGround[MapSlot3ds(bx, by, bz, flags)];
++		if (e.map == this && e.gen == g3dsMapStaticGen && e.x == bx && e.y == by && e.z == bz
++		    && e.flags == flags) {
++			dVar6    = e.height;
++			local_64 = e.data;
++		} else {
++			dVar6 = checkGroundList(x, y, z, flags,
++			                        getGridRoot14(gridX, gridZ).getGroundList(), &local_64);
++			e.map    = this;
++			e.gen    = g3dsMapStaticGen;
++			e.x      = bx;
++			e.y      = by;
++			e.z      = bz;
++			e.flags  = flags;
++			e.height = dVar6;
++			e.data   = local_64;
++		}
++	}
++#else
+ 	f32 dVar6 = checkGroundList(
+ 	    x, y, z, flags, getGridRoot14(gridX, gridZ).getGroundList(), &local_64);
++#endif
+ 
+ 	groundPlane = MapCheckGroundPlane(this);
+ 	if (groundPlane != nullptr) {
+--- a/src/Map/MapCollisionData.cpp
++++ b/src/Map/MapCollisionData.cpp
+@@ -27,8 +27,14 @@
+ {
+ }
+ 
++#if defined(__3DS__)
++extern u32 g3dsMapStaticGen; // decomp patch 3ds-0070 (MapCheck.cpp): its answers kept
++#endif
+ void TMapCollisionData::initGrid(TBGCheckListRoot* roots)
+ {
++#if defined(__3DS__)
++	++g3dsMapStaticGen;
++#endif
+ 	int x = unk10;
+ 	while (x--) {
+ 		roots->unk0[0].setNext(nullptr);
+--- a/src/Map/MapMakeList.cpp
++++ b/src/Map/MapMakeList.cpp
+@@ -256,8 +256,15 @@
+ //    Declaring the four ints in other orders, spelling the products
+ //    constant-first or passing the conversions inline were inert or worse.
+ //  - addCheckDataToList out of line is 0x270 against the map's 0x27c.
++#if defined(__3DS__)
++extern u32 g3dsMapStaticGen; // decomp patch 3ds-0070 (MapCheck.cpp): its answers kept
++#endif
+ void TMapCollisionData::addCheckDataToGrid(TBGCheckData* param_1, int kind)
+ {
++#if defined(__3DS__)
++	if (kind != TMapCollisionBase::KIND_MOVE)
++		++g3dsMapStaticGen;
++#endif
+ 	int iVar7 = param_1->getPlaneType();
+ 	int local_ac;
+ 	int local_b4;
+@@ -341,6 +348,9 @@
+ 
+ 	if (!count)
+ 		return;
++#if defined(__3DS__)
++	++g3dsMapStaticGen;
++#endif
+ 
+ 	rangeStart = unk42[start];
+ 	rangeEnd   = unk42[start] + count;

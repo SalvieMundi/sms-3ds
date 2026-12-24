@@ -1,0 +1,40 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -1021,6 +1021,27 @@
+ }
+ #endif
+ 
++#if defined(__3DS__)
++// Unattended test runs (main.cpp's autorun.txt stage_tour): a warp asked for from outside goes as
++// the game's own stage changes do, as the PC port's warp menu's (ApplicationWarpFrame), once the
++// stage is in play with no change pending. SMS3DS_WarpStage -1: none asked for.
++extern "C" volatile int SMS3DS_WarpStage, SMS3DS_WarpEpisode;
++static void ApplicationWarp3DS(TApplication* app)
++{
++	if (SMS3DS_WarpStage < 0)
++		return;
++	TMarDirector* dir
++	    = app->mAppState == TApplication::APP_STATE_GAMEPLAY ? gpMarDirector : nullptr;
++	if (!dir || dir->mState != TMarDirector::STATE_UNK4
++	    || dir->checkUnk4CFlag(TMarDirector::DIRECTOR_FLAG_STAGE_TRANSITION_PENDING))
++		return;
++	OSReport("[warp] stage %d episode %d\n", SMS3DS_WarpStage, SMS3DS_WarpEpisode);
++	TFlagManager::getInstance()->setFlag(0x40003, SMS3DS_WarpEpisode);
++	dir->setNextStage((u16)(((SMS3DS_WarpStage + 1) << 8) | SMS3DS_WarpEpisode), nullptr);
++	SMS3DS_WarpStage = -1;
++}
++#endif
++
+ #ifdef TARGET_PC
+ #include "port_savestate.h"
+ #include "port_savestate_menu.h"
+@@ -1411,6 +1432,9 @@
+ 		ApplicationPresenceFrame(this);
+ 		ApplicationWarpFrame(this);
+ #endif
++#if defined(__3DS__)
++		ApplicationWarp3DS(this);
++#endif
+ 		TTimeRec::endTimer();
+ 		SMS3DS_PROF_PHASE(15);  // end rendering
+ 

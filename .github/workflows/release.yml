@@ -1,0 +1,102 @@
+# A release from a pushed tag (v0.2.0-alpha, v0.2.0-beta, v1.0.0, ...), as SMS-3DS v0.2.0a with notes
+# from scripts/cia/release_notes.py and four downloads: the plain 3DS app and the Windows, macOS and
+# Linux setup kits (scripts/cia/package.sh). The macOS tools are built on a Mac; everything else in
+# devkitPro's devkitARM image (Debian), which also builds the Windows and Linux tools.
+# Started by hand (Actions, Release, Run workflow) it builds the four downloads as version 0.0.0-test
+# and keeps them as the run's "release" artifact, publishing nothing: a check before tagging.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  macos-tools:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: scripts/cia/build_tools.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-tools
+          path: build/tools/dist/macos
+
+  build:
+    needs: macos-tools
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITARM: /opt/devkitpro/devkitARM
+    steps:
+      - name: Packages
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq build-essential patch zip python3 git ca-certificates \
+            g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Game
+        run: |
+          scripts/apply_patches.sh
+          scripts/prepare_pcport.sh
+          scripts/build_game_lib.sh -j"$(nproc)"
+          scripts/build_platform_lib.sh -j"$(nproc)"
+          scripts/undefined_symbols.sh
+          scripts/link_test.sh || true   # makes build/linktest/gx_stubs.o; its trial link fails by design
+          scripts/build_gx_lib.sh
+          scripts/build_citro3d.sh
+      - name: Windows and Linux tools
+        run: scripts/cia/build_tools.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-tools
+          path: build/tools/dist/macos
+      - name: Package
+        run: |
+          chmod +x build/tools/dist/macos/*
+          V=0.0.0-test
+          [ "$GITHUB_REF_TYPE" = tag ] && V="${GITHUB_REF_NAME#v}"
+          REQUIRE_ALL=1 scripts/cia/package.sh "$V"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: build/release/
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          V="${TAG#v}"
+          D="release/$V"
+          python3 scripts/cia/release_notes.py "$TAG" > notes.md
+          PRE=""
+          case "$V" in *alpha*|*beta*|*a|*b) PRE="--prerelease" ;; esac
+          gh release create "$TAG" $PRE --verify-tag \
+            --title "$(python3 scripts/cia/release_notes.py "$TAG" --title)" --notes-file notes.md \
+            "$D/sms3ds.3dsx#Plain 3DS app (sms3ds.3dsx)" \
+            "$D/SMS-3DS-Setup-$V-Windows.zip#Windows Setup" \
+            "$D/SMS-3DS-Setup-$V-macOS.zip#macOS Setup" \
+            "$D/SMS-3DS-Setup-$V-Linux.zip#Linux Setup"

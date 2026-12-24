@@ -41,7 +41,7 @@ void gx3ds_draw_test_triangle(GX3DS* gx);
 // 1. GXSetViewport / GXSetScissor / GXSetCopyClear     -> C3D viewport/scissor/clear
 // 2. GXLoadPosMtxImm / GXLoadProjectionMtx / GXSetProjection -> vertex shader uniforms
 // 3. GXBegin..GXEnd + GXPosition3f32/GXColor4u8/GXTexCoord2f32 -> C3D_Imm* (immediate mode)
-// 4. GXInitTexObj / GXLoadTexObj + texture decode      -> C3D_Tex (convert CMPR->ETC1)
+// 4. GXInitTexObj / GXLoadTexObj + texture decode      -> C3D_Tex (CMPR decoded)
 // 5. GXSetTevOp / GXSetTevOrder / GXSetTevColorIn...   -> C3D_TexEnv (collapse to <= 6 stages)
 // 6. GXSetChanCtrl / GXLoadLightObj (hardware lighting)-> PICA fragment lighting or vertex shader
 // 7. GXCopyTex / GXSetTexCopySrc                       -> render-to-texture targets

@@ -1,0 +1,104 @@
+--- a/src/Strategic/livemanager.cpp	2026-12-22 12:22:13.306566361 -0500
++++ b/src/Strategic/livemanager.cpp	2026-12-22 12:22:13.362113005 -0500
+@@ -9,6 +9,14 @@
+ #include <MarioUtil/LightUtil.hpp>
+ #include <Camera/CubeManagerBase.hpp>
+ #include <sms_modhook.h>
++#if defined(__3DS__)
++// 3DS port (#195, lossy, settings.txt cull_far / cull_far_objects): the far distance past which the
++// game culls actors, times a factor (main.cpp; 1: the game's own). kind 1: actors, 2: map objects.
++extern "C" float SMS3DS_CullFar(int kind);
++#define SMS3DS_FAR(d, kind) ((d) * SMS3DS_CullFar(kind))
++#else
++#define SMS3DS_FAR(d, kind) (d)
++#endif
+ 
+ TLiveManager::TLiveManager(const char* name)
+     : TObjManager(name)
+@@ -70,7 +78,7 @@
+ 
+ void TLiveManager::clipActors(JDrama::TGraphics* param_1)
+ {
+-	clipActorsAux(param_1, 4000.0f, 200.0f);
++	clipActorsAux(param_1, SMS3DS_FAR(4000.0f, 1), 200.0f);
+ }
+ 
+ void TLiveManager::setFlagOutOfCube()
+--- a/src/Enemy/enemymanager.cpp	2026-12-22 12:22:13.322084231 -0500
++++ b/src/Enemy/enemymanager.cpp	2026-12-22 12:22:13.363134059 -0500
+@@ -19,6 +19,14 @@
+ #include <M3DUtil/InfectiousStrings.hpp>
+ #ifdef TARGET_PC
+ #include <sms_modhook.h>
++#if defined(__3DS__)
++// 3DS port (#195, lossy, settings.txt cull_far / cull_far_objects): the far distance past which the
++// game culls actors, times a factor (main.cpp; 1: the game's own). kind 1: actors, 2: map objects.
++extern "C" float SMS3DS_CullFar(int kind);
++#define SMS3DS_FAR(d, kind) ((d) * SMS3DS_CullFar(kind))
++#else
++#define SMS3DS_FAR(d, kind) (d)
++#endif
+ #endif
+ 
+ bool TEnemyManager::mIsCopyAnmMtx = true;
+@@ -167,7 +175,7 @@
+ 		fVar1 = unk38->mSLClipRadius.get();
+ 	}
+ 
+-	TLiveManager::clipActorsAux(graphics, fVar2, fVar1);
++	TLiveManager::clipActorsAux(graphics, SMS3DS_FAR(fVar2, 1), fVar1);
+ }
+ 
+ void TEnemyManager::setSharedFlags()
+--- a/src/NPC/NpcManager.cpp	2026-12-22 12:22:13.333057284 -0500
++++ b/src/NPC/NpcManager.cpp	2026-12-22 12:22:13.363621832 -0500
+@@ -23,6 +23,14 @@
+ // rogue
+ #include <M3DUtil/InfectiousStrings.hpp>
+ #include <sms_modhook.h>
++#if defined(__3DS__)
++// 3DS port (#195, lossy, settings.txt cull_far / cull_far_objects): the far distance past which the
++// game culls actors, times a factor (main.cpp; 1: the game's own). kind 1: actors, 2: map objects.
++extern "C" float SMS3DS_CullFar(int kind);
++#define SMS3DS_FAR(d, kind) ((d) * SMS3DS_CullFar(kind))
++#else
++#define SMS3DS_FAR(d, kind) (d)
++#endif
+ static const char dummy[] = "__ROOT_JOINT__";
+ 
+ extern bool isNowInbetween__15CPolarSubCameraCFv(const CPolarSubCamera*);
+@@ -55,7 +63,7 @@
+ 
+ void TBoardNpcManager::clipActors(JDrama::TGraphics* graphics)
+ {
+-	clipActorsAux(graphics, gpConductor->getCondParams().mEnemyFarClip.get(),
++	clipActorsAux(graphics, SMS3DS_FAR(gpConductor->getCondParams().mEnemyFarClip.get(), 1),
+ 	              200.0f);
+ }
+ 
+--- a/src/MoveBG/MapObjManager.cpp	2026-12-22 12:22:13.346138730 -0500
++++ b/src/MoveBG/MapObjManager.cpp	2026-12-22 12:22:13.363944484 -0500
+@@ -33,6 +33,14 @@
+ #include <MSound/MSSetSound.hpp>
+ #include <MSound/MSoundBGM.hpp>
+ #include <M3DUtil/InfectiousStrings.hpp>
++#if defined(__3DS__)
++// 3DS port (#195, lossy, settings.txt cull_far / cull_far_objects): the far distance past which the
++// game culls actors, times a factor (main.cpp; 1: the game's own). kind 1: actors, 2: map objects.
++extern "C" float SMS3DS_CullFar(int kind);
++#define SMS3DS_FAR(d, kind) ((d) * SMS3DS_CullFar(kind))
++#else
++#define SMS3DS_FAR(d, kind) (d)
++#endif
+ 
+ static void dummy(Vec* v) { *v = (Vec) { 0.0f, 0.0f, 0.0f }; }
+ static void dummy2(Vec* v) { *v = (Vec) { 1.0f, 1.0f, 1.0f }; }
+@@ -529,7 +537,7 @@
+ {
+ 	SMS3DS_ZONE(46);
+ 	if (!(unk30 & 2))
+-		clipActorsAux(param_1, unk38, unk3C);
++		clipActorsAux(param_1, SMS3DS_FAR(unk38, 2), unk3C);
+ }
+ 
+ void TMapObjBaseManager::createModelData()

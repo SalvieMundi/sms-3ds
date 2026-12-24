@@ -1,5 +1,5 @@
-Super Mario Sunshine for New 3DS - beta
-=======================================
+Super Mario Sunshine for New 3DS - alpha
+========================================
 
 An unofficial native port: the game's decompiled code, running on the 3DS. It plays your own
 disc image. No game data, art or music comes with it.
@@ -12,29 +12,28 @@ What you need
 
 Setting up the SD card
 ----------------------
+The easy way is the setup kit (SMS-3DS-Setup.zip). Open it with "SMS-3DS Setup.bat" on Windows,
+"SMS-3DS Setup.command" on macOS or "SMS-3DS Setup.sh" on Linux; it needs Python 3.8 or newer
+(https://www.python.org/downloads/; on Linux also python3-tk). The first time, macOS refuses the
+.command as from an unidentified developer: right-click it, choose Open, then Open.
+
+It asks for your disc image once, then for your SD card (in a card reader, or the 3DS itself over
+Wi-Fi with an FTP app running on it), and puts on it whatever is missing: the disc image, the
+texture pack, the bottom screen's maps, the settings and the game, as a 3DSX for the Homebrew
+Launcher or a CIA for the HOME Menu (your choice; install the CIA with FBI). The CIA's icon, banner
+and banner sound are made from your disc, so please don't share it. Everything else in the kit is
+in its app/ folder, which you never need to open.
+
+By hand, with only the .3dsx:
 1. Put your disc image at SD:/sms/GMSE01.iso.
-2. Copy sms/settings.txt to SD:/sms/settings.txt. It holds the settings tested on a New 3DS (the
-   lite = plus speed trades, sound on its own core, ETC1 textures). Without it, the game writes
-   its own defaults there, which are slower.
-3. Then either:
-   - Homebrew Launcher: copy 3ds/sms3ds/sms3ds.3dsx to SD:/3ds/sms3ds/sms3ds.3dsx.
-   - HOME Menu: build the .cia (below) and install it with FBI.
+2. Copy 3ds/sms3ds/sms3ds.3dsx to SD:/3ds/sms3ds/sms3ds.3dsx and start it from the Homebrew
+   Launcher.
+3. Optionally copy sms/settings.txt to SD:/sms/settings.txt (the game's own defaults; without it
+   the game writes the same file itself).
 
-Building the .cia (SMS-3DS-CIA-Builder)
----------------------------------------
-The .cia is not in the release: its icon (the Shine Sprite), banner (the title logo) and banner
-sound (the first seconds of the title theme) are made from your disc. The builder takes about
-half a minute and needs Python 3.8 or newer (https://www.python.org/downloads/).
-
-- Windows: double-click "Build SMS CIA.bat" and choose your disc image.
-- macOS: double-click "Build SMS CIA.command" and drag your disc image into the window. The first
-  time, macOS refuses it as from an unidentified developer: right-click it, choose Open, then Open.
-- Linux: python3 build_cia.py /path/to/GMSE01.iso, with makerom and bannertool on your PATH
-  (build them from https://github.com/3DSGuy/Project_CTR and https://github.com/diasurgical/bannertool).
-
-It writes output/sms3ds.cia and output/sd-card/, the same SD files as above with the .3dsx given
-the same icon. Install sms3ds.cia with FBI. Please don't share the built .cia: it carries art
-and music from your disc.
+At its first start the game makes what the setup app would otherwise have made: the texture pack
+(SD:/sms/etc1/etc1.pak, about a minute) and the bottom screen's maps (SD:/sms/maps/maps.pak, about
+5 minutes). A screen explains each; they are made once, and later starts go straight to the game.
 
 Playing
 -------
@@ -53,11 +52,13 @@ AI disclosure
 -------------
 This port was made with heavy AI assistance, and tested rigorously. Nearly all of its code,
 scripts, patches and documentation were written by Claude, Anthropic's model, working through
-Claude Code. ikevik directed the work and tested it throughout, in the Azahar emulator and on a
-real New 3DS: play-testing through the whole game on the console, profiling runs, before-and-after
-builds of each change, and a checker for the renderer's materials against the GameCube's own
-arithmetic. The game's own code is the decompilation and PC port credited below. Expect mistakes
-all the same; please report problems at https://github.com/ikevik/sms-3ds/issues.
+Claude Code. ikevik started the port and led it to v0.1.2-beta; SalvieMundi leads it since. Each
+decided what to build and what to trade away, and tested the work throughout, in the Azahar
+emulator and on a real New 3DS: play-testing through the whole game on the console, profiling runs,
+before-and-after builds of each change, and a checker for the renderer's materials against the
+GameCube's own arithmetic. The game's own code is the decompilation and PC port credited below.
+Expect mistakes all the same; please report problems at
+https://github.com/SalvieMundi/sms-3ds/issues.
 
 Credits
 -------

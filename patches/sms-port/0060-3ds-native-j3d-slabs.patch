@@ -1,0 +1,110 @@
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -15,6 +15,16 @@
+ #include <vector>
+ #if defined(__3DS__)
+ #include "sms3ds_j3d.h"  // native J3D's op (decomp patch 3ds-0020)
++#if defined(__3DS__)
++// 3DS port: native J3D's small long-lived objects (material images and their register lists, the
++// tables of materials and shapes, the display-list cache's entries) in slabs of their own
++// (platform/3ds/include/slab_alloc.h): one malloc each, they sat between the heap's holes and kept
++// them from joining again.
++#include "slab_alloc.h"
++template <class T> using GxSmallVec = std::vector<T, SlabAlloc<T>>;
++#else
++template <class T> using GxSmallVec = std::vector<T>;
++#endif
+ #endif
+ 
+ namespace gx {
+@@ -384,10 +394,18 @@
+         uint16_t addr;
+         uint32_t v;
+     };
+-    std::vector<Bp> bp;
+-    std::vector<Xf> xf;
++    GxSmallVec<Bp> bp;
++    GxSmallVec<Xf> xf;
+     const uint8_t* texImage[8] = {};
+     uint8_t texMask = 0;  // the maps whose image it sets
++#if defined(__3DS__)
++    static void* operator new(size_t n) {
++        void* p = slab::alloc(n);
++        if (!p) throw std::bad_alloc();
++        return p;
++    }
++    static void operator delete(void* p, size_t n) { slab::release(p, n); }
++#endif
+ };
+ void j3dEmitMaterial(const J3DImage* img);         // the render thread applies it to its registers
+ void j3dEmitXF(const uint32_t* pairs, uint32_t n);  // (XF address, word) pairs for it to apply
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1950,12 +1950,12 @@
+     bool usesMtx = false;
+     uint32_t verts = 0;
+     size_t bytes = 0;
+-    std::vector<DlArray> arrays;
+-    std::vector<DlRun> runs;
+-    std::vector<StateOp> ops;    // a state-only list's commands, decoded
+-    std::vector<uint32_t> words; // their XF data
++    GxSmallVec<DlArray> arrays;
++    GxSmallVec<DlRun> runs;
++    GxSmallVec<StateOp> ops;    // a state-only list's commands, decoded
++    GxSmallVec<uint32_t> words; // their XF data
+ #if defined(__3DS__)
+-    std::vector<FastOp> fast;    // the same as register words, when every op could be put that way
++    GxSmallVec<FastOp> fast;    // the same as register words, when every op could be put that way
+ #endif
+     uint32_t misses = 0;  // consecutive calls that could not reuse it
+     uint32_t skip = 0;    // calls left to run without the cache
+@@ -1967,7 +1967,11 @@
+ };
+ // The entries (stable addresses) and an open-addressing index of them by
+ // list address (a thousand lookups a frame).
++#if defined(__3DS__)
++static std::deque<DlEntry, SlabAlloc<DlEntry>> s_dlEntries;
++#else
+ static std::deque<DlEntry> s_dlEntries;
++#endif
+ static std::vector<std::pair<const void*, DlEntry*>> s_dlIndex;
+ static size_t s_dlCacheBytes = 0;
+ 
+@@ -2379,7 +2383,7 @@
+ // own), a draw-sync token or EFB copy (they run game code or much of the back end), or a call to
+ // another list.
+ static void dlCompileFast(DlEntry& e) {
+-    std::vector<FastOp> f;
++    decltype(e.fast) f;
+     for (size_t i = 0; i < e.ops.size(); i++) {
+         const StateOp& s = e.ops[i];
+         if (s.type == 0x61) {
+@@ -2932,7 +2936,11 @@
+     NatListCheck check;
+     J3DImage* img = nullptr;
+ };
++#if defined(__3DS__)
++static SlabMap<uintptr_t, NatMat> s_natMats;
++#else
+ static std::unordered_map<uintptr_t, NatMat> s_natMats;
++#endif
+ static std::vector<J3DImage*> s_natOldImages;
+ 
+ // Whether applying the image would change a register (as the native ops and g leave them). An
+@@ -2997,10 +3005,14 @@
+     bool ok = false;
+     uint32_t pkgMade = 0, pkgSkipUntil = 0;  // its compiled shape: when last made; not made again before
+     uint8_t pkgRecent = 0;                   // made again soon after the last time, in a row
+-    std::vector<std::pair<uint8_t, uint32_t>> cp;
+-    std::vector<J3DImage::Xf> xf;
++    GxSmallVec<std::pair<uint8_t, uint32_t>> cp;
++    GxSmallVec<J3DImage::Xf> xf;
+ };
++#if defined(__3DS__)
++static SlabMap<uint32_t, NatShape> s_natShapes;
++#else
+ static std::unordered_map<uint32_t, NatShape> s_natShapes;
++#endif
+ 
+ static void natCompileVcd(NatShape& s, const uint8_t* p, uint32_t size) {
+     s.cp.clear();

@@ -30,6 +30,9 @@ extern "C" void PADSetSamplingRate(unsigned long) {}
 extern "C" void PADControlMotor(s32, u32) {}
 extern "C" void PADControlAllMotors(const u32*) {}
 
+extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch;
+float sms3ds_gyro_yaw, sms3ds_gyro_pitch;
+
 extern "C" u32 PADRead(PADStatus* status)
 {
 	// Suspended (the HOME Menu): the game waits here until it is back.
@@ -42,6 +45,16 @@ extern "C" u32 PADRead(PADStatus* status)
 	if (void (*hook)(void) = pad3ds_frame_hook) hook();
 	Pad3DSStatus in;
 	pad3ds_read(&in);
+	// A tap on the bottom screen's HUD (main.cpp): pressed for this one frame, released the next.
+	if (const uint32_t tap = __atomic_exchange_n(&pad3ds_touch_buttons, 0u, __ATOMIC_ACQ_REL))
+		in.button |= (uint16_t)tap;
+	pad3ds_input_frame(&in);  // recorded, or the replay's instead
+	// This frame's gyroscope turn, for the game's aim code (decomp patch 3ds-0053): taken every frame,
+	// used or not, so a turn made outside the aiming modes never lands on entering one.
+	pad3ds_gyro_take(&sms3ds_gyro_yaw, &sms3ds_gyro_pitch);
+	// invert_camera while the Circle Pad aims (pad_3ds.c): set each frame the game aims with it, so
+	// it runs out within two frames of the aim ending.
+	if (pad3ds_aiming > 0) pad3ds_aiming = pad3ds_aiming - 1;
 
 	for (int i = 0; i < 4; i++) {
 		memset(&status[i], 0, sizeof status[i]);

@@ -1,0 +1,37 @@
+--- a/src/GC2D/GCConsole2.cpp
++++ b/src/GC2D/GCConsole2.cpp
+@@ -84,6 +84,7 @@
+ // the bottom screen too; and only what changed is drawn again (SMS3DS_DrawHud). Nothing otherwise.
+ extern "C" void SMS3DS_HudScreen(int mode);
+ extern "C" int SMS3DS_HudAlways(void);
++extern "C" int SMS3DS_TouchFludd(void); // main.cpp: settings.txt touch_fludd in effect
+ // The rows' entry: frames since it began (-1: none running), for which console.
+ static int s3dsRowsFrame = -1;
+ static const void* s3dsRowsConsole;
+@@ -3760,6 +3761,12 @@
+ 	    ->draw(bounds.x1, bounds.y1, texture->getWidth(), texture->getHeight(),
+ 	           false, false, false);
+ 
++#if defined(__3DS__)
++	// The blinking X prompt left out where tapping the tank switches nozzles (settings.txt
++	// touch_fludd, #90): the tank is the prompt there, right whatever X is mapped to.
++	if (SMS3DS_TouchFludd())
++		return;
++#endif
+ 	JUTRect maskOffset = unk288->getBounds();
+ 	bounds.add(maskOffset.x1, maskOffset.y1);
+ 	texture = ((J2DPicture*)unk288)->mTextures[0];
+@@ -4428,6 +4435,13 @@
+ 		if (gpMarDirector->mState == TMarDirector::STATE_UNK5)
+ 			console->unk7C = 0;
+ 
++#if defined(__3DS__)
++		// (no blink without the prompt: FLUDD's corner then only changes when it does, and the
++		// bottom screen redraws it only then)
++		if (SMS3DS_TouchFludd())
++			console->unk288->setAlpha(0);
++		else
++#endif
+ 		if (console->unk7C < 0x46)
+ 			console->unk288->setAlpha(0);
+ 		else if (console->unk7C < 0x10e)

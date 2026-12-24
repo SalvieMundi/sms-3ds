@@ -1,0 +1,52 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -1660,6 +1660,39 @@
+ // reuses the null-check load. Tried (cc50): raw `tmp.size()`, a pointer or
+ // `unk30` receiver, getChildren() on each level, begin()[i], and archBlob as a
+ // separate declaration or `!= nullptr` test.
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0076): the scene archive each stage loads ("dolpic9.szs"), for the bottom
++// screen's map (source_game/mapview_3ds.cpp), which picks the map drawn from it.
++extern "C" void SMS3DS_MapStage(const char* arcName);
++// The screen's fade now, for the bottom screen's map (it fades with the top: a shine got, the area
++// left, a miss). Two faders. The stage director's shine fader (the white after a shine is got) is
++// followed as it goes: returns how far it covers, 0 to 255, and its colour (0xRRGGBB) in *rgb. The
++// application's fader (the area left, a miss, the wipes) jumps to covering at once, so of it only its
++// colour goes to *appRgb, with bit 24 set while it is going out or out; the map times that fade
++// itself. Called from the stage director's frame (gpMarDirector is its own).
++static int SMS3DS_FaderCover(const TSMSFader* f, u32* rgb)
++{
++	if (!f)
++		return 0;
++	*rgb = (u32(f->mFadeColor.r) << 16) | (u32(f->mFadeColor.g) << 8) | f->mFadeColor.b;
++	switch (f->mFadeStatus) {
++	case TSMSFader::FADE_STATUS_FULLY_FADED_OUT: return 255;
++	case TSMSFader::FADE_STATUS_FULLY_FADED_IN: return 0;
++	default: return f->mFadeColor.a;
++	}
++}
++extern "C" int SMS3DS_ScreenFade(u32* rgb, u32* appRgb)
++{
++	*appRgb = 0;
++	if (const TSMSFader* app = gpApplication.getFader()) {
++		SMS3DS_FaderCover(app, appRgb);
++		if (app->mFadeStatus == TSMSFader::FADE_STATUS_FADING_OUT || app->mFadeStatus == TSMSFader::FADE_STATUS_FULLY_FADED_OUT)
++			*appRgb |= 1u << 24;
++	}
++	return gpMarDirector ? SMS3DS_FaderCover(gpMarDirector->unkDC, rgb) : 0;
++}
++#endif
++
+ JKRMemArchive* TApplication::mountStageArchive()
+ {
+ 	JKRMemArchive* result = nullptr;
+@@ -1670,6 +1703,9 @@
+ 		if (mCurrArea.getScenario() < stageAry->size()) {
+ 			const char* scenarioArcName
+ 			    = stageAry->getChildren()[mCurrArea.getScenario()].mArcName;
++#if defined(__3DS__)
++			SMS3DS_MapStage(scenarioArcName);
++#endif
+ 
+ 			DVDChangeDir("/data/scene");
+ 			if (void* archBlob

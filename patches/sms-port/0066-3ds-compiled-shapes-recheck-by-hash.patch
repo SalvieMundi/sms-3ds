@@ -1,0 +1,59 @@
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -3586,6 +3586,7 @@
+     uint32_t shape, vcdvat, pos, nrm, col, matA, matB, ngroups;  // the op's fields it was made for
+     uint32_t list[8], size[8];
+     uint32_t epoch, agen, beGen, clock, frame;
++    uint64_t sum;  // 3DS port (#170): its ranges' bytes when made, for the periodic recheck (natPkgSum)
+     bool beDef;
+     uint16_t ncp, nxf, nranges, run0[9];  // group g's runs: [run0[g], run0[g + 1])
+     uint32_t verts[8];                    // the vertices each group's entry loads ([perf])
+@@ -3607,6 +3608,18 @@
+         if (!s_pkgKey[i]) return nullptr;
+     }
+ }
++// 3DS port (#170): one hash over all the bytes a compiled shape was made from (its ranges). The
++// periodic recheck compares it instead of making the shape again: the shapes made in one frame all
++// came due together, every kDlRecheckFrames frames, and making ~50 of them again in that one frame
++// was a regular hitch (Bianco Hills' flyover).
++static uint64_t natPkgSum(const NatPkg* k) {
++    uint64_t h = 0;
++    for (uint32_t i = 0; i < k->nranges; i++) {
++        GXPC_DlHashed += k->ranges[i].n;
++        h = hashBytes(k->ranges[i].p, k->ranges[i].n, h + i);
++    }
++    return h;
++}
+ static void natPkgClear() {
+     for (uint32_t i = 0; i < kPkgSlots; i++) free(s_pkg[i]);
+     memset(s_pkgKey, 0, sizeof s_pkgKey);
+@@ -3751,6 +3764,7 @@
+     }
+     k->run0[op.ngroups] = uint16_t(nr);
+     k->nranges = uint16_t(ng);
++    k->sum = natPkgSum(k);
+     natPkgPut(op.shape, k);
+     GXPC_J3DPkgStats[1]++;
+ }
+@@ -3767,11 +3781,19 @@
+         if (k->list[gi] != op.group[gi].list || k->size[gi] != op.group[gi].size) return false;
+     s_pkgOwnFault = false;
+     if (k->epoch != s_dlEpoch || k->agen != arenaGeneration() || k->beGen != s_beGen || k->beDef != s_defaultArrayBE ||
+-        g_displayFrames - k->frame >= kDlRecheckFrames || g.bpMask != 0xFFFFFF || !arenaEnabled() || traceFile())
++        g.bpMask != 0xFFFFFF || !arenaEnabled() || traceFile())
+         return false;
+-    if (!GXPC_J3DNoCheck)
++    if (g_displayFrames - k->frame >= kDlRecheckFrames) {
++        // 3DS port (#170): its periodic recheck, by its bytes (writes the write stamps do not see):
++        // the same, it is kept and its clock starts again; changed, it is made again.
++        const uint32_t clock = writeClock();  // (before the hash: a write during it is seen next time)
++        if (natPkgSum(k) != k->sum) return s_pkgOwnFault = true, false;
++        k->clock = clock;
++        k->frame = g_displayFrames;
++    } else if (!GXPC_J3DNoCheck) {
+         for (uint32_t i = 0; i < k->nranges; i++)
+             if (!unwrittenSince(k->ranges[i].p, k->ranges[i].n, k->clock)) return s_pkgOwnFault = true, false;
++    }
+     njAdd(2, t);
+     GXPC_J3DStats[NJ_SHAPE]++;
+     GXPC_J3DPkgStats[0]++;

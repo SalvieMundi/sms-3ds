@@ -1,0 +1,51 @@
+--- a/src/Camera/CameraJetCoaster.cpp
++++ b/src/Camera/CameraJetCoaster.cpp
+@@ -99,6 +99,9 @@
+ // Assigning toroccoAxisZ's components x, y, z fixes its f30/f31/f29 order but
+ // drops the vector's slot (frame -8, net +0.01); the three-argument ctor is
+ // inert.
++#ifdef __3DS__
++extern "C" float sms3ds_gyro_pitch; // this frame's gyroscope tilt (pad_sdk.cpp)
++#endif
+ void CPolarSubCamera::ctrlJetCoasterCamera_()
+ {
+ 	if (gpMarDirector->getCurrentMap() == 0x3A
+@@ -128,6 +131,17 @@
+ 
+ 		if (mPosFreezeFrames == 0) {
+ 			({ typedef __typeof__(rotateX_ByStickY_(stickY)) sms_mod_r_; void* sms_mod_t_ = SMS_MOD_SITE(0x80031104); if (sms_mod_t_) ((__typeof__(sms_mod_as_free(static_cast<sms_mod_r_ (CPolarSubCamera::*)(float)>(&CPolarSubCamera::rotateX_ByStickY_))))sms_mod_t_)(this, stickY); else rotateX_ByStickY_(stickY); });
++#ifdef __3DS__
++			// Gyroscope aiming (#132) on Pinna Park's coaster, in its first-person view, as in
++			// ctrlLButtonCamera_: the tilt moves the 0..1 ratio between the two pitch angles (the
++			// turn is the cart's aim, TMario::thinkTorocco).
++			{
++				const f32 range = (f32)(mCurrentParams->mXAngleMax - mCurrentParams->mXAngleMin);
++				if (range != 0.0f)
++					mCurrentTarget.unk28 = MsClamp(
++					    mCurrentTarget.unk28 + sms3ds_gyro_pitch * (65536.0f / 360.0f) / fabsf(range), 0.0f, 1.0f);
++			}
++#endif
+ 			mCurrentTarget.mPitch = calcAngleXFromXRotRatio_();
+ 			mCurrentTarget.mYaw   = gpMarioOriginal->mToroccoAngle;
+ 		}
+--- a/src/Player/MarioMove.cpp
++++ b/src/Player/MarioMove.cpp
+@@ -2615,9 +2615,18 @@
+ 
+ void TMario::thinkDiving() { }
+ 
++#ifdef __3DS__
++extern "C" float sms3ds_gyro_yaw; // this frame's gyroscope turn (pad_sdk.cpp)
++#endif
+ void TMario::thinkTorocco()
+ {
+ 	mToroccoAngle += unk108->mStickHS16 * mDeParams.mToroccoRotSp.get();
++#ifdef __3DS__
++	// Gyroscope aiming (#132): on Pinna Park's coaster the stick turns the cart's aim; turning the
++	// console turns it as far.
++	if (this == gpMarioAddress)
++		mToroccoAngle -= (s16)(sms3ds_gyro_yaw * (65536.0f / 360.0f));
++#endif
+ }
+ 
+ void TMario::thinkSound()

@@ -4,3 +4,6 @@
 [submodule "ext/sms-pc-port"]
 	path = ext/sms-pc-port
 	url = https://github.com/chasem-dev/sms-pc-port
+[submodule "ext/citro3d"]
+	path = ext/citro3d
+	url = https://github.com/devkitPro/citro3d

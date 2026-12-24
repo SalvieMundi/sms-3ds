@@ -1,0 +1,32 @@
+diff -ruN a/source/uniforms.c b/source/uniforms.c
+--- a/source/uniforms.c
++++ b/source/uniforms.c
+@@ -5,8 +5,9 @@
+ C3D_IVec C3D_IVUnif[2][C3D_IVUNIF_COUNT];
+ u16      C3D_BoolUnifs[2];
+ 
+-bool C3D_FVUnifDirty[2][C3D_FVUNIF_COUNT];
+-bool C3D_IVUnifDirty[2][C3D_IVUNIF_COUNT];
++/* (sms-3ds) Word-aligned, so the scan below can read four dirty flags at once. */
++bool C3D_FVUnifDirty[2][C3D_FVUNIF_COUNT] __attribute__((aligned(4)));
++bool C3D_IVUnifDirty[2][C3D_IVUNIF_COUNT] __attribute__((aligned(4)));
+ bool C3D_BoolUnifsDirty[2];
+ 
+ static struct
+@@ -38,8 +39,16 @@
+ 	}
+ 
+ 	// Update FVec uniforms
++	// (sms-3ds) Four flags a word: a draw sets a handful of the 96, and this runs on every draw
++	// for both shader types.
++	const u32* words = (const u32*)C3D_FVUnifDirty[type];
+ 	while (i < C3D_FVUNIF_COUNT)
+ 	{
++		if ((i & 3) == 0 && words[i >> 2] == 0)
++		{
++			i += 4;
++			continue;
++		}
+ 		if (!C3D_FVUnifDirty[type][i])
+ 		{
+ 			i ++;

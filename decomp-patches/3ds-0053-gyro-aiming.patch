@@ -1,0 +1,83 @@
+--- a/src/Camera/CameraNotice.cpp
++++ b/src/Camera/CameraNotice.cpp
+@@ -266,6 +266,9 @@
+ // SMS_CheckMarioFlag(MARIO_FLAG_HAS_FLUDD), and a const reference to
+ // mNoticeActor->getPosition(). Any three leave it 8 short; not taken as a
+ // stack of temporaries, kept here as the lead.
++#ifdef __3DS__
++extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch; // this frame's gyroscope turn (pad_sdk.cpp)
++#endif
+ void CPolarSubCamera::ctrlLButtonCamera_()
+ {
+ 	f32 stickX = -unk120->mCompSPos[4];
+@@ -288,6 +291,17 @@
+ 		} else {
+ 			rotateY_ByStickX_(stickX);
+ 		}
++#ifdef __3DS__
++		// Gyroscope aiming (#88): the console's turn this frame, as angles (65536 to a turn). Pitch is
++		// the 0..1 ratio between the mode's two pitch angles, as the stick moves it.
++		if (!SMS_IsMarioOpeningDoor()) {
++			mCurrentTarget.mYaw -= (s16)(sms3ds_gyro_yaw * (65536.0f / 360.0f));
++			const f32 range = (f32)(mCurrentParams->mXAngleMax - mCurrentParams->mXAngleMin);
++			if (range != 0.0f)
++				mCurrentTarget.unk28 = MsClamp(
++				    mCurrentTarget.unk28 + sms3ds_gyro_pitch * (65536.0f / 360.0f) / fabsf(range), 0.0f, 1.0f);
++		}
++#endif
+ 		({ typedef __typeof__(rotateX_ByStickY_(stickY)) sms_mod_r_; void* sms_mod_t_ = SMS_MOD_SITE(0x800293B4); if (sms_mod_t_) ((__typeof__(sms_mod_as_free(static_cast<sms_mod_r_ (CPolarSubCamera::*)(float)>(&CPolarSubCamera::rotateX_ByStickY_))))sms_mod_t_)(this, stickY); else rotateX_ByStickY_(stickY); });
+ 	}
+ 
+--- a/src/Player/WaterGun.cpp
++++ b/src/Player/WaterGun.cpp
+@@ -276,6 +276,9 @@
+ 	return mario;
+ }
+ 
++#ifdef __3DS__
++extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch; // this frame's gyroscope turn (pad_sdk.cpp)
++#endif
+ void TNozzleBase::calcGunAngle(const TMarioControllerWork& work)
+ {
+ 	// volatile u32 unused1[17];
+@@ -304,6 +307,16 @@
+ 
+ 	f32 diff = angle - unk36E;
+ 	unk36E += diff * mEmitParams.mLAngleChase.get();
++#ifdef __3DS__
++	// Gyroscope aiming (#88), with R held: added after the chase above, which would otherwise pass on
++	// only part of it, so the nozzle tilts as far as the console does.
++	if (NozzleMario(this) == gpMarioAddress && NozzleMario(this)->mStatus == MARIO_STATUS_SQUAT) {
++		s32 a = unk36E + (s32)(sms3ds_gyro_pitch * (65536.0f / 360.0f));
++		if (a < mEmitParams.mLAngleMin.get()) a = mEmitParams.mLAngleMin.get();
++		if (a > mEmitParams.mLAngleMax.get()) a = mEmitParams.mLAngleMax.get();
++		unk36E = (s16)a;
++	}
++#endif
+ }
+ 
+ // Binding level over a raw member read, worth +8 of low region in
+--- a/src/Player/MarioWait.cpp
++++ b/src/Player/MarioWait.cpp
+@@ -14,6 +14,9 @@
+ #include <sms_modhook.h>
+ #endif
+ 
++#ifdef __3DS__
++extern "C" float sms3ds_gyro_yaw, sms3ds_gyro_pitch; // this frame's gyroscope turn (pad_sdk.cpp)
++#endif
+ BOOL TMario::startTalking()
+ {
+ 	if (mGroundPlane->isLegal()) {
+@@ -419,6 +422,11 @@
+ 		if (!positive)
+ 			rotAmt = -rotAmt;
+ 		mFaceAngle.y += (s16)(rotAmt * (f32)(-mDeParams.mWaitingRotSp.get()));
++#ifdef __3DS__
++		// Gyroscope aiming (#88): turning the console turns Mario as far, R held.
++		if (this == gpMarioAddress)
++			mFaceAngle.y -= (s16)(sms3ds_gyro_yaw * (65536.0f / 360.0f));
++#endif
+ 		setAnimation(ANIM_SQWAT, 1.0f);
+ 	}
+ 

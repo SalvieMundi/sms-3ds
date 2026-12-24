@@ -1,0 +1,21 @@
+--- a/src/Map/Shimmer.cpp
++++ b/src/Map/Shimmer.cpp
+@@ -23,6 +23,7 @@
+ 
+ #ifdef TARGET_PC
+ extern "C" int port_heat_haze; // SMS_HEAT_HAZE (platform): 0 hides the shimmer
++extern "C" int SMS3DS_StereoActive(void); // gx3ds_backend.cpp: frames drawn for both eyes
+ #endif
+ 
+ void TShimmer::near() { mPosition.set(0.0f, 0.0f, 9600.0f); }
+@@ -34,6 +35,10 @@
+ #ifdef TARGET_PC
+ 	if (!port_heat_haze)
+ 		return;
++	// In 3D the haze is left out (its screen copy is one eye's picture): its 6,000-vertex mesh is
++	// not worked out or sent at all, and comes back the frame the 3D is turned off.
++	if (SMS3DS_StereoActive())
++		return;
+ #endif
+ 	if (gpMarioOriginal->checkFlag(MARIO_FLAG_FLUDD_EMITTING))
+ 		return;

@@ -1,5 +1,5 @@
---- a/libs/dolphin/src/thp/THPDec.c	2026-10-17 13:41:12
-+++ b/libs/dolphin/src/thp/THPDec.c	2026-10-17 16:26:06
+--- a/libs/dolphin/src/thp/THPDec.c
++++ b/libs/dolphin/src/thp/THPDec.c
 @@ -15,8 +15,19 @@
  #define LCQueueWait(n)           ((void)0)
  // The locked-cache DMA wrote main memory behind the CPU; flushing tells the
@@ -15,12 +15,41 @@
 +#if defined(__3DS__)
 +static u16 port_thp_lut[4][512];
 +static void port_thp_build_lut(THPHuffmanTab* h, u16* lut);
-+static s32 port_thp_qi[3][64]; // quantTabs as integers scaled by 16, for the integer IDCT
++static s32 port_thp_qi[3][64]; // quantTabs as integers scaled by 256, for the integer IDCT
 +#endif
  #endif
  
  static THPHuffmanTab* Ydchuff __attribute__((aligned(32)));
-@@ -523,6 +534,15 @@
+@@ -32,6 +43,28 @@
+ static THPSample* Gbase __attribute__((aligned(32)));
+ static u32 Gwid __attribute__((aligned(32)));
+ static f32* Gq __attribute__((aligned(32)));
++#if defined(__3DS__)
++// Where the 3DS transform writes (port_thp_idct_to): per call, as two cores turn rows into pixels at
++// once (platform/3ds/thp_3ds.cpp). The globals above stand for it in the in-place decoders.
++typedef struct {
++	THPSample* base; // the strip (GX tiles), Gwid pixels wide
++	u32 wid;
++	const f32* q;
++	u8* pica;        // non-null: this GPU texture instead (THP3DS_SetPicaOut)
++	u32 pw, ph;      // its size
++	u32 y0;          // the image row of the strip
++	int half;        // (with pica) movie_decode = half: each block as its 4x4 at half the size
++} PortIdctOut;
++// A block's texel (k, i) in its GPU tile: Morton order, rows from the bottom.
++static const u8 port_pica_off[64] = {
++#define PO(x, y) (((x) & 1) | (((y) & 1) << 1) | (((x) & 2) << 1) | (((y) & 2) << 2) | (((x) & 4) << 2) | (((y) & 4) << 3))
++#define PROW(i) PO(0, 7 - (i)), PO(1, 7 - (i)), PO(2, 7 - (i)), PO(3, 7 - (i)), PO(4, 7 - (i)), PO(5, 7 - (i)), PO(6, 7 - (i)), PO(7, 7 - (i))
++	PROW(0), PROW(1), PROW(2), PROW(3), PROW(4), PROW(5), PROW(6), PROW(7)
++#undef PROW
++#undef PO
++};
++static const u8 port_lin_off[8] = {0, 1, 2, 3, 4, 5, 6, 7};
++#endif
+ static u8* __THPLCWork512[3];
+ static u8* __THPLCWork640[3];
+ static u32 __THPOldGQR5;
+@@ -523,6 +556,15 @@
  		}
  	}
  
@@ -30,23 +59,30 @@
 +			port_thp_build_lut(&__THPInfo->huffmanTabs[i], port_thp_lut[i]);
 +	for (i = 0; i < 3; i++)
 +		for (j = 0; j < 64; j++)
-+			port_thp_qi[i][j] = (s32)(__THPInfo->quantTabs[i][j] * 16.0f + 0.5f);
++			port_thp_qi[i][j] = (s32)(__THPInfo->quantTabs[i][j] * 256.0f + 0.5f);
 +#endif
 +
  	{
  		s32 YdcTab, UdcTab, VdcTab, YacTab, UacTab, VacTab;
  
-@@ -544,6 +564,26 @@
+@@ -544,6 +586,39 @@
  	}
  }
  
 +#if defined(__3DS__)
 +static void* s3dsOut[3];
 +static u32 s3dsLen[3];
++// movie_upload = direct (platform/3ds/thp_3ds.cpp): each plane written straight into its GPU
++// texture (pw x ph, 8x8 tiles in Morton order, image row 0 in the last stored row) instead of the
++// GX tiles. Each 8x8 block of the transform fills one GPU tile.
++static u8* s3dsPica[3];
++static u32 s3dsPicaW[3], s3dsPicaH[3];
++static int s3dsPicaHalf;
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
 +void THP3DS_DecodeOutput(void* out[3], u32 len[3]);
++void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3], int half);
 +int THP3DS_DecodeRows(u32 rows, u32 blocksPerRow);
 +void THP3DS_HuffRow(THPCoeff* blocks);
 +void THP3DS_IdctRow(const THPCoeff* blocks, u32 row);
@@ -58,12 +94,18 @@
 +	int i;
 +	for (i = 0; i < 3; i++) out[i] = s3dsOut[i], len[i] = s3dsLen[i];
 +}
++void THP3DS_SetPicaOut(void* p[3], const u32 w[3], const u32 h[3], int half)
++{
++	int i;
++	s3dsPicaHalf = p ? half : 0;
++	for (i = 0; i < 3; i++) s3dsPica[i] = p ? (u8*)p[i] : NULL, s3dsPicaW[i] = w ? w[i] : 0, s3dsPicaH[i] = h ? h[i] : 0;
++}
 +#endif
 +
  void __THPDecompressYUV(void* tileY, void* tileU, void* tileV)
  {
  	u16 currentY, targetY;
-@@ -557,6 +597,18 @@
+@@ -557,6 +632,18 @@
  	__THPGQRSetup();
  	__THPPrepBitStream();
  
@@ -82,7 +124,7 @@
  	if (__THPInfo->xPixelSize == 512 && targetY == 448) {
  		while (currentY < targetY) {
  			__THPDecompressiMCURow512x448();
-@@ -574,6 +626,13 @@
+@@ -574,6 +661,13 @@
  		}
  	}
  
@@ -96,20 +138,81 @@
  	__THPGQRRestore();
  }
  
-@@ -889,8 +948,117 @@
+@@ -889,6 +983,188 @@
  // dequantise with Gq (already scaled by the AAN factors), transform, then
  // out = x / 8 + 128 saturated to u8, stored into GX I8 tiles (8x4 pixels,
  // 32 bytes) of a strip Gwid pixels wide; yTile selects the tile row.
 +#if defined(__3DS__)
 +// 3DS: libjpeg's fast integer IDCT (jidctfst.c, the same AAN factorisation as the float one
-+// below) with 4 more fraction bits (within 1 level of the float one on 99.7% of pixels): the
++// below) with 8 fraction bits and 14-bit constants (never more than 1 level from the float one,
++// equal on 99.4% of pixels; 4 bits and 8-bit constants were 2 levels off at high quality): the
 +// ARM11's VFP made the float version most of a movie frame's decode time.
-+#define PT_MUL(v, c) (((v) * (c)) >> 8)
- static void port_thp_idct(THPCoeff* in, u32 xPos, u32 yTile)
- {
++#define PT_MUL(v, c) ((s32)(((s64)(v) * (c)) >> 14)) // one SMULL on the ARM11
++// movie_decode = half: a block's pixels at half the size, from its 4x4 lowest frequencies: the
++// average of each 2x2 of the full transform's pixels for those (exactly: averaged pairs of the
++// 8-point basis are a 4-point one, times cos(u pi / 16)), the higher ones left out (a low-pass, as
++// libjpeg's reduced-size transforms). Its basis k4[x][u] = C(u) / 2 cos(u pi / 16)
++// cos((2x + 1) u pi / 8) / aan[u] in 14 fraction bits (the tables carry the AAN factors):
++// {5793, 5352, 4096, 2217}, {5793, 2217, -4096, -5352}, {5793, -2217, -4096, 5352},
++// {5793, -5352, 4096, -2217}.
++static inline u32 port_morton8(u32 x, u32 y)
++{
++	return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
++}
++static void port_thp_idct_half(const PortIdctOut* o_, const s32* q, const THPCoeff* in, u32 xPos, u32 yTile)
++{
++	// k4 split as the 8-point transform is: an even half (columns 0 and 2: 5793, +-4096)
++	// and an odd one (1 and 3: 5352, 2217), 6 multiplies for 4 points.
++	s32 t[4][4]; // t[y][u]: the columns' pass
++	const u32 x0 = xPos >> 1, y0 = (o_->y0 + yTile * 4) >> 1;
++	u8* tiles = o_->pica + (x0 >> 3) * 64; // the 4 columns share a tile column (x0 is a multiple of 4)
++	const u32 tileRow = (o_->pw >> 3) * 64;
++	int u, y;
++	if (!in[1] && !in[2] && !in[3] && !in[8] && !in[9] && !in[10] && !in[11] && !in[16] && !in[17] && !in[18]
++	    && !in[19] && !in[24] && !in[25] && !in[26] && !in[27]) {
++		const s32 v = PT_MUL(PT_MUL(in[0] * q[0], 5793), 5793), p = ((v + 128) >> 8) + 128;
++		const u8 b = (u8)(p < 0 ? 0 : p > 255 ? 255 : p);
++		for (y = 0; y < 4; y++) {
++			const u32 ry = o_->ph - 1 - (y0 + y);
++			u8* tile = tiles + (ry >> 3) * tileRow;
++			int x;
++			for (x = 0; x < 4; x++) tile[port_morton8((x0 + x) & 7, ry & 7)] = b;
++		}
++		return;
++	}
++	for (u = 0; u < 4; u++) {
++		const s32 d0 = in[u] * q[u], d1 = in[8 + u] * q[8 + u], d2 = in[16 + u] * q[16 + u], d3 = in[24 + u] * q[24 + u];
++		const s32 e0 = PT_MUL(d0, 5793), e1 = d2 >> 2; // (4096 / 16384)
++		const s32 o0 = PT_MUL(d1, 5352) + PT_MUL(d3, 2217), o1 = PT_MUL(d1, 2217) - PT_MUL(d3, 5352);
++		t[0][u] = e0 + e1 + o0;
++		t[3][u] = e0 + e1 - o0;
++		t[1][u] = e0 - e1 + o1;
++		t[2][u] = e0 - e1 - o1;
++	}
++	for (y = 0; y < 4; y++) {
++		const s32* r = t[y];
++		const s32 e0 = PT_MUL(r[0], 5793), e1 = r[2] >> 2;
++		const s32 o0 = PT_MUL(r[1], 5352) + PT_MUL(r[3], 2217), o1 = PT_MUL(r[1], 2217) - PT_MUL(r[3], 5352);
++		const s32 v[4] = {e0 + e1 + o0, e0 - e1 + o1, e0 - e1 - o1, e0 + e1 - o0};
++		const u32 ry = o_->ph - 1 - (y0 + y);
++		u8* tile = tiles + (ry >> 3) * tileRow;
++		int x;
++		for (x = 0; x < 4; x++) {
++			const s32 p = ((v[x] + 128) >> 8) + 128; // (the tables carry 256x)
++			tile[port_morton8((x0 + x) & 7, ry & 7)] = (u8)(p < 0 ? 0 : p > 255 ? 255 : p);
++		}
++	}
++}
++
++static void port_thp_idct_to(const PortIdctOut* o_, THPCoeff* in, u32 xPos, u32 yTile)
++{
 +	s32 ws[64];
-+	const s32* q = port_thp_qi[((const f32*)Gq - (const f32*)__THPInfo->quantTabs) / 64];
++	const s32* q = port_thp_qi[(o_->q - (const f32*)__THPInfo->quantTabs) / 64];
 +	int i;
++	if (o_->half) {
++		port_thp_idct_half(o_, q, in, xPos, yTile);
++		return;
++	}
 +
 +	for (i = 0; i < 8; i++) { // columns
 +		s32 t0, t1, t2, t3, t4, t5, t6, t7, t10, t11, t12, t13, z5, z10, z11, z12, z13;
@@ -128,7 +231,7 @@
 +		t10 = t0 + t2;
 +		t11 = t0 - t2;
 +		t13 = t1 + t3;
-+		t12 = PT_MUL(t1 - t3, 362) - t13;
++		t12 = PT_MUL(t1 - t3, 23170) - t13;
 +		t0  = t10 + t13;
 +		t3  = t10 - t13;
 +		t1  = t11 + t12;
@@ -142,10 +245,10 @@
 +		z11 = t4 + t7;
 +		z12 = t4 - t7;
 +		t7  = z11 + z13;
-+		t11 = PT_MUL(z11 - z13, 362);
-+		z5  = PT_MUL(z10 + z12, 473);
-+		t10 = PT_MUL(z12, 277) - z5;
-+		t12 = PT_MUL(z10, -669) + z5;
++		t11 = PT_MUL(z11 - z13, 23170);
++		z5  = PT_MUL(z10 + z12, 30274);
++		t10 = PT_MUL(z12, 17734) - z5;
++		t12 = PT_MUL(z10, -42813) + z5;
 +		t6  = t12 - t7;
 +		t5  = t11 - t6;
 +		t4  = t10 + t5;
@@ -159,15 +262,21 @@
 +		w[24] = t3 - t4;
 +	}
 +
-+	for (i = 0; i < 8; i++) { // rows; out = x / 128 + 128 (16x scaled, then the 1/8)
++	THPSample* tile = NULL;
++	if (o_->pica) {
++		const u32 y0 = o_->y0 + yTile * 4;
++		tile = o_->pica + (((o_->ph - 8 - y0) >> 3) * (o_->pw >> 3) + (xPos >> 3)) * 64;
++	}
++	for (i = 0; i < 8; i++) { // rows; out = x / 2048 + 128 (256x scaled, then the 1/8)
 +		const s32* w = &ws[i * 8];
-+		THPSample* out = Gbase + (yTile + i / 4) * (Gwid * 4) + xPos * 4 + (i % 4) * 8;
++		THPSample* out = tile ? tile : o_->base + (yTile + i / 4) * (o_->wid * 4) + xPos * 4 + (i % 4) * 8;
++		const u8* off = tile ? &port_pica_off[i * 8] : port_lin_off;
 +		s32 o[8];
 +		int k;
 +		if (!w[1] && !w[2] && !w[3] && !w[4] && !w[5] && !w[6] && !w[7]) {
-+			s32 v = ((w[0] + 64) >> 7) + 128;
++			s32 v = ((w[0] + 1024) >> 11) + 128;
 +			THPSample b = (THPSample)(v < 0 ? 0 : v > 255 ? 255 : v);
-+			for (k = 0; k < 8; k++) out[k] = b;
++			for (k = 0; k < 8; k++) out[off[k]] = b;
 +			continue;
 +		}
 +		{
@@ -175,7 +284,7 @@
 +			t10 = w[0] + w[4];
 +			t11 = w[0] - w[4];
 +			t13 = w[2] + w[6];
-+			t12 = PT_MUL(w[2] - w[6], 362) - t13;
++			t12 = PT_MUL(w[2] - w[6], 23170) - t13;
 +			t0  = t10 + t13;
 +			t3  = t10 - t13;
 +			t1  = t11 + t12;
@@ -185,10 +294,10 @@
 +			z11 = w[1] + w[7];
 +			z12 = w[1] - w[7];
 +			t7  = z11 + z13;
-+			t11 = PT_MUL(z11 - z13, 362);
-+			z5  = PT_MUL(z10 + z12, 473);
-+			t10 = PT_MUL(z12, 277) - z5;
-+			t12 = PT_MUL(z10, -669) + z5;
++			t11 = PT_MUL(z11 - z13, 23170);
++			z5  = PT_MUL(z10 + z12, 30274);
++			t10 = PT_MUL(z12, 17734) - z5;
++			t12 = PT_MUL(z10, -42813) + z5;
 +			t6  = t12 - t7;
 +			t5  = t11 - t6;
 +			t4  = t10 + t5;
@@ -202,19 +311,23 @@
 +			o[3] = t3 - t4;
 +		}
 +		for (k = 0; k < 8; k++) {
-+			s32 v = ((o[k] + 64) >> 7) + 128;
-+			out[k] = (THPSample)(v < 0 ? 0 : v > 255 ? 255 : v);
++			s32 v = ((o[k] + 1024) >> 11) + 128;
++			out[off[k]] = (THPSample)(v < 0 ? 0 : v > 255 ? 255 : v);
 +		}
 +	}
 +}
-+#undef PT_MUL
-+#else
++// The in-place decoders' entry: the strip the globals name.
 +static void port_thp_idct(THPCoeff* in, u32 xPos, u32 yTile)
 +{
++	PortIdctOut o = {Gbase, Gwid, Gq, NULL, 0, 0, 0, 0};
++	port_thp_idct_to(&o, in, xPos, yTile);
++}
++#undef PT_MUL
++#else
+ static void port_thp_idct(THPCoeff* in, u32 xPos, u32 yTile)
+ {
  	f32 ws[64];
- 	f32* q = Gq;
- 	int i;
-@@ -979,11 +1147,18 @@
+@@ -979,11 +1255,18 @@
  		o[3] = t3 - t4;
  		out = Gbase + (yTile + i / 4) * (Gwid * 4) + xPos * 4 + (i % 4) * 8;
  		for (k = 0; k < 8; k++) {
@@ -233,7 +346,7 @@
  
  void __THPInverseDCTNoYPos(THPCoeff* in, u32 xPos) { port_thp_idct(in, xPos, 0); }
  #endif
-@@ -1612,8 +1787,83 @@
+@@ -1612,6 +1895,81 @@
  // Bit reader with the GameCube decoder's state: info->c points at the
  // current big-endian word, info->currByte holds it, info->cnt is the 1-based
  // position of the next bit (33 = word exhausted).
@@ -259,8 +372,8 @@
 +	}
 +}
 +
- static u32 port_thp_bit(THPFileInfo* info)
- {
++static u32 port_thp_bit(THPFileInfo* info)
++{
 +	u32 b = port_thp_peek16(info) >> 15;
 +	port_thp_skip(info, 1);
 +	return b;
@@ -312,12 +425,10 @@
 +	return 0;
 +}
 +#else
-+static u32 port_thp_bit(THPFileInfo* info)
-+{
+ static u32 port_thp_bit(THPFileInfo* info)
+ {
  	if (info->cnt > 32) {
- 		info->c += 4;
- 		info->currByte = port_be32(info->c);
-@@ -1642,6 +1892,8 @@
+@@ -1642,6 +2000,8 @@
  	return 0;
  }
  
@@ -326,7 +437,7 @@
  static s32 port_thp_extend(s32 v, s32 s)
  {
  	return v < (1 << (s - 1)) ? v + (-1 << s) + 1 : v;
-@@ -1807,6 +2059,57 @@
+@@ -1807,6 +2167,57 @@
  	__THPInfo->dLC[2] += ((sizeof(u8) * 64) * (x / 16));
  }
  
@@ -365,18 +476,18 @@
 +	f32* qy = __THPInfo->quantTabs[__THPInfo->components[0].quantizationTableSelector];
 +	f32* qu = __THPInfo->quantTabs[__THPInfo->components[1].quantizationTableSelector];
 +	f32* qv = __THPInfo->quantTabs[__THPInfo->components[2].quantizationTableSelector];
++	const PortIdctOut oy = {y, x, qy, s3dsPica[0], s3dsPicaW[0], s3dsPicaH[0], row * 16, s3dsPicaHalf};
++	const PortIdctOut ou = {u, x / 2, qu, s3dsPica[1], s3dsPicaW[1], s3dsPicaH[1], row * 8, s3dsPicaHalf};
++	const PortIdctOut ov = {v, x / 2, qv, s3dsPica[2], s3dsPicaW[2], s3dsPicaH[2], row * 8, s3dsPicaHalf};
 +	u32 cl_num;
 +	for (cl_num = 0; cl_num < __THPInfo->MCUsPerRow; cl_num++, blocks += 6 * 64) {
 +		const u32 x_pos = cl_num * 16;
-+		Gbase = y, Gwid = x, Gq = qy;
-+		port_thp_idct((THPCoeff*)blocks, x_pos, 0);
-+		port_thp_idct((THPCoeff*)blocks + 64, x_pos + 8, 0);
-+		port_thp_idct((THPCoeff*)blocks + 128, x_pos, 2);
-+		port_thp_idct((THPCoeff*)blocks + 192, x_pos + 8, 2);
-+		Gbase = u, Gwid = x / 2, Gq = qu;
-+		port_thp_idct((THPCoeff*)blocks + 256, x_pos / 2, 0);
-+		Gbase = v, Gq = qv;
-+		port_thp_idct((THPCoeff*)blocks + 320, x_pos / 2, 0);
++		port_thp_idct_to(&oy, (THPCoeff*)blocks, x_pos, 0);
++		port_thp_idct_to(&oy, (THPCoeff*)blocks + 64, x_pos + 8, 0);
++		port_thp_idct_to(&oy, (THPCoeff*)blocks + 128, x_pos, 2);
++		port_thp_idct_to(&oy, (THPCoeff*)blocks + 192, x_pos + 8, 2);
++		port_thp_idct_to(&ou, (THPCoeff*)blocks + 256, x_pos / 2, 0);
++		port_thp_idct_to(&ov, (THPCoeff*)blocks + 320, x_pos / 2, 0);
 +	}
 +}
 +#endif
@@ -384,8 +495,8 @@
  #ifndef TARGET_PC
  void __THPHuffDecodeDCTCompY(register THPFileInfo* info, THPCoeff* block)
  {
---- a/libs/THPPlayer/src/THPVideoDecode.c	2026-10-17 13:41:46
-+++ b/libs/THPPlayer/src/THPVideoDecode.c	2026-10-17 13:52:13
+--- a/libs/THPPlayer/src/THPVideoDecode.c
++++ b/libs/THPPlayer/src/THPVideoDecode.c
 @@ -55,9 +55,21 @@
  		OSResumeThread(&VideoDecodeThread);
  }

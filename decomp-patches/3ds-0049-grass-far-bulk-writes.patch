@@ -1,0 +1,66 @@
+--- a/src/MoveBG/MapObjGrass.cpp
++++ b/src/MoveBG/MapObjGrass.cpp
+@@ -5,6 +5,7 @@
+ #include <JSystem/J3D/J3DGraphBase/J3DSys.hpp>
+ #include <dolphin/gx.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ // rogue includes needed for matching sinit & bss
+ #include <MSound/MSSetSound.hpp>
+@@ -62,6 +63,55 @@
+ 	GXBegin(GX_TRIANGLES, GX_VTXFMT0, unk68 * 3);
+ 	int iVar7        = 0;
+ 	const S16Vec& dv = TMapObjGrassManager::mDrawVecS16;
++#if defined(__3DS__)
++	// 3DS port: the same bytes as the calls below (three s16 positions and a u8 colour a vertex, big
++	// endian), written through a local pointer for as many blades as the pipe takes without
++	// completing a command. Through the inline writers each byte stored could alias the pipe's own
++	// length and buffer, so every component reloaded and stored them again; Pianta Village draws
++	// thousands of blades a frame this way.
++	{
++		const int kBlade = 3 * 7;
++		const s16* sway  = gpMapObjGrassManager->unk24;
++		int i            = 0;
++		while (i < unk68) {
++			int room = (int)(GXPC_PipeFast - GXPC_PipeLen) / kBlade;
++			if (room <= 0) {  // (the rest one blade at a time, by the calls: they move the pipe on)
++				s16 x = unk70[i].x, z = unk70[i].z;
++				GXPosition3s16(x - dv.x, unk70[i].y, z - dv.z);
++				GXColor1x8(1);
++				GXPosition3s16(x + sway[iVar7], unk74[i], z);
++				GXColor1x8(0);
++				GXPosition3s16(x + dv.x, unk70[i].y, z + dv.z);
++				GXColor1x8(1);
++				if (++iVar7 == 10)
++					iVar7 = 0;
++				++i;
++				continue;
++			}
++			const int n = room < unk68 - i ? room : unk68 - i;
++			u8* p       = GXPC_PipeBuf + GXPC_PipeLen;
++			const s16 dx = dv.x, dz = dv.z;
++			for (int k = 0; k < n; ++k, ++i) {
++				const s16 x = unk70[i].x, y = unk70[i].y, z = unk70[i].z, top = unk74[i];
++				const s16 v[9] = {(s16)(x - dx), y, (s16)(z - dz), (s16)(x + sway[iVar7]), top, z,
++				                  (s16)(x + dx), y, (s16)(z + dz)};
++				for (int c = 0; c < 3; ++c) {
++					for (int e = 0; e < 3; ++e) {
++						const u16 be = __builtin_bswap16((u16)v[3 * c + e]);
++						memcpy(p, &be, 2);
++						p += 2;
++					}
++					*p++ = c == 1 ? 0 : 1;
++				}
++				if (++iVar7 == 10)
++					iVar7 = 0;
++			}
++			GXPC_PipeLen += (u32)(n * kBlade);
++		}
++		GXEnd();
++		return;
++	}
++#endif
+ 	for (int i = 0; i < unk68; ++i) {
+ 		s16 x    = unk70[i].x;
+ 		s16 z    = unk70[i].z;

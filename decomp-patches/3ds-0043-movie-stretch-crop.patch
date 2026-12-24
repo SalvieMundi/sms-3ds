@@ -1,0 +1,163 @@
+--- a/libs/THPPlayer/src/THPPlayer.c
++++ b/libs/THPPlayer/src/THPPlayer.c
+@@ -21,6 +21,10 @@
+ extern "C" u32 GX3DS_GameFramesSent(void); // frames the game thread has sent (gx3ds_backend)
+ #endif
+ #endif
++#if defined(__3DS__)
++#include <stdio.h>
++extern "C" int THP3DS_ProbeDecode(void* file, void* y, void* u, void* v, void* work);
++#endif
+ 
+ #pragma opt_strength_reduction off
+ 
+@@ -749,6 +753,89 @@
+ 	return frame;
+ }
+ 
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0043): the letterbox bars baked into some 4:3 movies, so that
++// movie_aspect = stretch can crop them. No movie changes between having bars and not, so one frame
++// tells: about 5 s in, as a movie's first frames are often black. Its four corners black, the bars
++// are the dark rows down to the picture. Lines of the movie's height in each bar, 0 for none.
++// Called between THPPlayerSetBuffer and THPPlayerPrepare: the read and decode threads don't run
++// yet, so a read buffer and a texture set serve as scratch.
++extern "C" s32 SMS3DS_THPBarLines(void)
++{
++	THPPlayer* p = &ActivePlayer;
++	const u32 w = p->videoInfo.xSize, h = p->videoInfo.ySize, nc = p->compInfo.numComponents;
++	u8* buf = p->readBuffer[0].ptr;
++	THPTextureSet* t = &p->textureSet[0];
++	u32 target = (u32)(p->header.frameRate * 5.0f), offset = p->header.movieDataOffsets;
++	u32 size = p->header.firstFrameSize, i, k;
++	if (!p->open || !buf || !t->ytexture || !p->thpWork || p->header.numFrames < 2 || (w & 7) || (h & 3)) {
++		fprintf(stderr, "[thp] bars not looked for: the player isn't ready\n");
++		return 0;
++	}
++	if (target >= p->header.numFrames)
++		target = p->header.numFrames / 2;
++	for (i = 0; i < target; i++) {  // each frame starts with the next one's size
++		if (DVDReadPrio(&p->fileInfo, buf, 32, offset, 2) != 32)
++			break;
++		offset += size;
++		size = port_be32(buf);
++		if (size == 0 || size > p->header.bufsize)
++			break;
++	}
++	if (i < target || DVDReadPrio(&p->fileInfo, buf, size, offset, 2) != (s32)size) {
++		fprintf(stderr, "[thp] bars not looked for: frame %u not read\n", i);
++		return 0;
++	}
++	u32* words = (u32*)buf;  // next size, previous size, component sizes
++	for (k = 0; k < 2 + nc; k++)
++		words[k] = port_be32(&words[k]);
++	u8* tile = buf + 8 + nc * 4;
++	for (i = 0; i < nc && p->compInfo.frameComp[i] != 0; i++)
++		tile += words[2 + i];
++	if (i == nc || THP3DS_ProbeDecode(tile, t->ytexture, t->utexture, t->vtexture, p->thpWork)) {
++		fprintf(stderr, "[thp] bars not looked for: frame %u not decoded\n", target);
++		return 0;
++	}
++
++	// Luma in GameCube I8 tiles (8x4). Black is 16; up to 32 allows for the compression's noise.
++	const u8* y = (const u8*)t->ytexture;
++#define BAR_Y(x, r) y[((r) >> 2) * (w >> 3) * 32 + ((x) >> 3) * 32 + ((r) & 3) * 8 + ((x) & 7)]
++	for (k = 0; k < 4; k++)
++		for (u32 dy = 0; dy < 4; dy++)
++			for (u32 dx = 0; dx < 4; dx++) {
++				const u32 x = (k & 1) ? w - 1 - dx : dx, r = (k & 2) ? h - 1 - dy : dy;
++				if (BAR_Y(x, r) > 32) {
++					fprintf(stderr, "[thp] frame %u's corners not all black: no bars to crop\n", target);
++					return 0;
++				}
++			}
++	u32 top = 0, bottom = 0;
++	for (int side = 0; side < 2; side++) {
++		u32 r;
++		for (r = 0; r < h / 2; r++) {
++			const u32 row = side ? h - 1 - r : r;
++			u32 c;
++			for (c = 0; c < 32 && BAR_Y(w * (2 * c + 1) / 64, row) <= 32; c++) {
++			}
++			if (c < 32)
++				break;
++		}
++		(side ? bottom : top) = r;
++	}
++#undef BAR_Y
++	// The thinner of the two (a dark picture can extend one), and at most the widescreen movies'
++	// bars (640x448 shown at 4:3 holding a 1.87:1 picture).
++	u32 bar = top < bottom ? top : bottom;
++	const u32 widescreen = (h - h * 320 / 448) / 2;
++	if (bar > widescreen)
++		bar = widescreen;
++	bar &= ~1u;
++	fprintf(stderr, "[thp] frame %u's corners black: bars %u and %u lines of %u, cropping %u\n", target, top,
++	        bottom, h, bar < 4 ? 0 : bar);
++	return bar < 4 ? 0 : (s32)bar;
++}
++#endif
++
+ BOOL THPPlayerGetVideoInfo(THPVideoInfo* videoInfo)
+ {
+ 	if (ActivePlayer.open) {
+--- a/src/System/MovieDirector.cpp
++++ b/src/System/MovieDirector.cpp
+@@ -166,6 +166,7 @@
+ // 3 stretch) and the shape the game's frame is shown at (main.cpp).
+ extern "C" int SMS3DS_TestMovie, SMS3DS_MovieAspect;
+ extern "C" double SMS3DS_MovieFrameShape(void);
++extern "C" s32 SMS3DS_THPBarLines(void);
+ #endif
+ 
+ const char* TMovieDirector::getStreamMovieName(u32 idx)
+@@ -463,6 +464,18 @@
+ 		audioTrack = 1;
+ 	}
+ 
++#if defined(__3DS__)
++	// Stretched, a 4:3 movie with letterbox bars baked in has them cropped (decomp patch 3ds-0043):
++	// found before the player's threads start.
++	s32 barLines = 0;
++	{
++		THPVideoInfo info;
++		if (SMS3DS_MovieAspect == 3 && THPPlayerGetVideoInfo(&info)
++		    && (f64)info.xSize / info.ySize * (448.0 / 640.0) * (4.0 / 3.0) < 1.5)
++			barLines = SMS3DS_THPBarLines();
++	}
++#endif
++
+ 	if (!THPPlayerPrepare(0, 0, audioTrack))
+ 		return 1;
+ 
+@@ -487,6 +500,13 @@
+ 		const f64 fw = shape < frame ? shape / frame : 1.0, fh = shape < frame ? 1.0 : frame / shape;
+ 		videoInfo.xSize = (u32)(SMSGetGameRenderWidth() * fw + 0.5);
+ 		videoInfo.ySize = (u32)(SMSGetGameRenderHeight() * fh + 0.5);
++		if (barLines > 0) {  // the picture between the bars fills the height; the bars go off-screen
++			const u32 h = THPPlayerGetVideoInfo(&videoInfo) ? videoInfo.ySize : 0;
++			videoInfo.xSize = SMSGetGameRenderWidth();
++			videoInfo.ySize = h > (u32)barLines * 2
++			                      ? (u32)(SMSGetGameRenderHeight() * (f64)h / (h - barLines * 2) + 0.5)
++			                      : SMSGetGameRenderHeight();
++		}
+ 	}
+ #elif defined(TARGET_PC)
+ 	// Full-frame movies (the originals and HD overrides) fit the displayed
+@@ -509,9 +529,16 @@
+ 	}
+ #endif
+ 
++#if defined(__3DS__)
++	// (Signed: a cropped movie is taller than the frame, so it starts above it.)
++	thpRender->mPos = JGeometry::TVec2<u32>(
++	    (u32)(((s32)SMSGetGameRenderWidth() - (s32)videoInfo.xSize) / 2),
++	    (u32)(((s32)SMSGetGameRenderHeight() - (s32)videoInfo.ySize) / 2));
++#else
+ 	thpRender->mPos = JGeometry::TVec2<u32>(
+ 	    (SMSGetGameRenderWidth() - videoInfo.xSize) / 2,
+ 	    (SMSGetGameRenderHeight() - videoInfo.ySize) / 2);
++#endif
+ 	thpRender->mSize = JGeometry::TVec2<u32>(videoInfo.xSize, videoInfo.ySize);
+ 
+ 	DVDChangeDir("/");

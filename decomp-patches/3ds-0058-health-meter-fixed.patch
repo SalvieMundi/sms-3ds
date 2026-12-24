@@ -1,0 +1,340 @@
+--- a/src/GC2D/GCConsole2.cpp
++++ b/src/GC2D/GCConsole2.cpp
+@@ -85,6 +85,11 @@
+ extern "C" void SMS3DS_HudScreen(int mode);
+ extern "C" int SMS3DS_HudAlways(void);
+ extern "C" int SMS3DS_TouchFludd(void); // main.cpp: settings.txt touch_fludd in effect
++extern "C" int SMS3DS_HealthAlways(void); // main.cpp: settings.txt health_meter = always in effect
++// startDisappearLife's frame: its slide starts once the count passes 0x78 (cases 3 and 6), the
++// pause the game makes before a meter leaves. With the meter always shown the swaps with the air
++// meter go at once.
++static inline int SMS3DS_HealthAlwaysPause(int frame) { return SMS3DS_HealthAlways() ? 0x78 : frame; }
+ // The rows' entry: frames since it began (-1: none running), for which console.
+ static int s3dsRowsFrame = -1;
+ static const void* s3dsRowsConsole;
+@@ -4039,6 +4044,16 @@
+ 			console->unk18 = 8;
+ 		}
+ 
++#if defined(__3DS__)
++		// health_meter = always (#127): the air meter drops in where the health meter rested, once
++		// that has slid out (case 3), rather than appearing by Mario and moving into the corner.
++		if (airTimeout && SMS3DS_HealthAlways()) {
++			console->unk1CC[0] = amount = (s16)gpMarioOriginal->mAir;
++			console->resetLife(amount);
++			console->startInsertLife(1);
++			console->unk18 = 8;
++		} else
++#endif
+ 		if (airTimeout) {
+ 			console->resetLife(amount);
+ 			console->startAppearLife(1);
+@@ -4052,21 +4067,36 @@
+ 			console->startAppearLife(0);
+ 			console->unk18 = 1;
+ 		}
++#if defined(__3DS__)
++		// health_meter = always (#127): the meter at full health too, dropped in as the game brings it
++		// back after a camera demo (startInsertLife, case 7) and kept there (case 2). Not under water
++		// or in a camera demo, which have their own ways in and out.
++		else if (SMS3DS_HealthAlways() && console->unk18 == 0 && !SMS_isDivingMap() && !console->unk50
++		         && !gpMarioOriginal->isUnderWater() && amount != 0) {
++			console->startInsertLife(0);
++			console->unk1CC[0] = amount;
++			console->unk18     = 7;
++		}
++#endif
+ 		break;
+ 	case 1:
+ 		if (console->processAppearLife(console->unk84++)) {
+ 			console->unk18 = 2;
+ 			console->unk38 = 0;
+ 		}
+-		if (airTimeout && console->startDisappearLife(1))
++		if (airTimeout && console->startDisappearLife(SMS3DS_HealthAlwaysPause(1)))
+ 			console->unk18 = 3;
+ 		break;
+ 	case 2:
++#if defined(__3DS__)
++		if (console->unk1CC[0] == 8 && !SMS3DS_HealthAlways()) {
++#else
+ 		if (console->unk1CC[0] == 8) {
++#endif
+ 			console->startDisappearLife(0);
+ 			console->unk18 = 3;
+ 		} else if (airTimeout) {
+-			if (console->startDisappearLife(1))
++			if (console->startDisappearLife(SMS3DS_HealthAlwaysPause(1)))
+ 				console->unk18 = 3;
+ 		}
+ 		break;
+@@ -4111,6 +4141,12 @@
+ 			++console->unk84;
+ 		break;
+ 	case 5:
++#if defined(__3DS__)
++		if (!gpMarioOriginal->isUnderWater() && SMS3DS_HealthAlways()) {
++			console->startDisappearLife(SMS3DS_HealthAlwaysPause(0));
++			console->unk18 = 6;
++		} else
++#endif
+ 		if (!gpMarioOriginal->isUnderWater()) {
+ 			if (console->unk1CC[0] == 8) {
+ 				console->startDisappearLife(0);
+@@ -4128,7 +4164,14 @@
+ 		if (console->unk84 > 0x78) {
+ 			if (console->unk1C4->update()) {
+ 				console->unk4C = 0;
++#if defined(__3DS__)
++				// health_meter = always (#127): the health meter drops back in at full health too.
++				// (Through case 0 it would not: unk1CC[0] still holds the air meter's amount, below
++				// 8, and the game's own branch there brings it in by Mario.)
++				if (gpMarioOriginal->mHealth == 8 && !SMS3DS_HealthAlways()) {
++#else
+ 				if (gpMarioOriginal->mHealth == 8) {
++#endif
+ 					console->unk18 = 0;
+ 				} else {
+ 					amount             = gpMarioOriginal->mHealth;
+@@ -5216,20 +5259,47 @@
+ 	return h;
+ }
+ 
+-// The pane tree as drawn (a hidden pane hides its children): FLUDD's corner into one hash, the rest
+-// into the other.
+-static void SMS3DS_HashTree(J2DPane* p, J2DPane* fludd, bool inFludd, u32& rest, u32& corner)
++// The panes in groups redrawn apart: 1 FLUDD's corner, 2 the health meter (health_meter = always,
++// #127: kept shown, it changes every other frame; 0 when off), 0 the rest. s3dsGroupRoot: each
++// group's top panes (the meter's four: unk1C4, unk174, unk178, unk260).
++static J2DPane* s3dsGroupRoot[5]; // [0]: FLUDD's, [1..4]: the meter's
++static inline int SMS3DS_Group(J2DPane* p, int group)
++{
++	if (group)
++		return group;
++	if (p == s3dsGroupRoot[0])
++		return 1;
++	for (int i = 1; i < 5; ++i)
++		if (p == s3dsGroupRoot[i])
++			return 2;
++	return 0;
++}
++static void SMS3DS_Groups(TGCConsole2* c)
++{
++	s3dsGroupRoot[0] = c->unk2F8->getPane();
++	const bool life  = SMS3DS_HealthAlways() != 0;
++	s3dsGroupRoot[1] = life ? c->unk1C4->getPane() : nullptr;
++	s3dsGroupRoot[2] = life ? c->unk174->getPane() : nullptr;
++	s3dsGroupRoot[3] = life ? c->unk178->getPane() : nullptr;
++	s3dsGroupRoot[4] = life ? c->unk260->getPane() : nullptr;
++}
++
++// The pane tree as drawn (a hidden pane hides its children): each group into its own hash. A
++// meter pane's place (and its being shown) goes into the rest's too: the meter moving (its drop-in,
++// its swaps with the air meter) redraws the whole, its animation in place only its own rectangle.
++static void SMS3DS_HashTree(J2DPane* p, int group, u32* hash)
+ {
+ 	if (!p->mVisible)
+ 		return;
+-	inFludd     = inFludd || p == fludd;
++	group       = SMS3DS_Group(p, group);
+ 	const u32 h = SMS3DS_HashPane(2166136261u, p);
+-	if (inFludd)
+-		corner = SMS3DS_Fnv(corner, &h, sizeof h);
+-	else
+-		rest = SMS3DS_Fnv(rest, &h, sizeof h);
++	hash[group] = SMS3DS_Fnv(hash[group], &h, sizeof h);
++	if (group == 2) {
++		hash[0] = SMS3DS_Fnv(hash[0], &p->mBounds, sizeof p->mBounds);
++		hash[0] = SMS3DS_Fnv(hash[0], &p, sizeof p);
++	}
+ 	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
+-		SMS3DS_HashTree(child->getObject(), fludd, inFludd, rest, corner);
++		SMS3DS_HashTree(child->getObject(), group, hash);
+ }
+ 
+ // What drawWater, drawWaterBack and drawJuice use besides the tree (the X prompt's blink is its
+@@ -5299,26 +5369,26 @@
+ 	if (r.x2 > 640) r.x2 = 640;
+ 	if (r.y2 > 448) r.y2 = 448;
+ }
+-// Bounds of the drawing panes shown, FLUDD's corner's (inFludd) or the rest's outside `skip`.
+-static void SMS3DS_Bounds(J2DPane* p, J2DPane* fludd, bool inFludd, bool wantFludd, const JUTRect* skip,
+-                          JUTRect& r, bool& any)
++// Bounds of one group's drawing panes shown, outside `skip`.
++static void SMS3DS_Bounds(J2DPane* p, int group, int want, const JUTRect* skip, JUTRect& r, bool& any)
+ {
+ 	if (!p->mVisible)
+ 		return;
+-	inFludd = inFludd || p == fludd;
+-	if (SMS3DS_Draws(p) && inFludd == wantFludd && !(skip && SMS3DS_Meet(p->mGlobalBounds, *skip, 0))) {
++	group = SMS3DS_Group(p, group);
++	if (SMS3DS_Draws(p) && group == want && !(skip && SMS3DS_Meet(p->mGlobalBounds, *skip, 0))) {
+ 		SMS3DS_Grow(r, any, p->mGlobalBounds);
+ 	}
+ 	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
+-		SMS3DS_Bounds(child->getObject(), fludd, inFludd, wantFludd, skip, r, any);
++		SMS3DS_Bounds(child->getObject(), group, want, skip, r, any);
+ }
+ 
+ static struct {
+ 	const TGCConsole2* console;
+-	bool valid, stripWas, cacheOk, partOk;
+-	u32 restHash, cornerHash, retrace;
++	bool valid, stripWas, cacheOk, partOk, lifeOk;
++	u32 restHash, cornerHash, lifeHash, retrace;
+ 	JUTRect part;            // FLUDD's corner and the strip (GX pixels)
+-	int partSlot, cacheSlot, nextSlot;
++	JUTRect life;            // the health meter (health_meter = always)
++	int partSlot, cacheSlot, lifeSlot, nextSlot;
+ 	int stat[4], statFrames; // frames redrawn whole, in part, only where sparkles were, not at all
+ } s3dsHud;
+ 
+@@ -5331,15 +5401,24 @@
+ // the strip's rectangle when the strip is set up.
+ static void SMS3DS_HudLayout(TGCConsole2* c)
+ {
+-	J2DPane* fludd = c->unk2F8->getPane();
+ 	JUTRect part(400, 214, 640, 448);
+ 	bool anyPart = true;
+ 	if (c->unk44)
+ 		SMS3DS_Grow(part, anyPart, c->unk544);
+ 	SMS3DS_Clamp(part);
++	// The health meter's rectangle, its panes' bounds with a margin (its pictures turn a little as
++	// they animate); apart from FLUDD's, or the meter goes with the whole.
++	JUTRect life;
++	bool anyLife = false;
++	SMS3DS_Bounds(c->unkB0, 0, 2, nullptr, life, anyLife);
++	life.x1 -= 8;
++	life.y1 -= 8;
++	life.x2 += 8;
++	life.y2 += 8;
++	SMS3DS_Clamp(life);
+ 	JUTRect rest;
+ 	bool anyRest = false;
+-	SMS3DS_Bounds(c->unkB0, fludd, false, false, anyPart ? &part : nullptr, rest, anyRest);
++	SMS3DS_Bounds(c->unkB0, 0, 0, anyPart ? &part : nullptr, rest, anyRest);
+ 	rest.x1 -= 24;
+ 	rest.y1 -= 24;
+ 	rest.x2 += 24;
+@@ -5350,21 +5429,28 @@
+ 	s3dsHud.partOk    = anyPart;
+ 	s3dsHud.partSlot  = s3dsHud.nextSlot++ & 15;
+ 	s3dsHud.cacheSlot = s3dsHud.nextSlot++ & 15;
++	s3dsHud.lifeSlot  = s3dsHud.nextSlot++ & 15;
+ 	SMS3DS_HudRect(s3dsHud.partSlot, part.x1, part.y1, part.x2, part.y2);
++	s3dsHud.life   = life;
++	s3dsHud.lifeOk = anyLife && SMS3DS_HudRect(s3dsHud.lifeSlot, life.x1, life.y1, life.x2, life.y2)
++	              && SMS3DS_HudRectsApart(s3dsHud.partSlot, s3dsHud.lifeSlot);
++	// (the sparkles' saved rectangle, put back over the meter when that was redrawn since, would
++	// bring back an old meter: apart from it too)
+ 	s3dsHud.cacheOk = anyRest && SMS3DS_HudRect(s3dsHud.cacheSlot, rest.x1, rest.y1, rest.x2, rest.y2)
+-	               && SMS3DS_HudRectsApart(s3dsHud.partSlot, s3dsHud.cacheSlot);
++	               && SMS3DS_HudRectsApart(s3dsHud.partSlot, s3dsHud.cacheSlot)
++	               && (!anyLife || SMS3DS_HudRectsApart(s3dsHud.lifeSlot, s3dsHud.cacheSlot));
+ }
+ 
+ // The partial redraw: the drawing panes outside the part hidden for it (the clip keeps the picture
+ // right without this; it saves their drawing).
+ static J2DPane* s3dsHidden[256];
+ static int s3dsHiddenN;
+-static void SMS3DS_HideRest(J2DPane* p, J2DPane* fludd, bool inFludd, const JUTRect& part)
++static void SMS3DS_HideRest(J2DPane* p, int group, int keep, const JUTRect& part)
+ {
+ 	if (!p->mVisible)
+ 		return;
+-	inFludd = inFludd || p == fludd;
+-	if (!inFludd && SMS3DS_Draws(p) && !SMS3DS_Meet(p->mGlobalBounds, part, 0)) {
++	group = SMS3DS_Group(p, group);
++	if (group != keep && SMS3DS_Draws(p) && !SMS3DS_Meet(p->mGlobalBounds, part, 0)) {
+ 		if (s3dsHiddenN < 256) {
+ 			p->mVisible               = false;
+ 			s3dsHidden[s3dsHiddenN++] = p;
+@@ -5372,7 +5458,19 @@
+ 		return;
+ 	}
+ 	for (JSUTree<J2DPane>* child = p->getFirstChild(); child; child = child->getNextChild())
+-		SMS3DS_HideRest(child->getObject(), fludd, inFludd, part);
++		SMS3DS_HideRest(child->getObject(), group, keep, part);
++}
++// One group's rectangle redrawn (cleared to black by the render side as the clip starts,
++// pica_bottom_pass): the drawing panes outside it hidden for it.
++static void SMS3DS_DrawPart(TGCConsole2* c, JDrama::TGraphics* graphics, int slot, int keep, const JUTRect& r)
++{
++	SMS3DS_HudScreen(0xC0 | slot);
++	s3dsHiddenN = 0;
++	SMS3DS_HideRest(c->unkB0, 0, keep, r);
++	drawConsole(c, graphics);
++	for (int i = 0; i < s3dsHiddenN; ++i)
++		s3dsHidden[i]->mVisible = true;
++	SMS3DS_HudScreen(4);
+ }
+ 
+ static void SMS3DS_DrawHud(TGCConsole2* c, JDrama::TGraphics* graphics)
+@@ -5387,10 +5485,12 @@
+ 		s3dsPicVtbl  = *(void**)c->unk134[0]->getPane();
+ 		s3dsTextVtbl = *(void**)c->unk528;
+ 	}
+-	J2DPane* fludd = c->unk2F8->getPane();
+-	u32 rest = 2166136261u, corner = 2166136261u;
+-	SMS3DS_HashTree(c->unkB0, fludd, false, rest, corner);
+-	corner              = SMS3DS_HashFluddOwn(c, corner);
++	SMS3DS_Groups(c);
++	u32 hash[3] = { 2166136261u, 2166136261u, 2166136261u };
++	SMS3DS_HashTree(c->unkB0, 0, hash);
++	u32 rest            = hash[0];
++	const u32 corner    = SMS3DS_HashFluddOwn(c, hash[1]);
++	const u32 lifeHash  = hash[2];
+ 	const u8 stripSetUp = c->unk44 != 0; // (its rectangle is part of the layout)
+ 	rest                = SMS3DS_Fnv(rest, &stripSetUp, 1);
+ 	if (stripSetUp)
+@@ -5402,9 +5502,10 @@
+ 	// Whole: the first time, after a gap (the picture cleared, or frames without the HUD: the game
+ 	// runs ahead of the render side, which says so only later), or a change outside the corner.
+ 	const u32 now = VIGetRetraceCount();
++	const bool lifeChanged = lifeHash != s3dsHud.lifeHash;
+ 	bool whole    = !s3dsHud.valid || s3dsHud.console != c || SMS3DS_HudLost()
+ 	            || now - s3dsHud.retrace > 8 || rest != s3dsHud.restHash
+-	            || (spark && !s3dsHud.cacheOk);
++	            || (spark && !s3dsHud.cacheOk) || (lifeChanged && !s3dsHud.lifeOk);
+ 	s3dsHud.retrace = now;
+ 	if (whole) {
+ 		SMS3DS_HudScreen(1);
+@@ -5418,31 +5519,24 @@
+ 		++s3dsHud.stat[0];
+ 	} else {
+ 		const bool part = corner != s3dsHud.cornerHash || strip || s3dsHud.stripWas;
+-		if (!part && !spark) {
++		if (!part && !spark && !lifeChanged) {
+ 			SMS3DS_HudScreen(3);
+ 			++s3dsHud.stat[3];
+ 		} else {
+ 			SMS3DS_HudScreen(2);
+ 			if (spark)
+ 				SMS3DS_HudScreen(0x80 | s3dsHud.cacheSlot);
+-			if (part) {
+-				SMS3DS_HudScreen(0xC0 | s3dsHud.partSlot);
+-				// (cleared to black by the render side as the clip starts: pica_bottom_pass)
+-				s3dsHiddenN = 0;
+-				SMS3DS_HideRest(c->unkB0, fludd, false, s3dsHud.part);
+-				drawConsole(c, graphics);
+-				for (int i = 0; i < s3dsHiddenN; ++i)
+-					s3dsHidden[i]->mVisible = true;
+-				SMS3DS_HudScreen(4);
+-				++s3dsHud.stat[1];
+-			} else {
+-				++s3dsHud.stat[2];
+-			}
++			if (part)
++				SMS3DS_DrawPart(c, graphics, s3dsHud.partSlot, 1, s3dsHud.part);
++			if (lifeChanged)
++				SMS3DS_DrawPart(c, graphics, s3dsHud.lifeSlot, 2, s3dsHud.life);
++			++s3dsHud.stat[part || lifeChanged ? 1 : 2];
+ 			SMS3DS_HudScreen(0);
+ 		}
+ 	}
+ 	s3dsHud.restHash   = rest;
+ 	s3dsHud.cornerHash = corner;
++	s3dsHud.lifeHash   = lifeHash;
+ 	s3dsHud.stripWas   = strip;
+ 	if (++s3dsHud.statFrames == 600) {
+ 		OSReport("[hud] 600 frames on the bottom screen: redrawn whole %d, in part %d, under the "
