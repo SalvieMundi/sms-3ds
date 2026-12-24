@@ -25,7 +25,9 @@
 #include <set>
 #include <unordered_map>
 #include <functional>
-#include <malloc.h>
+#ifndef __APPLE__
+#include <malloc.h>  // (mallinfo, for MAPPREP_HEAPLOG/BIGLOG; macOS has neither)
+#endif
 
 #include "mapprep.h"
 #ifdef __3DS__
@@ -2349,7 +2351,7 @@ static void mark(const char* what) {
 		fprintf(stderr, "heap at %-14s big %5zu KB other %6zu KB\n", what, s_bigNow >> 10, (mi.uordblks + mi.hblkhd - s_bigNow) >> 10);
 #endif
 	}
-#if !defined(__GLIBC__) && !defined(_WIN32)  // (Windows' C library has no mallinfo)
+#if !defined(__GLIBC__) && !defined(_WIN32) && !defined(__APPLE__)  // (Windows' and macOS' C libraries have no mallinfo)
 	if (getenv("MAPPREP_HEAPLOG")) {  // (debugging, the console: the heap in use at each step)
 		struct mallinfo mi = mallinfo();
 #ifdef __3DS__
