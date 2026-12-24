@@ -36,15 +36,15 @@ Shine shadow's single shell and the sound updated every other frame):
 
 | Stage | v0.1.3-beta | 0.2.0-alpha |
 |---|---|---|
-| Bianco Hills | 21.0 fps (9) | 21.8 fps (9) |
-| Ricco Harbor | 22.0 fps (14) | 23.8 fps (16) |
-| Gelato Beach | 23.1 fps (18) | 23.6 fps (18) |
-| Pinna Park | 20.8 fps (17) | 20.4 fps (15) |
-| Sirena Beach | 24.9 fps (22) | 26.7 fps (19) |
-| Noki Bay | 21.7 fps (14) | 27.3 fps (16) |
-| Pianta Village | 15.4 fps (12) | 21.5 fps (15) |
-| Bowser's fight | 10.5 fps (8) | 25.7 fps (18) |
-| Delfino Plaza | 16.8 fps (10) | 23.6 fps (14) |
+| Bianco Hills | 21.0 fps (9 lowest) | 21.8 fps (9 lowest) |
+| Ricco Harbor | 22.0 fps (14 lowest) | 23.8 fps (16 lowest) |
+| Gelato Beach | 23.1 fps (18 lowest) | 23.6 fps (18 lowest) |
+| Pinna Park | 20.8 fps (1 lowest7) | 20.4 fps (15 lowest) |
+| Sirena Beach | 24.9 fps (22 lowest) | 26.7 fps (19 lowest) |
+| Noki Bay | 21.7 fps (14 lowest) | 27.3 fps (16 lowest) |
+| Pianta Village | 15.4 fps (12 lowest) | 21.5 fps (15 lowest) |
+| Bowser's fight | 10.5 fps (8 lowest) | 25.7 fps (18 lowest) |
+| Delfino Plaza | 16.8 fps (10 lowest) | 23.6 fps (14 lowest) |
 
 v0.1.3-beta's heat haze only copied the screen and never drew the distortion, so its numbers
 leave out work this version does in every stage but Pianta Village at night.
@@ -78,7 +78,6 @@ Known issues:
 - Most stages run in the low-to-mid 20s of frames a second, Pinna Park and Bianco Hills about 20,
   below the game's 30.
 - Stereoscopic 3D is slower, and leaves out the effects that paste a copy of the screen.
-- With the touch screen off, the movies have no skip button.
 - The Old 3DS is not supported: it is too slow.
 
 ## Installing
