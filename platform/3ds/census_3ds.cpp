@@ -255,13 +255,13 @@ extern "C" void SMS3DS_ArenaCensus(unsigned area)
 			const int k = (flags & 4) == 0 ? 0 : flags & 8 ? 1 : flags & 32 ? 2 : flags & 64 ? 3 : 4;
 			r.kb[k] += bytes;
 		}, &run);
-		// pack, ETC1 (decoded first), never drawn, then decoded: goop, palette, movie, written, missed, CMPR 3D, other
+		// pack (the ETC1 pack direct among them), ETC1 after a decode, never drawn, then decoded: goop, palette, movie, written, missed, CMPR 3D, other
 		const char* const name[10] = {"pack", "etc1-after-decode", "never-drawn", "goop-pass", "palette", "movie",
 		                              "written", "pack-miss", "cmpr-3d", "other"};
 		u32 cn[10] = {}, ck[10] = {};
 		for (u32 i = 0; i < s_nTex; i++) {
 			const u32 f = s_tex[i].flags;
-			int c = !f ? 2 : f & 2 ? 1 : !(f & 4) ? 0 : f & 8 ? 3 : f & 16 ? 4 : f & 32 ? 5 : f & 64 ? 6 : f & 128 ? 7 : f & 256 ? 8 : 9;
+			int c = !f ? 2 : (f & 2) && (f & 4) ? 1 : !(f & 4) ? 0 : f & 8 ? 3 : f & 16 ? 4 : f & 32 ? 5 : f & 64 ? 6 : f & 128 ? 7 : f & 256 ? 8 : 9;
 			cn[c]++, ck[c] += s_tex[i].bytes;
 		}
 		char tl[600];

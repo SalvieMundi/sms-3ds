@@ -1392,6 +1392,7 @@ extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.tx
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetRgb5a3(int rgba4);  // gx3ds_backend.cpp: settings.txt texture_rgb5a3
 extern "C" void GX3DS_SetPackTextures(int mode);  // settings.txt pack_textures
+extern "C" void GX3DS_SetEtcDirect(int on);  // settings.txt etc1_direct (#278)
 extern "C" int GX3DS_PackSettingsMatch(void);
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
@@ -1571,7 +1572,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "touch_screen", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -2093,6 +2094,10 @@ static void* game_thread(void*)
 		int packTex = 1;  // pack_textures (#169): on, off, or check (made here and compared with the pack's)
 		if (setting_value(kSettingsPath, "pack_textures", v, sizeof v)) packTex = strcmp(v, "off") == 0 ? 0 : strcmp(v, "check") == 0 ? 2 : 1;
 		GX3DS_SetPackTextures(packTex);
+		{  // etc1_direct (#278, not in settings.txt): the ETC1 pack's copies without a decode first, on by default
+			const bool etcDirect = !setting_value(kSettingsPath, "etc1_direct", v, sizeof v) || strcmp(v, "off") != 0;
+			GX3DS_SetEtcDirect(etcDirect);
+		}
 		const bool packMatch = GX3DS_PackSettingsMatch();
 		fprintf(stderr, "[3ds] textures from the pack: %s (pack_textures)\n",
 		        !packTex ? "off" : !packMatch ? "not used: texture settings differ from the ones the pack is made with"

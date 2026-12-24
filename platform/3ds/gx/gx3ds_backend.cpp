@@ -72,7 +72,7 @@ static uint32_t s_etcSwaps, s_etcSwapKB[2];
 static bool s_etc1Now;  // autorun.txt etc1_now: encodes made at upload, on the render thread (to fill the SD card's)
 extern "C" void GX3DS_SetEtc1Now(int on) { s_etc1Now = on != 0; }
 static uint32_t s_pictures;  // 2D pictures drawn from the pack at their drawn size (#137)
-static uint32_t s_etcLoads, s_etcMisses;  // encodes read from the SD card, and uploads that found none
+static uint32_t s_etcLoads, s_etcMisses, s_etcDirectLoads;  // encodes read from the SD card, and uploads that found none
 static uint64_t s_etcLoadTicks;
 static int s_tex16;    // settings.txt texture_16bit (smallTexFormat): 0 off, 1 CMPR only, 2 on
 extern "C" void GX3DS_SetTex16(int mode) { s_tex16 = mode; }
@@ -918,8 +918,8 @@ static void perfFrameEnd() {
 				float eMs, eDb;
 				pica_etc1_stats(&eEnc, &eMs, &eDb);
 				fprintf(stderr, "[perf]   ETC1 textures (etc1_textures, lossy): %u swapped in so far (%u KB as uploaded, %u KB as ETC1) | "
-				        "%u read from the SD card in %.0f ms, %u kept decoded (under etc1_min_quality %u dB), %u not there | %u encoded in %.0f ms%s, %.1f dB against the decoded texels | %u waiting%s\n",
-				        unsigned(s_etcSwaps), unsigned(s_etcSwapKB[0]), unsigned(s_etcSwapKB[1]), unsigned(s_etcLoads),
+				        "%u read from the SD card (%u with no decode first, etc1_direct) in %.0f ms, %u kept decoded (under etc1_min_quality %u dB), %u not there | %u encoded in %.0f ms%s, %.1f dB against the decoded texels | %u waiting%s\n",
+				        unsigned(s_etcSwaps), unsigned(s_etcSwapKB[0]), unsigned(s_etcSwapKB[1]), unsigned(s_etcLoads), unsigned(s_etcDirectLoads),
 				        double(s_etcLoadTicks) / kTicksPerMs, unsigned(s_etcKept), unsigned(s_etcFloor / 100), unsigned(s_etcMisses), unsigned(eEnc), double(eMs),
 				        s_etc1Now ? " at upload (etc1_now)" : " on the worker", double(eDb),
 				        unsigned(s_etcInHead.load() - s_etcInTail.load()), s_etcWorker < 0 ? " (no worker: none encoded)" : "");
@@ -1800,6 +1800,8 @@ static uint8_t* pictureLoad(uint64_t hash, uint32_t* w, uint32_t* h) {
 // compared byte for byte with the pack's, for testing. Only under the settings the pack is made
 // with (TexconvOptions' defaults; main.cpp says when they differ).
 extern "C" void GX3DS_SetPackTextures(int mode) { s_plainMode = mode; }
+static bool s_etcDirect = true;  // settings.txt etc1_direct (#278): the ETC1 pack's copy without a decode first
+extern "C" void GX3DS_SetEtcDirect(int on) { s_etcDirect = on != 0; }
 // Whether the texture settings are the ones the pack is made with (main.cpp, after setting them all).
 extern "C" int GX3DS_PackSettingsMatch() {
 	const TexconvOptions o;
@@ -2800,6 +2802,55 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			texPathNote(ptr, bytes, TP_PACK);
 			evictTextures();
 			return e.tex;
+		}
+	}
+	// etc1_direct (#278): a 3D CMPR texture the ETC1 pack holds (as the etc1_textures path below would
+	// swap in), taken from it at once, without decoding the GameCube pixels first: the decode was only
+	// thrown away, and it picked ETC1 or ETC1A4, which the pack's entry says (its alpha). The texels'
+	// average (hasAvg) stays unknown: the draws only fold fewer constant steps.
+	if (s_etcDirect && s_etc1On && fmt == 14 && levels == 1 && top == 0 && !picture2d && !recentUpload && !rewritten && !s_mapOn &&
+	    !(half3d && pw >= 16 && ph >= 16) && pw >= 8 && ph >= 8) {
+		if (!s_etcPackTried) etcPackOpen();
+		const TexprepPackEntry* pe = nullptr;
+		for (uint8_t a = 0; a < 2 && s_etcPack && !pe; a++) {
+			const TexprepPackEntry k{dh, uint16_t(pw), uint16_t(ph), a, 0, 0, 0, 0};
+			auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), k, texprepEntryLess);
+			if (it != s_etcPackIndex.end() && !texprepEntryLess(k, *it)) pe = &*it;
+		}
+		EtcJob j{key, pw, ph, 0, dh, uint8_t(1 + extra), pe && pe->alpha, nullptr, nullptr, 0, 0};
+		const uint32_t n = etcJobBytes(j);
+		if (pe && pe->quality >= s_etcFloor && n <= pe->bytes) {
+			const uint64_t t0 = svcGetSystemTick();
+			uint8_t* b = static_cast<uint8_t*>(malloc(n));
+			if (b && !packRead(*pe, b, n)) free(b), b = nullptr;
+			const int pf = j.alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
+			PicaTex* t = b ? (j.levels > 1 ? pica_tex_create_mip(pw, ph, j.levels, 0.f, pf) : pica_tex_create_fmt(pw, ph, pf)) : nullptr;
+			if (t) {
+				const uint8_t* q = b;
+				for (int l = 0; l < j.levels; l++) {
+					pica_tex_upload_level_raw(t, l, q);
+					q += etcLevelBytes(pw >> l, ph >> l, j.alpha);
+				}
+				if (e.tex) {
+					s_texBytes -= pica_tex_bytes(e.tex);
+					pica_tex_free(e.tex);
+				}
+				e.tex = t;
+				e.levels = levels, e.half = false, e.top = 0, e.extra = uint8_t(extra), e.movie = -1;
+				if (extra) pica_tex_level0_only(t);
+				if (s_texReduce == 3) pica_tex_set_vram_skip(t, e.reduce);
+				e.hasAvg = false;
+				e.dataHash = dh, e.tlutHash = th, e.uploadFrame = s_rFrames, e.serial = ++s_texSerial;
+				s_texBytes += pica_tex_bytes(t);
+				s_texUploads++;
+				s_etcLoads++, s_etcDirectLoads++;
+				s_etcLoadTicks += svcGetSystemTick() - t0;
+				texPathNote(ptr, bytes, TP_PACK | TP_ETC);
+				free(b);
+				evictTextures();
+				return e.tex;
+			}
+			free(b);
 		}
 	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
