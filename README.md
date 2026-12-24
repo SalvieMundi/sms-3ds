@@ -155,6 +155,10 @@ the default). The ones a player may want:
   flyover, say) has been seen already and hitches less.
 - `touch_fludd`: `on` (the default) or `off`: tapping FLUDD's tank on the bottom screen switches
   nozzles, as X does (with the HUD on the bottom screen).
+- `touch_screen`: `on` (the default) or `off`: off leaves the bottom screen dark in the stages, with
+  its backlight off: no map, no HUD there (it is drawn on the top screen, as on the GameCube) and no
+  touch, for a little speed. The title and the file select keep the bottom screen, so the settings
+  panel can turn it back on. Also in the panel, as Touch Screen.
 - `health_meter`: `always` (the default) or `hurt`: the health meter stays in its corner the whole
   time, or shows only while Mario is hurt, as on the GameCube (with the HUD on the bottom screen).
 - `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,

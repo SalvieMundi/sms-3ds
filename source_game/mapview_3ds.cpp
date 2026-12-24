@@ -1177,6 +1177,7 @@ extern "C" void SMS3DS_MapTint(const void* who, uint32_t rgba, int additive) {
 	}
 	s_tint[i].who = who, s_tint[i].rgba = rgba;
 }
+extern "C" int SMS3DS_TouchScreenOn(void);  // main.cpp: settings.txt touch_screen (off: no map read)
 extern "C" void SMS3DS_MapStage(const char* arcName) {
 	s_nTint = 0;
 	s_eclAt = 0;
@@ -1184,7 +1185,7 @@ extern "C" void SMS3DS_MapStage(const char* arcName) {
 	for (size_t i = 0; i + 1 < sizeof scene && arcName[i] && arcName[i] != '.'; i++) scene[i] = arcName[i];
 	s_bridgeHold = strncmp(scene, "monte", 5) == 0;
 	MapData* d = nullptr;
-	if (s_slotCount && packOpen()) {
+	if (s_slotCount && SMS3DS_TouchScreenOn() && packOpen()) {
 		const uint64_t t0 = osGetTime();
 		d = new MapData;
 		d->scene = scene;

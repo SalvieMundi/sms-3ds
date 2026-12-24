@@ -182,14 +182,35 @@ static bool s_statusDraw = true;  // autorun.txt status_screen = off: the bottom
 static bool s_debugInput;
 extern "C" void SMS3DS_MapTouch(int down, int px, int py);  // mapview_3ds.cpp
 extern "C" void SMS3DS_MapInit(void);
+// settings.txt touch_screen (the settings panel's Touch Screen). Off: in the stages the bottom screen
+// is left dark, its backlight off: no map, no HUD (drawn on the top screen, as the GameCube's), no
+// touch. The title and the file select keep it, for the settings panel. s_bottomOff: in effect now.
+static bool s_touchScreen = true, s_bottomOff, s_titleSeen, s_hudBottomCfg;
+static bool s_bottomOffNow(void) { return s_bottomOff; }
+extern "C" void GX3DS_SetBottomOff(int off);  // gx3ds_backend.cpp
+extern "C" int SMS3DS_TouchScreenOn(void) { return s_touchScreen; }  // mapview_3ds.cpp: no map loaded while off
+static void bottom_screen_update(unsigned stage, unsigned state)
+{
+	if (stage == 15 || state == 5) s_titleSeen = true;  // (the boot's credits come before both: never dark)
+	const bool off = !s_touchScreen && s_titleSeen && stage != 15 && s_hudBottomCfg;
+	if (off == s_bottomOff) return;
+	s_bottomOff = off;
+	GX3DS_SetBottomOff(off);
+	if (R_SUCCEEDED(gspLcdInit())) {
+		if (off) GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
+		else GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
+		gspLcdExit();
+	}
+	fprintf(stderr, "[3ds] touch screen: %s (touch_screen)\n", off ? "off, the bottom screen dark, the HUD on the top screen" : "on");
+}
 // Tapping FLUDD's tank on the bottom screen presses X (settings.txt touch_fludd; needs hud_screen = bottom).
 static bool s_touchFludd;
 // For the HUD (decomp patch 3ds-0054): FLUDD's X prompt is left out while tapping the tank is on.
-extern "C" int SMS3DS_TouchFludd(void) { return s_touchFludd; }
+extern "C" int SMS3DS_TouchFludd(void) { return s_touchFludd && !s_bottomOffNow(); }
 // The health meter kept in its corner, never hidden (#127, decomp patch 3ds-0058; settings.txt
 // health_meter = always, the default, with the HUD on the bottom screen).
 static bool s_healthAlways;
-extern "C" int SMS3DS_HealthAlways(void) { return s_healthAlways; }
+extern "C" int SMS3DS_HealthAlways(void) { return s_healthAlways && !s_bottomOffNow(); }
 // A movie's skip button on the bottom screen (#124, decomp patch 3ds-0056): its draws counted in
 // [0], its box in touch-screen pixels in [1..4]. A tap in it presses A, which skips.
 extern "C" volatile int SMS3DS_SkipBox[5];
@@ -595,7 +616,9 @@ extern "C" void SMS3DS_StageFrame(void)
 	{  // Mario, for the bottom screen's map: only in free play (none in a stage's opening or a cutscene)
 		float p[3];
 		int deg;
-		if (read_scene().mar_state == 4 && mario_where(p, &deg)) {
+		bottom_screen_update(read_scene().curr_stage, read_scene().state);
+		if (s_bottomOff) {
+		} else if (read_scene().mar_state == 4 && mario_where(p, &deg)) {
 			SMS3DS_MapMario(p, deg);
 			static float spots[3 * 256];  // the marked objects (shines, coins, nozzles, fruit, eggs)
 			static u8 kinds[256];
@@ -1294,6 +1317,11 @@ static const char kDefaultSettings[] =
     "# the bottom screen).\n"
     "touch_fludd = on\n"
     "\n"
+    "# The touch screen (on/off). off: in the stages the bottom screen is left dark (no map, no HUD,\n"
+    "# no touch), and the HUD is drawn on the top screen as the GameCube drew it; the title and the\n"
+    "# file select keep it, for the settings panel there.\n"
+    "touch_screen = on\n"
+    "\n"
     "# The health meter: always shown in its corner (always), or only while Mario is hurt, as on the\n"
     "# GameCube (hurt). With the HUD on the bottom screen.\n"
     "health_meter = always\n"
@@ -1539,7 +1567,7 @@ static const char* const k3dsSettings[] = {
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
 	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
-	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
+	"tiny_draws", "tiny_skinned", "touch_fludd", "touch_screen", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
 	for (const char* k : k3dsSettings)
@@ -1635,6 +1663,7 @@ static const PanelEntry kPanel[] = {
 	{"stick_deadzone", "Circle Pad Dead Zone", 1, 0, 100},
 	{"cstick_sensitivity", "C-Stick Sensitivity", 1, 0, 100},
 	{"cstick_deadzone", "C-Stick Dead Zone", 1, 0, 100},
+	{"touch_screen", "Touch Screen", 0, 0, 1},
 };
 static const char* const kInvertNames[4] = {"off", "horizontal", "vertical", "both"};
 static const char* const kInvertShown[4] = {"Off", "Horizontal", "Vertical", "Both"};
@@ -1659,6 +1688,7 @@ static int panel_live(int i)
 	case 7: return pad3ds_stick_deadzone;
 	case 8: return pad3ds_cstick_sensitivity;
 	case 9: return pad3ds_cstick_deadzone;
+	case 10: return s_touchScreen ? 1 : 0;
 	}
 	return 0;
 }
@@ -1675,6 +1705,7 @@ static void panel_apply(int i, int v)
 	case 7: pad3ds_stick_deadzone = v; break;
 	case 8: pad3ds_cstick_sensitivity = v; break;
 	case 9: pad3ds_cstick_deadzone = v; break;
+	case 10: s_touchScreen = v != 0; break;
 	}
 }
 // The panel opened: its values the ones in use (what it showed last time, unsaved, is dropped).
@@ -2548,6 +2579,10 @@ extern "C" void __appExit(void)
 	pgo_dump();
 	// aptExit before the SD card is closed, so that the log says whether it returned (after a close
 	// from the HOME Menu the process did not end, somewhere past graphics).
+	if (s_bottomOff && R_SUCCEEDED(gspLcdInit())) {  // (the backlight as the system left it)
+		GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
+		gspLcdExit();
+	}
 	fprintf(stderr, "[3ds] quit: aptExit\n");
 	flush_log();
 	aptExit();
@@ -3103,6 +3138,9 @@ int main()
 		if (!(setting_value(s_settingsPath, "gpu_projective", v, sizeof v) && strcmp(v, "off") == 0))
 			pica_set_projective_shader(1);
 		const bool hudBottom = !(setting_value(s_settingsPath, "hud_screen", v, sizeof v) && strcmp(v, "top") == 0);
+		s_hudBottomCfg = hudBottom;
+		s_touchScreen = !(setting_value(s_settingsPath, "touch_screen", v, sizeof v) && strcmp(v, "off") == 0);
+		if (hudBottom) fprintf(stderr, "[3ds] touch screen in the stages: %s (touch_screen)\n", s_touchScreen ? "on" : "off");
 		if (hudBottom) {
 			gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
 			gfxSetDoubleBuffering(GFX_BOTTOM, true);
@@ -3674,7 +3712,7 @@ int main()
 		// bottom right (GX x 400 on, its top near y 317, of 640x448), which the bottom screen shows at
 		// half width and 240/448 height; the area reaches a little above it for a finger. Only in play
 		// (the director's play state), so a tap in a menu or a cutscene presses nothing.
-		if ((pressed & KEY_TOUCH) && s_touchFludd && !s_debugInput) {
+		if ((pressed & KEY_TOUCH) && s_touchFludd && !s_bottomOff && !s_debugInput) {
 			touchPosition tp;
 			hidTouchRead(&tp);
 			const SceneState sc = read_scene();
@@ -3688,7 +3726,7 @@ int main()
 			touchPosition tp{};
 			const bool down = (held & KEY_TOUCH) && !s_debugInput;
 			if (down) hidTouchRead(&tp);
-			SMS3DS_MapTouch(down, tp.px, tp.py);
+			SMS3DS_MapTouch(down && !s_bottomOff, tp.px, tp.py);
 			s_touchNow = down ? 0x80000000u | uint32_t(tp.px) << 16 | tp.py : 0;
 		}
 		// The movie's skip button (#124): A, while it is drawn (its count moved in the last 200 ms).
