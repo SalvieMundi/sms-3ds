@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   macos-tools:
-    runs-on: macos-14
+    runs-on: macos-latest  # an image GitHub still supports (macos-14 was retired); the tools target macOS 11+
     steps:
       - uses: actions/checkout@v4
         with:
