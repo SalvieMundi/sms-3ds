@@ -13,7 +13,9 @@
 #endif
 
 #include "../../platform/3ds/mapprep/mapprep.h"
-#include <execinfo.h>
+#if defined(__GLIBC__)
+#include <execinfo.h>  // (MAPPREP_BIGNEW's callers: glibc only)
+#endif
 #include <new>
 #include <stdio.h>
 
@@ -25,10 +27,12 @@ static size_t bigNewMin() {
 }
 void* operator new(size_t n) {
 	if (const size_t m = bigNewMin(); m && n >= m) {
+		fprintf(stderr, "bignew %zu KB from", n >> 10);
+#if defined(__GLIBC__)
 		void* fr[8];
 		const int k = backtrace(fr, 8);
-		fprintf(stderr, "bignew %zu KB from", n >> 10);
 		for (int i = 1; i < k; i++) fprintf(stderr, " %p", fr[i]);
+#endif
 		fprintf(stderr, "\n");
 	}
 	if (void* p = malloc(n ? n : 1)) return p;
