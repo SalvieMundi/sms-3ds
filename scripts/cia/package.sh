@@ -13,7 +13,8 @@
 # Needs the game, platform and GX libraries built (scripts/build_*_lib.sh) and the tools in
 # build/tools/dist/<os> (scripts/cia/build_tools.sh: macOS's on a Mac, the rest on Linux), plus this
 # machine's makerom and bannertool for the template (build/tools/host on Linux, dist/macos on a Mac).
-# A system whose tools are missing gets no kit (REQUIRE_ALL=1, as the release workflow sets: an error).
+# A system whose tools are missing gets no kit (REQUIRE_ALL=1, as the release workflow sets: an error,
+# except for the kits named in OPTIONAL_KITS, such as macOS when GitHub had no Mac free).
 # The .3dsx is linked again here with the default icon: the release carries no art (meta/icon.png is
 # for local builds only). REUSE_BUILD=1 packages the .3dsx and ELF already here instead.
 set -euo pipefail
@@ -58,7 +59,10 @@ kit() {  # kit <Name in the zip's name> <tools folder> <launcher> <tool>...
 	local t
 	for t in "$@"; do
 		[ -e "$D/$os/$t" ] && continue
-		[ -n "${REQUIRE_ALL:-}" ] && { echo "$D/$os/$t is missing: run scripts/cia/build_tools.sh" >&2; exit 1; }
+		if [ -n "${REQUIRE_ALL:-}" ] && [[ " ${OPTIONAL_KITS:-} " != *" $name "* ]]; then
+			echo "$D/$os/$t is missing: run scripts/cia/build_tools.sh" >&2
+			exit 1
+		fi
 		echo "no $name kit: $D/$os/$t is missing (scripts/cia/build_tools.sh)" >&2
 		return 0
 	done
