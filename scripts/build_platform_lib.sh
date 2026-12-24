@@ -58,6 +58,9 @@ export CF="$COMMON -std=gnu99 -fcommon"
 
 # 3DS-side units (shims + pad) live in platform/3ds and need libctru headers.
 for f in posix_shims.cpp pad_sdk.cpp stubs_3ds.cpp game_new_3ds.cpp pad_3ds.c prof_3ds.cpp thp_3ds.cpp audio_3ds.cpp prompts_3ds.cpp; do echo "@3ds/$f" >> "$ROOT/build/platform_units.txt"; done
+# 3DS-side units that read the game's own structures (no libctru headers): the GameCube ABI, as the
+# game's units, so that the structures' layout matches.
+for f in census_3ds.cpp; do echo "@3dsgc/$f" >> "$ROOT/build/platform_units.txt"; done
 CTRU="-I$DEVKITPRO/libctru/include"
 export CTRU
 
@@ -68,6 +71,9 @@ compile_one() {
     @3ds/*) f="${rel#@3ds/}"; out="$OBJ/3ds_$f.o"
             case "$f" in *.cpp) CMP="$CXX $CXXF" ;; *) CMP="$CC $CF" ;; esac
             $CMP $INCS $CTRU -c "$P3DS/$f" -o "$out" 2>"$out.err" || { echo "FAIL $rel: $(grep -m1 'error' "$out.err" | cut -c1-140)"; return 1; }
+            rm -f "$out.err"; return 0 ;;
+    @3dsgc/*) f="${rel#@3dsgc/}"; out="$OBJ/3ds_$f.o"
+            $CXX $CXXF $GC_ABI $INCS -c "$P3DS/$f" -o "$out" 2>"$out.err" || { echo "FAIL $rel: $(grep -m1 'error' "$out.err" | cut -c1-140)"; return 1; }
             rm -f "$out.err"; return 0 ;;
     *.cpp) $CXX $CXXF $GC_ABI $INSTR $INCS -c "$PCPORT/$rel" -o "$out" 2>"$out.err" ;;
     *)     $CC  $CF   $GC_ABI $INSTR $INCS -c "$PCPORT/$rel" -o "$out" 2>"$out.err" ;;

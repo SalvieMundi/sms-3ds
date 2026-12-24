@@ -128,6 +128,8 @@ static float s_shotAt[64];
 // autorun.txt play_shots: shots at those game frames of free play (shot-<9000 + frame>.ppm), again
 // for each stage of a stage_tour (the n-th stage after the first adds n * 100000 to the name).
 static int s_playShot[64], s_nPlayShot, s_playShotNext;
+static bool s_census;  // autorun.txt arena_census = on: the arena census once a stage (#278)
+extern "C" void SMS3DS_ArenaCensus(unsigned area);  // platform/3ds/census_3ds.cpp
 static uint32_t s_playFrame0;  // the free play's first frame on the current stage
 static int s_playShotStage;     // stages before this one in the run: shot-<stage * 100000 + 9000 + frame>
 static int s_nShot, s_shotNext;
@@ -2333,6 +2335,7 @@ static void* game_thread(void*)
 					if (h) *h = 0;
 					s_press[s_nPress++] = ScriptPress{float(atof(p)), h ? float(atof(h + 1)) : 0.25f, script_keys(c + 1)};
 				}
+			if (setting_value(kAutoPath, "arena_census", list, sizeof list)) s_census = !strcmp(list, "on");
 			if (setting_value(kAutoPath, "play_shots", list, sizeof list))
 				for (char* p = strtok(list, ","); p && s_nPlayShot < 64; p = strtok(nullptr, ",")) s_playShot[s_nPlayShot++] = atoi(p);
 			if (setting_value(kAutoPath, "shots", list, sizeof list))
@@ -3539,7 +3542,7 @@ int main()
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
 		hidScanInput();
-		if (s_nPress || s_nShot || s_nPlayShot || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
+		if (s_nPress || s_nShot || s_nPlayShot || s_census || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
 		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
 			// A teleport once it is time and a stage is in play (the stage's director playing).
@@ -3610,6 +3613,21 @@ int main()
 				}
 				while (s_playFrame0 && s_playShotNext < s_nPlayShot && st[0] - s_playFrame0 >= (uint32_t)s_playShot[s_playShotNext])
 					pica_request_shot(s_playShotStage * 100000 + 9000 + s_playShot[s_playShotNext++]);
+			}
+			if (s_census) {  // once a stage, 60 frames into its free play: everything it loads is in by then
+				static unsigned censusArea = ~0u;
+				static uint32_t censusFrom;
+				const SceneState sc = read_scene();
+				const unsigned area = sc.curr_stage << 8 | sc.curr_scen;
+				if (area != censusArea && sc.state == 5 && sc.mar_state == 4) {
+					uint32_t st[7];
+					GX3DS_GetStats(st);
+					if (!censusFrom) censusFrom = st[0] ? st[0] : 1;
+					if (st[0] - censusFrom >= 60) {
+						SMS3DS_ArenaCensus(area);
+						censusArea = area, censusFrom = 0;
+					}
+				}
 			}
 		}
 		pad3ds_poll();  // the game's PADRead takes this reading (pad_3ds.c)
