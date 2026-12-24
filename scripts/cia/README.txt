@@ -1,5 +1,5 @@
-Super Mario Sunshine for New 3DS - beta
-=======================================
+Super Mario Sunshine for New 3DS - alpha
+========================================
 
 An unofficial native port: the game's decompiled code, running on the 3DS. It plays your own
 disc image. No game data, art or music comes with it.
@@ -52,11 +52,13 @@ AI disclosure
 -------------
 This port was made with heavy AI assistance, and tested rigorously. Nearly all of its code,
 scripts, patches and documentation were written by Claude, Anthropic's model, working through
-Claude Code. ikevik directed the work and tested it throughout, in the Azahar emulator and on a
-real New 3DS: play-testing through the whole game on the console, profiling runs, before-and-after
-builds of each change, and a checker for the renderer's materials against the GameCube's own
-arithmetic. The game's own code is the decompilation and PC port credited below. Expect mistakes
-all the same; please report problems at https://github.com/ikevik/sms-3ds/issues.
+Claude Code. ikevik started the port and led it to v0.1.2-beta; SalvieMundi leads it since. Each
+decided what to build and what to trade away, and tested the work throughout, in the Azahar
+emulator and on a real New 3DS: play-testing through the whole game on the console, profiling runs,
+before-and-after builds of each change, and a checker for the renderer's materials against the
+GameCube's own arithmetic. The game's own code is the decompilation and PC port credited below.
+Expect mistakes all the same; please report problems at
+https://github.com/SalvieMundi/sms-3ds/issues.
 
 Credits
 -------

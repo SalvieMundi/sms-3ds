@@ -1,28 +1,85 @@
-# Super Mario Sunshine – New Nintendo 3DS port (beta)
+# Super Mario Sunshine – New Nintendo 3DS port (alpha)
 
 A native port of Super Mario Sunshine (GMSE01, NTSC-U) to the New Nintendo 3DS. The decompiled
 game code is compiled for the 3DS's ARM CPU, its GameCube graphics (GX) are translated to the
 3DS's PICA200 GPU, and its sound plays on the 3DS's DSP. No game data, art or music is included:
 the port reads everything from **your own disc image** on the SD card.
 
-## Status: 0.1.2-beta
+## Status: 0.2.0-alpha
+
+An alpha: the whole game plays, but it is still being sped up and fixed. Please report what you
+find in the issue tracker.
 
 What works:
 
 - The game, from the opening to the final Bowser fight, on a New 3DS, New 3DS XL or New 2DS XL.
-- Music and sound on the DSP, with JAudio on its own core; the movies.
+- Music and sound on the DSP; the movies, at their full 30 frames a second.
 - Saves, as memory card files on the SD card (`SD:/sms/card-a/`).
+- The bottom screen: the HUD (health, water, coins, Shines) and a map of the stage that follows
+  Mario, with goop, moving platforms and collectables; tap FLUDD's tank to switch nozzles. It can
+  be turned off (`touch_screen`), and the HUD then goes back to the top screen.
+- A settings panel on the file select's bottom screen for the controls (gyroscope, inverting, the
+  sticks' sensitivity and dead zones) and the touch screen.
+- Widescreen on the top screen, gyroscope aiming, and stereoscopic 3D (experimental).
 - Launching from the Homebrew Launcher, or from the HOME Menu once the CIA is installed.
 
-Speed, measured on a New 3DS for an earlier release, with detail trades since removed: Delfino
-Plaza mostly at the game's own cap of 30 frames a second, Ricco Harbor about 29, Bianco Hills about
-25, and the slowest moments around 24. The final Bowser fight is slower (below).
+### Speed
+
+Measured on a New 3DS: the same unattended tour of nine stages (a stage's loading, its opening
+and 15 seconds of play each, all counted) in this version and in v0.1.3-beta, the last release of
+the port this one continues. Frames a second over the whole stage (the game's own cap is 30), and
+in brackets the slowest few-second stretch.
+
+With matched settings, each version drawing everything (v0.1.3-beta's `lite` detail cuts off and
+its `heat_haze` on, this version's own lossy settings off; both keep the compressed textures, the
+Shine shadow's single shell and the sound updated every other frame):
+
+| Stage | v0.1.3-beta | 0.2.0-alpha |
+|---|---|---|
+| Bianco Hills | 21.0 fps (9) | 21.8 fps (9) |
+| Ricco Harbor | 22.0 fps (14) | 23.8 fps (16) |
+| Gelato Beach | 23.1 fps (18) | 23.6 fps (18) |
+| Pinna Park | 20.8 fps (17) | 20.4 fps (15) |
+| Sirena Beach | 24.9 fps (22) | 26.7 fps (19) |
+| Noki Bay | 21.7 fps (14) | 27.3 fps (16) |
+| Pianta Village | 15.4 fps (12) | 21.5 fps (15) |
+| Bowser's fight | 10.5 fps (8) | 25.7 fps (18) |
+| Delfino Plaza | 16.8 fps (10) | 23.6 fps (14) |
+
+v0.1.3-beta's heat haze only copied the screen and never drew the distortion, so its numbers
+leave out work this version does in every stage but Pianta Village at night.
+
+With each version's own release settings (v0.1.3-beta's `lite = plus` and no heat haze, which
+show as visual glitches; this version's lossy defaults, listed in `docs/LOSSY.md`, chosen to go
+unnoticed), this version runs Bianco 22.7, Ricco 24.7, Gelato 24.1, Pinna 20.7, Sirena 27.3,
+Noki 27.4, Pianta 23.7, Bowser 26.3 and Plaza 24.0 frames a second. The opening movie decodes at
+30 frames a second, against 9 to 13 in v0.1.3-beta.
+
+### Fixed since v0.1.3-beta
+
+Among them (the issue tracker has the rest):
+
+- The final Bowser fight ran at about 10 frames a second; it now runs at about 26.
+- Out of memory entering the Sand Bird stage after a long session (#222), memory lost for the
+  rest of a session after some stage changes (#78, #228), and a crash entering Delfino Plaza from
+  the title screen (#204).
+- A possible GPU freeze and garbage textures near the warp gates (#158).
+- Regular hitches of 60 to 80 ms in busy stages (#170, #248), and textures switching version in
+  the first frames of play (#161).
+- Drawing errors: Pianta NPCs with neon skin (#193), inverted palm shadows at Gelato Beach
+  (#117), the Plaza statue drawn black after a Shine (#179), a white ocean behind the file select
+  (#176), Hotel Delfino's Boos drawn white (#238), the warp gates' ripple (#138) and the heat haze
+  showing the wrong part of the screen (#225).
+- Bowser Jr. and Peach dropping from high above at the final stage's start (#113), and a blowing
+  noise after NPC conversations (#216).
 
 Known issues:
 
-- The final Bowser fight runs slowly: its hot-tub water is drawn by the CPU.
+- Most stages run in the low-to-mid 20s of frames a second, Pinna Park and Bianco Hills about 20,
+  below the game's 30.
+- Stereoscopic 3D is slower, and leaves out the effects that paste a copy of the screen.
+- With the touch screen off, the movies have no skip button.
 - The Old 3DS is not supported: it is too slow.
-- The bottom screen shows the port's status text (frame times and counts), not a game screen.
 
 ## Installing
 
@@ -32,52 +89,63 @@ You need:
 - Your own Super Mario Sunshine disc image: USA (GMSE01), a plain 1.4 GB `.iso`.
 - For sound, the DSP firmware dump `SD:/3ds/dspfirm.cdc` (run DSP1 once if you never have).
 
-Each release has two zips:
+Each release has four downloads:
 
-| File | What it is |
+| Download | What it is |
 |---|---|
-| `sms3ds-<version>.zip` | The game for the Homebrew Launcher (`3ds/sms3ds/sms3ds.3dsx`), the tested `sms/settings.txt`, the README and the licences. |
-| `SMS-3DS-CIA-Builder-<version>.zip` | Makes the `.cia` for the HOME Menu, and the texture pack, from your disc image (below). |
+| **Plain 3DS app** (`sms3ds.3dsx`) | The game alone, for the Homebrew Launcher. |
+| **Windows Setup** (`SMS-3DS-Setup-<version>-Windows.zip`) | The setup app, which puts everything on the SD card for you, the CIA for the HOME Menu included. |
+| **macOS Setup** (`SMS-3DS-Setup-<version>-macOS.zip`) | The same, for macOS 11 or later. |
+| **Linux Setup** (`SMS-3DS-Setup-<version>-Linux.zip`) | The same, for Linux. |
 
-The easiest way is the setup app in the CIA builder zip (`SMS-3DS Setup.bat` on Windows,
-`SMS-3DS Setup.command` on macOS, `python3 sms3ds_setup.py` on Linux; Python 3.8 or newer). It asks
-for your disc image once, then for your SD card (in a card reader, or the 3DS over Wi-Fi with an FTP
-app such as ftpd running on it), and puts there whatever is missing: the disc image, the texture
-pack, the settings and the game, as a CIA (installed with FBI, started from the HOME Menu) or a
-3DSX (started from the Homebrew Launcher). By hand, copy these to the SD card:
+### The easy way: the setup app
+
+Unzip your system's Setup download and open its launcher: `SMS-3DS Setup.bat` (Windows),
+`SMS-3DS Setup.command` (macOS) or `SMS-3DS Setup.sh` (Linux). It needs Python 3.8 or newer
+(https://www.python.org/downloads/; on Linux also `python3-tk`, as `sudo apt install python3-tk`).
+The first time on macOS, the launcher is refused as from an unidentified developer: right-click it,
+choose Open, then Open. Everything else in the zip is in its `app/` folder, which you never need to
+open. The setup app asks:
+
+1. for your disc image, once (it remembers it);
+2. where your SD card is: in a card reader on your computer, or in the 3DS over Wi-Fi, with an FTP
+   app such as ftpd running on the console (the 1.4 GB disc image takes a while that way);
+3. how you want to start the game: from the Homebrew Launcher (a `.3dsx`) or from the HOME Menu (a
+   `.cia`, made with your own disc's icon, banner and sound).
+
+It then puts on the card whatever is missing: the disc image, the texture pack and the bottom
+screen's maps (both made on your computer in seconds), the settings and the game. For the HOME
+Menu, install the CIA it put in `SD:/cias/` with FBI (SD → cias → sms3ds.cia → Install CIA).
+Please don't share that CIA: it carries art and music from your disc.
+
+### By hand: the plain 3DS app
+
+Copy these to the SD card:
 
 ```
 SD:/sms/GMSE01.iso            your disc image
-SD:/sms/settings.txt          from the zip (without it the game writes slower defaults)
-SD:/3ds/sms3ds/sms3ds.3dsx    for the Homebrew Launcher
+SD:/3ds/sms3ds/sms3ds.3dsx    the Plain 3DS app download
 ```
 
-On the first start the game prepares its textures from your disc image, once: a screen says so and
-shows its progress (about 70 seconds on a New 3DS). It writes `SD:/sms/etc1/etc1.pak` (about 42 MB:
-every texture on the disc, already in the form the 3DS draws it in) and never shows that screen
-again unless the file is deleted, or a new version of the port needs a newer pack. The CIA builder below makes the same
-file on your computer in seconds, so you can copy it over instead. If the disc image is missing or
-isn't the USA release, the game says so and exits instead.
+Then start the game from the Homebrew Launcher. It writes its default settings to
+`SD:/sms/settings.txt` at its first start; they can also be changed on the file select screen.
 
-### The HOME Menu (.cia)
+### The first start
 
-No `.cia` is published: its icon (the Shine Sprite), its banner (the title logo) and the banner's
-sound (the first seconds of the title theme) are made from your own disc, so the release carries
-none of Nintendo's art or music. The builder (or the setup app above) puts your disc's art into
-a CIA the release carries with plain placeholder art, in Python only: it needs Python 3.8 or newer
-and nothing else, so Windows' Smart App Control has nothing to block.
+The first start prepares whatever the setup app didn't, from your disc image, once each, with a
+screen showing the progress:
 
-- Windows: unzip the builder and double-click `Build SMS CIA.bat`, then choose your disc image.
-- macOS: double-click `Build SMS CIA.command` and drag your disc image into its window. The first
-  time, macOS refuses it as from an unidentified developer: right-click it and choose Open.
-- Linux: `python3 build_cia.py /path/to/GMSE01.iso`, with `makerom` and `bannertool` on your
-  `PATH` (built from the sources in the credits below), and `texprep` for the texture pack (built
-  from this repository: `tools/texprep/main.cpp` says how; without it the game makes the pack).
+- the texture pack, `SD:/sms/etc1/etc1.pak` (about 70 seconds);
+- the bottom screen's maps, `SD:/sms/maps/maps.pak` (about 5 minutes).
 
-It writes `output/sms3ds.cia` and `output/sd-card/` (the same SD files as above, the `.3dsx` with
-the same icon, and the texture pack `sms/etc1/etc1.pak`). With the Homebrew Launcher only, the
-builder is still worth running for the pack: copy `output/sd-card/sms/etc1/` to `SD:/sms/etc1/`. Copy `sms3ds.cia` to `SD:/cias/`, then in FBI choose SD → cias → sms3ds.cia →
-Install CIA. Please don't share the built `.cia`: it carries art and music from your disc.
+With the setup app both are already there, unless your computer refused to run its tools (Windows'
+Smart App Control can block them); the game then makes them itself. Later starts go straight to the
+game, unless a file is deleted or a new version of the port needs a newer one. If the disc image is
+missing or isn't the USA release, the game says so and exits.
+
+The HOME Menu's CIA is made only by the setup app: no `.cia` is published, because its icon (the
+Shine Sprite), banner (the title logo) and banner sound (the first seconds of the title theme) come
+from your own disc.
 
 ## Controls
 
@@ -92,6 +160,7 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 | ZR | R pressed part of the way: FLUDD sprays while Mario moves (or R's opposite: `zr_press`) |
 | D-pad, START | D-pad, START |
 | Touch FLUDD's tank (bottom screen) | X: switch nozzles (`touch_fludd`) |
+| Drag the map (bottom screen) | Look around the stage's map |
 | Touch "Skip" (bottom screen, during a movie) | A: skip the movie |
 | Gyroscope | Aims in first person and with R held (`gyro`) |
 | START + SELECT | Quit |
@@ -104,10 +173,10 @@ set in the game: on the file select screen, the bottom screen shows them, worked
 SAVE button puts them in use and writes them to `settings.txt` (with the HUD on the bottom screen,
 the default). The ones a player may want:
 
-- `audio_thread = core2`: JAudio on its own core (the release's).
+- `audio_thread = core2`: JAudio on its own core (the zip's `settings.txt` sets it).
 - `texture_16bit`: `cmpr` (the default) keeps every texture's colours exact but the compressed
   (CMPR) ones', whose in-between colours are off by at most 4 of 255; `off` makes those exact too
-  (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (the release's:
+  (about 2.4 MB more memory in Delfino Plaza); `on` stores every texture in 16 bits (v0.1.3-beta's:
   less memory, banding in smooth colours).
 - `texture_rgb5a3`: `rgba4` (the default) stores RGB5A3 textures that mix opaque and see-through
   texels in 16 bits instead of 32: half their memory, the see-through texels exact, the opaque ones
@@ -182,7 +251,7 @@ The build runs on macOS or Linux. It needs:
 - git, make, patch and Python 3.
 
 ```sh
-git clone --recursive https://github.com/ikevik/sms-3ds.git
+git clone --recursive https://github.com/SalvieMundi/sms-3ds.git
 cd sms-3ds
 export DEVKITPRO=/opt/devkitpro DEVKITARM=/opt/devkitpro/devkitARM
 
@@ -230,7 +299,7 @@ decomp-patches/    3DS-only edits to the decomp
 patches/sms-port/  3DS-only edits to sms-pc-port
 patches/citro3d/   edits to citro3d (fewer GPU commands a draw)
 scripts/           the build steps; scripts/cia/: the CIA builder and the release packaging
-docs/              PORTING.md (prior art, design), STAGE1.md, audio-3ds.md, native-j3d.md
+docs/              PORTING.md (prior art, design), LOSSY.md (each lossy default and its off switch), STAGE1.md, audio-3ds.md, native-j3d.md
 source/            the first bring-up app (make without MODE=game)
 ```
 
@@ -246,9 +315,9 @@ This port was made with heavy AI assistance, and tested rigorously.
 - **Written with AI:** nearly all of its code, scripts, patches and documentation were written by
   Claude, Anthropic's model, working through Claude Code: the 3DS platform layer, the GX-to-PICA
   renderer and its TEV compiler, the 3DS patches to sms-pc-port and the decompilation, the CIA
-  builder, and this README. Every commit except one merge carries a `Co-Authored-By: Claude` line.
-- **Directed and tested by a person:** the project's author (ikevik) decided what to build and what
-  to trade away, and tested the work throughout, in the Azahar emulator and on a real New 3DS:
+  builder, and this README. The commits Claude wrote carry a `Co-Authored-By: Claude` line.
+- **Directed and tested by people:** ikevik started the port and led it to v0.1.2-beta;
+  SalvieMundi leads it since. Each decided what to build and what to trade away, and tested the work throughout, in the Azahar emulator and on a real New 3DS:
   play-testing through the whole game on the console, profiling runs there, before-and-after
   builds of each change, a checker that tests the renderer's materials against the GameCube's own
   arithmetic, and builds from a clean copy of the tree.
