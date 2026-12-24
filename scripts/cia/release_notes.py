@@ -3,6 +3,7 @@
 
     python3 scripts/cia/release_notes.py v0.2.0-alpha --title       -> SMS-3DS v0.2.0a
     python3 scripts/cia/release_notes.py v0.2.0-alpha > notes.md    -> the notes (Markdown)
+    python3 scripts/cia/release_notes.py v0.2.0-alpha --no-macos     -> the notes, the macOS kit to follow
 
 The notes: what the port is, the four downloads, how to start, and the changes since the last release:
 the pull requests merged between the previous tag and this one, grouped by their labels (titles and
@@ -61,7 +62,7 @@ def pr_info():
     return {p['number']: (p['title'], [l['name'] for l in p['labels']]) for p in json.loads(out)}
 
 
-def notes(tag):
+def notes(tag, macos=True):
     version = tag.lstrip('v')
     prev = previous(tag)
     base = prev or FORK_POINT
@@ -92,7 +93,10 @@ def notes(tag):
     o.append('| **Plain 3DS app** (`sms3ds.3dsx`) | The game alone, for the Homebrew Launcher. |')
     o.append('| **Windows Setup** (`SMS-3DS-Setup-%s-Windows.zip`) | The setup app: puts everything on your SD '
              'card from your disc image, including the CIA for the HOME Menu. |' % version)
-    o.append('| **macOS Setup** (`SMS-3DS-Setup-%s-macOS.zip`) | The same, for macOS 11 or later. |' % version)
+    if macos:
+        o.append('| **macOS Setup** (`SMS-3DS-Setup-%s-macOS.zip`) | The same, for macOS 11 or later. |' % version)
+    else:  # GitHub had no Mac free for the build: added when its job is run again
+        o.append('| **macOS Setup** | The same, for macOS 11 or later: coming shortly. |')
     o.append('| **Linux Setup** (`SMS-3DS-Setup-%s-Linux.zip`) | The same, for Linux. |' % version)
     o.append('')
     o.append('## Getting started')
@@ -135,4 +139,5 @@ def notes(tag):
 
 if __name__ == '__main__':
     tag = sys.argv[1]
-    print(title(tag) if '--title' in sys.argv[2:] else notes(tag), end='' if '--title' not in sys.argv[2:] else '\n')
+    print(title(tag) if '--title' in sys.argv[2:] else notes(tag, '--no-macos' not in sys.argv[2:]),
+          end='' if '--title' not in sys.argv[2:] else '\n')
