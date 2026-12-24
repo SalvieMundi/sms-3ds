@@ -1265,9 +1265,11 @@ static const char kDefaultSettings[] =
     "# soft).\n"
     "zr_press = soft\n"
     "\n"
-    "# The Circle Pad's and the C-stick's dead zone, out of about 156 to the edge: within it a stick\n"
-    "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
+    "# The Circle Pad's (stick_deadzone) and the C-stick's (cstick_deadzone) dead zone, out of about 156\n"
+    "# to the edge: within it a stick reads centred, for pads that don't rest exactly in the middle.\n"
+    "# Raise it if Mario drifts or the camera creeps; 0: none.\n"
     "stick_deadzone = 15\n"
+    "cstick_deadzone = 15\n"
     "\n"
     "# How sensitive the sticks are, 0 to 100: higher, a small push counts for more (100: any push is a\n"
     "# full one, so Mario runs at once); lower, more travel before Mario runs (0: only a full push\n"
@@ -1302,6 +1304,9 @@ static const char kDefaultSettings[] =
     "gyro = on\n"
     "gyro_sensitivity_h = 0.7\n"
     "gyro_sensitivity_v = 0.67\n"
+    "# Turns slower than this, in degrees a second, count as the console held still (the sensor's\n"
+    "# noise); raise it if the aim creeps, lower it for finer aiming.\n"
+    "gyro_deadzone = 1.0\n"
     "\n"
     "# What touching the bottom right of the bottom screen low down runs (debug_input = on): the game\n"
     "# thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole\n"
@@ -1525,7 +1530,7 @@ static const char* const k3dsSettings[] = {
 	"audio_cycle", "audio_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
-	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "health_meter", "heap_flush",
+	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "gyro_deadzone", "health_meter", "heap_flush",
 	"hud_redraw", "hud_screen", "hud_texture_format", "hud_textures", "indirect_heat_haze",
 	"indirect_heat_haze_piece", "indirect_heat_haze_sharp", "indirect_heat_haze_vertices",
 	"indirect_shadow_mario", "indirect_water", "indirect_water_piece", "indirect_water_vertices",
@@ -1533,7 +1538,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -1602,6 +1607,158 @@ static bool setting_known(const char* key, const char* settingsText)
 		}
 	return false;
 }
+// The file select screen's settings panel on the bottom screen (#143; drawn and touched in decomp patch
+// 3ds-0087, TCardLoad): its entries and their values as the panel shows them (whole numbers). Changes
+// wait in the panel until its Save button, which puts them on the pad and the gyroscope and writes
+// them to settings.txt.
+static int s_invertSeen[2] = {1, 2};  // invert_camera, invert_aim as players see them (0 off .. 3 both)
+static volatile uint32_t s_touchNow;  // the stylus: bit 31 down, x << 16 | y in bottom-screen pixels
+extern "C" int SMS3DS_TouchNow(int* x, int* y)
+{
+	const uint32_t t = s_touchNow;
+	*x = int(t >> 16 & 0x7FFF), *y = int(t & 0xFFFF);
+	return t >> 31;
+}
+struct PanelEntry {
+	const char* key;
+	const char* label;
+	int kind, lo, hi;  // kind: 0 on/off, 1 a number (a slider), 2 one of the names below
+};
+static const PanelEntry kPanel[] = {
+	{"gyro", "Gyro Aim Assist", 0, 0, 1},
+	{"gyro_sensitivity_h", "Gyro Horizontal Sensitivity", 1, 0, 200},  // percent: 70 is 0.70
+	{"gyro_sensitivity_v", "Gyro Vertical Sensitivity", 1, 0, 200},
+	{"gyro_deadzone", "Gyro Dead Zone", 1, 0, 50},  // tenths of a degree a second: 10 is 1.0
+	{"invert_camera", "Invert Camera", 2, 0, 3},
+	{"invert_aim", "Invert Aim", 2, 0, 3},
+	{"stick_sensitivity", "Circle Pad Sensitivity", 1, 0, 100},
+	{"stick_deadzone", "Circle Pad Dead Zone", 1, 0, 100},
+	{"cstick_sensitivity", "C-Stick Sensitivity", 1, 0, 100},
+	{"cstick_deadzone", "C-Stick Dead Zone", 1, 0, 100},
+};
+static const char* const kInvertNames[4] = {"off", "horizontal", "vertical", "both"};
+static const char* const kInvertShown[4] = {"Off", "Horizontal", "Vertical", "Both"};
+static int s_panelShown[sizeof kPanel / sizeof kPanel[0]];  // the panel's values, not yet saved
+extern "C" int SMS3DS_PanelCount(void) { return int(sizeof kPanel / sizeof kPanel[0]); }
+extern "C" const char* SMS3DS_PanelLabel(int i) { return kPanel[i].label; }
+extern "C" void SMS3DS_PanelRange(int i, int* kind, int* lo, int* hi)
+{
+	*kind = kPanel[i].kind, *lo = kPanel[i].lo, *hi = kPanel[i].hi;
+}
+// The values in use (on the pad and the gyroscope).
+static int panel_live(int i)
+{
+	switch (i) {
+	case 0: return pad3ds_gyro ? 1 : 0;
+	case 1: return (int)(pad3ds_gyro_sensitivity_h * 100.0f + 0.5f);
+	case 2: return (int)(pad3ds_gyro_sensitivity_v * 100.0f + 0.5f);
+	case 3: return (int)(pad3ds_gyro_deadzone * 10.0f + 0.5f);
+	case 4: return s_invertSeen[0];
+	case 5: return s_invertSeen[1];
+	case 6: return pad3ds_stick_sensitivity;
+	case 7: return pad3ds_stick_deadzone;
+	case 8: return pad3ds_cstick_sensitivity;
+	case 9: return pad3ds_cstick_deadzone;
+	}
+	return 0;
+}
+static void panel_apply(int i, int v)
+{
+	switch (i) {
+	case 0: pad3ds_gyro = v; break;
+	case 1: pad3ds_gyro_sensitivity_h = v / 100.0f; break;
+	case 2: pad3ds_gyro_sensitivity_v = v / 100.0f; break;
+	case 3: pad3ds_gyro_deadzone = v / 10.0f; break;
+	case 4: s_invertSeen[0] = v, pad3ds_invert_camera = v ^ 1; break;
+	case 5: s_invertSeen[1] = v, pad3ds_invert_aim = v ^ 2; break;
+	case 6: pad3ds_stick_sensitivity = v; break;
+	case 7: pad3ds_stick_deadzone = v; break;
+	case 8: pad3ds_cstick_sensitivity = v; break;
+	case 9: pad3ds_cstick_deadzone = v; break;
+	}
+}
+// The panel opened: its values the ones in use (what it showed last time, unsaved, is dropped).
+extern "C" void SMS3DS_PanelBegin(void)
+{
+	for (int k = 0; k < SMS3DS_PanelCount(); k++) s_panelShown[k] = panel_live(k);
+}
+extern "C" int SMS3DS_PanelGet(int i) { return s_panelShown[i]; }
+extern "C" void SMS3DS_PanelSet(int i, int v)
+{
+	s_panelShown[i] = v < kPanel[i].lo ? kPanel[i].lo : v > kPanel[i].hi ? kPanel[i].hi : v;
+}
+// The name a value has in settings.txt.
+static void panel_value_text(int i, int v, char* out, size_t n)
+{
+	switch (kPanel[i].kind) {
+	case 0: snprintf(out, n, "%s", v ? "on" : "off"); break;
+	case 2: snprintf(out, n, "%s", kInvertNames[v & 3]); break;
+	default:
+		if (i == 1 || i == 2) snprintf(out, n, "%.2f", v / 100.0);
+		else if (i == 3) snprintf(out, n, "%.1f", v / 10.0);
+		else snprintf(out, n, "%d", v);
+	}
+}
+extern "C" const char* SMS3DS_PanelText(int i, int v) { return kInvertShown[v & 3]; }
+// Whether the panel shows a value other than the one in use (the Save button lit).
+extern "C" int SMS3DS_PanelChanged(void)
+{
+	for (int k = 0; k < SMS3DS_PanelCount(); k++)
+		if (s_panelShown[k] != panel_live(k)) return 1;
+	return 0;
+}
+// The panel's values put in use, and settings.txt rewritten with them: each one's line changed where it has one, the rest
+// added at the end; every other line kept as it was. Written whole to a new file, then put in place.
+extern "C" int SMS3DS_PanelSave(void)
+{
+	static const char kFile[] = SMS_DIR "/settings.txt", kNew[] = SMS_DIR "/settings.new";
+	static char text[16 << 10];
+	size_t len = 0;
+	if (FILE* f = fopen(kFile, "r")) {
+		len = fread(text, 1, sizeof text - 1, f);
+		fclose(f);
+	}
+	text[len] = 0;
+	FILE* out = fopen(kNew, "w");
+	if (!out) {
+		fprintf(stderr, "[3ds] settings panel: could not write %s\n", kNew);
+		return 0;
+	}
+	const int n = SMS3DS_PanelCount();
+	bool done[sizeof kPanel / sizeof kPanel[0]] = {};
+	char key[48], value[24];
+	for (const char* l = text; *l;) {
+		const char* nl = strchr(l, '\n');
+		const size_t len1 = nl ? size_t(nl - l + 1) : strlen(l);
+		int hit = -1;
+		if (line_key(l, false, key, sizeof key))
+			for (int i = 0; i < n && hit < 0; i++)
+				if (!done[i] && strcmp(kPanel[i].key, key) == 0) hit = i;
+		if (hit >= 0) {
+			panel_value_text(hit, SMS3DS_PanelGet(hit), value, sizeof value);
+			fprintf(out, "%s = %s\n", kPanel[hit].key, value);
+			done[hit] = true;
+		} else {
+			fwrite(l, 1, len1, out);
+		}
+		l += len1;
+	}
+	if (len && text[len - 1] != '\n') fputc('\n', out);
+	for (int i = 0; i < n; i++)
+		if (!done[i]) {
+			panel_value_text(i, SMS3DS_PanelGet(i), value, sizeof value);
+			fprintf(out, "%s = %s\n", kPanel[i].key, value);
+		}
+	const bool ok = fclose(out) == 0;
+	if (!ok || (remove(kFile), rename(kNew, kFile)) != 0) {
+		fprintf(stderr, "[3ds] settings panel: could not replace %s\n", kFile);
+		return 0;
+	}
+	for (int k = 0; k < n; k++) panel_apply(k, s_panelShown[k]);
+	fprintf(stderr, "[3ds] settings panel: saved to %s\n", kFile);
+	return 1;
+}
+
 // autorun.txt's values for settings (test runs: scripts/local/run.sh, console.sh): with an
 // autorun.txt, settings.txt is copied to settings-run.txt with each setting autorun.txt also gives
 // set to autorun.txt's value (added when settings.txt leaves it out), and everything that reads
@@ -3030,10 +3187,13 @@ int main()
 		char v[12];
 		pad3ds_zr_opposite =
 		    setting_value(s_settingsPath, "zr_press", v, sizeof v) && strcmp(v, "opposite") == 0;
-		if (setting_value(s_settingsPath, "stick_deadzone", v, sizeof v)) {
-			const int dz = atoi(v);
-			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
-		}
+		const char* dzKey[2] = {"stick_deadzone", "cstick_deadzone"};
+		volatile int* dzTo[2] = {&pad3ds_stick_deadzone, &pad3ds_cstick_deadzone};
+		for (int i = 0; i < 2; i++)
+			if (setting_value(s_settingsPath, dzKey[i], v, sizeof v)) {
+				const int dz = atoi(v);
+				*dzTo[i] = dz < 0 ? 0 : dz > 100 ? 100 : dz;
+			}
 		// invert_camera and invert_aim, as players see them (bit 1 across, bit 2 up and down), made
 		// flips on top of the game's own directions: its camera turns inverted across, its aiming
 		// inverted up and down. Their defaults are the game's (no flips).
@@ -3044,6 +3204,7 @@ int main()
 				for (int i = 0; i < 4; i++)
 					if (!strcmp(v, kInvert[i])) seen = i;
 			fprintf(stderr, "[3ds] %s: %s\n", name, kInvert[seen]);
+			s_invertSeen[game - 1] = seen;
 			return seen ^ game;
 		};
 		pad3ds_invert_camera = invertSetting("invert_camera", 1);
@@ -3066,13 +3227,18 @@ int main()
 				const float k = (float)atof(v);
 				*to[i] = k < 0.0f ? 0.0f : k > 10.0f ? 10.0f : k;
 			}
-		fprintf(stderr, "[3ds] gyroscope aiming: %s, sensitivity %.2f across, %.2f up and down (gyro, gyro_sensitivity_h/_v)\n",
-		        pad3ds_gyro ? "on" : "off", pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v);
+		if (setting_value(s_settingsPath, "gyro_deadzone", v, sizeof v)) {
+			const float k = (float)atof(v);
+			pad3ds_gyro_deadzone = k < 0.0f ? 0.0f : k > 10.0f ? 10.0f : k;
+		}
+		fprintf(stderr, "[3ds] gyroscope aiming: %s, sensitivity %.2f across, %.2f up and down, dead zone %.1f "
+		        "degrees a second (gyro, gyro_sensitivity_h/_v, gyro_deadzone)\n",
+		        pad3ds_gyro ? "on" : "off", pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v, pad3ds_gyro_deadzone);
 	}
-	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone); sensitivity %d "
-	        "Circle Pad, %d C-stick (stick_sensitivity, cstick_sensitivity)\n",
+	fprintf(stderr, "[3ds] ZR: %s (zr_press); dead zone %d Circle Pad, %d C-stick, of 156 (stick_deadzone, "
+	        "cstick_deadzone); sensitivity %d Circle Pad, %d C-stick (stick_sensitivity, cstick_sensitivity)\n",
 	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone,
-	        pad3ds_stick_sensitivity, pad3ds_cstick_sensitivity);
+	        pad3ds_cstick_deadzone, pad3ds_stick_sensitivity, pad3ds_cstick_sensitivity);
 	printf("log: %s\nSTART+SELECT: exit\n", LOG_PATH);
 	if (s_debugInput) printf("touch: top=view  bottom: L=trace M=GPU R=profile\n");
 
@@ -3523,6 +3689,7 @@ int main()
 			const bool down = (held & KEY_TOUCH) && !s_debugInput;
 			if (down) hidTouchRead(&tp);
 			SMS3DS_MapTouch(down, tp.px, tp.py);
+			s_touchNow = down ? 0x80000000u | uint32_t(tp.px) << 16 | tp.py : 0;
 		}
 		// The movie's skip button (#124): A, while it is drawn (its count moved in the last 200 ms).
 		{
