@@ -89,17 +89,23 @@ You need:
 - Your own Super Mario Sunshine disc image: USA (GMSE01), a plain 1.4 GB `.iso`.
 - For sound, the DSP firmware dump `SD:/3ds/dspfirm.cdc` (run DSP1 once if you never have).
 
-Each release has two zips:
+Each release has four downloads:
 
-| File | What it is |
+| Download | What it is |
 |---|---|
-| `sms3ds-<version>.zip` | The game for the Homebrew Launcher (`3ds/sms3ds/sms3ds.3dsx`), a `sms/settings.txt`, a README and the licences. |
-| `SMS-3DS-CIA-Builder-<version>.zip` | The setup app, which puts everything on the SD card for you, and the CIA builder for the HOME Menu. |
+| **Plain 3DS app** (`sms3ds.3dsx`) | The game alone, for the Homebrew Launcher. |
+| **Windows Setup** (`SMS-3DS-Setup-<version>-Windows.zip`) | The setup app, which puts everything on the SD card for you, the CIA for the HOME Menu included. |
+| **macOS Setup** (`SMS-3DS-Setup-<version>-macOS.zip`) | The same, for macOS 11 or later. |
+| **Linux Setup** (`SMS-3DS-Setup-<version>-Linux.zip`) | The same, for Linux. |
 
 ### The easy way: the setup app
 
-Unzip the builder and start `SMS-3DS Setup.bat` (Windows), `SMS-3DS Setup.command` (macOS) or
-`python3 sms3ds_setup.py` (Linux); it needs Python 3.8 or newer. It asks:
+Unzip your system's Setup download and open its launcher: `SMS-3DS Setup.bat` (Windows),
+`SMS-3DS Setup.command` (macOS) or `SMS-3DS Setup.sh` (Linux). It needs Python 3.8 or newer
+(https://www.python.org/downloads/; on Linux also `python3-tk`, as `sudo apt install python3-tk`).
+The first time on macOS, the launcher is refused as from an unidentified developer: right-click it,
+choose Open, then Open. Everything else in the zip is in its `app/` folder, which you never need to
+open. The setup app asks:
 
 1. for your disc image, once (it remembers it);
 2. where your SD card is: in a card reader on your computer, or in the 3DS over Wi-Fi, with an FTP
@@ -107,48 +113,39 @@ Unzip the builder and start `SMS-3DS Setup.bat` (Windows), `SMS-3DS Setup.comman
 3. how you want to start the game: from the Homebrew Launcher (a `.3dsx`) or from the HOME Menu (a
    `.cia`, made with your own disc's icon, banner and sound).
 
-It then puts on the card whatever is missing: the disc image, the texture pack (made on your
-computer in seconds), the settings and the game. For the HOME Menu, install the CIA it put in
-`SD:/cias/` with FBI (SD → cias → sms3ds.cia → Install CIA).
+It then puts on the card whatever is missing: the disc image, the texture pack and the bottom
+screen's maps (both made on your computer in seconds), the settings and the game. For the HOME
+Menu, install the CIA it put in `SD:/cias/` with FBI (SD → cias → sms3ds.cia → Install CIA).
+Please don't share that CIA: it carries art and music from your disc.
 
-### By hand: the Homebrew Launcher
+### By hand: the plain 3DS app
 
 Copy these to the SD card:
 
 ```
 SD:/sms/GMSE01.iso            your disc image
-SD:/3ds/sms3ds/sms3ds.3dsx    from sms3ds-<version>.zip
-SD:/sms/settings.txt          from the same zip (optional: without it the game writes its defaults)
+SD:/3ds/sms3ds/sms3ds.3dsx    the Plain 3DS app download
 ```
 
-Then start the game from the Homebrew Launcher.
+Then start the game from the Homebrew Launcher. It writes its default settings to
+`SD:/sms/settings.txt` at its first start; they can also be changed on the file select screen.
 
 ### The first start
 
-Either way, the first start prepares two things from your disc image, once each, with a screen
-showing the progress:
+The first start prepares whatever the setup app didn't, from your disc image, once each, with a
+screen showing the progress:
 
-- the texture pack, `SD:/sms/etc1/etc1.pak` (about 70 seconds; skipped if the setup app made it);
+- the texture pack, `SD:/sms/etc1/etc1.pak` (about 70 seconds);
 - the bottom screen's maps, `SD:/sms/maps/maps.pak` (about 5 minutes).
 
-Later starts go straight to the game, unless a file is deleted or a new version of the port needs a
-newer one. If the disc image is missing or isn't the USA release, the game says so and exits.
+With the setup app both are already there, unless your computer refused to run its tools (Windows'
+Smart App Control can block them); the game then makes them itself. Later starts go straight to the
+game, unless a file is deleted or a new version of the port needs a newer one. If the disc image is
+missing or isn't the USA release, the game says so and exits.
 
-### The HOME Menu without the setup app
-
-No `.cia` is published: its icon (the Shine Sprite), banner (the title logo) and banner sound (the
-first seconds of the title theme) come from your own disc. The builder zip makes it, in Python
-only (Python 3.8 or newer, nothing else to install):
-
-- Windows: double-click `Build SMS CIA.bat`, then choose your disc image.
-- macOS: double-click `Build SMS CIA.command` and drag your disc image into its window. The first
-  time, macOS refuses it as from an unidentified developer: right-click it and choose Open.
-- Linux: `python3 build_cia.py /path/to/GMSE01.iso`. The texture pack needs `texprep`, built from
-  this repository (`tools/texprep/main.cpp` says how); without it the game makes the pack itself.
-
-It writes `output/sms3ds.cia` and `output/sd-card/` (the files above, with the texture pack). Copy
-`sms3ds.cia` to `SD:/cias/` and install it with FBI. Please don't share the built `.cia`: it
-carries art and music from your disc.
+The HOME Menu's CIA is made only by the setup app: no `.cia` is published, because its icon (the
+Shine Sprite), banner (the title logo) and banner sound (the first seconds of the title theme) come
+from your own disc.
 
 ## Controls
 

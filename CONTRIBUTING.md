@@ -1,20 +1,14 @@
 # Contributing
 
-Thanks for helping with the port. This page is how to get a change from your fork into it.
+Thanks for helping with the port. The most useful help is a good bug report; this page says what
+one needs, and when a pull request is welcome.
 
 ## Before you start
 
-Open an issue (or comment on one) saying what you want to take on, so that two people don't build
-the same thing. Good places to start:
-
-- the bottom screen, which needs development: for example touch to skip cutscenes rather than
-  pressing A, and bringing over what chasem-dev's sms-pc-port does with its radar and the progress
-  tracking in its pause menu (today the bottom screen shows the port's status text);
-- CISO disc images, next to the plain `.iso`;
-- the GameCube's 4:3 picture as an option (the top screen is stretched now);
-- the final Bowser fight, which may need further testing;
-- the occasional boot stall in Azahar (only ever seen there, never on a console), for further
-  investigation by beta testers.
+- **Bugs:** open an issue (see [Reporting a bug](#reporting-a-bug)).
+- **Ideas for features:** welcome as issues too, as suggestions. Features are built by the
+  maintainers, so pull requests for features are not accepted (see [Pull requests](#pull-requests)).
+- **Fixing a bug yourself:** comment on its issue first, so that two people don't chase the same one.
 
 ## Building
 
@@ -71,10 +65,21 @@ land in `SD:/luma/dumps/arm11/`.
 
 ## Pull requests
 
-- One topic per pull request, described in plain words: what was wrong or missing, what changed,
-  and why it is correct.
-- Say what you tested: Azahar or which console, which stages, and for anything about speed the
-  frame times before and after.
+Pull requests are for **bug fixes only**. Pull requests that add or change features are not
+accepted and are closed without review; suggest the feature in an issue instead.
+
+Open a pull request only when you can describe all four of these exactly, in its description:
+
+1. **The bug:** what was wrong, linking its issue if there is one.
+2. **How to make it happen:** the steps, stage and episode, on which console or in Azahar, and how
+   often (every time, or one try in so many).
+3. **What your fix does:** what changed and why that is the cause, not only the symptom.
+4. **How you know it is fixed:** the same steps run again with the fix, where, and what happened;
+   for anything that may change speed, the frame times before and after on the same device.
+
+A pull request missing any of them is closed. Beyond that:
+
+- One fix per pull request.
 - Match the code around your change. Comments say why, not what. Where a change trades accuracy
   for speed, put it behind a setting rather than making it the default. The
   exception is a lossy optimization meant to go unnoticed by a player: it may be on by default only
@@ -85,12 +90,23 @@ land in `SD:/luma/dumps/arm11/`.
 - AI assistance is welcome, as long as you say so (a `Co-Authored-By:` line in the commit is
   enough) and the result is tested like any other change. See the README's AI disclosure.
 
-## Bugs
+## Reporting a bug
 
-Open an issue with: the console (New 3DS, New 3DS XL or New 2DS XL), the `.cia` or the `.3dsx`,
-where it happened (stage and episode) and what you saw, and attach `SD:/sms/log.txt` (or
-`log-prev.txt` if the game has been started again since), plus the newest crash dump if there is
-one.
+Search the open issues first: if yours is there, add what you know to it. A new issue must give the
+**game version**: the release you downloaded, as shown on its release page (for example
+SMS-3DS v0.2.0a), or the commit you built. Please also give as much of this as applies:
+
+1. **Stage or area:** the stage and episode (for example Bianco Hills, episode 1), or the menu or
+   movie, and roughly where in it.
+2. **How to make it happen:** the steps from starting the game, and whether it happens every time.
+3. **Screenshots or a video**, for anything you can see.
+4. **Logs and crash dumps:** `SD:/sms/log.txt` (or `log-prev.txt` if the game has been started
+   again since), and for a crash the newest dump in `SD:/luma/dumps/arm11/` (Azahar shows its own
+   crash report: paste that instead).
+
+Also say where you play: a New 3DS, New 3DS XL or New 2DS XL, or Azahar (and its version), and
+whether you start the `.3dsx` or the `.cia`. If you changed anything in `SD:/sms/settings.txt`,
+attach it too.
 
 ## Licence
 
