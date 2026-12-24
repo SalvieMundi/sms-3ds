@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How to contribute
+    url: https://github.com/SalvieMundi/sms-3ds/blob/master/CONTRIBUTING.md
+    about: What a bug report needs, and when a pull request is accepted.
