@@ -261,7 +261,11 @@ New 3DS (docs/audio-3ds.md).
 
 **Checked:** on a New 3DS through a nine-stage tour: no audible difference.
 
-## `far_move`, `cull_move`, `far_pose`, `cull_sound`, `cull_clock`, `cull_shadow` = on
+## `far_move`, `cull_move`, `far_pose`, `cull_sound`, `cull_clock`, `cull_shadow` (off)
+
+All six are off by default since Bianco Hills episode 1's Shine stopped high in the air on its way
+down with them on (console): skipped steps and clock ticks broke a scripted sequence, and none of
+them alone gained much. They remain as settings, each `on` to try it.
 
 **What changes:** actors (enemies, NPCs, map objects) more than 3000 units from Mario do less work
 in free play (decomp patch 3ds-0082):
