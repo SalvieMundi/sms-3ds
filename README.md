@@ -99,7 +99,10 @@ Install CIA. Please don't share the built `.cia`: it carries art and music from 
 ## Settings
 
 `SD:/sms/settings.txt` is read at start, and each setting there has a comment saying what it does.
-The ones a player may want:
+The controls' settings (the gyroscope, inverting, the sticks' sensitivity and dead zones) can also be
+set in the game: on the file select screen, the bottom screen shows them, worked by touch, and its
+SAVE button puts them in use and writes them to `settings.txt` (with the HUD on the bottom screen,
+the default). The ones a player may want:
 
 - `audio_thread = core2`: JAudio on its own core (the release's).
 - `texture_16bit`: `cmpr` (the default) keeps every texture's colours exact but the compressed
@@ -134,8 +137,8 @@ The ones a player may want:
   `512x256`; fewer is less GPU work but less detail.
 - `r_press`: `hard` or `soft`, R's press.
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
-- `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
-  Mario drifts.
+- `stick_deadzone`, `cstick_deadzone`: how far the Circle Pad and the C-stick must move before
+  they count (15 of about 156 each); raise them if Mario drifts or the camera creeps.
 - `stick_sensitivity`, `cstick_sensitivity`: how sensitive the Circle Pad and the C-stick are, 0 to
   100 (default 50 for the Circle Pad, 70 for the C-stick). Higher: a small push counts for more
   (100: any push is a full one). Lower: more travel before Mario runs (0: only a full push counts).
@@ -152,12 +155,18 @@ The ones a player may want:
   flyover, say) has been seen already and hitches less.
 - `touch_fludd`: `on` (the default) or `off`: tapping FLUDD's tank on the bottom screen switches
   nozzles, as X does (with the HUD on the bottom screen).
+- `touch_screen`: `on` (the default) or `off`: off leaves the bottom screen dark in the stages, with
+  its backlight off: no map, no HUD there (it is drawn on the top screen, as on the GameCube) and no
+  touch, for a little speed. The title and the file select keep the bottom screen, so the settings
+  panel can turn it back on. Also in the panel, as Touch Screen.
 - `health_meter`: `always` (the default) or `hurt`: the health meter stays in its corner the whole
   time, or shows only while Mario is hurt, as on the GameCube (with the HUD on the bottom screen).
 - `gyro`: `on` (the default) or `off`: aiming with the gyroscope in first person and with R held,
   turning the console turns the aim.
 - `gyro_sensitivity_h`, `gyro_sensitivity_v`: how far the aim turns for each degree the console
   turns, side to side (0.7 by default) and up and down (0.67); 1.0 is one to one.
+- `gyro_deadzone`: turns slower than this, in degrees a second (1.0 by default), count as the
+  console held still; raise it if the aim creeps, lower it for finer aiming.
 - `stereo`: `on` (the default) or `off`: stereoscopic 3D with the 3D slider (experimental). Each
   frame is drawn twice, so 3D runs slower, and effects that paste a copy of the screen (the heat
   haze, the distance blur) are left out while the slider is up.

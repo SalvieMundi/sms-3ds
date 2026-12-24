@@ -12276,11 +12276,15 @@ extern "C" void GX3DS_SetHudScreen(int bottom) {
 	s_hudBottom = bottom != 0;
 	pica_set_hud_bottom(s_hudBottom);
 }
-extern "C" int SMS3DS_HudAlways(void) { return s_hudBottom; }  // decomp patch 3ds-0038: the HUD always shown
+// settings.txt touch_screen = off, in a stage (main.cpp): the HUD back on the top screen as the game drew
+// it, nothing on the bottom one. On the game thread, as are the HUD's calls below.
+static bool s_bottomOff;
+extern "C" void GX3DS_SetBottomOff(int off) { s_bottomOff = off != 0; }
+extern "C" int SMS3DS_HudAlways(void) { return s_hudBottom && !s_bottomOff; }  // decomp patch 3ds-0038: the HUD always shown
 // The mode byte goes through the stream as is: pica_bottom_pass lists them (the HUD redrawn only
 // where it changed: TGCConsole2's SMS3DS_DrawHud, decomp patch 3ds-0038).
 extern "C" void SMS3DS_HudScreen(int mode) {
-	if (s_hudBottom) GXPC_StreamScreen(uint8_t(mode));
+	if (s_hudBottom && !s_bottomOff) GXPC_StreamScreen(uint8_t(mode));
 }
 // The rectangles those modes use (read by the render side when it gets to them: a ring of 16), and
 // whether the picture was cleared since (a frame without the HUD).
@@ -12297,7 +12301,7 @@ extern "C" void GX3DS_SetHudRedraw(int always) {
 // (and all of it while the stage's map is under it: the map moves under the HUD, mapview_3ds.cpp)
 extern "C" int SMS3DS_MapShown(void);
 // (with a map under the HUD: only in its own layer, pica_set_hud_layer; without the layer, whole each frame)
-extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_hudRedrawAlways && (!SMS3DS_MapShown() || pica_hud_layer()); }
+extern "C" int SMS3DS_HudRedrawChanges(void) { return s_hudBottom && !s_bottomOff && !s_hudRedrawAlways && (!SMS3DS_MapShown() || pica_hud_layer()); }
 // kStreamOpStageClear (GX3DS_StageClear): the game has freed the stage it leaves and has yet to load
 // the next. Everything the renderer kept for the stage left behind goes here, in one step: the
 // display-list cache, the batch's heap buffers and the resident vertex pages (after the render thread

@@ -48,9 +48,10 @@ extern volatile int pad3ds_soft_r;
 // ZR as the other press from R (settings.txt zr_press = opposite: hard while R is soft), else always
 // the soft one (main.cpp reads it at start).
 extern volatile int pad3ds_zr_opposite;
-// The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
-// 15 unless it says otherwise): within it a stick reads centred.
-extern volatile int pad3ds_stick_deadzone;
+// The sticks' dead zones, in their raw units of about 156 to the edge (settings.txt stick_deadzone
+// for the Circle Pad, cstick_deadzone for the C-stick; 15 unless it says otherwise): within it a
+// stick reads centred.
+extern volatile int pad3ds_stick_deadzone, pad3ds_cstick_deadzone;
 // The flips settings.txt invert_camera (the C-stick camera, #121) and invert_aim (the Circle Pad
 // while it aims, #189) ask for, on top of the game's own directions: bit 1 across, bit 2 up and
 // down. 0 by default: the game as on the GameCube (its camera inverted across, its aiming up and
@@ -70,6 +71,9 @@ extern volatile uint32_t pad3ds_touch_buttons;
 // PADRead takes it once a frame into sms3ds_gyro_yaw / sms3ds_gyro_pitch for the game's aim code.
 extern volatile int pad3ds_gyro;
 extern volatile float pad3ds_gyro_sensitivity_h, pad3ds_gyro_sensitivity_v;
+// Turns slower than this, in degrees a second, read as still (settings.txt gyro_deadzone; 1.0): the
+// sensor's noise left over once its resting offset is taken off.
+extern volatile float pad3ds_gyro_deadzone;
 void pad3ds_gyro_take(float* yawDeg, float* pitchDeg);
 // Set by the main thread when quitting: the game thread stops at its next PADRead.
 extern volatile int pad3ds_quit;

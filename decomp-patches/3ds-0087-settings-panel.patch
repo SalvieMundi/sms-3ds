@@ -1,0 +1,558 @@
+--- a/src/GC2D/CardLoad.cpp
++++ b/src/GC2D/CardLoad.cpp
+@@ -21,6 +21,10 @@
+ #include <MoveBG/MapObjOption.hpp>
+ #include <Player/Mario.hpp>
+ #include <Camera/CameraOption.hpp>
++#ifdef __3DS__
++#include <JSystem/J2D/J2DPrint.hpp>
++#include <JSystem/JUtility/JUTResFont.hpp>
++#endif
+ 
+ // rogue includes needed for matching sinit & bss
+ #include <MSound/MSSetSound.hpp>
+@@ -185,12 +189,534 @@
+ // temporary region is short (buffer and local_90 sit adjacent in both);
+ // callee-saved GPRs are colored one off in most loops. Function-scope loop
+ // counters are worse.
++#ifdef __3DS__
++// 3DS port (decomp patch 3ds-0087, #143): the port's settings on the bottom screen while the file select
++// is up, worked by touch (the file select has every button). The backdrop is the Shine select's
++// colour gradient (TSelectGrad), the heading the game's big letters, the entries in its font, numbers
++// in its coin digits, arrows its message cursor's shape (made smooth here), on/off its YES and NO, and SAVE its pause menu's.
++// main.cpp keeps the entries and their values (SMS3DS_Panel*) and the stylus (SMS3DS_TouchNow).
++// Drawn in bottom-screen pixels (320x240) through a 2D port of its own: the bottom screen shows the
++// GameCube frame's 600x448 from 16 rows down of its 480 (the area the game's 2D screens fill, as
++// TSelectGrad's quad), so the port is 600x480 and a pixel 600/320 x 448/240 of its units, 16 down.
++extern "C" int SMS3DS_HudAlways(void);
++extern "C" void SMS3DS_HudScreen(int mode);
++extern "C" u32 VIGetRetraceCount(void);
++extern "C" int SMS3DS_TouchNow(int* x, int* y);
++extern "C" int SMS3DS_PanelCount(void);
++extern "C" const char* SMS3DS_PanelLabel(int i);
++extern "C" void SMS3DS_PanelRange(int i, int* kind, int* lo, int* hi);
++extern "C" int SMS3DS_PanelGet(int i);
++extern "C" void SMS3DS_PanelSet(int i, int v);
++extern "C" const char* SMS3DS_PanelText(int i, int v);
++extern "C" int SMS3DS_PanelChanged(void);
++extern "C" int SMS3DS_PanelSave(void);
++extern "C" void SMS3DS_PanelBegin(void);
++extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes);
++
++namespace {
++enum {
++	kHeadBot = 34, kListTop = 34, kListBot = 202, kRowH = 44,  // pixels
++	kFadeRetraces = 15,                                          // a quarter of a second each way
++	kBarX0 = 38, kBarX1 = 208,                                   // a number's slider
++	kRowX1 = 298,                                                // the rows' right edge
++	kTrackX0 = 304, kTrackX1 = 314, kTrackY0 = kListTop + 4, kTrackY1 = kListBot - 4,  // the scroll bar
++};
++static inline int ux(int px) { return px * 600 / 320; }
++static inline int uh(int py) { return py * 448 / 240; }  // a height
++static inline int uy(int py) { return 16 + uh(py); }   // a row
++// (exact, for pictures: texels on whole pixels)
++static inline f32 fx(int px) { return px * (600.0f / 320.0f); }
++static inline f32 fy(int py) { return 16.0f + py * (448.0f / 240.0f); }
++
++// (JUTTextures drawn here: this decomp's J2DPicture(const ResTIMG*) is an empty stub)
++struct Pictures {
++	JUTTexture* glyph[11];  // "3DS SETTINGS" less its space
++	JUTTexture* digit[10];
++	JUTTexture *cursor, *yes, *no, *save;
++	bool made, missing;
++};
++static Pictures s_pic;
++static u8 s_shown;        // the fade, 0 to 255
++static u32 s_fadeAt;      // the retrace count it was last stepped at
++static float s_scroll;    // pixels the list is scrolled
++// the stylus: 0 up, 1 down in the list deciding, 2 scrolling, 3 a slider, 4 an arrow held, 5 on SAVE,
++// 6 used (nothing more until lifted), 7 the scroll bar
++static int s_touch, s_touchRow, s_touchX0, s_touchY0, s_lastY, s_held, s_dir;
++// the backdrop's colours (as TSelectGrad's own, which starts the same)
++static u8 s_tl[3] = {255, 0, 0}, s_br[3] = {255, 255, 0};
++static s32 s_cycle[3] = {2, 0, 4};
++
++static JUTTexture* picture(const char* name, bool fullSize = false)
++{
++	char path[48];
++	snprintf(path, sizeof path, "/game_6/timg/%s.bti", name);
++	const ResTIMG* t = (const ResTIMG*)JKRGetResource(path);
++	if (!t) {
++		s_pic.missing = true;
++		return nullptr;
++	}
++	// Drawn near their own size (the arrows, SAVE): kept at full size and format, as the
++	// fonts are, where the port would halve them and store them in 16 bits (hud_textures).
++	if (fullSize)
++		GX3DS_FontSheets((const u8*)t + (t->imageDataOffset ? t->imageDataOffset : 0x20),
++		                 GXGetTexBufferSize(t->width, t->height, (GXTexFmt)t->format, GX_FALSE, 0));
++	return new JUTTexture(t);
++}
++
++// The arrows: the message cursor's white triangle, made here smooth (the game's is 20 texels with a
++// one-texel soft edge, which on the bottom screen shows as steps): 32x32 IA8, each texel's alpha the
++// share of a 4x4 grid of points inside the triangle, pointing left; drawn at 16x16, two texels to a
++// pixel, bilinear.
++enum { kArrowTex = 32 };
++static struct {
++	ResTIMG head;
++	u8 texels[kArrowTex * kArrowTex * 2];
++} s_arrow __attribute__((aligned(32)));
++static JUTTexture* makeArrow()
++{
++	// the tip, and the base's x and its ends, in the texture's 0 to 1
++	const float tipX = 0.12f, baseX = 0.84f, y0 = 0.04f, y1 = 0.96f;
++	for (int y = 0; y < kArrowTex; y++)
++		for (int x = 0; x < kArrowTex; x++) {
++			int in = 0;
++			for (int sy = 0; sy < 4; sy++)
++				for (int sx = 0; sx < 4; sx++) {
++					const float u = (x + (sx + 0.5f) / 4) / kArrowTex, v = (y + (sy + 0.5f) / 4) / kArrowTex;
++					const float half = (u - tipX) / (baseX - tipX) * (y1 - y0) * 0.5f;  // the half height at u
++					in += u >= tipX && u <= baseX && v >= 0.5f - half && v <= 0.5f + half;
++				}
++			// IA8 in 4x4 texel tiles: alpha, then intensity
++			const int tile = (y / 4) * (kArrowTex / 4) + x / 4, i = tile * 16 + (y % 4) * 4 + x % 4;
++			s_arrow.texels[i * 2] = (u8)(in * 255 / 16);
++			s_arrow.texels[i * 2 + 1] = 255;
++		}
++	memset(&s_arrow.head, 0, sizeof s_arrow.head);
++	s_arrow.head.format = GX_TF_IA8;
++	s_arrow.head.alphaEnabled = 1;
++	s_arrow.head.width = s_arrow.head.height = kArrowTex;
++	s_arrow.head.minFilter = s_arrow.head.magFilter = GX_LINEAR;
++	s_arrow.head.imageDataOffset = sizeof s_arrow.head;
++	DCStoreRange(&s_arrow, sizeof s_arrow);
++	GX3DS_FontSheets(s_arrow.texels, sizeof s_arrow.texels);  // (kept at full size, as SAVE)
++	return new JUTTexture(&s_arrow.head);
++}
++
++static void makePictures()
++{
++	static const char* const kGlyphs[11] = {"coin_number_3", "big_tx_d", "big_tx_s", "big_tx_s", "big_tx_e",
++	                                        "big_tx_t", "big_tx_t", "big_tx_i", "big_tx_n", "big_tx_g", "big_tx_s"};
++	for (int i = 0; i < 11; i++) s_pic.glyph[i] = picture(kGlyphs[i]);
++	char name[24];
++	for (int i = 0; i < 10; i++) {
++		snprintf(name, sizeof name, "coin_number_%d", i);
++		s_pic.digit[i] = picture(name);
++	}
++	s_pic.cursor = makeArrow();
++	s_pic.yes = picture("select_yes");
++	s_pic.no = picture("select_no");
++	s_pic.save = picture("pause_tx_2", true);
++	s_pic.made = true;
++}
++
++// TSelectGrad::perform's colour steps (SelectMenu.cpp), on the panel's own colours.
++static void animateBackdrop()
++{
++	bool next = false;
++	for (int i = 0; i < 3; i++) {
++		int v = s_br[i];
++		if (s_cycle[i] == 0 && (v += 2) > 255) v = 255, next = true;
++		if (s_cycle[i] == 3 && (v -= 2) < 0) v = 0, next = true;
++		s_br[i] = (u8)v;
++		int c = s_cycle[i] - 1;
++		if (c < 0) c = 5;
++		int w = s_tl[i];
++		if (c == 0 && (w += 2) > 255) w = 255;
++		if (c == 3 && (w -= 2) < 0) w = 0;
++		s_tl[i] = (u8)w;
++	}
++	if (next)
++		for (int i = 0; i < 3; i++)
++			if (++s_cycle[i] >= 6) s_cycle[i] = 0;
++}
++
++static void colourQuadsBegin(int quads)
++{
++	Mtx m;
++	PSMTXIdentity(m);
++	GXLoadPosMtxImm(m, GX_PNMTX0);
++	GXSetCurrentMtx(GX_PNMTX0);
++	GXSetNumTexGens(0);
++	GXSetNumTevStages(1);
++	GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
++	GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
++	GXSetNumChans(1);
++	GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
++	GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
++	GXClearVtxDesc();
++	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++	GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
++	GXBegin(GX_QUADS, GX_VTXFMT1, quads * 4);
++}
++static inline void colourVertex(int px, int py, u32 rgba)
++{
++	GXPosition3f32(fx(px), fy(py), 0.0f);
++	GXColor1u32(rgba);
++}
++static void colourRect(int x0, int y0, int x1, int y1, u32 rgba)
++{
++	colourQuadsBegin(1);
++	colourVertex(x0, y0, rgba);
++	colourVertex(x1, y0, rgba);
++	colourVertex(x1, y1, rgba);
++	colourVertex(x0, y1, rgba);
++	GXEnd();
++}
++
++// The backdrop between two rows of pixels, in 8-pixel bands, each corner's colour worked out from the
++// gradient's four (as SelectGradDraw's quad: top left, the middle at the other two, bottom right). The
++// bands land on the same pixels each time, so a part drawn again over the list matches the rest.
++static u32 gradAt(int px, int py)
++{
++	const float u = px / 320.0f, v = py / 240.0f;
++	u32 c = 0xFF;
++	for (int i = 0; i < 3; i++) {
++		const float mid = (s_tl[i] + s_br[i]) * 0.5f;
++		const float top = s_tl[i] + (mid - s_tl[i]) * u, bot = mid + (s_br[i] - mid) * u;
++		c |= (u32)(top + (bot - top) * v + 0.5f) << (24 - 8 * i);
++	}
++	return c;
++}
++static void drawBackdrop(int py0, int py1)
++{
++	const int b0 = py0 / 8, b1 = (py1 + 7) / 8;
++	colourQuadsBegin(b1 - b0);
++	for (int b = b0; b < b1; b++) {
++		const int y0 = b * 8, y1 = b * 8 + 8;
++		colourVertex(0, y0, gradAt(0, y0));
++		colourVertex(320, y0, gradAt(320, y0));
++		colourVertex(320, y1, gradAt(320, y1));
++		colourVertex(0, y1, gradAt(0, y1));
++	}
++	GXEnd();
++}
++
++// A picture over a rectangle, its colour times grey and its alpha times alpha. turn: a quarter turn
++// (a picture pointing down then points left), flip: mirrored across (the left arrow then points right).
++static void drawPicture(JUTTexture* p, int px, int py, int pw, int ph, u8 alpha, bool flip = false, bool turn = false,
++                        u8 grey = 255)
++{
++	if (!p) return;
++	p->load(GX_TEXMAP0);
++	Mtx m;
++	PSMTXIdentity(m);
++	GXLoadPosMtxImm(m, GX_PNMTX0);
++	GXSetCurrentMtx(GX_PNMTX0);
++	GXSetNumChans(1);
++	GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
++	GXSetNumTexGens(1);
++	GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
++	GXSetNumTevStages(1);
++	GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
++	GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
++	GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
++	GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO);
++	GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
++	GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
++	GXClearVtxDesc();
++	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
++	GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
++	GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
++	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
++	const u32 c = (u32)grey << 24 | (u32)grey << 16 | (u32)grey << 8 | alpha;
++	// the texture's corners at the quad's top left, top right, bottom right, bottom left
++	f32 s[4] = {0, 1, 1, 0}, t[4] = {0, 0, 1, 1};
++	if (turn) {  // a quarter turn: the screen's top edge shows the texture's left column, bottom to top
++		const f32 ts[4] = {0, 0, 1, 1}, tt[4] = {1, 0, 0, 1};
++		for (int i = 0; i < 4; i++) s[i] = ts[i], t[i] = tt[i];
++	}
++	const f32 x0 = fx(px), x1 = fx(px + pw), y0 = fy(py), y1 = fy(py + ph);
++	const f32 xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
++	int order[4] = {0, 1, 2, 3};
++	if (flip) order[0] = 1, order[1] = 0, order[2] = 3, order[3] = 2;  // each corner takes its mirror's texel
++	GXBegin(GX_QUADS, GX_VTXFMT1, 4);
++	for (int i = 0; i < 4; i++) {
++		GXPosition3f32(xs[i], ys[i], 0.0f);
++		GXColor1u32(c);
++		GXTexCoord2f32(s[order[i]], t[order[i]]);
++	}
++	GXEnd();
++}
++
++// Text in the game's font at three quarters of its size (15 pixels from its 20-texel cells). Its filter
++// is bilinear without smaller levels, which smaller than this starts skipping texels: the strokes come
++// out uneven (0.6 of it was rough).
++static void textSize(J2DPrint& t)
++{
++	const int w = gpSystemFont->getWidth() * 3 * 600 / (4 * 320), h = gpSystemFont->getHeight() * 3 * 448 / (4 * 240);
++	t.setFontSize(w, h);
++	t.unk34 = w, t.unk38 = h;
++}
++static int textWidth(const char* str)
++{
++	J2DPrint t(gpSystemFont, 0, -0x80000000, JUtility::TColor(255, 255, 255, 255), JUtility::TColor(255, 255, 255, 255));
++	textSize(t);
++	return (int)t.getWidth(str) * 320 / 600;
++}
++static void drawText(J2DOrthoGraph& graph, const char* str, int x, int y, u8 alpha)
++{
++	graph.setup2D();
++	const JUtility::TColor white(255, 255, 255, alpha);
++	J2DPrint t(gpSystemFont, 0, -0x80000000, white, white);
++	textSize(t);
++	t.initiate();
++	t.print(ux(x), uy(y) + gpSystemFont->getAscent() * 3 * 448 / (4 * 240), str);
++}
++
++static void drawNumber(int v, int xRight, int y, int h)
++{
++	char buf[8];
++	const int n = snprintf(buf, sizeof buf, "%d", v);
++	const int w = h * 3 / 4;  // the digits overlap a little, as the game sets them
++	for (int i = 0; i < n; i++) drawPicture(s_pic.digit[buf[i] - '0'], xRight - (n - i) * w - (h - w), y, h, h, 255);
++}
++
++static int rowTop(int r) { return kListTop + 4 + r * kRowH - (int)s_scroll; }
++static int maxScroll()
++{
++	const int content = SMS3DS_PanelCount() * kRowH + 8, shown = kListBot - kListTop;
++	return content > shown ? content - shown : 0;
++}
++
++// One step of an entry (the arrows): numbers by one, names round.
++static void stepEntry(int i, int dir)
++{
++	int kind, lo, hi;
++	SMS3DS_PanelRange(i, &kind, &lo, &hi);
++	int v = SMS3DS_PanelGet(i) + dir;
++	if (kind != 1) v = v < lo ? hi : v > hi ? lo : v;
++	if (v < lo || v > hi) return;
++	SMS3DS_PanelSet(i, v);
++	SMSGetMSound()->startSoundSystemSE(MSD_SE_SY_CURSOR, 0, nullptr, 0);
++}
++
++static void sliderTo(int i, int px)
++{
++	int kind, lo, hi;
++	SMS3DS_PanelRange(i, &kind, &lo, &hi);
++	const float t = (float)(px - kBarX0) / (float)(kBarX1 - kBarX0);
++	int v = lo + (int)(t * (hi - lo) + 0.5f);
++	v = v < lo ? lo : v > hi ? hi : v;
++	if (v != SMS3DS_PanelGet(i)) SMS3DS_PanelSet(i, v);
++}
++
++// The scroll bar's thumb: its length the share of the list shown, centred where the stylus is.
++static int thumbLength()
++{
++	const int track = kTrackY1 - kTrackY0, m = maxScroll();
++	const int len = track * (kListBot - kListTop) / (kListBot - kListTop + m);
++	return len < 16 ? 16 : len;
++}
++static void scrollTo(int y)
++{
++	const int m = maxScroll(), len = thumbLength(), travel = kTrackY1 - kTrackY0 - len;
++	if (!m || travel <= 0) return;
++	const float t = (float)(y - kTrackY0 - len / 2) / (float)travel;
++	s_scroll = (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t) * (float)m;
++}
++
++// The stylus, once a game frame.
++static void touch()
++{
++	int x, y;
++	const bool down = SMS3DS_TouchNow(&x, &y);
++	if (!down) {
++		if (s_touch == 5 && s_touchY0 >= kListBot && SMS3DS_PanelChanged() && SMS3DS_PanelSave())
++			SMSGetMSound()->startSoundSystemSE(MSD_SE_SY_DECIDE, 0, nullptr, 0);
++		if (s_touch == 1) {  // a tap: on/off chosen where it landed
++			int kind, lo, hi;
++			SMS3DS_PanelRange(s_touchRow, &kind, &lo, &hi);
++			const int r0 = rowTop(s_touchRow);
++			if (kind == 0 && s_lastY >= r0 + 16) {
++				const int v = s_touchX0 >= 232 && s_touchX0 < kRowX1 ? 0 : s_touchX0 >= 160 && s_touchX0 < 232 ? 1 : -1;
++				if (v >= 0 && v != SMS3DS_PanelGet(s_touchRow)) {
++					SMS3DS_PanelSet(s_touchRow, v);
++					SMSGetMSound()->startSoundSystemSE(MSD_SE_SY_CURSOR, 0, nullptr, 0);
++				}
++			}
++		}
++		s_touch = 0;
++		return;
++	}
++	if (s_touch == 0) {  // just down
++		s_touchX0 = x, s_touchY0 = s_lastY = y, s_touch = 6, s_held = 0;
++		if (y >= kListBot) {
++			if (x >= 120 && x < 200) s_touch = 5;
++			return;
++		}
++		if (y < kListTop) return;
++		if (x >= kRowX1 + 2) {  // the scroll bar: its thumb follows the stylus
++			s_touch = 7;
++			scrollTo(y);
++			return;
++		}
++		const int r = (y - kListTop - 4 + (int)s_scroll) / kRowH;
++		if (r < 0 || r >= SMS3DS_PanelCount()) {
++			s_touch = 1, s_touchRow = 0;
++			return;
++		}
++		s_touchRow = r, s_touch = 1;
++		int kind, lo, hi;
++		SMS3DS_PanelRange(r, &kind, &lo, &hi);
++		if (y >= rowTop(r) + 16) {  // the entry's control line
++			const bool left = x < 36, right = kind == 1 ? (x >= 210 && x < 238) : (x >= kRowX1 - 30 && x < kRowX1);
++			if (kind != 0 && (left || right)) {
++				s_touch = 4, s_dir = left ? -1 : 1;
++				stepEntry(r, s_dir);
++			} else if (kind == 1 && x >= kBarX0 - 4 && x < kBarX1 + 4) {
++				s_touch = 3;
++				sliderTo(r, x);
++			}
++		}
++		return;
++	}
++	if (s_touch == 1 && (y - s_touchY0 > 5 || s_touchY0 - y > 5)) s_touch = 2;
++	if (s_touch == 2) {
++		s_scroll -= (float)(y - s_lastY);
++		const float m = (float)maxScroll();
++		s_scroll = s_scroll < 0.0f ? 0.0f : s_scroll > m ? m : s_scroll;
++	} else if (s_touch == 3) {
++		sliderTo(s_touchRow, x);
++	} else if (s_touch == 7) {
++		scrollTo(y);
++	} else if (s_touch == 4) {  // held: again after a third of a second, then every other frame
++		if (++s_held > 10 && (s_held & 1)) stepEntry(s_touchRow, s_dir);
++	}
++	s_lastY = y;
++}
++
++static void drawRow(J2DOrthoGraph& graph, int i, int top)
++{
++	int kind, lo, hi;
++	SMS3DS_PanelRange(i, &kind, &lo, &hi);
++	const int v = SMS3DS_PanelGet(i);
++	colourRect(6, top + 1, kRowX1, top + kRowH - 3, 0x00000060);
++	drawText(graph, SMS3DS_PanelLabel(i), 12, top + 2, 255);
++	const int cy = top + 20, ch = 18;
++	graph.setup2D();
++	if (kind == 0) {
++		drawPicture(s_pic.yes, 166, cy, 58 * ch / 26, ch, v ? 255 : 150, false, false, v ? 255 : 110);
++		drawPicture(s_pic.no, 240, cy, 40 * ch / 26, ch, v ? 150 : 255, false, false, v ? 110 : 255);
++		return;
++	}
++	drawPicture(s_pic.cursor, 12, cy + 1, 16, 16, 255);
++	if (kind == 1) {
++		drawPicture(s_pic.cursor, 214, cy + 1, 16, 16, 255, true);
++		const int bx = kBarX0 + (int)((float)(v - lo) / (float)(hi - lo) * (kBarX1 - kBarX0) + 0.5f);
++		colourRect(kBarX0, cy + 7, kBarX1, cy + 11, 0xFFFFFF80);
++		colourRect(kBarX0, cy + 7, bx, cy + 11, 0xFFE040FF);
++		colourRect(bx - 3, cy + 2, bx + 3, cy + 16, 0xFFFFFFFF);
++		graph.setup2D();
++		drawNumber(v, 293, cy - 1, 20);
++	} else {
++		drawPicture(s_pic.cursor, kRowX1 - 22, cy + 1, 16, 16, 255, true);
++		const char* name = SMS3DS_PanelText(i, v);
++		drawText(graph, name, (kRowX1 + 6) / 2 - textWidth(name) / 2, cy, 255);
++	}
++}
++
++static void drawHeading()
++{
++	// "3DS SETTINGS": the coin 3, then big letters, 24 pixels tall on a 19-pixel pitch, a gap for the space
++	const int h = 24, pitch = 19, gap = 9, w = 11 * pitch + gap + (h - pitch);
++	int x = (320 - w) / 2;
++	for (int i = 0; i < 11; i++) {
++		drawPicture(s_pic.glyph[i], x, 5, h, h, 255);
++		x += pitch + (i == 2 ? gap : 0);
++	}
++}
++}  // namespace
++
++static void sms3dsPanelReset()
++{
++	// (a new file select: its pictures are made afresh in its own heap)
++	memset(&s_pic, 0, sizeof s_pic);
++	s_shown = 0, s_touch = 0, s_scroll = 0.0f;
++	s_fadeAt = VIGetRetraceCount();
++}
++
++static void sms3dsPanel(TCardLoad* cl, JDrama::TGraphics* graphics)
++{
++	if (!SMS3DS_HudAlways()) return;
++	// Up from the camera's move to the file select (8) on, its scores and the game's options (part of
++	// the same scene) included; down for the title (3, 9, 10) and once a file is picked (28, 29: the
++	// stage it opens loads next).
++	const int st = cl->unk14;
++	const bool up = st != 3 && st != 9 && st != 10 && cl->unk1C != PROGRESS_UNK28 && cl->unk1C != PROGRESS_UNK29;
++	const u32 now = VIGetRetraceCount();
++	const int steps = (int)(now - s_fadeAt);
++	s_fadeAt = now;
++	int shown = s_shown + (up ? 1 : -1) * steps * 255 / kFadeRetraces;
++	shown = shown < 0 ? 0 : shown > 255 ? 255 : shown;
++	const bool wasShown = s_shown != 0;
++	s_shown = (u8)shown;
++	if (!s_shown && !wasShown) {
++		s_touch = 0;
++		return;
++	}
++	if (!wasShown) SMS3DS_PanelBegin();  // (fading in: the values in use, any left unsaved dropped)
++	if (!s_pic.made) makePictures();
++	if (s_pic.missing) return;
++	animateBackdrop();
++	if (up && s_shown == 255) touch();
++	else s_touch = 0;
++
++	J2DOrthoGraph graph(0, 0, 600, 480);
++	const JDrama::TRect scissor = graphics->getScissor();
++	SMS3DS_HudScreen(1);
++	graph.setup2D();
++	drawBackdrop(0, 240);
++	const int n = SMS3DS_PanelCount();
++	for (int i = 0; i < n; i++) {
++		const int top = rowTop(i);
++		if (top + kRowH > kListTop && top < kListBot) drawRow(graph, i, top);
++	}
++	graph.setup2D();
++	drawBackdrop(0, kHeadBot);  // over the rows scrolled past the list's edges
++	drawBackdrop(kListBot, 240);
++	graph.setup2D();
++	drawHeading();
++	if (const int m = maxScroll()) {
++		const int len = thumbLength(), y0 = kTrackY0 + (int)(s_scroll / (float)m * (float)(kTrackY1 - kTrackY0 - len));
++		colourRect(kTrackX0, kTrackY0, kTrackX1, kTrackY1, 0x00000060);
++		colourRect(kTrackX0 + 1, y0, kTrackX1 - 1, y0 + len, s_touch == 7 ? 0xFFE040FF : 0xFFFFFFE0);
++	}
++	const bool changed = SMS3DS_PanelChanged() != 0;
++	colourRect(118, 206, 202, 234, changed ? 0x00000090 : 0x00000050);
++	graph.setup2D();
++	drawPicture(s_pic.save, 160 - 30, 208, 60, 24, changed ? 255 : 150, false, false, changed ? 255 : 110);
++	if (s_shown < 255) {  // the fade: from and to black
++		graph.setup2D();
++		colourRect(0, 0, 320, 240, (u32)(255 - s_shown));
++	}
++	SMS3DS_HudScreen(0);
++	graph.setup2D();
++	graphics->setScissor(scissor);
++}
++#endif
++
+ void TCardLoad::load(JSUMemoryInputStream& stream)
+ {
+ 	JDrama::TViewObj::load(stream);
+ 
+ 	if (gpMarDirector->getCurrentMap() != 15)
+ 		return;
++#ifdef __3DS__
++	sms3dsPanelReset();
++#endif
+ 
+ 	JKRArchive* optionVolume = (JKRArchive*)JKRFileLoader::getVolume("option");
+ 
+@@ -954,6 +1480,9 @@
+ 		}
+ 
+ 		graphics->setScissor(rect);
++#ifdef __3DS__
++		sms3dsPanel(this, graphics);
++#endif
+ 	}
+ }
+ 

@@ -6,10 +6,10 @@
 
 /* A stick on the GameCube's scale (the Circle Pad and the C-stick report about -156..156, the
  * GameCube's stick about -72..72), with a dead zone: a pad that doesn't rest exactly at the centre
- * read as a slight push, and Mario drifted (issue #1). Within pad3ds_stick_deadzone of the centre
- * it reads centred; past it the rest of the travel is spread over the whole range, so all the way
+ * read as a slight push, and Mario drifted (issue #1). Within the dead zone of the centre (the
+ * Circle Pad's pad3ds_stick_deadzone, the C-stick's pad3ds_cstick_deadzone) it reads centred; past it the rest of the travel is spread over the whole range, so all the way
  * still reads all the way. Measured as a radius, so that diagonals keep their direction. */
-volatile int pad3ds_stick_deadzone = 15;
+volatile int pad3ds_stick_deadzone = 15, pad3ds_cstick_deadzone = 15;
 volatile int pad3ds_invert_camera, pad3ds_invert_aim;
 volatile int pad3ds_aiming;
 volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 70;
@@ -18,9 +18,9 @@ volatile int pad3ds_stick_sensitivity = 50, pad3ds_cstick_sensitivity = 70;
  * the dead zone, 0 to 1, is raised to (100 - s) / s * 7/3: 100 reads any push as a full one (Mario
  * runs at once), 0 only a stick pushed all the way, 70 is linear (the port's response before this
  * setting, too sensitive on hardware), and 50, the default, needs more travel before Mario runs. */
-static void scale_stick(int dx, int dy, int8_t* ox, int8_t* oy, int sensitivity)
+static void scale_stick(int dx, int dy, int8_t* ox, int8_t* oy, int sensitivity, int deadzone)
 {
-	const float full = 156.0f, dz = (float)pad3ds_stick_deadzone;
+	const float full = 156.0f, dz = (float)deadzone;
 	const float r = sqrtf((float)(dx * dx + dy * dy));
 	*ox = *oy = 0;
 	if (r <= dz || r <= 0.0f) return;
@@ -69,12 +69,12 @@ static void read_now(Pad3DSStatus* out)
 
 	circlePosition cp;
 	hidCircleRead(&cp);
-	scale_stick(cp.dx, cp.dy, &out->stickX, &out->stickY, pad3ds_stick_sensitivity);
+	scale_stick(cp.dx, cp.dy, &out->stickX, &out->stickY, pad3ds_stick_sensitivity, pad3ds_stick_deadzone);
 
 	circlePosition cs;
 	irrstScanInput();
 	irrstCstickRead(&cs);   // New 3DS C-stick (needs irrstInit)
-	scale_stick(cs.dx, cs.dy, &out->substickX, &out->substickY, pad3ds_cstick_sensitivity);
+	scale_stick(cs.dx, cs.dy, &out->substickX, &out->substickY, pad3ds_cstick_sensitivity, pad3ds_cstick_deadzone);
 
 	/* settings.txt invert_camera (#121) flips the C-stick, which turns the camera; invert_aim (#189)
 	 * flips the Circle Pad while it aims (R held with the spray nozzle, the first-person view,
@@ -149,6 +149,7 @@ volatile int pad3ds_parked;
 volatile uint32_t pad3ds_touch_buttons;
 volatile int pad3ds_gyro = 1;
 volatile float pad3ds_gyro_sensitivity_h = 0.7f, pad3ds_gyro_sensitivity_v = 0.67f;
+volatile float pad3ds_gyro_deadzone = 1.0f; /* degrees a second (settings.txt gyro_deadzone) */
 static float s_gyroYaw, s_gyroPitch; /* under s_lock */
 static float s_gyroCoef;             /* raw units per degree a second (HID) */
 static u64 s_gyroTick;
@@ -190,7 +191,7 @@ static void gyro_poll(void)
 		/* (the first reading came while the console was moving: start the offset over from here) */
 		s_biasX = rx, s_biasY = ry, s_unsettled = 0.0f;
 	}
-	const float dz = 1.0f;
+	const float dz = pad3ds_gyro_deadzone;
 	float yaw = -(ry - s_biasY), pitch = rx - s_biasX;
 	yaw = fabsf(yaw) < dz ? 0.0f : yaw;
 	pitch = fabsf(pitch) < dz ? 0.0f : pitch;
