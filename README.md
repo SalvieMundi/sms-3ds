@@ -207,9 +207,13 @@ them under `build/`. What to run again after a change:
 - `patches/citro3d/`: `scripts/build_citro3d.sh`, then `make MODE=game`.
 
 A local build's icon can be any 48x48 PNG at `meta/icon.png` (not in the repository). With the
-tools that `scripts/cia/build_tools.sh` builds (macOS, with mingw-w64 for the Windows ones),
-`make MODE=game cia ISO=/path/to/GMSE01.iso` writes `build/cia/sms3ds.cia`, and
-`scripts/cia/package.sh <version>` writes a release's two zips to `build/release/<version>/`.
+tools that `scripts/cia/build_tools.sh` builds (on a Mac the macOS ones; on Linux the Windows and
+Linux ones, with mingw-w64), `make MODE=game cia ISO=/path/to/GMSE01.iso` writes
+`build/cia/sms3ds.cia`, and `scripts/cia/package.sh <version>` writes a release's downloads to
+`build/release/<version>/`: the plain `sms3ds.3dsx` and a setup kit for each system whose tools are
+built. Pushing a tag such as `v0.2.0-alpha` does all of this on GitHub
+(`.github/workflows/release.yml`) and publishes the release as "SMS-3DS v0.2.0a", with its notes
+from `scripts/cia/release_notes.py`.
 
 ## Layout
 

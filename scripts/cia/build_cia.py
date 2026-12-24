@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Builds the Super Mario Sunshine 3DS port's .cia (for the HOME Menu) from the player's own disc.
+"""The CIA, texture pack and map pack makers behind the setup app (sms3ds_setup.py), which players use.
 
-The icon (the HUD's Shine Sprite), the banner (the title logo) and the banner's sound (the title
-theme's first seconds) are made from GMSE01.iso, so the release carries no Nintendo art or music.
-The .3dsx next to this script gets the same icon, for the Homebrew Launcher. The texture pack the
-game would otherwise make at its first start (sms/etc1/etc1.pak: the disc's compressed textures as
-ETC1) is made here too, in seconds instead of a minute on the console.
+Not something players run: in the release it sits in the kit's app/ folder with the setup app. The
+HOME Menu icon (the HUD's Shine Sprite), banner (the title logo) and banner sound (the title theme's
+first seconds) are made from the player's GMSE01.iso, so the release carries no Nintendo art or music.
+
+From the command line it is for development: package.sh makes the release's template CIA with
+--make-template, and
 
     python3 build_cia.py [GMSE01.iso] [--out DIR]
 
-Needs Python 3.8 or newer (no packages). With the release's sms3ds-template.cia next to this script
-(the game built with placeholder art: package.sh makes it) nothing else is needed; without it,
-makerom and bannertool: tools/<windows|macos|linux>/ next to this script, else on the PATH. texprep (the texture pack) is looked for the same way; without
-it the pack is left to the game.
+makes what the setup app would (the CIA, the .3dsx with the same icon, the texture and map packs) in
+a folder. Needs Python 3.8 or newer (no packages). With sms3ds-template.cia next to this script
+nothing else is needed for the CIA; without it, makerom and bannertool: tools/<windows|macos|linux>/
+next to this script, else on the PATH. texprep (the texture pack) and mapprep (the maps) are looked
+for the same way; without them the game makes those packs itself.
 """
 import argparse
 import math
@@ -133,6 +135,21 @@ def platform_dir():
     if os.name == 'nt':
         return 'windows'
     return 'macos' if sys.platform == 'darwin' else 'linux'
+
+
+def make_maps(mapprep, iso, out_dir, run_flags=0):
+    """The bottom screen's map pack, out_dir/maps.pak, made with mapprep from the disc: the same pack, byte
+    for byte, as the game's first-start pass makes. (the pack's path, a line saying what was made) or
+    (None, why not). The setup app and main() both use it."""
+    os.makedirs(out_dir, exist_ok=True)
+    r = subprocess.run([mapprep, iso, '--pack', out_dir, str(os.cpu_count() or 4)], capture_output=True,
+                       text=True, creationflags=run_flags)
+    made = os.path.join(out_dir, 'maps.pak')
+    lines = (r.stdout + r.stderr).splitlines()
+    if r.returncode != 0 or not os.path.isfile(made):
+        return None, (lines or ['?'])[-1]
+    done = [l for l in lines if l.startswith('pack made')]
+    return made, (done[-1] if done else 'made')
 
 
 def find_tool(name, tools_dir, needed=True):
@@ -345,7 +362,7 @@ def main():
     ap.add_argument('--make-template', metavar='CIA',
                     help='(for the release) make the template CIA, with placeholder art, and stop')
     ap.add_argument('--no-texture-pack', action='store_true',
-                    help='leave the texture pack to the game (it makes it at its first start)')
+                    help='leave the texture pack and the maps to the game (it makes them at its first start)')
     args = ap.parse_args()
 
     version = title_version(args.version)
@@ -365,6 +382,7 @@ def main():
     makerom = None if use_template else find_tool('makerom', args.tools)
     bannertool = None if use_template else find_tool('bannertool', args.tools)
     texprep = None if args.no_texture_pack else find_tool('texprep', args.tools, needed=False)
+    mapprep = None if args.no_texture_pack else find_tool('mapprep', args.tools, needed=False)
 
     disc = gcdisc.Disc(iso)
     if disc.game_id != 'GMSE01':
@@ -400,13 +418,23 @@ def main():
             print('(the texture pack could not be made: the game will make it at its first start)')
     elif not args.no_texture_pack:
         print('(texprep not found: the game will make the texture pack at its first start, in about a minute)')
+    maps = os.path.join(sd, 'sms', 'maps')
+    if mapprep:
+        # The bottom screen's maps: the same pack, byte for byte, as the game's first-start pass makes.
+        print('Drawing the bottom screen\'s maps from your disc...')
+        made, said = make_maps(mapprep, iso, maps)
+        print('  ' + said if made else '(the maps could not be made (%s): the game will draw them at its first start)' % said)
+    elif not args.no_texture_pack:
+        print('(mapprep not found: the game will draw the maps at its first start, in about 5 minutes)')
 
     print()
     print('Done:')
     print('  ' + cia)
     if os.path.isdir(sd):
+        packs = [name for name, there in (('the texture pack', os.path.isfile(os.path.join(pack, 'etc1.pak'))),
+                                          ('the maps', os.path.isfile(os.path.join(maps, 'maps.pak')))) if there]
         print('  ' + sd + '  (for the SD card: the .3dsx with the same icon, the settings%s)'
-              % (' and the texture pack' if os.path.isfile(os.path.join(pack, 'etc1.pak')) else ''))
+              % (''.join(', ' + p for p in packs)))
     print()
     print('Next: install %s.cia with FBI, copy the sd-card folder\'s contents to your SD card, and put' % APP)
     print('your disc image there as /sms/GMSE01.iso (the game reads it from there; the CIA holds none of it).')

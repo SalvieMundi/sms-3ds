@@ -8,14 +8,17 @@ itself over FTP (an FTP server app running on the console, as ftpd). It then put
 missing:
 - sms/GMSE01.iso, the disc image the game reads;
 - sms/etc1/etc1.pak, the texture pack (texprep; else the game makes it at its first start);
-- sms/settings.txt, the tested settings;
+- sms/maps/maps.pak, the bottom screen's maps (mapprep; else the game makes them at its first start,
+  in about 5 minutes);
+- sms/settings.txt, the game's default settings;
 - the game: 3ds/sms3ds/sms3ds.3dsx (Homebrew Launcher) or cias/sms3ds.cia (to install with FBI),
   asking which when neither is there.
 
-    python3 sms3ds_setup.py        (Windows: SMS-3DS Setup.bat; macOS: SMS-3DS Setup.command)
+Started from the kit's top folder: SMS-3DS Setup.bat (Windows), SMS-3DS Setup.command (macOS) or
+SMS-3DS Setup.sh (Linux); this file and everything it uses are in app/.
 
-Needs Python 3.8 or newer with tkinter (python.org's installers have it). Uses build_cia.py's tools
-(makerom, bannertool, texprep) from tools/<windows|macos|linux>/ or the PATH.
+Needs Python 3.8 or newer with tkinter (python.org's installers have it; Linux: python3-tk). Uses the tools
+(makerom, bannertool, texprep, mapprep) from tools/<windows|macos|linux>/ or the PATH.
 """
 import ftplib
 import json
@@ -41,6 +44,7 @@ APP = build_cia.APP
 
 # Where the game looks for its files on the SD card.
 ISO, PACK, SETTINGS = 'sms/GMSE01.iso', 'sms/etc1/etc1.pak', 'sms/settings.txt'
+MAPS = 'sms/maps/maps.pak'
 TDSX, CIA = '3ds/%s/%s.3dsx' % (APP, APP), 'cias/%s.cia' % APP
 
 TEMPLATE = os.path.join(HERE, APP + '-template.cia')
@@ -346,7 +350,7 @@ class Setup:
                 messagebox.showerror('SMS-3DS Setup', e.args[0])
             return
         self.dest = dest
-        have = {rel: dest.size(rel) for rel in (ISO, PACK, SETTINGS, TDSX, CIA)}
+        have = {rel: dest.size(rel) for rel in (ISO, PACK, MAPS, SETTINGS, TDSX, CIA)}
         self.page_plan(have)
 
     # --- what will be done ---
@@ -368,8 +372,12 @@ class Setup:
         line(pack_ok, 'Texture pack: there' if pack_ok else 'Texture pack: make it from the disc and copy it (21 MB)')
         if not pack_ok:
             self.todo.append('pack')
+        maps_ok = bool(have[MAPS])
+        line(maps_ok, 'Maps: there' if maps_ok else 'Maps: draw them from the disc and copy them (39 MB)')
+        if not maps_ok:
+            self.todo.append('maps')
         if not have[SETTINGS]:
-            line(False, 'Settings: copy the tested settings.txt')
+            line(False, 'Settings: copy the default settings.txt')
             self.todo.append('settings')
         else:
             line(True, 'Settings: there (kept as they are)')
@@ -487,6 +495,25 @@ class Setup:
                 return
             self.say('Texture pack: ' + r.stdout.strip().splitlines()[0].replace('texprep: ', ''))
             self.copy(os.path.join(out, 'etc1.pak'), PACK, 'Texture pack')
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+    def do_maps(self):
+        mapprep = tool('mapprep')
+        if not mapprep:
+            self.say('Maps: mapprep is missing or blocked here: the game will draw them at its first start '
+                     '(about 5 minutes)')
+            return
+        self.events.put(('progress', None, 'Maps: drawing them from your disc...'))
+        out = tempfile.mkdtemp(prefix='sms3ds-maps-')
+        try:
+            made, said = build_cia.make_maps(mapprep, self.cfg['iso'], out,
+                                             getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if not made:
+                self.say('Maps: could not be made (%s): the game will draw them at its first start' % said)
+                return
+            self.say('Maps: ' + said)
+            self.copy(made, MAPS, 'Maps')
         finally:
             shutil.rmtree(out, ignore_errors=True)
 

@@ -12,6 +12,9 @@
 #define mkdir(dir, mode) _mkdir(dir)
 #endif
 #include <math.h>
+#ifndef M_PI  // (not in the C standard: MinGW leaves it out)
+#define M_PI 3.14159265358979323846
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2346,7 +2349,7 @@ static void mark(const char* what) {
 		fprintf(stderr, "heap at %-14s big %5zu KB other %6zu KB\n", what, s_bigNow >> 10, (mi.uordblks + mi.hblkhd - s_bigNow) >> 10);
 #endif
 	}
-#if !defined(__GLIBC__)
+#if !defined(__GLIBC__) && !defined(_WIN32)  // (Windows' C library has no mallinfo)
 	if (getenv("MAPPREP_HEAPLOG")) {  // (debugging, the console: the heap in use at each step)
 		struct mallinfo mi = mallinfo();
 #ifdef __3DS__
