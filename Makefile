@@ -149,6 +149,15 @@ export VPATH  := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
                  $(foreach dir,$(DATA),$(CURDIR)/$(dir))
 export DEPSDIR := $(CURDIR)/$(BUILD)
 
+# The version the game logs and its settings panel shows: on a release tag "v0.2.0a" (-alpha shown as
+# a, -beta as b, as in the release's title), on any other build git's description as it is
+# ("v0.2.0-alpha-5-gabc1234": 5 commits after that tag; a commit id before the first tag; "-dirty" with
+# uncommitted changes). VERSION=v0.2.0-alpha sets it by hand. In $(BUILD)/sms3ds_version.h, rewritten
+# only when it changes, so that main.cpp is compiled again exactly then.
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null)
+VERSION_TEXT := $(if $(strip $(VERSION)),v$(shell echo '$(VERSION)' | sed -e 's/^v//' -e 's/-*alpha$$/a/' -e 's/-*beta$$/b/'),$(shell git describe --tags --always --dirty 2>/dev/null || echo unknown))
+$(shell mkdir -p $(BUILD); l='#define SMS3DS_VERSION "$(VERSION_TEXT)"'; [ "$$(cat $(BUILD)/sms3ds_version.h 2>/dev/null)" = "$$l" ] || echo "$$l" > $(BUILD)/sms3ds_version.h)
+
 CFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES  := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 PICAFILES := $(foreach dir,shaders,$(notdir $(wildcard $(dir)/*.v.pica)))

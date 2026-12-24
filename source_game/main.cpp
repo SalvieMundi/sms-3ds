@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "sms3ds_version.h"  // SMS3DS_VERSION, made by the Makefile from git: v0.2.0a on a release tag, else git describe
+
 extern "C" {
 void port_init(int argc, char** argv);
 void GX3DS_GetStats(uint32_t out[7]);
@@ -1670,6 +1672,8 @@ static const char* const kInvertShown[4] = {"Off", "Horizontal", "Vertical", "Bo
 static int s_panelShown[sizeof kPanel / sizeof kPanel[0]];  // the panel's values, not yet saved
 extern "C" int SMS3DS_PanelCount(void) { return int(sizeof kPanel / sizeof kPanel[0]); }
 extern "C" const char* SMS3DS_PanelLabel(int i) { return kPanel[i].label; }
+// The settings panel's info line: the version bug reports ask for.
+extern "C" const char* SMS3DS_Version(void) { return SMS3DS_VERSION; }
 extern "C" void SMS3DS_PanelRange(int i, int* kind, int* lo, int* hi)
 {
 	*kind = kPanel[i].kind, *lo = kPanel[i].lo, *hi = kPanel[i].hi;
@@ -3199,7 +3203,7 @@ int main()
 	bool isNew = false;
 	APT_CheckNew3DS(&isNew);
 	printf("SMS 3DS stage 2 (%s 3DS) %s %s\n", isNew ? "New" : "Old", __DATE__, __TIME__);
-	fprintf(stderr, "[3ds] build %s %s\n", __DATE__, __TIME__);
+	fprintf(stderr, "[3ds] build %s %s, %s\n", __DATE__, __TIME__, SMS3DS_VERSION);
 	printf("heap %lu MB, linear free %lu MB\n", (unsigned long)(envGetHeapSize() >> 20),
 	       (unsigned long)(linearSpaceFree() >> 20));
 	printf("app mem free %lu MB\n", (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) >> 20));

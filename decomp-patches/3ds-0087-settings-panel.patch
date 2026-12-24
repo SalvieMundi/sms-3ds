@@ -11,7 +11,7 @@
  
  // rogue includes needed for matching sinit & bss
  #include <MSound/MSSetSound.hpp>
-@@ -185,12 +189,534 @@
+@@ -185,12 +189,544 @@
  // temporary region is short (buffer and local_90 sit adjacent in both);
  // callee-saved GPRs are colored one off in most loops. Function-scope loop
  // counters are worse.
@@ -37,6 +37,7 @@
 +extern "C" int SMS3DS_PanelChanged(void);
 +extern "C" int SMS3DS_PanelSave(void);
 +extern "C" void SMS3DS_PanelBegin(void);
++extern "C" const char* SMS3DS_Version(void);
 +extern "C" void GX3DS_FontSheets(const void* block, unsigned long bytes);
 +
 +namespace {
@@ -313,7 +314,7 @@
 +static int rowTop(int r) { return kListTop + 4 + r * kRowH - (int)s_scroll; }
 +static int maxScroll()
 +{
-+	const int content = SMS3DS_PanelCount() * kRowH + 8, shown = kListBot - kListTop;
++	const int content = (SMS3DS_PanelCount() + 1) * kRowH + 8, shown = kListBot - kListTop;  // + the version
 +	return content > shown ? content - shown : 0;
 +}
 +
@@ -424,6 +425,14 @@
 +	s_lastY = y;
 +}
 +
++// The list's last row: the version (what a bug report asks for), centred, nothing to touch.
++static void drawVersionRow(J2DOrthoGraph& graph, int top)
++{
++	colourRect(6, top + 1, kRowX1, top + kRowH - 3, 0x00000060);
++	const char* ver = SMS3DS_Version();
++	drawText(graph, ver, (6 + kRowX1 - textWidth(ver)) / 2, top + 12, 220);
++}
++
 +static void drawRow(J2DOrthoGraph& graph, int i, int top)
 +{
 +	int kind, lo, hi;
@@ -510,6 +519,7 @@
 +		const int top = rowTop(i);
 +		if (top + kRowH > kListTop && top < kListBot) drawRow(graph, i, top);
 +	}
++	if (rowTop(n) + kRowH > kListTop && rowTop(n) < kListBot) drawVersionRow(graph, rowTop(n));
 +	graph.setup2D();
 +	drawBackdrop(0, kHeadBot);  // over the rows scrolled past the list's edges
 +	drawBackdrop(kListBot, 240);
@@ -546,7 +556,7 @@
  
  	JKRArchive* optionVolume = (JKRArchive*)JKRFileLoader::getVolume("option");
  
-@@ -954,6 +1480,9 @@
+@@ -954,6 +1490,9 @@
  		}
  
  		graphics->setScissor(rect);
