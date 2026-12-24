@@ -2172,6 +2172,44 @@ void LightLock_Unlock(int32_t* lock);
 }
 static int32_t s_mdLock = 1;  // (what LightLock_Init stores: unlocked)
 
+// #278, the arena census: how each texture's 3DS copy was made, by the GameCube data's address. The
+// census sorts the archives' textures by it (from the pack only: their GameCube pixels could go).
+enum : uint16_t {
+	TP_PACK = 1,       // from the pack (pack_textures), never from the GameCube pixels
+	TP_ETC = 2,        // decoded, then swapped for the ETC1 pack's copy
+	TP_BYTES = 4,      // decoded from the GameCube pixels; why, in the bits below
+	TP_GOOP = 8,       // drawn in a goop map pass
+	TP_PAL = 16,       // a palette format (the pack holds none)
+	TP_MOVIE = 32,     // a movie frame
+	TP_WRITTEN = 64,   // rewritten lately (the write stamps, or uploaded in the last 60 frames)
+	TP_MISS = 128,     // the pack could have held it but did not
+	TP_CMPR3D = 256,   // CMPR drawn in 3D (left to the ETC1 pack)
+	TP_OTHER = 512,    // any other reason (pack off, I8 direct, a level skipped, the font)
+};
+struct TexPathRec {
+	uint32_t bytes;
+	uint16_t flags;
+};
+static std::unordered_map<const void*, TexPathRec> s_texPath;
+static int32_t s_texPathLock = 1;
+static void texPathNote(const void* p, uint32_t bytes, uint16_t f) {
+	LightLock_Lock(&s_texPathLock);
+	TexPathRec& r = s_texPath[p];
+	if (bytes > r.bytes) r.bytes = bytes;
+	r.flags |= f;
+	LightLock_Unlock(&s_texPathLock);
+}
+extern "C" void GX3DS_TexPathReset(void) {
+	LightLock_Lock(&s_texPathLock);
+	s_texPath.clear();
+	LightLock_Unlock(&s_texPathLock);
+}
+extern "C" void GX3DS_TexPathEach(void (*cb)(const void* p, uint32_t bytes, uint32_t flags, void* ctx), void* ctx) {
+	LightLock_Lock(&s_texPathLock);
+	for (const auto& kv : s_texPath) cb(kv.first, kv.second.bytes, kv.second.flags, ctx);
+	LightLock_Unlock(&s_texPathLock);
+}
+
 static MovieDirect* mdFind(const void* plane) {
 	for (MovieDirect& m : s_md)
 		if (m.plane == plane) return &m;
@@ -2703,6 +2741,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			s_texBytes += pica_tex_bytes(e.tex);
 			s_texUploads++;
 			s_pictures++;
+			texPathNote(ptr, bytes, TP_PACK);
 			fprintf(stderr, "[gx3ds] a %ux%u 2D picture drawn from the pack at its drawn size, %ux%u (#137)\n", w, h, sw, sh);
 			evictTextures();
 			return e.tex;
@@ -2758,6 +2797,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			s_texUploads++;
 			s_plainLoads++;
 			s_plainTicks += svcGetSystemTick() - t0;
+			texPathNote(ptr, bytes, TP_PACK);
 			evictTextures();
 			return e.tex;
 		}
@@ -2765,6 +2805,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
+	{
+		uint16_t why = s_mapOn ? TP_GOOP : tlut ? TP_PAL : movie >= 0 ? TP_MOVIE : (rewritten || recentUpload) ? TP_WRITTEN
+		             : plainCan ? TP_MISS : (fmt == 14 && persp3d) ? TP_CMPR3D : TP_OTHER;
+		texPathNote(ptr, bytes, uint16_t(TP_BYTES | why));
+	}
 	const uint8_t* src = nullptr;
 	int tf = PICA_TF_RGBA8;
 	size_t levelOff[16] = {0};
@@ -2957,6 +3002,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			s_etcLoads++;
 			s_etcLoadTicks += svcGetSystemTick() - t0;
 			etcSwapIn(e, j);
+			texPathNote(ptr, bytes, TP_ETC);
 			free(j.out);
 		} else if (s_etc1Now || etcRoom()) {
 			s_etcMisses++;
