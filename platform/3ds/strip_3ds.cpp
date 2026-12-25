@@ -274,8 +274,12 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		out.clear();
 		// (The goop's own files (pollution*.bmd, the goop ball; the layers' maps, map/pollution/<layer>.bti):
 		// the game writes and reads their maps while it runs. The models drawn in 2D (stamp*, glow*:
-		// texprepModelIn2D) have their 2D forms in the pack, the indirect textures their disc bytes.)
-		if (!strncasecmp(fname, "pollut", 6)) {
+		// texprepModelIn2D) have their 2D forms in the pack, the indirect textures their disc bytes. The
+		// goop's stamp shapes the CPU reads as it paints the goop maps (#283): pollute*.bti above, and
+		// common.arc's clean.bti and down_osen.bti, a few KB. Mario's goop, H_ma_rak.bti in the goop's
+		// folder, put in his model's place for H_ma_rak_dummy (MarioDraw.cpp): stripped, he drew white.)
+		if (!strncasecmp(fname, "pollut", 6) || !strcasecmp(fname, "clean.bti") || !strcasecmp(fname, "down_osen.bti") ||
+		    !strcasecmp(fname, "H_ma_rak.bti")) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {

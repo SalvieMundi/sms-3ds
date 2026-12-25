@@ -2124,6 +2124,21 @@ extern "C" uint8_t* GX3DS_GoopMap(const void* gc, uint32_t w, uint32_t h) {
 	if (!d) fprintf(stderr, "[goop] no native map for %p (%ux%u): the game's own kept\n", gc, unsigned(w), unsigned(h));
 	return d;
 }
+// The copy destination a goop layer done on the CPU copies to instead of its map (MarDirectorInitECT.cpp):
+// its copy keeps its place among the frame's copies, the order map passes are told by, and does nothing.
+alignas(32) static uint8_t s_goopSkip[32];
+extern "C" void* GX3DS_GoopCopySkip(void) { return s_goopSkip; }
+// The game thread, between freeing the stage it leaves and loading the next (GX3DS_StageClear): every
+// native map let go, so an address one had serves no other texture of the next stage as that map (Mario's
+// goop came out white). Freed once the GPU is past them (pica_tex_free).
+static void goopNativeStageClear() {
+	for (GoopNative& n : s_gn) {
+		if (!n.gc.load()) continue;
+		n.gc.store(nullptr, std::memory_order_release);
+		pica_tex_free(n.tex);
+		n.tex = nullptr, n.data = nullptr;
+	}
+}
 // The game thread, after writing a native map: the render thread flushes it before it is next sampled.
 extern "C" void GX3DS_GoopMapWritten(const uint8_t* data) {
 	if (GoopNative* n = goopNativeByData(data)) n->written.fetch_add(1, std::memory_order_release);
@@ -2146,10 +2161,10 @@ static PicaTex* goopNativeServe(GoopNative* n) {
 // there (not copied or not drawn yet).
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh,
                                 void** surfTex, void** mapTex, float* st, uint32_t* copied, int* chan) {
-	if (GoopNative* n = goopNativeByData(map)) {  // (#283: the map itself, as any texture: s = u, t = 1 - v)
+	if (GoopNative* n = goopNativeByData(map)) {  // (#283: the map itself, as any texture: s = u, t = v)
 		auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
 		if (it == s_texCache.end() || !it->second.tex) return 0;
-		st[0] = 1, st[1] = 0, st[2] = -1, st[3] = 1;
+		st[0] = 1, st[1] = 0, st[2] = 1, st[3] = 0;
 		*mapTex = pica_tex_c3d(goopNativeServe(n)), *surfTex = pica_tex_c3d(it->second.tex);
 		*copied = n->written.load(std::memory_order_relaxed), *chan = 0;
 		it->second.usedFrame = s_rFrames;
@@ -2732,7 +2747,10 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr) return nullptr;
 	*copy = nullptr;
-	if (GoopNative* n = goopNativeFor(ptr)) {  // #283: the map's own buffer, unless this frame's copy is newer
+	GoopNative* gn = goopNativeFor(ptr);
+	// (only a texture that is that map: I8 of its size; another one at an address a map had is not it)
+	if (gn && (fmt != 1 || w != gn->w || h != gn->h)) gn = nullptr;
+	if (GoopNative* n = gn) {  // #283: the map's own buffer, unless this frame's copy is newer
 		EfbCopy* c = findEfbCopy(ptr);
 		if (!c || c->copiedFrame != s_rFrames) return goopNativeServe(n);
 		c->usedFrame = s_rFrames;
@@ -10954,6 +10972,7 @@ static void pixMetricCount() {
 	// A native goop map (#283): its own buffer, in the PICA's layout (counted whole each time: its
 	// readbacks keep no histogram)
 	const GoopNative* gnat = fmt == 1 ? goopNativeFor(mem) : nullptr;
+	if (gnat && (w != gnat->w || h != gnat->h)) gnat = nullptr;
 	if (gnat) mem = gnat->data;
 	s_pmNative = gnat != nullptr;
 	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t((g.bp[BP_TEV_KSEL + 2 * i] & 15) | (g.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4);
@@ -12817,6 +12836,12 @@ static void renderCopy(const CopyRec* cr) {
 			if (s_mapCurN < kMapCopies) s_mapCur[s_mapCurN] = m;
 			s_mapCurN++;
 		}
+		// A goop layer done on the CPU (#283) still copies, to GX3DS_GoopCopySkip: its place among the
+		// frame's copies kept (map passes are told by that order), nothing else done.
+		if (rs.copyDest == s_goopSkip) {
+			mapPassEnd(false);
+			return;
+		}
 		const void* d = rs.copyDest;
 		// BP 0x49: top-left (x, y), 0x4A: size - 1 (w, h), in EFB pixels.
 		const uint32_t tl = rs.bp[BP_COPY_SRC_TL], wh = rs.bp[BP_COPY_SRC_WH];
@@ -13209,6 +13234,7 @@ void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 void GX3DS_StageClear(void) {
 	gx::s_pmStage.fetch_add(1);
 	gx::s_gnStage.fetch_add(1);
+	gx::goopNativeStageClear();
 	pica_readback_new_stage();
 	pica_vram_new_stage();
 	if (!gx::s_streamOn) {
