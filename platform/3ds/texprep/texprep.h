@@ -19,7 +19,7 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 6
+#define TEXPREP_PACK_VERSION 7  // (7: I8 textures too, as uploadI8 makes them, #278)
 // An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
 // ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
 // the top, pw x ph its own size, not powers of 2; one level).

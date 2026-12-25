@@ -426,7 +426,7 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 	const auto t0 = std::chrono::steady_clock::now();
 	TexconvResult res;
 	const TexconvOptions o;
-	if (!texconvMake(t.data, t.fmt, t.w, t.h, nullptr, 0, t.mips, use, o, &res)) return;  // (I8 the game uploads as it is)
+	if (!texconvMake(t.data, t.fmt, t.w, t.h, nullptr, 0, t.mips, use, o, &res)) return;
 	const uint32_t msEnc = msSince(t0);
 	const TexprepPlainHead hd{res.avg, res.minA, {0, 0, 0}};
 	const uint32_t bytes = uint32_t(sizeof hd + res.data.size());

@@ -2555,6 +2555,40 @@ extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_
 	}
 	return 0;
 }
+// pack_textures = check: the pack's entry against the upload just made, byte for byte.
+static void plainCheck(const PlainWant& plain, const TexEntry& e, uint32_t w, uint32_t h, uint32_t fmt, bool persp3d, uint64_t dh) {
+		const TexprepPackEntry* pe = nullptr;
+		uint8_t* blob = plainLoad(plain, &pe);
+		if (!blob) {
+			s_plainMissing++;
+		} else {
+			TexprepPlainHead hd;
+			memcpy(&hd, blob, sizeof hd);
+			bool same = (pe->quality & 0xFF) == pica_tex_format(e.tex) && hd.avg == e.avg && hd.minA == e.minA;
+			const uint8_t* q = blob + sizeof hd;
+			uint32_t at = 0, n = 0;
+			for (int l = 0; l < plain.levels && same; l++) {
+				const void* d = pica_tex_level_data(e.tex, l, &n);
+				if (!d || q + n > blob + pe->bytes || memcmp(d, q, n) != 0) {
+					same = false;
+					for (uint32_t i = 0; d && i < n && q + i < blob + pe->bytes; i++)
+						if (static_cast<const uint8_t*>(d)[i] != q[i]) {
+							at = i;
+							break;
+						}
+				}
+				q += n;
+			}
+			if (same) {
+				s_plainSame++;
+			} else if (s_plainDiffer++ < 40) {
+				fprintf(stderr, "[pack] %ux%u GX%u %s texture %016llx differs from the pack's: format %d/%d, avg %08lx/%08lx, levels %d, first byte %lu\n",
+				        unsigned(w), unsigned(h), unsigned(fmt), persp3d ? "3D" : "2D", (unsigned long long)dh, pica_tex_format(e.tex),
+				        int(pe->quality & 0xFF), (unsigned long)e.avg, (unsigned long)hd.avg, int(plain.levels), (unsigned long)at);
+			}
+			free(blob);
+		}
+}
 // The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
 // when the map is an EFB copy.
 static PicaTex* textureForMap(int map, const EfbCopy** copy) {
@@ -2793,7 +2827,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
 	PlainWant plain{};
-	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && !i8Direct && top == 0 && (!s_mapOn || stub) &&
+	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && top == 0 && (!s_mapOn || stub) &&
 	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
 	if (plainCan) {
 		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
@@ -2975,6 +3009,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		e.tlutHash = th;
 		e.uploadFrame = s_rFrames;
 		s_texUploads++;
+		if (plainCan && s_plainMode == 2) plainCheck(plain, e, w, h, fmt, persp3d, dh);
 		evictTextures();
 		return e.tex;
 	}
@@ -3051,39 +3086,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	e.uploadFrame = s_rFrames;
 	e.serial = ++s_texSerial;
 	s_texUploads++;
-	if (plainCan && s_plainMode == 2) {  // pack_textures = check: the pack's against this upload, byte for byte
-		const TexprepPackEntry* pe = nullptr;
-		uint8_t* blob = plainLoad(plain, &pe);
-		if (!blob) {
-			s_plainMissing++;
-		} else {
-			TexprepPlainHead hd;
-			memcpy(&hd, blob, sizeof hd);
-			bool same = (pe->quality & 0xFF) == pica_tex_format(e.tex) && hd.avg == e.avg && hd.minA == e.minA;
-			const uint8_t* q = blob + sizeof hd;
-			uint32_t at = 0, n = 0;
-			for (int l = 0; l < plain.levels && same; l++) {
-				const void* d = pica_tex_level_data(e.tex, l, &n);
-				if (!d || q + n > blob + pe->bytes || memcmp(d, q, n) != 0) {
-					same = false;
-					for (uint32_t i = 0; d && i < n && q + i < blob + pe->bytes; i++)
-						if (static_cast<const uint8_t*>(d)[i] != q[i]) {
-							at = i;
-							break;
-						}
-				}
-				q += n;
-			}
-			if (same) {
-				s_plainSame++;
-			} else if (s_plainDiffer++ < 40) {
-				fprintf(stderr, "[pack] %ux%u GX%u %s texture %016llx differs from the pack's: format %d/%d, avg %08lx/%08lx, levels %d, first byte %lu\n",
-				        unsigned(w), unsigned(h), unsigned(fmt), persp3d ? "3D" : "2D", (unsigned long long)dh, pica_tex_format(e.tex),
-				        int(pe->quality & 0xFF), (unsigned long)e.avg, (unsigned long)hd.avg, int(plain.levels), (unsigned long)at);
-			}
-			free(blob);
-		}
-	}
+	if (plainCan && s_plainMode == 2) plainCheck(plain, e, w, h, fmt, persp3d, dh);  // pack_textures = check
 	// etc1_textures: a CMPR texture without the game's levels, not a 2D picture nor rewritten lately,
 	// to the worker (its level 0 as uploaded, and how many levels below it).
 	// Its encode from the SD card when one was kept, swapped in at once; else made on the worker
