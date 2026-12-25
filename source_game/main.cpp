@@ -2895,7 +2895,7 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 	flush_log();
 	const char* fail = texprepRun(DISC_PATH, "sdmc:/sms/etc1", limit ? 3 : 2, startup_parallel, &st);
 	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
-	fprintf(stderr, "[3ds] first run: %s: %u textures, %u encoded (%u KB, %u with the thorough encoder, %u shared level 0s left to the game), in %u s (summed over the threads: read %u ms, "
+	fprintf(stderr, "[3ds] first run: %s: %u textures, %u encoded (%u KB, %u with the thorough encoder, %u shared level 0s told apart by their levels), in %u s (summed over the threads: read %u ms, "
 	        "unpack %u, encode %u, write %u)\n", fail ? fail : "pack made", unsigned(st.found), unsigned(st.written), unsigned(st.bytesWritten >> 10),
 	        unsigned(st.thorough), unsigned(st.ambiguous), secs, unsigned(st.msRead), unsigned(st.msUnpack), unsigned(st.msEncode), unsigned(st.msWrite));
 	flush_log();

@@ -8,7 +8,7 @@
 //
 // Left whole: .bti files (effect textures, read as indirect textures and the like), textures a
 // model's materials read as indirect textures, textures named Dummy* (filled by the game while it
-// runs: the goop maps, the mirrors' reflections), the goop's models, the goop stamps' models (drawn in 2D in the goop passes), the sun's glare (2D too), palette formats (the pack holds none), textures whose level 0 is blank (the renderer
+// runs: the goop maps, the mirrors' reflections), the goop's models, the goop stamps' models (drawn in 2D in the goop passes), the sun's glare (2D too), palette formats (the GPU has none: the renderer expands them once, at the first draw), textures whose level 0 is blank (the renderer
 // then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
 
@@ -19,7 +19,7 @@
 #include <strings.h>
 #include <vector>
 
-extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h);
+extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
 extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
 
 namespace {
@@ -90,7 +90,10 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
 		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], fmt, w, ht, mips, 0, 0});
-		if (p[8] && pals) {  // a palette (CI formats): kept as it is
+		// (CI formats, palette and indices both kept: the GPU has no palette formats, so the renderer
+		// expands them once, at the first draw, with the palette then in TMEM; a pack entry would save
+		// only the indices, one 2 KB texture on the disc, in common.szs.)
+		if (p[8] && pals) {  // a palette: kept as it is
 			if (h + palOff < dataMin || h + palOff + pals * 2 > len) return false;
 			rs.push_back(Region{h + palOff, pals * 2, false, false, true, 0, 0, 0, 0, 0, 0});
 		}
@@ -120,7 +123,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 			for (uint32_t i = 0; i < l0 && blank; i++) blank = blk[r.off + i] == 0;
 			if (blank) continue;
 		}
-		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h);
+		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h, r.mips);  // (the pack's key: with its levels' hash when ambiguous)
 		if (!GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips)) {
 			t.kept += r.len;
 			continue;

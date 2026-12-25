@@ -1468,6 +1468,8 @@ static std::vector<TexprepPackEntry> s_etcPackIndex;
 static bool s_etcPackTried;
 static std::vector<TexprepPackGroup> s_packGroups;  // the disc files' textures (texprep.h), by name
 static std::vector<uint64_t> s_packGroupHashes;
+static std::vector<uint64_t> s_packAmbiguous;  // sorted: level 0s whose levelled entries are named by texprepLevelsKey
+static bool packAmbiguous(uint64_t h) { return std::binary_search(s_packAmbiguous.begin(), s_packAmbiguous.end(), h); }
 static std::mutex s_packOpenLock;  // (the game thread's prefetch requests open it too)
 static void etcPackOpenLocked();
 static void etcPackOpen() {
@@ -1497,6 +1499,12 @@ static void etcPackOpenLocked() {
 				s_packGroupHashes.resize(nh);
 				if (ng && fread(s_packGroupHashes.data(), sizeof(uint64_t), nh, f) != nh) ng = 0;
 				if (!ng) s_packGroups.clear(), s_packGroupHashes.clear();
+				uint32_t na = 0;
+				if (ng && fread(&na, sizeof na, 1, f) == 1 && na < 4096) {
+					s_packAmbiguous.resize(na);
+					if (fread(s_packAmbiguous.data(), sizeof(uint64_t), na, f) != na) s_packAmbiguous.clear();
+					std::sort(s_packAmbiguous.begin(), s_packAmbiguous.end());
+				}
 			}
 			fprintf(stderr, "[3ds] texture pack: %u entries, %u disc files' groups\n", unsigned(hd.count), unsigned(s_packGroups.size()));
 			return;
@@ -2540,11 +2548,18 @@ static void texInventory(double frames) {
 // for, as far as can be told before a draw (as a model's texture: CMPR as ETC1 at its power-of-2 size
 // without the game's levels, else the final form at that size). Only once the pack is open: false
 // before (nothing stripped then).
-extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h) {
-	return hashBytes(static_cast<const uint8_t*>(p), texLevelBytes(fmt, w, h));
+extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips) {
+	const uint8_t* b = static_cast<const uint8_t*>(p);
+	const uint32_t l0 = texLevelBytes(fmt, w, h);
+	const uint64_t dh = hashBytes(b, l0);
+	if (mips <= 1 || !packAmbiguous(dh)) return dh;
+	uint32_t lb = 0;
+	for (uint32_t l = 1; l < mips; l++) lb += texLevelBytes(fmt, w >> l, h >> l);
+	return texprepLevelsKey(dh, hashBytes(b + l0, lb));
 }
 extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips) {
-	if (!s_etcPackTried || !s_etcPack || !s_plainMode || !s_plainSettings || s_texReduce != 3) return 0;
+	// (pack_textures = on only: in check mode the renderer makes every texture from the archive's bytes)
+	if (!s_etcPackTried || !s_etcPack || s_plainMode != 1 || !s_plainSettings || s_texReduce != 3) return 0;
 	const uint16_t pw = uint16_t(pow2Side(w)), ph = uint16_t(pow2Side(h));
 	const TexprepPackEntry key{hash, 0, 0, 0, 0, 0, 0, 0};
 	for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
@@ -2825,13 +2840,21 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 	}
 	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
+	// The pack's name for it: level 0's hash, or for a texture on the pack's ambiguous list drawn with
+	// its levels, that and its levels' hash (texprepLevelsKey). A stub carries its key already.
+	uint64_t packKey = dh;
+	if (!stub && levels > 1 && packAmbiguous(dh)) {
+		uint32_t lb = 0;
+		for (int l = 1; l < levels; l++) lb += texLevelBytes(fmt, w >> l, h >> l);
+		packKey = texprepLevelsKey(dh, hashBytes(ptr + bytes, lb));
+	}
 	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
 	PlainWant plain{};
 	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && top == 0 && (!s_mapOn || stub) &&
 	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
 	if (plainCan) {
 		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
-		plain = PlainWant{dh, uint8_t(persp3d ? TEXPREP_PLAIN : TEXPREP_PLAIN_2D), uint8_t(levels > 1 ? levels : 1 + extra),
+		plain = PlainWant{packKey, uint8_t(persp3d ? TEXPREP_PLAIN : TEXPREP_PLAIN_2D), uint8_t(levels > 1 ? levels : 1 + extra),
 		                  uint8_t(levels > 1 ? 0 : extra), wantHalf, wantHalf ? pw >> 1 : pw, wantHalf ? ph >> 1 : ph};
 	}
 	if (plainCan && s_plainMode == 1) {

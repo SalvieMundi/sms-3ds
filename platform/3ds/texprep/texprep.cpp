@@ -226,6 +226,7 @@ struct Found {
 	uint32_t tw = 0, th = 0;  // ... and the size it is made at
 	int mips = 1;             // the levels a draw uses (texconvMipLevels), all of them in the data
 	bool bti = false;         // a BTI file's (drawn as a 2D picture or on a model), else a model's
+	uint64_t levelsHash = 0;  // with levels: the hash of levels 1 and on (texprepLevelsKey)
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -380,10 +381,11 @@ struct Run {
 	// The pack names a texture by its level 0's hash, as the game looks it up. Two disc textures
 	// with the same level 0 and different mip levels (the file select's ocean and another
 	// archive's: same image, brighter small levels) would share one entry and one of them be drawn
-	// with the other's levels: their entries that carry the disc's levels are left out (ambiguous),
-	// and the game makes those textures itself (#78's run: the file select's ocean drawn white).
-	std::map<uint64_t, uint64_t> mipsHash;  // seen's key: the hash of levels 1 and on
+	// with the other's levels (#78's run: the file select's ocean drawn white): both are made, and
+	// their entries that carry the disc's levels named by texprepLevelsKey instead (texprep.h).
+	std::map<uint64_t, uint64_t> mipsHash;  // seen's key without the levels: the first one's levels hash
 	std::set<uint64_t> ambiguous;           // level-0 hashes
+	std::vector<std::pair<size_t, uint64_t>> levelEntries;  // (packLock) index entries with the disc's levels, and their levels hash
 	std::vector<Batch*> live;
 	uint32_t nextFile = 0;
 	bool producing = false;
@@ -437,6 +439,7 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
 		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN), uint8_t(res.levels),
 		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
+		if (res.levels > 1 && !res.extra && t.levelsHash) r.levelEntries.emplace_back(r.index.size() - 1, t.levelsHash);
 		r.at += bytes;
 	}
 	std::lock_guard<std::mutex> g(r.lock);
@@ -504,11 +507,11 @@ void produce(Run& r, uint32_t f) {
 					for (int l = 1; l < t.mips; l++) n += texLevelBytes(t.fmt, t.w >> l, t.h >> l);
 					mh = texprepHash(t.data + texLevelBytes(t.fmt, t.w, t.h), n);
 				}
-				if (r.seen.insert(k).second) {
+				auto mi = r.mipsHash.emplace(k, mh);
+				if (!mi.second && mi.first->second != mh) r.ambiguous.insert(t.hash);
+				if (r.seen.insert(k ^ (mh * 0xC2B2AE3D27D4EB4Full)).second) {
 					b->found.push_back(t);
-					r.mipsHash[k] = mh;
-				} else if (r.mipsHash[k] != mh) {
-					r.ambiguous.insert(t.hash);
+					b->found.back().levelsHash = mh;
 				}
 			}
 		}
@@ -659,14 +662,22 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 	const char* fail = r.fail;
 	const bool stopped = s_stop;
 	if (!fail && !stopped) {
-		// (the ambiguous textures' entries with the disc's mip levels: a plain kind, more than one
-		// level and none of them made here)
-		r.index.erase(std::remove_if(r.index.begin(), r.index.end(),
-		                             [&](const TexprepPackEntry& e) {
-			                             return (e.alpha == TEXPREP_PLAIN || e.alpha == TEXPREP_PLAIN_2D) && e.levels > 1 &&
-			                                    ((e.quality >> 8) & 15) == 0 && r.ambiguous.count(e.hash);
-		                             }),
-		              r.index.end());
+		// (the ambiguous textures' entries with the disc's mip levels: named by their levels too, and
+		// those keys in the groups their level 0 is in, for the read-ahead)
+		std::map<uint64_t, std::set<uint64_t>> levelKeys;  // level-0 hash: its entries' new keys
+		for (const auto& le : r.levelEntries) {
+			TexprepPackEntry& e = r.index[le.first];
+			if (!r.ambiguous.count(e.hash)) continue;
+			const uint64_t k = texprepLevelsKey(e.hash, le.second);
+			levelKeys[e.hash].insert(k);
+			e.hash = k;
+		}
+		for (auto& g : r.groups) {
+			std::vector<uint64_t> add;
+			for (uint64_t h : g.second)
+				if (levelKeys.count(h)) add.insert(add.end(), levelKeys[h].begin(), levelKeys[h].end());
+			g.second.insert(add.begin(), add.end());
+		}
 		r.st.ambiguous = uint32_t(r.ambiguous.size());
 		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
 		hd.count = uint32_t(r.index.size());
@@ -679,9 +690,12 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 			hashes.insert(hashes.end(), g.second.begin(), g.second.end());
 		}
 		const uint32_t ng = uint32_t(groups.size());
+		const std::vector<uint64_t> amb(r.ambiguous.begin(), r.ambiguous.end());
+		const uint32_t na = uint32_t(amb.size());
 		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() ||
 		    fwrite(&ng, sizeof ng, 1, r.pack) != 1 || fwrite(groups.data(), sizeof(TexprepPackGroup), ng, r.pack) != ng ||
-		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() || fseek(r.pack, 0, SEEK_SET) != 0 ||
+		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() ||
+		    fwrite(&na, sizeof na, 1, r.pack) != 1 || fwrite(amb.data(), sizeof(uint64_t), na, r.pack) != na || fseek(r.pack, 0, SEEK_SET) != 0 ||
 		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
 			r.writeFailed = true;
 	}
