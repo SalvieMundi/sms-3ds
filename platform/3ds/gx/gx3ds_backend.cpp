@@ -1740,15 +1740,16 @@ static void pfAgeLocked() {
 }
 // n bytes of the pack at e's offset into dst: from what was read ahead (and freed there), else
 // from the SD card.
-static bool packRead(const TexprepPackEntry& e, void* dst, uint32_t n) {
+// n bytes of e's blob from byte skip (an ETC1 entry's encode starts after its TexprepPlainHead).
+static bool packRead(const TexprepPackEntry& e, void* dst, uint32_t n, uint32_t skip = 0) {
 	{
 		std::lock_guard<std::mutex> l(s_pfLock);
 		pfAgeLocked();
 		for (PrefetchSet* s : s_pfSets) {
 			auto it = std::lower_bound(s->items.begin(), s->items.end(), e.offset,
 			                           [](const PrefetchItem& x, uint32_t o) { return x.off < o; });
-			if (it == s->items.end() || it->off != e.offset || !it->data || n > it->bytes) continue;
-			memcpy(dst, it->data, n);
+			if (it == s->items.end() || it->off != e.offset || !it->data || skip + n > it->bytes) continue;
+			memcpy(dst, it->data + skip, n);
 			if (!it->taken) it->taken = true, s->taken += it->bytes;
 			s->usedFrame = s_rFrames;
 			s->hits++;
@@ -1757,7 +1758,7 @@ static bool packRead(const TexprepPackEntry& e, void* dst, uint32_t n) {
 		}
 		if (!s_pfSets.empty() || !s_pfQueue.empty()) s_pfMisses++;
 	}
-	return fseek(s_etcPack, long(e.offset), SEEK_SET) == 0 && fread(dst, 1, n, s_etcPack) == n;
+	return fseek(s_etcPack, long(e.offset + skip), SEEK_SET) == 0 && fread(dst, 1, n, s_etcPack) == n;
 }
 // The encode of j, or null; *low: the pack has it, but under etc1_min_quality (keep it decoded).
 static uint8_t* etcLoad(const EtcJob& j, bool* low) {
@@ -1767,13 +1768,13 @@ static uint8_t* etcLoad(const EtcJob& j, bool* low) {
 	if (s_etcPack) {
 		const TexprepPackEntry key{j.dataHash, uint16_t(j.pw), uint16_t(j.ph), uint8_t(j.alpha), 0, 0, 0, 0};
 		auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
-		if (it != s_etcPackIndex.end() && !texprepEntryLess(key, *it) && n <= it->bytes) {
+		if (it != s_etcPackIndex.end() && !texprepEntryLess(key, *it) && sizeof(TexprepPlainHead) + n <= it->bytes) {
 			if (it->quality < s_etcFloor) {
 				*low = true;
 				return nullptr;
 			}
 			uint8_t* b = static_cast<uint8_t*>(malloc(n));
-			if (b && !packRead(*it, b, n)) free(b), b = nullptr;
+			if (b && !packRead(*it, b, n, sizeof(TexprepPlainHead))) free(b), b = nullptr;
 			return b;
 		}
 	}
@@ -3030,7 +3031,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// etc1_direct (#278): a 3D CMPR texture the ETC1 pack holds (as the etc1_textures path below would
 	// swap in), taken from it at once, without decoding the GameCube pixels first: the decode was only
 	// thrown away, and it picked ETC1 or ETC1A4, which the pack's entry says (its alpha). The texels'
-	// average (hasAvg) stays unknown: the draws only fold fewer constant steps.
+	// average and lowest alpha come from the entry's head, as texprep measured them on the decode.
 	if (s_etcDirect && s_etc1On && fmt == 14 && levels == 1 && top == 0 && !picture2d && !recentUpload && !rewritten && !s_mapOn &&
 	    !(half3d && pw >= 16 && ph >= 16) && pw >= 8 && ph >= 8) {
 		if (!s_etcPackTried) etcPackOpen();
@@ -3042,10 +3043,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		}
 		EtcJob j{key, pw, ph, 0, dh, uint8_t(1 + extra), pe && pe->alpha, nullptr, nullptr, 0, 0};
 		const uint32_t n = etcJobBytes(j);
-		if (pe && pe->quality >= s_etcFloor && n <= pe->bytes) {
+		const uint32_t hn = uint32_t(sizeof(TexprepPlainHead));
+		if (pe && pe->quality >= s_etcFloor && hn + n <= pe->bytes) {
 			const uint64_t t0 = svcGetSystemTick();
-			uint8_t* b = static_cast<uint8_t*>(malloc(n));
-			if (b && !packRead(*pe, b, n)) free(b), b = nullptr;
+			uint8_t* hb = static_cast<uint8_t*>(malloc(hn + n));
+			if (hb && !packRead(*pe, hb, hn + n)) free(hb), hb = nullptr;
+			TexprepPlainHead hd{};
+			if (hb) memcpy(&hd, hb, hn);
+			uint8_t* b = hb ? hb + hn : nullptr;
 			const int pf = j.alpha ? PICA_TF_ETC1A4 : PICA_TF_ETC1;
 			PicaTex* t = b ? (j.levels > 1 ? pica_tex_create_mip(pw, ph, j.levels, 0.f, pf) : pica_tex_create_fmt(pw, ph, pf)) : nullptr;
 			if (t) {
@@ -3062,18 +3067,18 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				e.levels = levels, e.half = false, e.top = 0, e.extra = uint8_t(extra), e.movie = -1;
 				if (extra) pica_tex_level0_only(t);
 				if (s_texReduce == 3) pica_tex_set_vram_skip(t, e.reduce);
-				e.hasAvg = false;
+				e.avg = hd.avg, e.minA = hd.minA, e.hasAvg = true;
 				e.dataHash = dh, e.tlutHash = th, e.uploadFrame = s_rFrames, e.serial = ++s_texSerial;
 				s_texBytes += pica_tex_bytes(t);
 				s_texUploads++;
 				s_etcLoads++, s_etcDirectLoads++;
 				s_etcLoadTicks += svcGetSystemTick() - t0;
 				texPathNote(ptr, bytes, TP_PACK | TP_ETC);
-				free(b);
+				free(hb);
 				evictTextures();
 				return e.tex;
 			}
-			free(b);
+			free(hb);
 		}
 	}
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
