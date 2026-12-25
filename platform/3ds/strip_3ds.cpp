@@ -8,7 +8,7 @@
 //
 // Left whole: .bti files (effect textures, read as indirect textures and the like), textures a
 // model's materials read as indirect textures, textures named Dummy* (filled by the game while it
-// runs: the goop maps, the mirrors' reflections), the goop's models, the goop stamps' models (drawn in 2D in the goop passes), palette formats (the pack holds none), textures whose level 0 is blank (the renderer
+// runs: the goop maps, the mirrors' reflections), the goop's models, the goop stamps' models (drawn in 2D in the goop passes), the sun's glare (2D too), palette formats (the pack holds none), textures whose level 0 is blank (the renderer
 // then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
 
@@ -297,8 +297,10 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		out.clear();
 		// (The goop stamps' models: their textures are drawn as 2D pictures in the goop map passes, a
 		// form the pack does not hold for a model's textures. And the goop's own (pollution*.bmd, the
-		// goop ball): its maps are textures the game writes and reads while it runs.)
-		if (!strncasecmp(fname, "stamp", 5) || !strncasecmp(fname, "pollut", 6)) {
+		// goop ball): its maps are textures the game writes and reads while it runs. And the sun's glare
+		// (sunset/glow.bmd): drawn flat on the screen as 2D pictures, also a form the pack lacks.)
+		if (!strncasecmp(fname, "stamp", 5) || !strncasecmp(fname, "pollut", 6) ||
+		    !strncasecmp(fname, "glow", 4)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
 		}
