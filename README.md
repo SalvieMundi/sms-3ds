@@ -88,23 +88,21 @@ You need:
 - Your own Super Mario Sunshine disc image: USA (GMSE01), a plain 1.4 GB `.iso`.
 - For sound, the DSP firmware dump `SD:/3ds/dspfirm.cdc` (run DSP1 once if you never have).
 
-Each release has four downloads:
+Each release has three downloads:
 
 | Download | What it is |
 |---|---|
 | **Plain 3DS app** (`sms3ds.3dsx`) | The game alone, for the Homebrew Launcher. |
 | **Windows Setup** (`SMS-3DS-Setup-<version>-Windows.zip`) | The setup app, which puts everything on the SD card for you, the CIA for the HOME Menu included. |
-| **macOS Setup** (`SMS-3DS-Setup-<version>-macOS.zip`) | The same, for macOS 11 or later. |
 | **Linux Setup** (`SMS-3DS-Setup-<version>-Linux.zip`) | The same, for Linux. |
 
 ### The easy way: the setup app
 
-Unzip your system's Setup download and open its launcher: `SMS-3DS Setup.bat` (Windows),
-`SMS-3DS Setup.command` (macOS) or `SMS-3DS Setup.sh` (Linux). It needs Python 3.8 or newer
+Unzip your system's Setup download and open its launcher: `SMS-3DS Setup.bat` (Windows) or
+`SMS-3DS Setup.sh` (Linux); there is no macOS setup yet (on a Mac, use the plain 3DS app below).
+It needs Python 3.8 or newer
 (https://www.python.org/downloads/; on Linux also `python3-tk`, as `sudo apt install python3-tk`).
-The first time on macOS, the launcher is refused as from an unidentified developer: right-click it,
-choose Open, then Open. Everything else in the zip is in its `app/` folder, which you never need to
-open. The setup app asks:
+Everything else in the zip is in its `app/` folder, which you never need to open. The setup app asks:
 
 1. for your disc image, once (it remembers it);
 2. where your SD card is: in a card reader on your computer, or in the 3DS over Wi-Fi, with an FTP

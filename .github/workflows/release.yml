@@ -1,12 +1,10 @@
 # A release from a pushed tag (v0.2.0-alpha, v0.2.0-beta, v1.0.0, ...), as SMS-3DS v0.2.0a with notes
-# from scripts/cia/release_notes.py and four downloads: the plain 3DS app and the Windows, macOS and
-# Linux setup kits (scripts/cia/package.sh). The macOS tools are built on a Mac; everything else in
-# devkitPro's devkitARM image (Debian), which also builds the Windows and Linux tools.
-# Started by hand (Actions, Release, Run workflow) it builds the four downloads as version 0.0.0-test
+# from scripts/cia/release_notes.py and three downloads: the plain 3DS app and the Windows and Linux
+# setup kits (scripts/cia/package.sh), all built in devkitPro's devkitARM image (Debian).
+# Started by hand (Actions, Release, Run workflow) it builds the three downloads as version 0.0.0-test
 # and keeps them as the run's "release" artifact, publishing nothing: a check before tagging.
-# The macOS job may fail without stopping the rest: GitHub's Macs are often all busy (the job is never
-# given one). The release then goes out without the macOS kit, its notes saying it is to follow; "Re-run
-# failed jobs" on that run later builds it and adds it to the same release, notes updated.
+# No macOS kit for now (#286): GitHub never gave its job a Mac, and nothing untested is released;
+# Mac users take the plain 3DS app.
 name: Release
 
 on:
@@ -19,23 +17,7 @@ permissions:
   pull-requests: read
 
 jobs:
-  macos-tools:
-    runs-on: macos-15-intel  # Intel: the arm64 queue went unserved (capacity); clang still builds both slices; tools target macOS 11+
-    continue-on-error: true
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - run: scripts/cia/build_tools.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-tools
-          path: build/tools/dist/macos
-
   build:
-    needs: macos-tools
-    if: ${{ !cancelled() }}  # also when the macOS job failed or never got a Mac
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm
     env:
@@ -63,17 +45,11 @@ jobs:
           scripts/build_citro3d.sh
       - name: Windows and Linux tools
         run: scripts/cia/build_tools.sh
-      - uses: actions/download-artifact@v4
-        continue-on-error: true  # (none when the macOS job failed)
-        with:
-          name: macos-tools
-          path: build/tools/dist/macos
       - name: Package
         run: |
-          chmod +x build/tools/dist/macos/* 2>/dev/null || echo "::warning::No macOS tools: the release goes out without the macOS kit"
           V=0.0.0-test
           [ "$GITHUB_REF_TYPE" = tag ] && V="${GITHUB_REF_NAME#v}"
-          REQUIRE_ALL=1 OPTIONAL_KITS=macOS scripts/cia/package.sh "$V"
+          REQUIRE_ALL=1 OPTIONAL_KITS=macOS scripts/cia/package.sh  # (no macOS tools here: no macOS kit, #286) "$V"
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -98,14 +74,11 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           V="${TAG#v}"
           D="release/$V"
-          NOMAC=""
-          [ -f "$D/SMS-3DS-Setup-$V-macOS.zip" ] || NOMAC="--no-macos"
-          python3 scripts/cia/release_notes.py "$TAG" $NOMAC > notes.md
-          FILES=("$D/sms3ds.3dsx#Plain 3DS app (sms3ds.3dsx)" "$D/SMS-3DS-Setup-$V-Windows.zip#Windows Setup")
-          [ -z "$NOMAC" ] && FILES+=("$D/SMS-3DS-Setup-$V-macOS.zip#macOS Setup")
-          FILES+=("$D/SMS-3DS-Setup-$V-Linux.zip#Linux Setup")
+          python3 scripts/cia/release_notes.py "$TAG" > notes.md
+          FILES=("$D/sms3ds.3dsx#Plain 3DS app (sms3ds.3dsx)" "$D/SMS-3DS-Setup-$V-Windows.zip#Windows Setup"
+                 "$D/SMS-3DS-Setup-$V-Linux.zip#Linux Setup")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            # A re-run (the macOS kit after its job failed): the same release, files replaced, notes updated
+            # A re-run: the same release, files replaced, notes updated
             gh release upload "$TAG" --clobber "${FILES[@]}"
             gh release edit "$TAG" --notes-file notes.md
           else
