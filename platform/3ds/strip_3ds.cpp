@@ -73,6 +73,13 @@ struct Region {
 // most models put after the pixels; its new place in *keepNew): the block again with the pixels the
 // pack serves as stubs, into out. False when it stays as it is (nothing to strip, or a layout not
 // followed).
+// The goop layers' maps (pollution*'s I8 textures): stubbed whether or not the pack holds them. Their
+// pixels are never read since #283: the game's map is a native buffer of its own (GX3DS_GoopMap,
+// started zeroed), and draws binding these pixels are given that buffer.
+static bool s_dropMaps;
+// Every texture of a model the goop's CPU frame reads (texprepGoopCpu): left to the pack only with its
+// disc bytes there, as an indirect texture's.
+static bool s_allRaw;
 bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, uint32_t dataMin, uint32_t keepOff, uint32_t keepLen,
                 uint32_t* keepNew, const std::vector<bool>* whole, const std::vector<bool>* ind, std::vector<uint8_t>& out, Totals& t)
 {
@@ -92,7 +99,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		uint32_t bytes = 0;
 		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
-		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], ind && i < ind->size() && (*ind)[i], fmt, w, ht, mips, 0, 0});
+		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], s_allRaw || (ind && i < ind->size() && (*ind)[i]), fmt, w, ht, mips, 0, 0});
 		// (CI formats, palette and indices both kept: the GPU has no palette formats, so the renderer
 		// expands them once, at the first draw, with the palette then in TMEM; a pack entry would save
 		// only the indices, one 2 KB texture on the disc, in common.szs.)
@@ -128,6 +135,10 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 			if (blank) continue;
 		}
 		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h, r.mips);  // (the pack's key: with its levels' hash when ambiguous)
+		if (s_dropMaps && r.fmt == 1 && !GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips)) {
+			r.stub = any = true;  // (a goop layer's map: nothing reads these pixels, see below)
+			continue;
+		}
 		if (!GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips) || (r.ind && !GX3DS_PackHasRaw(r.hash, r.fmt, r.w, r.h))) {
 			t.kept += r.len;
 			continue;
@@ -272,15 +283,19 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		const char* fname = strs + (be32(e + 4) & 0xFFFFFF);
 		bool stripped = false;
 		out.clear();
-		// (The goop's own files (pollution*.bmd, the goop ball; the layers' maps, map/pollution/<layer>.bti):
-		// the game writes and reads their maps while it runs. The models drawn in 2D (stamp*, glow*:
-		// texprepModelIn2D) have their 2D forms in the pack, the indirect textures their disc bytes.)
-		if (!strncasecmp(fname, "pollut", 6)) {
+		// (The goop ball (pollut_ball*): left whole, the game reading its maps. The goop layers' own
+		// files (pollution*): their maps dropped (s_dropMaps), their other textures as any. The
+		// textures the goop's CPU frame reads (texprepGoopCpu: the stamps' shapes and models): left to
+		// the pack only with their disc bytes there, which the CPU frame then reads (#283).)
+		s_dropMaps = !strncasecmp(fname, "pollution", 9);
+		s_allRaw = texprepGoopCpu(fname) && !hasExt(fname, ".bti");
+		if (!strncasecmp(fname, "pollut_ball", 11)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {
-			stripped = stripBti(data + off, size, texprepIndirectBti(fname), out, t);
+			stripped = stripBti(data + off, size, texprepIndirectBti(fname) || texprepGoopCpu(fname), out, t);
 		}
+		s_dropMaps = s_allRaw = false;
 		pos = align32(pos);
 		const uint32_t newLen = stripped ? uint32_t(out.size()) : size;
 		memmove(data + pos, stripped ? out.data() : data + off, newLen);

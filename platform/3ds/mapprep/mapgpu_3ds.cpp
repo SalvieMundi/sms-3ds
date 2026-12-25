@@ -243,7 +243,7 @@ bool packSpan(const TexprepPackEntry& e, int& from, int& n, int& tf, uint32_t& s
 	if (from > levels - 1) from = levels - 1;
 	if (n <= 0 || from + n > levels) n = levels - from;
 	auto lvBytes = [&](int l) { return etc ? texprepLevelBytes(e.pw, e.ph, l, e.alpha) : texconvLevelBytes(tf, e.pw >> l, e.ph >> l); };
-	skip = etc ? 0 : uint32_t(sizeof(TexprepPlainHead)), bytes = 0;
+	skip = uint32_t(sizeof(TexprepPlainHead)), bytes = 0;
 	for (int l = 0; l < from; l++) skip += lvBytes(l);
 	for (int l = from; l < from + n; l++) bytes += lvBytes(l);
 	return skip + bytes <= e.bytes;
@@ -280,7 +280,7 @@ bool uploadPack(const TexprepPackEntry& e, int from, int n, bool wrapS, bool wra
 	if (from > levels - 1) from = levels - 1;
 	if (n <= 0 || from + n > levels) n = levels - from;
 	auto lvBytes = [&](int l) { return etc ? texprepLevelBytes(e.pw, e.ph, l, e.alpha) : texconvLevelBytes(tf, e.pw >> l, e.ph >> l); };
-	uint32_t skip = etc ? 0 : uint32_t(sizeof(TexprepPlainHead)), bytes = 0;
+	uint32_t skip = uint32_t(sizeof(TexprepPlainHead)), bytes = 0;
 	for (int l = 0; l < from; l++) skip += lvBytes(l);
 	for (int l = from; l < from + n; l++) bytes += lvBytes(l);
 	if (skip + bytes > e.bytes || !linearRoom(bytes)) return false;

@@ -98,7 +98,7 @@ uint64_t texprepHash(const void* data, size_t n) {
 }
 
 bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, uint32_t* bytes, bool* alpha, uint32_t* pwOut,
-                   uint32_t* phOut, uint64_t* err, const Etc1Effort* effort) {
+                   uint32_t* phOut, uint64_t* err, const Etc1Effort* effort, uint32_t* avg, uint8_t* minA) {
 	// As textureForMap: decoded (RGBA8), alpha when any texel is not opaque (smallTexFormat's choice
 	// for CMPR comes to that), resampled to the power-of-2 size by nearest texel.
 	std::vector<uint8_t> rgba(size_t(w) * h * 4), scaled;
@@ -115,6 +115,17 @@ bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, u
 			for (uint32_t x = 0; x < pw; x++) memcpy(o + x * 4, row + (x * w / pw) * 4, 4);
 		}
 		src = scaled.data();
+	}
+	if (avg) {  // (textureForMap's "average colour", over the same texels)
+		uint64_t sum[4] = {0, 0, 0, 0};
+		uint8_t lo = 255;
+		const size_t px = size_t(pw) * ph;
+		for (size_t i = 0; i < px; i++) {
+			for (int c = 0; c < 4; c++) sum[c] += src[i * 4 + c];
+			lo = src[i * 4 + 3] < lo ? src[i * 4 + 3] : lo;
+		}
+		*avg = uint32_t(sum[0] / px) << 24 | uint32_t(sum[1] / px) << 16 | uint32_t(sum[2] / px) << 8 | uint32_t(sum[3] / px);
+		if (minA) *minA = lo;
 	}
 	const int levels = texprepLevels(pw, ph);
 	uint32_t total = 0;
@@ -329,6 +340,8 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 	}
 	if (texprepModelIn2D(name.c_str()))
 		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
+	if (texprepGoopCpu(name.c_str()))
+		for (size_t i = first; i < found.size(); i++) found[i].indirect = true;  // (the disc bytes too: the goop's CPU frame reads them)
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
@@ -384,8 +397,8 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 	if (endsWith(name, ".bti")) {
 		const size_t before = found.size();
 		btiHeader(buf, n, 0, 0, found);
-		if (texprepIndirectBti(name.c_str()))
-			for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
+		if (texprepIndirectBti(name.c_str()) || texprepGoopCpu(name.c_str()))
+			for (size_t k = before; k < found.size(); k++) found[k].indirect = true;  // (the disc bytes too)
 	}
 }
 
@@ -518,14 +531,17 @@ void encodeOne(Run& r, const Found& t) {
 	uint32_t bytes = 0, w2, h2;
 	bool alpha = false;
 	uint64_t err = 0;
+	TexprepPlainHead hd{0, 255, {0, 0, 0}};
 	const auto t0 = std::chrono::steady_clock::now();
 	const bool thorough = onThoroughList(t.hash);
-	const bool ok = texprepEncode(t.data, t.w, t.h, &out, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast);
+	const bool ok = texprepEncode(t.data, t.w, t.h, &out, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast,
+	                              &hd.avg, &hd.minA);
 	const uint32_t msEnc = msSince(t0);
 	if (ok) {
 		std::lock_guard<std::mutex> g(r.packLock);
 		const auto t1 = std::chrono::steady_clock::now();
-		if (fwrite(out, 1, bytes, r.pack) != bytes) r.writeFailed = true;
+		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(out, 1, bytes, r.pack) != bytes) r.writeFailed = true;
+		bytes += uint32_t(sizeof hd);
 		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
 		                                   texprepQuality(err, w2, h2), r.at, bytes});
 		r.at += bytes;

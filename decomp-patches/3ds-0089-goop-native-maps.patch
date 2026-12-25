@@ -1,0 +1,116 @@
+diff -ru a/include/Map/PollutionPos.hpp b/include/Map/PollutionPos.hpp
+--- a/include/Map/PollutionPos.hpp
++++ b/include/Map/PollutionPos.hpp
+@@ -35,6 +35,19 @@
+       + (x & 7U);
+ 		// clang-format on
+ 	}
++#ifdef __3DS__
++	// The goop map's texel (x, z) in its native buffer (#283, GX3DS_GoopMap): the PICA's I8 layout,
++	// 8x8 tiles in Morton order with the rows from the image's bottom, which the GPU samples as it
++	// is. The height map stays in GX's layout (index).
++	u32 mapIndex(int x, int z) const
++	{
++		const u32 ry = u32(mHeight - 1 - z), ux = u32(x);
++		return ((ry >> 3) * (u32(mWidth) >> 3) + (ux >> 3)) * 64 + ((ux & 1) | (ry & 1) << 1 | (ux & 2) << 1
++		       | (ry & 2) << 2 | (ux & 4) << 2 | (ry & 4) << 3);
++	}
++#else
++	u32 mapIndex(int x, int z) const { return index(x, z); }
++#endif
+ 	int getDepth(int x, int z) const { return mHeightMap[index(x, z)]; }
+ 	void setDepth(int x, int z, int v) const { mHeightMap[index(x, z)] = v; }
+ 
+diff -ru a/src/Map/PollutionAction.cpp b/src/Map/PollutionAction.cpp
+--- a/src/Map/PollutionAction.cpp
++++ b/src/Map/PollutionAction.cpp
+@@ -66,7 +66,7 @@
+ 				dest->y = pos.getDepthWorld(texX, texZ);
+ 				if (dest->y > PollutionMarioY())
+ 					return false;
+-				if (PollutionMap(this)[mPos.index(texX, texZ)] != 0)
++				if (PollutionMap(this)[mPos.mapIndex(texX, texZ)] != 0)
+ 					return true;
+ 			}
+ 		}
+diff -ru a/src/Map/PollutionLayer.cpp b/src/Map/PollutionLayer.cpp
+--- a/src/Map/PollutionLayer.cpp
++++ b/src/Map/PollutionLayer.cpp
+@@ -1,4 +1,8 @@
+ #include <Map/PollutionLayer.hpp>
++#ifdef __3DS__
++extern "C" u8* GX3DS_GoopMap(const void* gc, u32 w, u32 h);  // gx3ds_backend.cpp (#283)
++extern "C" void GX3DS_GoopMapWritten(const u8* data);
++#endif
+ #include <Map/PollutionManager.hpp>
+ #include <MoveBG/MapObjWave.hpp>
+ #include <System/MarDirector.hpp>
+@@ -271,7 +275,7 @@
+ 		               pos[now_pos_no].z)) {
+ 			int texT = getTexPosT(pos[now_pos_no].z);
+ 			int texS = getTexPosS(pos[now_pos_no].x);
+-			if (mPollutionMap[mPos.index(texS, texT)] > 100) {
++			if (mPollutionMap[mPos.mapIndex(texS, texT)] > 100) {
+ 				if (unkA8 <= 0)
+ 					unkA8 = TPollutionManager::mFlushTime;
+ 
+@@ -344,7 +348,7 @@
+ {
+ 	if (!mPos.isSame(s, t, y))
+ 		return false;
+-	if (mPollutionMap[mPos.index(s, t)] > mPollutedThreshold)
++	if (mPollutionMap[mPos.mapIndex(s, t)] > mPollutedThreshold)
+ 		return true;
+ 	return false;
+ }
+@@ -394,17 +398,20 @@
+ 			    && depth != 0 && !mPos.isProhibit(x, y)) {
+ 				int degree = mPos.getEdgeDegree(x, y);
+ 				if (degree != 0) {
+-					mPollutionMap[mPos.index(x, y)]
++					mPollutionMap[mPos.mapIndex(x, y)]
+ 					    = depth - degree * TPollutionManager::mEdgeAlpha;
+ 				} else {
+-					mPollutionMap[mPos.index(x, y)] = depth;
++					mPollutionMap[mPos.mapIndex(x, y)] = depth;
+ 				}
+ 			} else {
+-				mPollutionMap[mPos.index(x, y)] = 0;
++				mPollutionMap[mPos.mapIndex(x, y)] = 0;
+ 			}
+ 		}
+ 	}
+ 	DCStoreRange(mPollutionMap, mPos.getWidth() * mPos.getHeight());
++#ifdef __3DS__
++	GX3DS_GoopMapWritten(mPollutionMap);
++#endif
+ }
+ 
+ void TPollutionLayer::initTex(const char* name)
+@@ -413,6 +420,14 @@
+ 	mPollutionImage->alphaEnabled = 2;
+ 
+ 	mPollutionMap = (u8*)mPollutionImage + mPollutionImage->imageDataOffset;
++#ifdef __3DS__
++	// #283: the map lives in one buffer the GPU samples as it is (in mPos.mapIndex's layout); draws
++	// binding the ResTIMG's pixels are given it. Without one (no linear memory) mapIndex would be
++	// wrong for the game's own pixels: the layout is the PICA's either way, the GPU then reading a
++	// shuffled map. (initTex follows mPos.init: its size is known.)
++	if (u8* n = GX3DS_GoopMap(mPollutionMap, mPollutionImage->width, mPollutionImage->height))
++		mPollutionMap = n;
++#endif
+ }
+ 
+ void TPollutionLayer::initLayerInfo(const TPollutionLayerInfo* param_1)
+diff -ru a/src/Map/PollutionManager.cpp b/src/Map/PollutionManager.cpp
+--- a/src/Map/PollutionManager.cpp
++++ b/src/Map/PollutionManager.cpp
+@@ -269,7 +269,7 @@
+ 			for (int t = 0; t < tx->getNum(); t++) {
+ 				ResTIMG* r = tx->getResTIMG(t);
+ 				const u8* data = (const u8*)r + r->imageDataOffset;
+-				if (data == L->mPollutionMap || r->format <= 2)  // (the map, and one-channel ones: I4, I8, IA4)
++				if (r == L->getPollutionImage() || data == L->mPollutionMap || r->format <= 2)  // (the map, and one-channel ones: I4, I8, IA4)
+ 					continue;
+ 				bytes[3 * n + 2] = data, dims[7 * n + 3] = r->format, dims[7 * n + 4] = r->width, dims[7 * n + 5] = r->height;
+ 				break;

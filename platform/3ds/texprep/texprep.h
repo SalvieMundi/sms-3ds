@@ -19,14 +19,16 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 7  // (7: I8 textures too, as uploadI8 makes them; the ambiguous list, #278)
+#define TEXPREP_PACK_VERSION 9  // (7: I8 textures too, the ambiguous list, #278; 8: ETC1 entries' TexprepPlainHead; 9: the goop's CPU-read textures' disc bytes, #283)
 // Textures with the same level 0 and different mip levels (the file select's sea sparkle and another
 // archive's: same image, other small levels): their entries that carry the disc's levels are named
 // by texprepLevelsKey(level 0's hash, the hash of levels 1 and on, both texprepHash) instead, and
 // their level-0 hashes listed after the groups (a uint32 count, then that many uint64), so the game
 // knows which textures to hash the levels of to find theirs.
 inline uint64_t texprepLevelsKey(uint64_t hash, uint64_t levelsHash) { return hash ^ (levelsHash * 0x9E3779B97F4A7C15ull) ^ 0x4C564C53ull; }
-// An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
+// An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1) (its bytes: a
+// TexprepPlainHead of the decoded texels, then the encode: draws that read a texture as its average
+// need that, and etc1_direct loads skip the decode that would measure it), or a 2D picture shrunk
 // ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
 // the top, pw x ph its own size, not powers of 2; one level).
 #define TEXPREP_PICTURE 2
@@ -53,6 +55,24 @@ inline bool texprepIndirectBti(const char* name) {
 	for (const char* p = name; *p; p++)
 		if (*p == '/') s = p + 1;
 	const char* w = "water_warp";
+	for (size_t i = 0; w[i]; i++)
+		if (!s[i] || (s[i] | 0x20) != w[i]) return false;
+	return true;
+}
+// Files whose textures the goop's CPU frame reads (#283: the texture stamps' shapes, the models that
+// stamp goop): their disc bytes too (TEXPREP_RAW), so the arena strip may leave them to the pack.
+inline bool texprepGoopCpu(const char* name) {
+	const char* s = name;
+	for (const char* p = name; *p; p++)
+		if (*p == '/') s = p + 1;
+	static const char* const names[] = {"clean.bti", "down_osen.bti", "stamp_keeper_model1.bmd", "stamp_koopa_sign_model1.bmd",
+	                                    "bosspakuPollut_white.bmd", "bgeso_dirty_white.bmd"};
+	for (const char* n : names) {
+		size_t i = 0;
+		while (n[i] && s[i] && (s[i] | 0x20) == (n[i] | 0x20)) i++;
+		if (!n[i] && !s[i]) return true;
+	}
+	const char* w = "pollute";  // pollute.bti, pollute00.bti, ... (not pollution*: the layers' own)
 	for (size_t i = 0; w[i]; i++)
 		if (!s[i] || (s[i] | 0x20) != w[i]) return false;
 	return true;
@@ -117,9 +137,12 @@ uint32_t texprepSide(uint32_t v);
 // The 3DS build's hashBytes (seed 0): the texture cache's data hash, which names the encodes.
 uint64_t texprepHash(const void* data, size_t n);
 // The encode of a w x h CMPR texture (data: its level 0): out gets every level (malloc'd, *bytes
-// long); alpha says which kind; err the colour error of level 0 (texprepQuality). False: no memory.
+// long); alpha says which kind; err the colour error of level 0 (texprepQuality); avg and minA (if
+// not null) the power-of-2 level 0's average RGBA (red in the top byte) and lowest alpha, as
+// textureForMap measures a decode. False: no memory.
 bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, uint32_t* bytes, bool* alpha,
-                   uint32_t* pw, uint32_t* ph, uint64_t* err, const Etc1Effort* effort);
+                   uint32_t* pw, uint32_t* ph, uint64_t* err, const Etc1Effort* effort, uint32_t* avg = nullptr,
+                   uint8_t* minA = nullptr);
 
 struct TexprepStats {
 	uint32_t files, filesDone;     // disc files to look through, and looked through
