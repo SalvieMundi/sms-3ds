@@ -14,7 +14,7 @@ diff -ru a/include/Map/PollutionCount.hpp b/include/Map/PollutionCount.hpp
 diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 --- a/src/Map/PollutionCount.cpp
 +++ b/src/Map/PollutionCount.cpp
-@@ -928,3 +928,409 @@
+@@ -928,3 +928,829 @@
      , mStampInterval(0)
  {
  }
@@ -75,6 +75,7 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +	u8* a;
 +};
 +static GoopStampTex s_stampTex[8];
++extern "C" u8* GX3DS_StubRawCopy(const void* pixels, u32* bytes);
 +static u32 s_stampTexNext;
 +static const GoopStampTex* goopStampTex(const ResTIMG* t)
 +{
@@ -94,9 +95,27 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +		return nullptr;
 +	}
 +	e.a = e.c + size_t(w) * h;
++	// (stripped from the arena: its disc bytes from the pack, under a copy of its header)
++	ResTIMG* raw = nullptr;
++	if (*(const u32*)p == 0x53334453) {
++		u32 n = 0;
++		u8* b = GX3DS_StubRawCopy(p, &n);
++		if (b && (raw = (ResTIMG*)malloc(0x20 + n)) != nullptr) {
++			memcpy(raw, t, 0x20);
++			raw->imageDataOffset = 0x20;
++			memcpy((u8*)raw + 0x20, b, n);
++		}
++		free(b);
++		if (!raw) {
++			free(e.c), e.c = nullptr, e.t = nullptr;
++			return nullptr;
++		}
++	}
++	const ResTIMG* src = raw ? raw : t;
 +	for (int y = 0; y < h; ++y)
 +		for (int x = 0; x < w; ++x)
-+			goopTexel(t, x, y, &e.c[y * w + x], &e.a[y * w + x]);
++			goopTexel(src, x, y, &e.c[y * w + x], &e.a[y * w + x]);
++	free(raw);
 +	e.t = t, e.sig = sig, e.w = w, e.h = h;
 +	return &e;
 +}
@@ -196,6 +215,7 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +	u8* count;    // goop texels a tile (0-64)
 +	u32 total;
 +	u8 full;      // frames left to scan whole
++	u32 rule;     // the draw-back's rule last pass (type, decay, threshold, step): a change scans whole
 +};
 +static GoopTiles s_tiles[16];
 +static void goopTilesMark(GoopTiles& t, int ax, int bx, int ay, int by)
@@ -212,14 +232,389 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +		}
 +}
 +
++// #283: a model stamp drawn on the CPU straight into the native map, as the goop pass draws it on the
++// GPU: the model posed by its joint and envelope matrices (viewCalc's draw matrices), seen through the
++// layer's view (makeWorldToPollutionMtx: x to columns, z to rows), each material's shape filled at the
++// texels' centres with its one TEV stage, alpha compare and blend. A material the CPU cannot do as the
++// GPU does falls the layer's frame back to the GPU (goopModelCheck, logged once a model).
++#include <JSystem/J3D/J3DGraphBase/J3DMaterial.hpp>
++#include <JSystem/J3D/J3DGraphBase/J3DTexture.hpp>
++
++// (stripped or not: the strip leaves these textures to the pack only with their disc bytes there,
++// which goopStampTex reads)
++static bool goopTexCpu(const ResTIMG* t) { return goopTexReadable(t); }
++static const GXVtxAttrFmtList* goopVtxFmt(J3DModelData* d, int attr)
++{
++	for (const GXVtxAttrFmtList* f = d->getVtxAttrFmtList(); f && f->attr != GX_VA_NULL; ++f)
++		if (f->attr == attr)
++			return f;
++	return nullptr;
++}
++static float goopComp(const u8* p, int type, int frac, int i)
++{
++	switch (type) {
++	case GX_U8: return float(p[i]) / float(1 << frac);
++	case GX_S8: return float(s8(p[i])) / float(1 << frac);
++	case GX_U16: return float(((const u16*)p)[i]) / float(1 << frac);
++	case GX_S16: return float(((const s16*)p)[i]) / float(1 << frac);
++	default: return ((const f32*)p)[i];
++	}
++}
++static int goopCompBytes(int type) { return type == GX_U8 || type == GX_S8 ? 1 : type == GX_F32 ? 4 : 2; }
++
++// One material's draw on the CPU, read off it once
++struct GoopMat {
++	J3DShape* shape;
++	const GoopStampTex* tex; // (null: the stage reads no texture)
++	bool texLinear;
++	J3DTexMtx* texMtx;                              // (null: the coordinates as the vertices give them)
++	u8 wrapS, wrapT;
++	u8 ca, cb, cc, cd, cop, cbias, cscale, cclamp; // the colour combiner (red only: the map's byte)
++	u8 aa, ab, ac, ad, aop, abias, ascale, aclamp;
++	u8 kc, ka;                                      // konst red and alpha
++	u8 matR, matA;                                  // the material colour (a channel's register source)
++	bool rasVtxC, rasVtxA;                          // the raster colour from the vertices'
++	u8 comp0, ref0, alphaOp, comp1, ref1;
++	u8 blendMode, srcF, dstF;
++	u8 cull;
++};
++struct GoopModel {
++	J3DModelData* d;
++	bool ok;
++	int nMat;
++	GoopMat mat[8];
++};
++static GoopModel s_goopModels[16];
++static int s_goopModelNext;
++
++static u8 goopKonst(J3DMaterial* m, u8 sel, bool alpha)
++{
++	static const u8 frac[8] = {255, 223, 191, 159, 128, 96, 64, 32};
++	if (sel < 8)
++		return frac[sel];
++	if (sel < 0x0C)
++		return 0;
++	J3DGXColor* k;
++	if (sel < 0x10) // K0..K3: its colour (rgb; red for the map), as alpha its alpha
++		return (k = m->getTevKColor(sel - 0x0C)) ? (alpha ? k->color.a : k->color.r) : 0;
++	k = m->getTevKColor((sel - 0x10) & 3);
++	if (!k)
++		return 0;
++	switch ((sel - 0x10) >> 2) {
++	case 0: return k->color.r;
++	case 1: return k->color.g;
++	case 2: return k->color.b;
++	default: return k->color.a;
++	}
++}
++
++static const GoopModel* goopModelCheck(J3DModel* model)
++{
++	J3DModelData* d = model->getModelData();
++	for (int i = 0; i < 16; ++i)
++		if (s_goopModels[i].d == d)
++			return &s_goopModels[i];
++	GoopModel& g = s_goopModels[s_goopModelNext++ & 15];
++	g.d = d, g.ok = false, g.nMat = 0;
++	const char* why = nullptr;
++	if (d->getMaterialNum() > 8)
++		why = "more than 8 materials";
++	for (u16 mi = 0; !why && mi < d->getMaterialNum(); ++mi) {
++		J3DMaterial* m = d->getMaterialNodePointer(mi);
++		GoopMat& gm = g.mat[g.nMat++];
++		memset(&gm, 0, sizeof gm);
++		gm.shape = m->getShape();
++		if (!gm.shape || gm.shape->getVtxDesc() == nullptr) { why = "no shape"; break; }
++		if (m->getTevStageNum() != 1) { why = "not one TEV stage"; break; }
++		J3DTevStage* st = m->getTevStage(0);
++		J3DTevOrder* to = m->getTevOrder(0);
++		gm.ca = st->getTevColorA(), gm.cb = st->getTevColorB(), gm.cc = st->getTevColorC(), gm.cd = st->getTevColorD();
++		gm.cop = st->getTevColorOp(), gm.cbias = st->getTevColorBias(), gm.cscale = st->getTevColorScale(), gm.cclamp = st->getTevColorClamp();
++		gm.aa = st->getAlphaA(), gm.ab = st->getAlphaB(), gm.ac = st->getAlphaC(), gm.ad = st->getAlphaD();
++		gm.aop = st->getTevAlphaOp(), gm.abias = st->getTevAlphaBias(), gm.ascale = st->getTevAlphaScale(), gm.aclamp = st->getTevAlphaClamp();
++		bool tex = false;
++		const u8 cin[4] = {gm.ca, gm.cb, gm.cc, gm.cd}, ain[4] = {gm.aa, gm.ab, gm.ac, gm.ad};
++		for (int k = 0; k < 4; ++k) {
++			if (cin[k] < 8) { why = "colour input from a TEV register"; break; }
++			if (ain[k] < 4) { why = "alpha input from a TEV register"; break; }
++			tex |= cin[k] == 8 || cin[k] == 9 || ain[k] == 4;
++		}
++		if (why) break;
++		if (gm.cop > 1 || gm.aop > 1 || gm.cbias == 3 || gm.abias == 3) { why = "a compare or bias the CPU leaves out"; break; }
++		gm.kc = goopKonst(m, m->getTevBlock()->getTevKColorSel(0), false);
++		gm.ka = goopKonst(m, m->getTevBlock()->getTevKAlphaSel(0), true);
++		J3DColorChan* cc = m->getColorChan(0);
++		J3DColorChan* ca = m->getColorChan(1) ? m->getColorChan(1) : cc;
++		if (!cc || cc->getEnable() || ca->getEnable()) { why = "lit"; break; }
++		gm.rasVtxC = cc->getMatSrc() != 0, gm.rasVtxA = ca->getMatSrc() != 0;
++		J3DGXColor* mc = m->getMatColor(0);
++		gm.matR = mc ? mc->color.r : 255, gm.matA = mc ? mc->color.a : 255;
++		if (tex) {
++			J3DTexCoord* tc = to->mTexCoord < 8 ? m->getTexCoord(to->mTexCoord) : nullptr;
++			const int tmx = tc ? tc->mTexGenMtx : -1;
++			if (tc && tmx >= GX_TEXMTX0 && tmx <= GX_TEXMTX9 && (tmx - GX_TEXMTX0) % 3 == 0)
++				gm.texMtx = m->getTexMtx(u32((tmx - GX_TEXMTX0) / 3));
++			if (!tc || tc->mTexGenSrc != GX_TG_TEX0 || (tmx != GX_IDENTITY && !gm.texMtx) || tc->mTexGenType != GX_TG_MTX2x4) { static char wb[96]; snprintf(wb, sizeof wb, "a texture coordinate generated otherwise (type %d src %d mtx %d)", tc ? tc->mTexGenType : -1, tc ? tc->mTexGenSrc : -1, tc ? tc->mTexGenMtx : -1); why = wb; break; }
++			const u16 no = to->mTexMap < 8 ? m->getTexNo(to->mTexMap) : 0xFFFF;
++			const ResTIMG* t = no != 0xFFFF && d->getTexture() ? d->getTexture()->getResTIMG(no) : nullptr;
++			if (!t || !goopTexCpu(t)) { why = "a texture the CPU cannot read (format or stripped)"; break; }
++			if (!(gm.tex = goopStampTex(t))) { why = "no memory for the texture"; break; }
++			gm.texLinear = t->magFilter != 0, gm.wrapS = t->wrapS, gm.wrapT = t->wrapT;
++		}
++		J3DAlphaComp* ac = m->getPEBlock()->getAlphaComp();
++		if (ac) gm.comp0 = ac->getComp0(), gm.ref0 = ac->getRef0(), gm.alphaOp = ac->getOp(), gm.comp1 = ac->getComp1(), gm.ref1 = ac->getRef1();
++		else gm.comp0 = gm.comp1 = GX_ALWAYS, gm.alphaOp = GX_AOP_AND;
++		J3DBlend* bl = m->getPEBlock()->getBlend();
++		gm.blendMode = bl ? bl->mBlendMode : 0, gm.srcF = bl ? bl->mSrcFactor : 1, gm.dstF = bl ? bl->mDstFactor : 0;
++		if (gm.blendMode == GX_BM_LOGIC || (gm.blendMode == GX_BM_BLEND && (gm.srcF >= 6 || gm.dstF >= 6))) { why = "a blend the CPU leaves out"; break; }
++		gm.cull = m->getColorBlock()->getCullMode();
++	}
++	if (!why)
++		for (int i = 0; i < g.nMat && !why; ++i)
++			for (GXVtxDescList* v = g.mat[i].shape->getVtxDesc(); v->attr != GX_VA_NULL; ++v) {
++				if (v->type == GX_NONE) continue;
++				if (v->attr <= GX_VA_TEX7MTXIDX) { if (v->type != GX_DIRECT) why = "an indexed matrix index"; continue; }
++				if (v->type == GX_DIRECT) { why = "a direct vertex attribute"; break; }
++				const GXVtxAttrFmtList* f = goopVtxFmt(d, v->attr);
++				if (!f) { why = "a vertex attribute without a format"; break; }
++				if (v->attr == GX_VA_CLR0 && f->type != GX_RGBA8 && f->type != GX_RGB8 && f->type != GX_RGBX8) { why = "a vertex colour format"; break; }
++				if (v->attr == GX_VA_POS && f->cnt != GX_POS_XYZ) { why = "2D positions"; break; }
++			}
++	g.ok = !why;
++	OSReport("[goop] model stamp %p (%u materials): %s%s\n", d, unsigned(d->getMaterialNum()), why ? "on the GPU, " : "on the CPU", why ? why : "");
++	return &g;
++}
++
++static inline u8 goopTevIn(int sel, bool alpha, u8 texC, u8 texA, u8 rasC, u8 rasA, u8 k)
++{
++	if (alpha) {
++		switch (sel) {
++		case 4: return texA;
++		case 5: return rasA;
++		case 6: return k;
++		default: return 0;
++		}
++	}
++	switch (sel) {
++	case 8: return texC;
++	case 9: return texA;
++	case 10: return rasC;
++	case 11: return rasA;
++	case 12: return 255;
++	case 13: return 128;
++	case 14: return k;
++	default: return 0;
++	}
++}
++static inline int goopTev(int a, int b, int c, int d, int op, int bias, int scale, int clamp)
++{
++	const int c2 = c + (c >> 7);                     // GX's lerp: c / 256 with 255 as a whole
++	int v = (a * (256 - c2) + b * c2) >> 8;
++	v = op ? d - v : d + v;
++	v += bias == 1 ? 128 : bias == 2 ? -128 : 0;
++	v = scale == 1 ? v * 2 : scale == 2 ? v * 4 : scale == 3 ? v / 2 : v;
++	(void)clamp;                                     // (into a byte either way: the map holds a byte)
++	return v < 0 ? 0 : v > 255 ? 255 : v;
++}
++static inline bool goopCompare(int comp, int a, int ref)
++{
++	switch (comp) {
++	case GX_NEVER: return false;
++	case GX_LESS: return a < ref;
++	case GX_EQUAL: return a == ref;
++	case GX_LEQUAL: return a <= ref;
++	case GX_GREATER: return a > ref;
++	case GX_NEQUAL: return a != ref;
++	case GX_GEQUAL: return a >= ref;
++	default: return true;
++	}
++}
++static inline int goopWrap(int u, int n, int mode)
++{
++	if (mode == GX_REPEAT) return ((u % n) + n) % n;
++	if (mode == GX_MIRROR) { int p = ((u % (2 * n)) + 2 * n) % (2 * n); return p < n ? p : 2 * n - 1 - p; }
++	return u < 0 ? 0 : u >= n ? n - 1 : u;
++}
++static void goopSample(const GoopMat& gm, float s, float t, u8* c, u8* a)
++{
++	const GoopStampTex* tx = gm.tex;
++	const int w = tx->w, h = tx->h;
++	if (!gm.texLinear) {
++		const int u = goopWrap(int(floorf(s * w)), w, gm.wrapS), v = goopWrap(int(floorf(t * h)), h, gm.wrapT);
++		*c = tx->c[v * w + u], *a = tx->a[v * w + u];
++		return;
++	}
++	const float fu = s * w - 0.5f, fv = t * h - 0.5f;
++	const int u0 = int(floorf(fu)), v0 = int(floorf(fv));
++	const int fx = int((fu - u0) * 256.0f), fy = int((fv - v0) * 256.0f);
++	const int x0 = goopWrap(u0, w, gm.wrapS), x1 = goopWrap(u0 + 1, w, gm.wrapS);
++	const int y0 = goopWrap(v0, h, gm.wrapT), y1 = goopWrap(v0 + 1, h, gm.wrapT);
++	const u8* C = tx->c; const u8* A = tx->a;
++	const int c0 = C[y0 * w + x0] * (256 - fx) + C[y0 * w + x1] * fx, c1 = C[y1 * w + x0] * (256 - fx) + C[y1 * w + x1] * fx;
++	const int a0 = A[y0 * w + x0] * (256 - fx) + A[y0 * w + x1] * fx, a1 = A[y1 * w + x0] * (256 - fx) + A[y1 * w + x1] * fx;
++	*c = u8((c0 * (256 - fy) + c1 * fy + 32768) >> 16), *a = u8((a0 * (256 - fy) + a1 * fy + 32768) >> 16);
++}
++
++struct GoopVtx { float x, y, s, t, r, a; };
++static inline int goopBlendFactor(int fac, int sc, int sa, int m, bool dst)
++{
++	switch (fac) {
++	case GX_BL_ZERO: return 0;
++	case GX_BL_ONE: return 255;
++	case GX_BL_SRCCLR: return dst ? sc : m; // (as a source factor: the destination's colour)
++	case GX_BL_INVSRCCLR: return 255 - (dst ? sc : m);
++	case GX_BL_SRCALPHA: return sa;
++	default: return 255 - sa;              // INVSRCALPHA
++	}
++}
++
++// One triangle into the map (layer texels: x columns, y rows), the material's TEV, compare and blend
++static void goopFillTri(const GoopMat& gm, const GoopVtx& v0, const GoopVtx& v1, const GoopVtx& v2, u8* map,
++                        const TPollutionPos& pos, int w, int h, GoopTiles& gt)
++{
++	const float area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
++	if (area == 0.0f) return;
++	// GX's front faces are clockwise on the screen, rows down: area > 0 here
++	if ((gm.cull == GX_CULL_BACK && area < 0) || (gm.cull == GX_CULL_FRONT && area > 0) || gm.cull == GX_CULL_ALL) return;
++	float minx = v0.x < v1.x ? v0.x : v1.x; minx = minx < v2.x ? minx : v2.x;
++	float maxx = v0.x > v1.x ? v0.x : v1.x; maxx = maxx > v2.x ? maxx : v2.x;
++	float miny = v0.y < v1.y ? v0.y : v1.y; miny = miny < v2.y ? miny : v2.y;
++	float maxy = v0.y > v1.y ? v0.y : v1.y; maxy = maxy > v2.y ? maxy : v2.y;
++	int ax = int(ceilf(minx - 0.5f)), bx = int(ceilf(maxx - 0.5f)), ay = int(ceilf(miny - 0.5f)), by = int(ceilf(maxy - 0.5f));
++	ax = ax < 0 ? 0 : ax, ay = ay < 0 ? 0 : ay, bx = bx > w ? w : bx, by = by > h ? h : by;
++	if (ax >= bx || ay >= by) return;
++	goopTilesMark(gt, ax, bx, ay, by);
++	const float inv = 1.0f / area;
++	for (int py = ay; py < by; ++py) {
++		const float cy = py + 0.5f;
++		for (int px = ax; px < bx; ++px) {
++			const float cx = px + 0.5f;
++			float w0 = ((v1.x - cx) * (v2.y - cy) - (v2.x - cx) * (v1.y - cy)) * inv;
++			float w1 = ((v2.x - cx) * (v0.y - cy) - (v0.x - cx) * (v2.y - cy)) * inv;
++			float w2 = 1.0f - w0 - w1;
++			if (w0 < 0 || w1 < 0 || w2 < 0) continue;
++			// (a texel centre exactly on an edge: drawn by both triangles; a GPU draws it once)
++			u8 tc = 255, ta = 255;
++			if (gm.tex) goopSample(gm, w0 * v0.s + w1 * v1.s + w2 * v2.s, w0 * v0.t + w1 * v1.t + w2 * v2.t, &tc, &ta);
++			const u8 rc = gm.rasVtxC ? u8(w0 * v0.r + w1 * v1.r + w2 * v2.r + 0.5f) : gm.matR;
++			const u8 ra = gm.rasVtxA ? u8(w0 * v0.a + w1 * v1.a + w2 * v2.a + 0.5f) : gm.matA;
++			const int sc = goopTev(goopTevIn(gm.ca, false, tc, ta, rc, ra, gm.kc), goopTevIn(gm.cb, false, tc, ta, rc, ra, gm.kc),
++			                       goopTevIn(gm.cc, false, tc, ta, rc, ra, gm.kc), goopTevIn(gm.cd, false, tc, ta, rc, ra, gm.kc),
++			                       gm.cop, gm.cbias, gm.cscale, gm.cclamp);
++			const int sa = goopTev(goopTevIn(gm.aa, true, tc, ta, rc, ra, gm.ka), goopTevIn(gm.ab, true, tc, ta, rc, ra, gm.ka),
++			                       goopTevIn(gm.ac, true, tc, ta, rc, ra, gm.ka), goopTevIn(gm.ad, true, tc, ta, rc, ra, gm.ka),
++			                       gm.aop, gm.abias, gm.ascale, gm.aclamp);
++			const bool p0 = goopCompare(gm.comp0, sa, gm.ref0), p1 = goopCompare(gm.comp1, sa, gm.ref1);
++			const bool pass = gm.alphaOp == GX_AOP_AND ? p0 && p1 : gm.alphaOp == GX_AOP_OR ? p0 || p1 : gm.alphaOp == GX_AOP_XOR ? p0 != p1 : p0 == p1;
++			if (!pass) continue;
++			u8& m = map[pos.mapIndex(px, py)];
++			if (gm.blendMode == GX_BM_NONE) { m = u8(sc); continue; }
++			if (gm.blendMode == GX_BM_SUBTRACT) { m = u8(m > sc ? m - sc : 0); continue; }
++			if (gm.srcF == GX_BL_SRCALPHA && gm.dstF == GX_BL_INVSRCALPHA) { m = goopBlend(sc, sa, m); continue; }
++			const int v = (sc * goopBlendFactor(gm.srcF, sc, sa, m, false) + m * goopBlendFactor(gm.dstF, sc, sa, m, true) + 127) / 255;
++			m = u8(v > 255 ? 255 : v);
++		}
++	}
++}
++
++// One model's stamp into a layer's map (goopModelCheck said the CPU can draw it)
++static void goopDrawModel(const GoopModel& g, J3DModel* model, const TPollutionLayer* layer, u8* map, int w, int h, GoopTiles& gt)
++{
++	J3DModelData* d = g.d;
++	const TPollutionPos& pos = layer->mPos;
++	const f32 scale = pos.mInverseTexelScale, minX = layer->getMinX(), minZ = layer->getMinZ();
++	const u16 full = d->getDrawFullWgtMtxNum();
++	const GXVtxAttrFmtList* fPos = goopVtxFmt(d, GX_VA_POS);
++	const GXVtxAttrFmtList* fClr = goopVtxFmt(d, GX_VA_CLR0);
++	const GXVtxAttrFmtList* fTex = goopVtxFmt(d, GX_VA_TEX0);
++	const u8* posArr = (const u8*)(model->getVertexBuffer() && model->getVertexBuffer()->getCurrentVtxPos() ? model->getVertexBuffer()->getCurrentVtxPos() : d->getVtxPosArray());
++	const u8* clrArr = (const u8*)d->getVertexData().getVtxColorArray(0);
++	const u8* texArr = (const u8*)d->getVertexData().getVtxTexCoordArray(0);
++	for (int mi = 0; mi < g.nMat; ++mi) {
++		const GoopMat& gm = g.mat[mi];
++		J3DShape* shape = gm.shape;
++		MtxPtr slot[10] = {};
++		for (u16 k = 0; k < shape->getMtxGroupNum(); ++k) {
++			J3DShapeMtx* sm = shape->getShapeMtx(k);
++			for (u32 s = 0; s < sm->getUseMtxNum() && s < 10; ++s) {
++				const u16 di = sm->getUseMtxIndex(u16(s));
++				if (di != 0xFFFF)
++					slot[s] = di < full ? model->getAnmMtx(d->getDrawMtxIndex(di)) : model->getWeightAnmMtx(di - full);
++			}
++			const u8* p = shape->getShapeDraw(k)->getDisplayList();
++			const u8* end = p + shape->getShapeDraw(k)->getDisplayListSize();
++			while (p < end) {
++				const u8 cmd = *p++;
++				if (cmd == 0) continue; // (GX_NOP: the padding)
++				const u8 prim = cmd & 0xF8;
++				if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_TRIANGLEFAN && prim != GX_QUADS) break;
++				const int n = (p[0] << 8) | p[1];
++				p += 2;
++				GoopVtx first, prev1, prev2;
++				for (int vi = 0; vi < n; ++vi) {
++					GoopVtx v = {0, 0, 0, 0, 255, 255};
++					int mtx = 0;
++					for (GXVtxDescList* dsc = shape->getVtxDesc(); dsc->attr != GX_VA_NULL; ++dsc) {
++						if (dsc->type == GX_NONE) continue;
++						if (dsc->type == GX_DIRECT) { // (only the matrix indices: goopModelCheck)
++							if (dsc->attr == GX_VA_PNMTXIDX) mtx = *p / 3;
++							p++;
++							continue;
++						}
++						const int idx = dsc->type == GX_INDEX16 ? (p[0] << 8) | p[1] : p[0];
++						p += dsc->type == GX_INDEX16 ? 2 : 1;
++						if (dsc->attr == GX_VA_POS && posArr) {
++							const int cb = goopCompBytes(fPos->type);
++							const u8* q = posArr + size_t(idx) * 3 * cb;
++							const f32 x = goopComp(q, fPos->type, fPos->frac, 0), y = goopComp(q, fPos->type, fPos->frac, 1), z = goopComp(q, fPos->type, fPos->frac, 2);
++							MtxPtr M = mtx < 10 ? slot[mtx] : nullptr;
++							if (!M) continue;
++							const f32 wx = M[0][0] * x + M[0][1] * y + M[0][2] * z + M[0][3];
++							const f32 wz = M[2][0] * x + M[2][1] * y + M[2][2] * z + M[2][3];
++							v.x = (wx - minX) * scale, v.y = (wz - minZ) * scale;
++						} else if (dsc->attr == GX_VA_CLR0 && clrArr) {
++							const int sz = fClr->type == GX_RGB8 ? 3 : 4;
++							const u8* q = clrArr + size_t(idx) * sz;
++							v.r = q[0], v.a = fClr->type == GX_RGBA8 ? q[3] : 255;
++						} else if (dsc->attr == GX_VA_TEX0 && texArr && fTex) {
++							const int cb = goopCompBytes(fTex->type), nc = fTex->cnt == GX_TEX_ST ? 2 : 1;
++							const u8* q = texArr + size_t(idx) * nc * cb;
++							v.s = goopComp(q, fTex->type, fTex->frac, 0), v.t = nc == 2 ? goopComp(q, fTex->type, fTex->frac, 1) : 0;
++							if (gm.texMtx) { // GX_TG_MTX2x4 of (s, t, 1, 1)
++								MtxPtr T = gm.texMtx->getTotalMtx();
++								const f32 s0 = v.s, t0 = v.t;
++								v.s = T[0][0] * s0 + T[0][1] * t0 + T[0][2] + T[0][3];
++								v.t = T[1][0] * s0 + T[1][1] * t0 + T[1][2] + T[1][3];
++							}
++						}
++					}
++					if (prim == GX_TRIANGLES) {
++						if (vi % 3 == 2) goopFillTri(gm, prev2, prev1, v, map, pos, w, h, gt);
++					} else if (prim == GX_TRIANGLESTRIP) {
++						if (vi >= 2) { if (vi & 1) goopFillTri(gm, prev1, prev2, v, map, pos, w, h, gt); else goopFillTri(gm, prev2, prev1, v, map, pos, w, h, gt); }
++					} else if (prim == GX_TRIANGLEFAN) {
++						if (vi >= 2) goopFillTri(gm, first, prev1, v, map, pos, w, h, gt);
++					} else if (vi % 4 == 3) { // quads: two triangles
++						goopFillTri(gm, first, prev2, prev1, map, pos, w, h, gt), goopFillTri(gm, first, prev1, v, map, pos, w, h, gt);
++					}
++					if (prim == GX_QUADS ? vi % 4 == 0 : vi == 0) first = v;
++					prev2 = prev1, prev1 = v;
++				}
++			}
++		}
++	}
++}
++
 +bool TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
 +{
 +	if (layer_index < 0 || layer_index >= 16)
 +		return false;
 +	if (!mIsLayerEnabled[layer_index])
 +		return true; // (its pass draws nothing either; its map is not drawn)
-+	if (mLayerModelStampTaskNum[layer_index] != 0)
-+		return s_tiles[layer_index].full = 3, false;
++	const bool models = mLayerModelStampTaskNum[layer_index] != 0;
++	for (int i = 0; models && i < mModelStampTaskNum; ++i)
++		if (mModelStampTaskQueue[i].mLayerIdx == layer_index && !goopModelCheck(mModelStampTaskQueue[i].mModel)->ok)
++			return s_tiles[layer_index].full = 3, false;
 +	for (int i = 0; i < mJointObjStampTaskNum; ++i)
 +		if (mJointObjStampTaskQueue[i].mLayerIdx == layer_index)
 +			return s_tiles[layer_index].full = 3, false;
@@ -282,6 +677,13 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +		const int type = layer->getPollutionType();
 +		const int thr = layer->mPerFrameChangeThreshold;
 +		const int step = (flags & TPollutionLayer::FLAG_DECAY) ? 2 : layer->mPerFrameChangeDelta;
++		// (a texel settled under one rule may change under another: startDecay at Bianco's end, the
++		// goop going away, found nothing to do in the tiles settled before it)
++		const u32 rule = u32(type) | ((flags & TPollutionLayer::FLAG_DECAY) ? 0x100u : 0u) | u32(thr & 255) << 16 | u32(step & 255) << 24;
++		if (rule != gt.rule) {
++			gt.rule = rule;
++			memset(gt.active, 0xFF, ((tiles + 31) >> 5) * 4);
++		}
 +		const int words = (tiles + 31) >> 5;
 +		u32* wp = (u32*)map;
 +		for (int wi = 0; wi < words; ++wi) {
@@ -330,6 +732,15 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +			}
 +		}
 +		*mCounters[layer_index] = gt.total;
++	}
++
++	// The model stamps (drawModelStamp's draw buffer, left unread: its entries are cleared)
++	if (models) {
++		for (int i = 0; i < mModelStampTaskNum; ++i)
++			if (mModelStampTaskQueue[i].mLayerIdx == layer_index)
++				goopDrawModel(*goopModelCheck(mModelStampTaskQueue[i].mModel), mModelStampTaskQueue[i].mModel, layer, map, w, h, gt);
++		getModelStampDrawBuffer(layer_index)->frameInit();
++		wrote = true;
 +	}
 +
 +	// The texture stamps: a texel of the stamp's shape where the height map lies strictly between its
@@ -418,6 +829,15 @@ diff -ru a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
 +						m = v, wrote = true;
 +				}
 +		}
++	}
++	// cleanProhibitArea, after a pass with model stamps: no goop where the height map is above 200
++	if (models) {
++		for (int py = 0; py < h; ++py)
++			for (int px = 0; px < w; ++px)
++				if (pos.getDepth(px, py) > 200) {
++					u8& m = map[pos.mapIndex(px, py)];
++					if (m) m = 0, goopTilesMark(gt, px, px + 1, py, py + 1);
++				}
 +	}
 +	if (wrote)
 +		GX3DS_GoopMapWritten(map);

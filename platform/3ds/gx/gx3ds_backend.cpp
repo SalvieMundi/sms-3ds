@@ -2685,6 +2685,26 @@ static const TexprepPackEntry* packRawEntry(uint64_t hash, uint32_t w, uint32_t 
 	auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), k, texprepEntryLess);
 	return it != s_etcPackIndex.end() && !texprepEntryLess(k, *it) && it->quality == fmt && it->bytes == texLevelBytes(fmt, w, h) ? &*it : nullptr;
 }
+// #283: a stripped texture's disc bytes (TEXPREP_RAW), for the goop's CPU frame (texprepGoopCpu's
+// textures): a malloc'd copy, *bytes its size; null for pixels not a stub or a pack without them.
+// Read through a handle of its own: the game thread's, not the renderer's (packRead's seek and read
+// on the shared one are not locked against each other).
+extern "C" uint8_t* GX3DS_StubRawCopy(const void* pixels, uint32_t* bytes) {
+	const TexStub* stub = texStub(static_cast<const uint8_t*>(pixels));
+	if (!stub) return nullptr;
+	if (!s_etcPackTried) etcPackOpen();
+	const TexprepPackEntry* pe = packRawEntry(stub->hash, stub->w, stub->h, stub->fmt);
+	if (!pe) return nullptr;
+	static FILE* s_f;
+	if (!s_f && !(s_f = fopen(kEtcDir "/" TEXPREP_PACK_NAME, "rb"))) return nullptr;
+	uint8_t* b = static_cast<uint8_t*>(malloc(pe->bytes));
+	if (!b || fseek(s_f, long(pe->offset), SEEK_SET) != 0 || fread(b, 1, pe->bytes, s_f) != pe->bytes) {
+		free(b);
+		return nullptr;
+	}
+	if (bytes) *bytes = pe->bytes;
+	return b;
+}
 // For the strip: whether an indirect texture's disc bytes are in the pack (as GX3DS_PackServes, pack_textures = on only).
 extern "C" int GX3DS_PackHasRaw(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h) {
 	if (!s_etcPackTried || !s_etcPack || s_plainMode != 1 || !s_plainSettings || s_texReduce != 3) return 0;

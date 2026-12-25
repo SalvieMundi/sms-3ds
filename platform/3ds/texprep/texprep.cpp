@@ -340,6 +340,8 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 	}
 	if (texprepModelIn2D(name.c_str()))
 		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
+	if (texprepGoopCpu(name.c_str()))
+		for (size_t i = first; i < found.size(); i++) found[i].indirect = true;  // (the disc bytes too: the goop's CPU frame reads them)
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
@@ -395,8 +397,8 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 	if (endsWith(name, ".bti")) {
 		const size_t before = found.size();
 		btiHeader(buf, n, 0, 0, found);
-		if (texprepIndirectBti(name.c_str()))
-			for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
+		if (texprepIndirectBti(name.c_str()) || texprepGoopCpu(name.c_str()))
+			for (size_t k = before; k < found.size(); k++) found[k].indirect = true;  // (the disc bytes too)
 	}
 }
 
