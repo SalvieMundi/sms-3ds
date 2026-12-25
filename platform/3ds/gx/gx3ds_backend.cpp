@@ -6990,6 +6990,17 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr || findEfbCopy(ptr)) return nullptr;
+	if (const TexStub* st = texStub(ptr)) {  // (arena_strip left its pixels to the pack: none to read here)
+		static uint64_t s_said[16];
+		int i = 0;
+		while (i < 16 && s_said[i] && s_said[i] != st->hash) i++;
+		if (i < 16 && !s_said[i]) {
+			s_said[i] = st->hash;
+			fprintf(stderr, "[strip] a stripped %lux%lu GX%lu texture %016llx used as an indirect texture: drawn without its offsets\n",
+			        (unsigned long)st->w, (unsigned long)st->h, (unsigned long)st->fmt, (unsigned long long)st->hash);
+		}
+		return nullptr;
+	}
 	// Kept across frames (a stage's few indirect textures, drawn many times a frame); the data is
 	// hashed again once a frame, decoded again only when it changed.
 	struct Entry {

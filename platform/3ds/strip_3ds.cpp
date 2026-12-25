@@ -259,6 +259,13 @@ bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Tota
 	return false;
 }
 
+// A BTI file (one header at 0, its offsets counted from it): stripped as a block of one texture.
+bool stripBti(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+{
+	uint32_t keepNew = 0;
+	return size > 0x20 && stripBlock(d, size, 0, 1, 0x20, 0, 0, &keepNew, nullptr, out, t);
+}
+
 bool hasExt(const char* name, const char* ext)
 {
 	const char* dot = strrchr(name, '.');
@@ -306,13 +313,16 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		// form the pack does not hold for a model's textures. And the goop's own (pollution*.bmd, the
 		// goop ball): its maps are textures the game writes and reads while it runs. And the sun's glare
 		// (sunset/glow.bmd): drawn flat on the screen as 2D pictures, also a form the pack lacks.)
+		// (And water_warp.bti, the Bowser bath's distortion: an indirect texture, whose texels the
+		// renderer reads on the CPU (indTexels). The goop layers' maps, map/pollution/<layer>.bti, are
+		// pollut* too: the game writes and reads them.)
 		if (!strncasecmp(fname, "stamp", 5) || !strncasecmp(fname, "pollut", 6) ||
-		    !strncasecmp(fname, "glow", 4)) {
+		    !strncasecmp(fname, "glow", 4) || !strncasecmp(fname, "water_warp", 10)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
+		} else if (hasExt(fname, ".bti")) {
+			stripped = stripBti(data + off, size, out, t);
 		}
-		// (.bti files are left whole: the game's code loads them for its effects, the goop's surfaces
-		// and the heat haze among them, which the renderer reads in ways the pack does not serve.)
 		pos = align32(pos);
 		const uint32_t newLen = stripped ? uint32_t(out.size()) : size;
 		memmove(data + pos, stripped ? out.data() : data + off, newLen);
