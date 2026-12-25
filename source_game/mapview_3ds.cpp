@@ -529,8 +529,8 @@ struct GoopSrc {
 };
 GoopSrc s_goopIn[kGoopMax];
 std::atomic<int> s_goopN{0};
-// Whether goop shows at (x, z) on the map: its byte there (the game's own, read back from the GPU as it is
-// painted; the GameCube's 8x4 tiles, TPollutionPos::index) at its layer's threshold
+// Whether goop shows at (x, z) on the map: its byte there (the game's own map, TPollutionPos::mapIndex) at
+// its layer's threshold
 bool goopAt(float x, float z) {
 	const int n = std::min(s_goopN.load(), kGoopMax);
 	for (int i = 0; i < n; i++) {
@@ -538,7 +538,10 @@ bool goopAt(float x, float z) {
 		if (!g.map || g.lw < 3) continue;
 		const int tx = int(floorf((x - g.x0) / g.texel)), tz = int(floorf((z - g.z0) / g.texel));
 		if (tx < 0 || tz < 0 || tx >= (1 << g.lw) || tz >= (1 << g.lh)) continue;
-		const size_t si = size_t(tz & 3) * 8 + (size_t(tx >> 3) + (size_t(tz >> 2) << (g.lw - 3))) * 32 + size_t(tx & 7);
+		// (#283: the map's native buffer, the PICA's 8x8 tiles in Morton order, rows from the bottom)
+		const size_t ry = size_t((1 << g.lh) - 1 - tz), ux = size_t(tx);
+		const size_t si = ((ry >> 3) * (size_t(1) << (g.lw - 3)) + (ux >> 3)) * 64 + ((ux & 1) | (ry & 1) << 1 | (ux & 2) << 1 |
+		                                                                          (ry & 2) << 2 | (ux & 4) << 2 | (ry & 4) << 3);
 		if (static_cast<const uint8_t*>(g.map)[si] >= g.threshold) return true;
 	}
 	return false;

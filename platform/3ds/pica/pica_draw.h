@@ -135,6 +135,11 @@ int pica_tex_where(const PicaTex* t);  /* 1 its VRAM copy is drawn, 2 kept in FC
  * pica_tex_written makes the writes visible to the GPU. */
 void* pica_tex_data(PicaTex* t);
 void pica_tex_written(PicaTex* t);
+/* Kept in linear FCRAM, never copied into VRAM (a texture the CPU rewrites as it likes: #283's maps). */
+void pica_tex_no_vram(PicaTex* t);
+/* The next pica_efb_readback is written in the PICA's own L8 layout into its destination, a pw x ph
+ * texture the GPU samples directly (#283's native goop maps), not in GX's tiles. */
+void pica_efb_readback_native(int pw, int ph);
 /* The image fills (us, ut) of the texture from its corner at image row 0 (a picture copied at its
  * own size into a power-of-two texture): draws scale their coordinates by them. 0, 0: no scale. */
 void pica_tex_set_uv_scale(PicaTex* t, float us, float ut);

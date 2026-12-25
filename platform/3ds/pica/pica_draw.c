@@ -2136,6 +2136,10 @@ int pica_tex_uv_scale(const PicaTex* t, float* us, float* ut)
 }
 static inline int alpha_in_red(const PicaTex* t) { return t && (t->fmt == PICA_TF_I8 || t->fmt == PICA_TF_I4); }
 void* pica_tex_data(PicaTex* t) { return t ? t->tex.data : NULL; }
+void pica_tex_no_vram(PicaTex* t)
+{
+	if (t) t->noVram = 1;
+}
 void pica_tex_written(PicaTex* t)
 {
 	if (t) tex_flush(t);
@@ -4937,6 +4941,9 @@ typedef struct {
 	uint8_t rok, nrect;
 	int16_t rlo, rhi; /* the draw-back changes the texels above rlo and below rhi */
 	float rr[16][4];
+	/* (pica_efb_readback_native) Written in the PICA's own L8 layout (8x8 tiles, Morton order, rows
+	 * from the bottom) into dest, an npw x nph texture the GPU samples as it is (#283), not GX's. */
+	uint16_t npw, nph;
 } Readback;
 /* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
  * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
@@ -5347,9 +5354,16 @@ static void readback_pack_draw(Readback* r)
 	if (r->slot >= 0 && (!r->rok || s_rbRectCheck)) r->mask = readback_tiles_draw(r->slot);
 }
 
+static uint16_t s_rbNativeW, s_rbNativeH; /* pica_efb_readback_native, for the next readback */
+void pica_efb_readback_native(int pw, int ph)
+{
+	s_rbNativeW = (uint16_t)pw, s_rbNativeH = (uint16_t)ph;
+}
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h)
 {
+	const uint16_t npw = s_rbNativeW, nph = s_rbNativeH;
+	s_rbNativeW = s_rbNativeH = 0;
 	if (!t || !dest || dw <= 0 || dh <= 0 || w <= 0 || h <= 0 || t->tex.fmt != GPU_RGBA8 || t->ww <= 0 || t->wh <= 0)
 		return;
 	if (!s_ovl) {
@@ -5394,6 +5408,11 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->rlo = (int16_t)s_rbRectNextLo, r->rhi = (int16_t)s_rbRectNextHi;
 	if (r->nrect) memcpy(r->rr, s_rbRectNext, sizeof(float) * 4 * r->nrect);
 	s_rbRectNextOk = 0;
+	r->npw = npw, r->nph = nph;
+	if (npw) { /* (fetched whole and converted straight: no pack, no tiles) */
+		r->pack = NULL, r->mask = NULL, r->slot = -1, r->seq = 0, r->rok = 0;
+		return;
+	}
 	readback_pack_draw(r);
 }
 /* The destination's memory was written since its last readback (the stage set it up again): this
@@ -5971,6 +5990,38 @@ static void readback_rows(const Readback* r)
 	}
 }
 
+/* A readback into a native map (pica_efb_readback_native): the copy's texels written where the PICA
+ * samples them, texel (x, y) at tile ((nph-1-y)/8, x/8), Morton order inside the tile. */
+static void readback_rows_native(const Readback* r)
+{
+	static const int byteOf[4] = {3, 2, 1, 0};
+	const int lum = r->chan > 3;
+	const int dw = r->dw < r->npw ? r->dw : r->npw, dh = r->dh < r->nph ? r->dh : r->nph, tw = r->tw, th = r->th;
+	const uint32_t rowBytes = (uint32_t)r->ncols * 256, tilesX = r->npw >> 3;
+	const uint32_t chanByte = lum ? 0 : (uint32_t)byteOf[r->chan];
+	const float sx = r->w / r->dw, sy = r->h / r->dh;
+	const float ku = tw / r->ww, kv = th / r->wh;
+	for (int x = 0; x < dw && x < RB_MAX_W; x++) {
+		int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
+		u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
+		const int ux = u & 7;
+		s_rbCol[x] = ((uint32_t)((u >> 3) - r->tc0) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4 + chanByte;
+	}
+	for (int y = 0; y < dh; y++) {
+		int v = (int)((r->y + (y + 0.5f) * sy - r->wy) * kv);
+		v = v < 0 ? 0 : v > th - 1 ? th - 1 : v;
+		const int vy = v & 7;
+		const uint8_t* trow = r->buf + (uint32_t)((v >> 3) - r->tr0) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
+		const uint32_t ry = (uint32_t)(r->nph - 1 - y), ty = ry & 7;
+		uint8_t* drow = r->dest + (ry >> 3) * tilesX * 64 + ((ty & 1) << 1 | (ty & 2) << 2 | (ty & 4) << 3);
+		for (int x = 0; x < dw && x < RB_MAX_W; x++) {
+			const uint8_t* px = trow + s_rbCol[x];
+			const uint8_t val = lum ? (uint8_t)((px[3] * 77 + px[2] * 150 + px[1] * 29) >> 8) : *px;
+			drow[(uint32_t)(x >> 3) * 64 + ((x & 1) | (x & 2) << 1 | (x & 4) << 2)] = val;
+		}
+	}
+}
+
 /* A depth copy's readback (chan 6) as GX's Z24X8: 4x4 texel tiles of 64 bytes, the first 32 the
  * texels' X and depth's high byte, the next 32 its middle and low bytes. The copy texture's texels
  * hold the depth buffer's bytes as they were (low, middle, high, stencil). */
@@ -6028,6 +6079,26 @@ static void readback_finish(void)
 			continue;
 		}
 		end_mark(PICA_END_RB_CONVERT);
+		if (r->npw) { /* a native map (#283): the GPU samples dest itself */
+			if (r->mbuf) {
+				LIN_LOCK();
+				linearFree(r->mbuf);
+				LIN_UNLOCK();
+				r->mbuf = NULL;
+			}
+			cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
+			readback_rows_native(r);
+			cache_flush(r->dest, (uint32_t)r->npw * r->nph);
+			s_texGen++; /* (the texture cache emptied at the next bind) */
+			if (r->done) {
+				__dmb();
+				*r->done = r->doneVal;
+			}
+			rb_buf_free(r->buf);
+			r->buf = NULL;
+			s_rbDone++;
+			continue;
+		}
 		int tiles = -1;
 		s_rbDiff = 0;
 		/* Its destination's histogram, counted again here when it has to be (rb_slot). */

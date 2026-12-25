@@ -2048,6 +2048,96 @@ static EfbCopy* findEfbCopy(const void* p) {
 	return nullptr;
 }
 
+// Native goop maps (#283). Each goop layer's map is one buffer: an I8 texture in linear FCRAM in the
+// PICA's own layout (8x8 tiles, Morton order, rows from the bottom), which the game reads and writes
+// (patch 3ds-0089: TPollutionPos::mapIndex) and the GPU samples as it is: no VRAM copy, no upload, no
+// conversion. Draws binding the map's GX address (gc, the ResTIMG's pixels, which nothing reads now)
+// sample it; a frame whose pass copied the map (model stamps) samples that copy until the copy is read
+// back into the buffer. Made at a stage's set-up (the game thread), looked up on the render and GX
+// threads: slots are filled once and only reused after a new stage, when unsampled for a second.
+struct GoopNative {
+	std::atomic<const void*> gc;  // the map's GX address (null: free slot)
+	uint8_t* data;
+	PicaTex* tex;
+	uint32_t w, h;
+	std::atomic<uint32_t> written;  // GX3DS_GoopMapWritten's count (game thread)
+	uint32_t seen;                  // and the count the render thread last flushed at
+	std::atomic<uint32_t> lastUse;  // the render frame it was last sampled in
+	uint32_t stage;                 // s_gnStage when made
+};
+static const int kGoopNative = 16;
+static GoopNative s_gn[kGoopNative];
+static std::atomic<uint32_t> s_gnStage{0};  // moved by GX3DS_NewStage
+static GoopNative* goopNativeFor(const void* p) {
+	if (!p) return nullptr;
+	for (GoopNative& n : s_gn)
+		if (n.gc.load(std::memory_order_acquire) == p) return &n;
+	return nullptr;
+}
+static GoopNative* goopNativeByData(const void* p) {
+	if (!p) return nullptr;
+	for (GoopNative& n : s_gn)
+		if (n.gc.load(std::memory_order_acquire) && n.data == p) return &n;
+	return nullptr;
+}
+// The game thread, as a goop layer is set up (TPollutionLayer::initTex): the map's buffer, w x h
+// bytes, zeroed, or null (no linear memory: the game keeps its own map, drawn as before).
+extern "C" uint8_t* GX3DS_GoopMap(const void* gc, uint32_t w, uint32_t h) {
+	if (w < 8 || h < 8 || (w & (w - 1)) || (h & (h - 1)) || w > 1024 || h > 1024) return nullptr;
+	static std::mutex s_lock;
+	std::lock_guard<std::mutex> hold(s_lock);
+	const uint32_t stage = s_gnStage.load(), now = s_rFrames;
+	GoopNative* slot = goopNativeFor(gc);
+	if (slot && (slot->w != w || slot->h != h)) {  // (another layer at that address: made again)
+		slot->gc.store(nullptr, std::memory_order_release);
+		pica_tex_free(slot->tex);
+		slot->tex = nullptr, slot->data = nullptr;
+		slot = nullptr;
+	}
+	if (!slot) {
+		for (GoopNative& n : s_gn) {  // a free slot, else one a stage before unsampled for a second
+			if (!n.gc.load()) {
+				slot = &n;
+				break;
+			}
+			if (n.stage != stage && now - n.lastUse.load() > 60 && !slot) slot = &n;
+		}
+		if (slot && slot->gc.load()) {
+			slot->gc.store(nullptr, std::memory_order_release);
+			pica_tex_free(slot->tex);
+			slot->tex = nullptr, slot->data = nullptr;
+		}
+		if (slot) {
+			PicaTex* t = pica_tex_create_fmt(w, h, PICA_TF_I8);
+			if (t) {
+				pica_tex_no_vram(t);
+				slot->tex = t, slot->data = static_cast<uint8_t*>(pica_tex_data(t));
+				slot->w = w, slot->h = h, slot->seen = 0, slot->written.store(1);
+				slot->lastUse.store(now), slot->stage = stage;
+				slot->gc.store(gc, std::memory_order_release);
+			}
+		}
+	}
+	uint8_t* d = slot && slot->gc.load() ? slot->data : nullptr;
+	if (d) memset(d, 0, size_t(w) * h), slot->stage = stage, slot->written.fetch_add(1);
+	if (!d) fprintf(stderr, "[goop] no native map for %p (%ux%u): the game's own kept\n", gc, unsigned(w), unsigned(h));
+	return d;
+}
+// The game thread, after writing a native map: the render thread flushes it before it is next sampled.
+extern "C" void GX3DS_GoopMapWritten(const uint8_t* data) {
+	if (GoopNative* n = goopNativeByData(data)) n->written.fetch_add(1, std::memory_order_release);
+}
+// The render thread: a native map ready to sample (its CPU writes flushed).
+static PicaTex* goopNativeServe(GoopNative* n) {
+	const uint32_t w = n->written.load(std::memory_order_acquire);
+	if (w != n->seen) {
+		n->seen = w;
+		pica_tex_written(n->tex);
+	}
+	n->lastUse.store(s_rFrames, std::memory_order_relaxed);
+	return n->tex;
+}
+
 // The stage map's goop (mapview_3ds.cpp, on the render thread as it paints the bottom screen): the goop
 // map's copy texture, where the copy lies in it (s = st[1] + st[0] u, t = st[3] + st[2] v across the map,
 // v = 0 its first row), and the goop's surface texture (GX format, size) as this renderer holds them,
@@ -2055,6 +2145,15 @@ static EfbCopy* findEfbCopy(const void* p) {
 // there (not copied or not drawn yet).
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh,
                                 void** surfTex, void** mapTex, float* st, uint32_t* copied, int* chan) {
+	if (GoopNative* n = goopNativeByData(map)) {  // (#283: the map itself, as any texture: s = u, t = 1 - v)
+		auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
+		if (it == s_texCache.end() || !it->second.tex) return 0;
+		st[0] = 1, st[1] = 0, st[2] = -1, st[3] = 1;
+		*mapTex = pica_tex_c3d(goopNativeServe(n)), *surfTex = pica_tex_c3d(it->second.tex);
+		*copied = n->written.load(std::memory_order_relaxed), *chan = 0;
+		it->second.usedFrame = s_rFrames;
+		return *mapTex && *surfTex ? 1 : 0;
+	}
 	EfbCopy* c = findEfbCopy(map);
 	if (!c || !c->tex) return 0;
 	auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
@@ -2632,6 +2731,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr) return nullptr;
 	*copy = nullptr;
+	if (GoopNative* n = goopNativeFor(ptr)) {  // #283: the map's own buffer, unless this frame's copy is newer
+		EfbCopy* c = findEfbCopy(ptr);
+		if (!c || c->copiedFrame != s_rFrames) return goopNativeServe(n);
+		c->usedFrame = s_rFrames;
+		s_copyTexDraws++;
+		*copy = c;
+		return c->tex;
+	}
 	if (EfbCopy* c = findEfbCopy(ptr)) {
 		// The CPU rewrote the destination since the copy (a new stage loaded its own data there,
 		// as the goop map of the next level): the memory, not the old snapshot. Write stamps are
@@ -10646,6 +10753,7 @@ static inline int floorInt(float f) {
 	const int i = int(f);
 	return i - (float(i) > f);
 }
+static bool s_pmNative;  // pixMetricCount's map is a native goop map (#283): its layout
 template <class Pass>
 static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, uint64_t memoKey,
                                 Pass&& passes) {
@@ -10716,6 +10824,11 @@ static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint
 			return c < 0 ? 0 : c >= n ? n - 1 : c;
 		};
 		x = wrap(x, int(w), wrapS), y = wrap(y, int(h), wrapT);
+		if (fmt == 1 && s_pmNative) {  // a native goop map (#283): the PICA's 8x8 tiles, rows from the bottom
+			const uint32_t ry = h - 1 - uint32_t(y), ux = uint32_t(x);
+			return mem[((ry >> 3) * (w >> 3) + (ux >> 3)) * 64 + ((ux & 1) | (ry & 1) << 1 | (ux & 2) << 1 | (ry & 2) << 2 |
+			                                                     (ux & 4) << 2 | (ry & 4) << 3)];
+		}
 		if (fmt == 1) {  // I8: 8x4 tiles of 32 bytes
 			return mem[(uint32_t(y) / 4 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 4) * 8 + x % 8];
 		}
@@ -10833,6 +10946,11 @@ static void pixMetricCount() {
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* mem = g.texImage[map];
 	if (!mem || fmt > 1) return;
+	// A native goop map (#283): its own buffer, in the PICA's layout (counted whole each time: its
+	// readbacks keep no histogram)
+	const GoopNative* gnat = fmt == 1 ? goopNativeFor(mem) : nullptr;
+	if (gnat) mem = gnat->data;
+	s_pmNative = gnat != nullptr;
 	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t((g.bp[BP_TEV_KSEL + 2 * i] & 15) | (g.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4);
 	for (int r = 0; r < 4; r++) {
 		const uint32_t ra = g.bp[BP_TEV_REG + 2 * r], bg = g.bp[BP_TEV_REG + 2 * r + 1];
@@ -10874,13 +10992,13 @@ static void pixMetricCount() {
 	const uint32_t gen = pica_readback_gen(mem, fmt == 1 ? w * h : w * h / 2), stage = s_pmStage.load(std::memory_order_relaxed);
 	const uint32_t shape = w << 16 | h << 4 | fmt;
 	HistMemo* hm = nullptr;
-	if (quad)
+	if (quad && !gnat)
 		for (HistMemo& e : s_hm)
 			if (e.mem == mem && e.shape == shape && e.stage == stage) hm = &e;
 	if (hm && hm->gen == gen) {
 		memcpy(hist, hm->hist, sizeof hist);
 		s_pmHistReused++;
-	} else if (quad && pica_readback_hist(mem, fmt == 1 ? w * h : w * h / 2, gen, s_pmBytes)) {
+	} else if (quad && !gnat && pica_readback_hist(mem, fmt == 1 ? w * h : w * h / 2, gen, s_pmBytes)) {
 		// The readbacks kept its bytes' count as they changed them (pica_readback_hist): an I4
 		// map's texels are its bytes' two halves.
 		const uint32_t* bh = s_pmBytes;
@@ -10920,12 +11038,15 @@ static void pixMetricCount() {
 			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
 		}
 		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
-		if (!hm) {
+		if (gnat) {
+		} else if (!hm) {
 			hm = &s_hm[s_hmNext++ & 7];
 			hm->mem = mem, hm->shape = shape, hm->stage = stage;
 		}
-		hm->gen = gen;
-		memcpy(hm->hist, hist, sizeof hist);
+		if (hm) {
+			hm->gen = gen;
+			memcpy(hm->hist, hist, sizeof hist);
+		}
 	}
 	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
 	uint64_t key = 1469598103934665603ull;
@@ -10977,7 +11098,9 @@ static void pixMetricCount() {
 		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
 			if (hist[v] && passes(v)) count += hist[v];
 	} else {
-		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, key ^ (uint64_t(gen) << 32 | stage), passes);
+		static uint32_t s_pmNativeSeq;  // (a native map's count is never taken from the memo: its memory has no change number)
+		const uint64_t mk = gnat ? key ^ (uint64_t(++s_pmNativeSeq) << 32 | 0x283) : key ^ (uint64_t(gen) << 32 | stage);
+		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, mk, passes);
 	}
 	s_pmCount += count;
 	if (s_verbose) {  // each map's count about every 5 s
@@ -12788,7 +12911,7 @@ static void renderCopy(const CopyRec* cr) {
 			memcpy(c->win, win, sizeof win);
 			// A goop map's copy the same as its last (mapSame): its texture and memory hold it already.
 			const bool readsBack = cfmt == 1 || (cfmt >= 8 && cfmt <= 10);
-			const bool same = readsBack && !leftOut && !eyeShared && !pica_gpu_test_seen() && mapSame(d, c, ctrl, rowScale);
+			const bool same = readsBack && !leftOut && !eyeShared && !pica_gpu_test_seen() && !goopNativeFor(d) && mapSame(d, c, ctrl, rowScale);
 			if (!same && !eyeShared) c->clock = writeClock();
 			// Alpha reads as 1 when the EFB format has none (anything but RGBA6_Z24, as sms-pc-port's
 			// copy) or the copy's texture format has none (RGB565: a GX texture of it decodes alpha 1).
@@ -12828,6 +12951,10 @@ static void renderCopy(const CopyRec* cr) {
 				// Tiles a row from the copy's width (BP_COPY_STRIDE holds bytes a texel row in sms-pc-port's
 				// front half, not the hardware's 32-byte tile units).
 				mdForCopy(d);
+				if (GoopNative* n = goopNativeFor(d)) {  // #283: into the map's own buffer, in its layout
+					pica_efb_readback_native(int(n->w), int(n->h));
+					pica_efb_readback(c->tex, n->data, dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
+				} else {
 				pica_efb_readback(c->tex, const_cast<void*>(d), dw, dh, (dw + 7) / 8, chan, c->x, c->y, c->w, c->h);
 				pica_efb_readback_tag(d, s_rFrames);
 				// readback_tiles (#79): converted only where the map changed, unless the game wrote its
@@ -12847,6 +12974,7 @@ static void renderCopy(const CopyRec* cr) {
 						k->dest = d;
 					}
 					k->clock = writeClock();
+				}
 				}
 			}
 			logCopyKind(c, ctrl, pix);
@@ -13075,6 +13203,7 @@ void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 // for. Without the GX thread (before the first frame) the next frame's end does it, as GX3DS_NewStage.
 void GX3DS_StageClear(void) {
 	gx::s_pmStage.fetch_add(1);
+	gx::s_gnStage.fetch_add(1);
 	pica_readback_new_stage();
 	pica_vram_new_stage();
 	if (!gx::s_streamOn) {
@@ -13098,6 +13227,7 @@ void GX3DS_StageClear(void) {
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
 	gx::s_pmStage.fetch_add(1);
+	gx::s_gnStage.fetch_add(1);
 	pica_readback_new_stage();
 	pica_vram_new_stage();
 }
