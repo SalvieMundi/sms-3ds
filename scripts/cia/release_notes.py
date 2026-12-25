@@ -3,7 +3,6 @@
 
     python3 scripts/cia/release_notes.py v0.2.0-alpha --title       -> SMS-3DS v0.2.0a
     python3 scripts/cia/release_notes.py v0.2.0-alpha > notes.md    -> the notes (Markdown)
-    python3 scripts/cia/release_notes.py v0.2.0-alpha --no-macos     -> the notes, the macOS kit to follow
 
 The notes: what the port is, the four downloads, how to start, and the changes since the last release:
 the pull requests merged between the previous tag and this one, grouped by their labels (titles and
@@ -62,7 +61,7 @@ def pr_info():
     return {p['number']: (p['title'], [l['name'] for l in p['labels']]) for p in json.loads(out)}
 
 
-def notes(tag, macos=True):
+def notes(tag):
     version = tag.lstrip('v')
     prev = previous(tag)
     base = prev or FORK_POINT
@@ -93,10 +92,6 @@ def notes(tag, macos=True):
     o.append('| **Plain 3DS app** (`sms3ds.3dsx`) | The game alone, for the Homebrew Launcher. |')
     o.append('| **Windows Setup** (`SMS-3DS-Setup-%s-Windows.zip`) | The setup app: puts everything on your SD '
              'card from your disc image, including the CIA for the HOME Menu. |' % version)
-    if macos:
-        o.append('| **macOS Setup** (`SMS-3DS-Setup-%s-macOS.zip`) | The same, for macOS 11 or later. |' % version)
-    else:  # GitHub had no Mac free for the build: added when its job is run again
-        o.append('| **macOS Setup** | The same, for macOS 11 or later: coming shortly. |')
     o.append('| **Linux Setup** (`SMS-3DS-Setup-%s-Linux.zip`) | The same, for Linux. |' % version)
     o.append('')
     o.append('## Getting started')
@@ -106,10 +101,10 @@ def notes(tag, macos=True):
              'have).')
     o.append('')
     o.append('- **With the setup app** (recommended): unzip your system\'s Setup download and open its launcher '
-             '(`SMS-3DS Setup.bat`, `SMS-3DS Setup.command` or `SMS-3DS Setup.sh`; Python 3.8 or newer is '
+             '(`SMS-3DS Setup.bat` or `SMS-3DS Setup.sh`; Python 3.8 or newer is '
              'needed, on Linux with `python3-tk`). Choose your disc image and your SD card (in a card reader, '
              'or the 3DS over Wi-Fi with an FTP app); it copies what is missing and makes the texture pack '
-             'and maps in seconds. On macOS, the first time: right-click the launcher, Open, then Open.')
+             'and maps in seconds. (No macOS setup yet: on a Mac, use the plain 3DS app.)')
     o.append('- **Plain 3DS app**: copy `sms3ds.3dsx` to `SD:/3ds/sms3ds/` and your disc image to '
              '`SD:/sms/GMSE01.iso`, then start it from the Homebrew Launcher. At its first start the game '
              'makes its texture pack (about a minute) and the bottom screen\'s maps (about 5 minutes), once.')
@@ -139,5 +134,5 @@ def notes(tag, macos=True):
 
 if __name__ == '__main__':
     tag = sys.argv[1]
-    print(title(tag) if '--title' in sys.argv[2:] else notes(tag, '--no-macos' not in sys.argv[2:]),
+    print(title(tag) if '--title' in sys.argv[2:] else notes(tag),
           end='' if '--title' not in sys.argv[2:] else '\n')
