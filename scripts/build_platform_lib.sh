@@ -57,7 +57,7 @@ export CXXF="$COMMON -std=gnu++11"
 export CF="$COMMON -std=gnu99 -fcommon"
 
 # 3DS-side units (shims + pad) live in platform/3ds and need libctru headers.
-for f in posix_shims.cpp pad_sdk.cpp stubs_3ds.cpp game_new_3ds.cpp pad_3ds.c prof_3ds.cpp thp_3ds.cpp audio_3ds.cpp prompts_3ds.cpp; do echo "@3ds/$f" >> "$ROOT/build/platform_units.txt"; done
+for f in posix_shims.cpp pad_sdk.cpp stubs_3ds.cpp game_new_3ds.cpp pad_3ds.c prof_3ds.cpp thp_3ds.cpp audio_3ds.cpp prompts_3ds.cpp strip_3ds.cpp; do echo "@3ds/$f" >> "$ROOT/build/platform_units.txt"; done
 # 3DS-side units that read the game's own structures (no libctru headers): the GameCube ABI, as the
 # game's units, so that the structures' layout matches.
 for f in census_3ds.cpp; do echo "@3dsgc/$f" >> "$ROOT/build/platform_units.txt"; done

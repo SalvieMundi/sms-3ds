@@ -1,0 +1,73 @@
+--- a/libs/JSystem/include/JSystem/JKernel/JKRSolidHeap.hpp
++++ b/libs/JSystem/include/JSystem/JKernel/JKRSolidHeap.hpp
+@@ -32,6 +32,11 @@
+ 
+ 	void* allocFromHead(u32 size, int align);
+ 	void* allocFromTail(u32 size, int align);
++#if defined(__3DS__)
++	// The arena strip (#278): the last block taken from the head made smaller, its tail given back.
++	// False, nothing changed, when p is not that block.
++	bool port_shrinkLast(void* p, u32 oldSize, u32 newSize);
++#endif
+ 
+ 	static void* getState_(TState* state) { return getState_buf_(state); }
+ 	static s32 getUsedSize(JKRSolidHeap* solidHeap)
+--- a/libs/JSystem/src/JKernel/JKRSolidHeap.cpp
++++ b/libs/JSystem/src/JKernel/JKRSolidHeap.cpp
+@@ -153,6 +153,25 @@
+ 	unlock();
+ }
+ 
++#if defined(__3DS__)
++bool JKRSolidHeap::port_shrinkLast(void* p, u32 oldSize, u32 newSize)
++{
++	u8* const start = (u8*)p;
++	u8* const cur   = (u8*)mCurStart;
++	// p's block must end where the head now is (allowing for its alignment's padding).
++	if (newSize >= oldSize || start + oldSize > cur || cur - (start + oldSize) >= 0x40)
++		return false;
++	u8* const to = start + ((newSize + 0x1F) & ~0x1F);
++	if (to >= cur)
++		return false;
++	lock();
++	mFreeSize += cur - to;
++	mCurStart = to;
++	unlock();
++	return true;
++}
++#endif
++
+ s32 JKRSolidHeap::resize(void* ptr, u32 size)
+ {
+ 	JUTWarningConsole_f("resize: cannot resize memory block (%08x: %d)\n", ptr,
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -1668,6 +1668,10 @@
+ // 3DS port (decomp patch 3ds-0076): the scene archive each stage loads ("dolpic9.szs"), for the bottom
+ // screen's map (source_game/mapview_3ds.cpp), which picks the map drawn from it.
+ extern "C" void SMS3DS_MapStage(const char* arcName);
++// The arena strip (#278, platform/3ds/strip_3ds.cpp): the stage archive, before its mount, without
++// the pixels the texture pack serves; its new size. Off with settings.txt arena_strip = off.
++extern "C" u32 SMS3DS_StripArchive(void* arc, const char* name);
++extern "C" int SMS3DS_ArenaStripOn(void);
+ // The screen's fade now, for the bottom screen's map (it fades with the top: a shine got, the area
+ // left, a miss). Two faders. The stage director's shine fader (the white after a shine is got) is
+ // followed as it goes: returns how far it covers, 0 to 255, and its colour (0xRRGGBB) in *rgb. The
+@@ -1714,6 +1718,17 @@
+ 			DVDChangeDir("/data/scene");
+ 			if (void* archBlob
+ 			    = SMSLoadArchive(scenarioArcName, nullptr, 0, nullptr)) {
++#if defined(__3DS__)
++				// Stripped while it is the stage heap's last block (before the archive object below):
++				// the freed tail goes back to the heap for the stage's objects.
++				if (SMS3DS_ArenaStripOn() && JKRGetCurrentHeap() == mHeap) {
++					const u32 was = ((u32*)archBlob)[1];  // (big-endian on the disc: swapped below)
++					const u32 old = (was >> 24) | ((was >> 8) & 0xFF00) | ((was << 8) & 0xFF0000) | (was << 24);
++					const u32 now = SMS3DS_StripArchive(archBlob, scenarioArcName);
++					if (now && now < old && !((JKRSolidHeap*)mHeap)->port_shrinkLast(archBlob, old, now))
++						fprintf(stderr, "[strip] %s: not the stage heap's last block, its freed bytes stay unused\n", scenarioArcName);
++				}
++#endif
+ 				JKRMemArchive* arch = new JKRMemArchive;
+ 				arch->mountFixed(archBlob, MBF_0);
+ 				result = arch;

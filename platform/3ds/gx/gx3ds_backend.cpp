@@ -89,6 +89,7 @@ extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
 static int s_plainMode = 1;
 static bool s_plainSettings = true;
 static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
+static uint32_t s_stubDraws, s_stubMissing;  // #278: draws of stripped textures, and those the pack could not serve
 static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
 static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
 static uint32_t s_pfRelief, s_pfReliefKB;  // pfRelief: times the read-ahead gave way to a texture, KB freed
@@ -925,9 +926,9 @@ static void perfFrameEnd() {
 				        unsigned(s_etcInHead.load() - s_etcInTail.load()), s_etcWorker < 0 ? " (no worker: none encoded)" : "");
 			}
 			if (s_plainMode)
-				fprintf(stderr, "[perf]   textures from the pack (pack_textures %s): %u so far in %.0f ms, %u not there | checked: %u the same, %u different\n",
+				fprintf(stderr, "[perf]   textures from the pack (pack_textures %s): %u so far in %.0f ms, %u not there | checked: %u the same, %u different | stripped (#278): %u draws, %u with no pack copy\n",
 				        !s_plainSettings ? "on, but settings differ: none" : s_plainMode == 2 ? "check" : "on", unsigned(s_plainLoads),
-				        double(s_plainTicks) / kTicksPerMs, unsigned(s_plainMissing), unsigned(s_plainSame), unsigned(s_plainDiffer));
+				        double(s_plainTicks) / kTicksPerMs, unsigned(s_plainMissing), unsigned(s_plainSame), unsigned(s_plainDiffer), unsigned(s_stubDraws), unsigned(s_stubMissing));
 			{
 				std::lock_guard<std::mutex> l(s_pfLock);
 				pfAgeLocked();
@@ -1802,6 +1803,21 @@ static uint8_t* pictureLoad(uint64_t hash, uint32_t* w, uint32_t* h) {
 extern "C" void GX3DS_SetPackTextures(int mode) { s_plainMode = mode; }
 static bool s_etcDirect = true;  // settings.txt etc1_direct (#278): the ETC1 pack's copy without a decode first
 extern "C" void GX3DS_SetEtcDirect(int on) { s_etcDirect = on != 0; }
+// #278, arena strip: a stage archive's texture whose pixels the pack holds has them replaced, at the
+// archive's load (strip_3ds.cpp), by this stub (32 bytes, the pixels' alignment): the pack's hash of
+// them. Its draws take the pack's copy by that hash; nothing reads, hashes or rechecks the pixels.
+struct TexStub {
+	uint32_t magic[2];  // kStubMagic, then its complement
+	uint64_t hash;      // the pack's key: the level 0 pixels' hash (hashBytes, as dh below)
+	uint32_t fmt, w, h, levels;
+};
+static const uint32_t kStubMagic = 0x53334453;  // "S3DS"
+static_assert(sizeof(TexStub) == 32, "a stub fills the pixels' 32-byte alignment");
+static inline const TexStub* texStub(const uint8_t* p) {
+	const TexStub* t = reinterpret_cast<const TexStub*>(p);
+	return p && t->magic[0] == kStubMagic && t->magic[1] == ~kStubMagic ? t : nullptr;
+}
+
 // Whether the texture settings are the ones the pack is made with (main.cpp, after setting them all).
 extern "C" int GX3DS_PackSettingsMatch() {
 	const TexconvOptions o;
@@ -2520,6 +2536,25 @@ static void texInventory(double frames) {
 	if (at) fprintf(stderr, "[perf]   outside VRAM, most drawn (draws a frame x size):%s\n", line);
 }
 
+// #278, for the arena strip: a texture's pack key, and whether the pack holds what its draws would ask
+// for, as far as can be told before a draw (as a model's texture: CMPR as ETC1 at its power-of-2 size
+// without the game's levels, else the final form at that size). Only once the pack is open: false
+// before (nothing stripped then).
+extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h) {
+	return hashBytes(static_cast<const uint8_t*>(p), texLevelBytes(fmt, w, h));
+}
+extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips) {
+	if (!s_etcPackTried || !s_etcPack || !s_plainMode || !s_plainSettings || s_texReduce != 3) return 0;
+	const uint16_t pw = uint16_t(pow2Side(w)), ph = uint16_t(pow2Side(h));
+	const TexprepPackEntry key{hash, 0, 0, 0, 0, 0, 0, 0};
+	for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
+	     it != s_etcPackIndex.end() && it->hash == hash; ++it) {
+		if (it->pw != pw || it->ph != ph) continue;
+		if (fmt == 14 ? (mips <= 1 && s_etc1On && s_etcDirect && it->alpha <= 1 && it->quality >= s_etcFloor) : it->alpha == TEXPREP_PLAIN)
+			return 1;
+	}
+	return 0;
+}
 // The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
 // when the map is an EFB copy.
 static PicaTex* textureForMap(int map, const EfbCopy** copy) {
@@ -2627,6 +2662,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool reduceChange = e.tex && e.half && s_mapOn;
 	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
+	const TexStub* const stub = texStub(ptr);  // (#278: its pixels stripped, the pack's copy by its hash)
+	if (stub && e.tex && e.dataHash == stub->hash && !reduceChange) {
+		e.checkedFrame = s_rFrames;
+		return e.tex;
+	}
 	// As sms-pc-port's cache: when no write stamp (GXPC_InvalidateRange below) touched the data
 	// since it was last hashed, trust it, but still hash every kRecheckFrames frames for writes
 	// nothing reported. TLUTs live in TMEM, rewritten by register loads: always hashed (small).
@@ -2642,15 +2682,16 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// stamped range (unwrittenSince(p, 0, 0) false) is always hashed, and so is data not uploaded in
 	// the last 60 frames (a one-off rewrite, such as a stage's archive loaded again: its hash tells
 	// settle's next check whether the data has changed since).
-	const bool rewritten = e.tex && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
+	const bool rewritten = !stub && e.tex && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
 	                       !unwrittenSince(ptr, bytes, e.hashedClock) && s_rFrames - e.uploadFrame < 60;
 	// #249: hashed only because its periodic recheck came due (the write stamps said unchanged)
-	const bool recheckOnly = e.tex && !e.settle && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
+	const bool recheckOnly = !stub && e.tex && !e.settle && stamps && th == e.tlutHash && unwrittenSince(ptr, 0, 0) &&
 	                         unwrittenSince(ptr, bytes, e.hashedClock) && !reduceChange;
 	e.hashedClock = writeClock();
 	e.hashedFrame = s_rFrames;
-	const uint64_t dh = rewritten ? 0 : hashBytes(ptr, bytes);
-	if (!rewritten) {
+	const uint64_t dh = stub ? stub->hash : rewritten ? 0 : hashBytes(ptr, bytes);
+	if (stub) s_stubDraws++;
+	if (!rewritten && !stub) {
 		s_texHashed += bytes;
 		if (!unwrittenSince(ptr, 0, 0)) {
 			s_texHashedOut += bytes;
@@ -2683,7 +2724,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
 	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
-	const bool recentUpload = e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
+	const bool recentUpload = !stub && e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
 	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
 	int shrink = bigFlat && s_texReduce == 2 ? !recentUpload : 0;
@@ -2692,7 +2733,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
-		bool blank = true;
+		bool blank = !stub;  // (a stripped one's level 0 was not blank: the strip keeps those)
 		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
@@ -2752,7 +2793,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const int extra = s_texReduce == 3 && bigFlat ? e.maxReduce : 0;
 	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
 	PlainWant plain{};
-	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && !i8Direct && top == 0 && !s_mapOn &&
+	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && !i8Direct && top == 0 && (!s_mapOn || stub) &&
 	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
 	if (plainCan) {
 		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
@@ -2856,6 +2897,13 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// Decoded first (every level of a mipmapped one, one after another in s_decodeBuf), to pick the
 	// texel format from what they hold: the smallest that holds every texel as the RGBA8 decode
 	// (smallTexFormat), for the mip levels as for a single one.
+	if (stub) {  // the pack had no copy for this draw: never the stub's bytes as pixels
+		if (s_stubMissing++ < 30)
+			fprintf(stderr, "[strip] no pack copy for a stripped %ux%u GX%u texture %016llx (%s%s, %d levels), drawn blank\n", unsigned(w),
+			        unsigned(h), unsigned(fmt), (unsigned long long)stub->hash, persp3d ? "3D" : "2D", s_mapOn ? ", goop pass" : "", mipLevels);
+		texPathNote(ptr, bytes, uint16_t(TP_BYTES | TP_MISS));
+		return nullptr;
+	}
 	{
 		uint16_t why = s_mapOn ? TP_GOOP : tlut ? TP_PAL : movie >= 0 ? TP_MOVIE : (rewritten || recentUpload) ? TP_WRITTEN
 		             : plainCan ? TP_MISS : (fmt == 14 && persp3d) ? TP_CMPR3D : TP_OTHER;
