@@ -1846,7 +1846,12 @@ static uint8_t* plainLoad(const PlainWant& want, const TexprepPackEntry** entry)
 	const TexprepPackEntry key{want.hash, 0, 0, 0, 0, 0, 0, 0};
 	for (auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), key, texprepEntryLess);
 	     it != s_etcPackIndex.end() && it->hash == want.hash; ++it) {
-		if (it->alpha != want.kind || it->pw != want.pw || it->ph != want.ph || it->levels != want.levels ||
+		// A 2D form over 256 a side (or with levels) is never made as a picture, so the BTI's 2D entry
+		// is texel for texel the flat one asked for here (the talk box's 292x58 mask).
+		const bool sameForm = it->alpha == want.kind ||
+		                      (want.kind == TEXPREP_PLAIN_FLAT && it->alpha == TEXPREP_PLAIN_2D &&
+		                       (want.pw > 256 || want.ph > 256 || want.levels > 1));
+		if (!sameForm || it->pw != want.pw || it->ph != want.ph || it->levels != want.levels ||
 		    ((it->quality >> 8) & 15) != want.extra || bool((it->quality >> 12) & 1) != want.half || it->bytes < sizeof(TexprepPlainHead))
 			continue;
 		uint8_t* b = static_cast<uint8_t*>(malloc(it->bytes));

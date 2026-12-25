@@ -42,7 +42,93 @@
  	JUTWarningConsole_f("resize: cannot resize memory block (%08x: %d)\n", ptr,
 --- a/src/System/Application.cpp
 +++ b/src/System/Application.cpp
-@@ -1668,6 +1668,10 @@
+@@ -207,6 +207,11 @@
+ {
+ }
+ 
++#if defined(__3DS__)
++extern "C" u32 SMS3DS_StripArchive(void* arc, const char* name);  // platform/3ds/strip_3ds.cpp
++extern "C" int SMS3DS_ArenaStripOn(void);
++#endif
++
+ void* SMSLoadArchive(const char* param_1, void* param_2, u32 param_3,
+                      JKRHeap* param_4)
+ {
+@@ -236,11 +241,73 @@
+ 		    param_1, (u8*)param_2, EXPAND_SWITCH_DEFAULT, param_3, param_4,
+ 		    JKRDvdRipper::ALLOC_DIRECTION_FORWARD, 0, nullptr);
+ 
++#if defined(__3DS__)
++	// The arena strip (#278) for the archives kept beside the stage's: Mario's, the shared one and
++	// Yoshi's, each in a block of its own (the root heap's, or the stage heap's last), given back
++	// at its new size. (The stage archive is stripped where it is mounted, below.)
++	if (result && !param_2 && SMS3DS_ArenaStripOn()) {
++		const char* base = strrchr(param_1, '/');
++		base = base ? base + 1 : param_1;
++		if (!strcmp(base, "mario.arc") || !strcmp(base, "common.arc") || !strcmp(base, "yoshi.arc")) {
++			const u32 was = ((u32*)result)[1];  // (big-endian on the disc)
++			const u32 old = (was >> 24) | ((was >> 8) & 0xFF00) | ((was << 8) & 0xFF0000) | (was << 24);
++			const u32 now = SMS3DS_StripArchive(result, base);
++			bool given = true;
++			if (now && now < old) {
++				if (param_4->getHeapType() == 'EXPH')
++					given = param_4->resize(result, now) >= 0;
++				else if (param_4->getHeapType() == 'SLID')
++					given = ((JKRSolidHeap*)param_4)->port_shrinkLast(result, old, now);
++				else
++					given = false;
++			}
++			if (!given)
++				fprintf(stderr, "[strip] %s: its heap could not take the freed bytes back\n", base);
++		}
++	}
++#endif
++
+ 	return result;
+ }
+ 
++#if defined(__3DS__)
++// The buffer the 2D archives (game_6, guide) take turns in, for TMarDirector to allocate: 0x64000 as
++// on the GameCube, or less when both were stripped (#278) at boot, below.
++u32 SMS3DS_2DBufSize = 0x64000;
++static u32 s_2dStripped, s_2dLargest;
++#endif
++
+ void SMSLoadArchiveARAM(TARAMBlock* param_1, const char* param_2)
+ {
++#if defined(__3DS__)
++	// The arena strip (#278): the archive unpacked once, without the pixels the texture pack
++	// serves, and kept in ARAM that way, so every copy into the 2D buffer is the smaller one.
++	if (SMS3DS_ArenaStripOn()) {
++		JKRHeap* const heap = JKRGetRootHeap();
++		if (void* blob = SMSLoadArchive(param_2, nullptr, 0, heap)) {
++			const char* base = strrchr(param_2, '/');
++			base = base ? base + 1 : param_2;
++			const u32 was = ((u32*)blob)[1];  // (big-endian on the disc)
++			const u32 old = (was >> 24) | ((was >> 8) & 0xFF00) | ((was << 8) & 0xFF0000) | (was << 24);
++			const u32 now = SMS3DS_StripArchive(blob, base);
++			const u32 size = (now && now < old ? now : old) + 0x1F & ~0x1Fu;
++			param_1->unk0 = JKRAram::mainRamToAram((u8*)blob, u32(0), size, EXPAND_SWITCH_DEFAULT, size, (JKRHeap*)nullptr, -1);
++			param_1->unk4 = false;
++			heap->free(blob);
++			if (param_1->unk0) {
++				if (now && now < old) s_2dStripped++;
++				if (size > s_2dLargest) s_2dLargest = size;
++				// Both in (the 2D archives are these two): the buffer fits the larger.
++				if (s_2dStripped == 2 && s_2dLargest < SMS3DS_2DBufSize) {
++					SMS3DS_2DBufSize = s_2dLargest;
++					fprintf(stderr, "[strip] the 2D archives' buffer: %lu KB, was %lu KB\n",
++					        (unsigned long)(s_2dLargest >> 10), (unsigned long)(0x64000 >> 10));
++				}
++				return;
++			}
++		}
++	}
++#endif
+ 	// Try to load a compressed version of the archive first
+ 	char compressedArcPath[64];
+ 	strcpy(compressedArcPath, param_2);
+@@ -1668,6 +1735,10 @@
  // 3DS port (decomp patch 3ds-0076): the scene archive each stage loads ("dolpic9.szs"), for the bottom
  // screen's map (source_game/mapview_3ds.cpp), which picks the map drawn from it.
  extern "C" void SMS3DS_MapStage(const char* arcName);
@@ -53,7 +139,7 @@
  // The screen's fade now, for the bottom screen's map (it fades with the top: a shine got, the area
  // left, a miss). Two faders. The stage director's shine fader (the white after a shine is got) is
  // followed as it goes: returns how far it covers, 0 to 255, and its colour (0xRRGGBB) in *rgb. The
-@@ -1714,6 +1718,17 @@
+@@ -1714,6 +1785,17 @@
  			DVDChangeDir("/data/scene");
  			if (void* archBlob
  			    = SMSLoadArchive(scenarioArcName, nullptr, 0, nullptr)) {
@@ -71,3 +157,18 @@
  				JKRMemArchive* arch = new JKRMemArchive;
  				arch->mountFixed(archBlob, MBF_0);
  				result = arch;
+--- a/src/System/MarDirectorLoadResource.cpp
++++ b/src/System/MarDirectorLoadResource.cpp
+@@ -120,7 +120,12 @@
+ #ifdef VERSION_GMSP01
+ 	load2DResource2Aram();
+ #endif
++#if defined(__3DS__)
++	extern u32 SMS3DS_2DBufSize;  // System/Application.cpp: smaller when the 2D archives were stripped (#278)
++	unkD4 = new (0x20) char[SMS3DS_2DBufSize];
++#else
+ 	unkD4 = new (0x20) char[0x64000];
++#endif
+ 	unkD8 = newMemArchive();
+ 	int errc = thpInit();
+ 	if (errc)
