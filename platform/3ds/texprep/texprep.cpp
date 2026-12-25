@@ -226,6 +226,10 @@ struct Found {
 	uint32_t tw = 0, th = 0;  // ... and the size it is made at
 	int mips = 1;             // the levels a draw uses (texconvMipLevels), all of them in the data
 	bool bti = false;         // a BTI file's (drawn as a 2D picture or on a model), else a model's
+	uint64_t levelsHash = 0;  // with levels: the hash of levels 1 and on (texprepLevelsKey)
+	bool flat = false;        // a model drawn in 2D (texprepModelIn2D): its flat form too
+	bool indirect = false;    // read by an indirect stage: its disc bytes too (TEXPREP_RAW) ...
+	bool rawOnly = false;     // ... made by an entry of its own, this
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -269,22 +273,62 @@ static void btiHeader(const uint8_t* buf, size_t n, size_t hdr, size_t base, std
 }
 
 // A J3D file (bmd, bdl, bmt...): its TEX1 section's textures.
-static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+void texprepIndirectTextures(const uint8_t* sec, uint32_t len, std::vector<bool>& out) {
+	// MAT3: material count +8, init data +0x0C, material ids +0x10, indirect data +0x18, the texture
+	// numbers +0x48; an init (0x14C) has its texture slots at 0x84, an indirect entry (0x138) is
+	// enabled at +0, its stage count at +1 and its stages' (texcoord, map) at +4. A material's index
+	// and the init it remaps to are not told apart here: more marked, never fewer.
+	if (len < 0x4C) return;
+	const uint32_t n = be16(sec + 8), init = be32(sec + 0x0C), ids = be32(sec + 0x10), ind = be32(sec + 0x18), texNo = be32(sec + 0x48);
+	if (!ind || !init || !texNo || ind >= len || init >= len || texNo >= len) return;
+	auto mark = [&](uint32_t initIdx, uint32_t map) {
+		const uint32_t m = init + initIdx * 0x14C;
+		if (map >= 8 || m + 0x14C > len) return;
+		const uint32_t slot = be16(sec + m + 0x84 + map * 2);
+		if (slot == 0xFFFF || texNo + slot * 2 + 2 > len) return;
+		const uint32_t tex = be16(sec + texNo + slot * 2);
+		if (tex < 1024) {
+			if (out.size() <= tex) out.resize(tex + 1, false);
+			out[tex] = true;
+		}
+	};
+	for (uint32_t k = 0; k < n; k++) {
+		const uint32_t e = ind + k * 0x138;
+		if (e + 0x138 > len) break;
+		const uint32_t stages = sec[e + 1];
+		if (!sec[e] || !stages) continue;
+		for (uint32_t st = 0; st < stages && st < 4; st++) {
+			const uint32_t map = sec[e + 4 + st * 4 + 1];
+			mark(k, map);
+			if (ids && ids + k * 2 + 2 <= len) mark(be16(sec + ids + k * 2), map);
+		}
+	}
+}
+
+static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const std::string& name) {
+	const size_t first = found.size();
 	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return;
 	const uint32_t sections = be32(buf + 0x0C);
 	size_t at = 0x20;
+	std::vector<bool> ind;  // (MAT3 comes before TEX1)
 	for (uint32_t s = 0; s < sections && at + 8 <= n; s++) {
 		const uint32_t size = be32(buf + at + 4);
+		if (memcmp(buf + at, "MAT3", 4) == 0 && at + size <= n) texprepIndirectTextures(buf + at, size, ind);
 		if (memcmp(buf + at, "TEX1", 4) == 0 && at + 0x14 <= n) {
 			const uint32_t count = be16(buf + at + 8), hdrs = be32(buf + at + 0x0C);
 			for (uint32_t i = 0; i < count; i++) {
 				const size_t h = at + hdrs + size_t(i) * 0x20;
+				const size_t before = found.size();
 				btiHeader(buf, n, h, h, found);  // (a TEX1 entry's image offset counts from the entry)
+				if (i < ind.size() && ind[i])
+					for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
 			}
 		}
 		if (size < 8) break;
 		at += size;
 	}
+	if (texprepModelIn2D(name.c_str()))
+		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
@@ -335,9 +379,14 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 		return;
 	}
 	if (memcmp(buf, "RARC", 4) == 0) return rarc(buf, n, found, keep, depth);
-	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found);
+	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found, name);
 	if (memcmp(buf, "JEFFjpa1", 8) == 0) return jpa(buf, n, found);
-	if (endsWith(name, ".bti")) btiHeader(buf, n, 0, 0, found);
+	if (endsWith(name, ".bti")) {
+		const size_t before = found.size();
+		btiHeader(buf, n, 0, 0, found);
+		if (texprepIndirectBti(name.c_str()))
+			for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
+	}
 }
 
 // ---- The run ----
@@ -377,13 +426,15 @@ struct Run {
 	std::vector<DiscFile> files;
 	std::mutex lock;          // everything below but the pack's
 	std::set<uint64_t> seen;  // textures handled (hash, size)
+	std::set<uint64_t> rawSeen;  // indirect textures' disc bytes handled (hash, size, format)
 	// The pack names a texture by its level 0's hash, as the game looks it up. Two disc textures
 	// with the same level 0 and different mip levels (the file select's ocean and another
 	// archive's: same image, brighter small levels) would share one entry and one of them be drawn
-	// with the other's levels: their entries that carry the disc's levels are left out (ambiguous),
-	// and the game makes those textures itself (#78's run: the file select's ocean drawn white).
-	std::map<uint64_t, uint64_t> mipsHash;  // seen's key: the hash of levels 1 and on
+	// with the other's levels (#78's run: the file select's ocean drawn white): both are made, and
+	// their entries that carry the disc's levels named by texprepLevelsKey instead (texprep.h).
+	std::map<uint64_t, uint64_t> mipsHash;  // seen's key without the levels: the first one's levels hash
 	std::set<uint64_t> ambiguous;           // level-0 hashes
+	std::vector<std::pair<size_t, uint64_t>> levelEntries;  // (packLock) index entries with the disc's levels, and their levels hash
 	std::vector<Batch*> live;
 	uint32_t nextFile = 0;
 	bool producing = false;
@@ -426,7 +477,7 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 	const auto t0 = std::chrono::steady_clock::now();
 	TexconvResult res;
 	const TexconvOptions o;
-	if (!texconvMake(t.data, t.fmt, t.w, t.h, nullptr, 0, t.mips, use, o, &res)) return;  // (I8 the game uploads as it is)
+	if (!texconvMake(t.data, t.fmt, t.w, t.h, nullptr, 0, t.mips, use, o, &res)) return;
 	const uint32_t msEnc = msSince(t0);
 	const TexprepPlainHead hd{res.avg, res.minA, {0, 0, 0}};
 	const uint32_t bytes = uint32_t(sizeof hd + res.data.size());
@@ -435,8 +486,9 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(res.data.data(), 1, res.data.size(), r.pack) != res.data.size())
 			r.writeFailed = true;
 		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
-		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN), uint8_t(res.levels),
+		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
 		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
+		if (res.levels > 1 && !res.extra && t.levelsHash) r.levelEntries.emplace_back(r.index.size() - 1, t.levelsHash);
 		r.at += bytes;
 	}
 	std::lock_guard<std::mutex> g(r.lock);
@@ -444,9 +496,22 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 	r.st.written++, r.st.bytesWritten += bytes;
 }
 
+// An indirect texture's level 0 as on the disc (TEXPREP_RAW).
+void rawOne(Run& r, const Found& t) {
+	const uint32_t bytes = texLevelBytes(t.fmt, t.w, t.h);
+	std::lock_guard<std::mutex> g(r.packLock);
+	if (fwrite(t.data, 1, bytes, r.pack) != bytes) r.writeFailed = true;
+	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.w), uint16_t(t.h), uint8_t(TEXPREP_RAW), 1, uint16_t(t.fmt), r.at, bytes});
+	r.at += bytes;
+	std::lock_guard<std::mutex> g2(r.lock);
+	r.st.written++, r.st.bytesWritten += bytes;
+}
+
 void encodeOne(Run& r, const Found& t) {
+	if (t.rawOnly) return rawOne(r, t);
 	if (t.tw) return shrinkOne(r, t);
 	if (t.bti) plainOne(r, t, TEXCONV_2D);  // (a BTI file may be drawn either way: both)
+	if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT);
 	if (t.fmt != 14) return plainOne(r, t, TEXCONV_3D);
 	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
 	uint8_t* out = nullptr;
@@ -504,11 +569,16 @@ void produce(Run& r, uint32_t f) {
 					for (int l = 1; l < t.mips; l++) n += texLevelBytes(t.fmt, t.w >> l, t.h >> l);
 					mh = texprepHash(t.data + texLevelBytes(t.fmt, t.w, t.h), n);
 				}
-				if (r.seen.insert(k).second) {
+				auto mi = r.mipsHash.emplace(k, mh);
+				if (!mi.second && mi.first->second != mh) r.ambiguous.insert(t.hash);
+				if (r.seen.insert(k ^ (mh * 0xC2B2AE3D27D4EB4Full)).second) {
 					b->found.push_back(t);
-					r.mipsHash[k] = mh;
-				} else if (r.mipsHash[k] != mh) {
-					r.ambiguous.insert(t.hash);
+					b->found.back().levelsHash = mh, b->found.back().indirect = false;
+				}
+				// (an indirect texture's disc bytes: once per texture, whichever file made its other forms)
+				if (t.indirect && r.rawSeen.insert(t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36) ^ (uint64_t(t.fmt) << 30)).second) {
+					b->found.push_back(t);
+					b->found.back().rawOnly = true;
 				}
 			}
 		}
@@ -659,14 +729,22 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 	const char* fail = r.fail;
 	const bool stopped = s_stop;
 	if (!fail && !stopped) {
-		// (the ambiguous textures' entries with the disc's mip levels: a plain kind, more than one
-		// level and none of them made here)
-		r.index.erase(std::remove_if(r.index.begin(), r.index.end(),
-		                             [&](const TexprepPackEntry& e) {
-			                             return (e.alpha == TEXPREP_PLAIN || e.alpha == TEXPREP_PLAIN_2D) && e.levels > 1 &&
-			                                    ((e.quality >> 8) & 15) == 0 && r.ambiguous.count(e.hash);
-		                             }),
-		              r.index.end());
+		// (the ambiguous textures' entries with the disc's mip levels: named by their levels too, and
+		// those keys in the groups their level 0 is in, for the read-ahead)
+		std::map<uint64_t, std::set<uint64_t>> levelKeys;  // level-0 hash: its entries' new keys
+		for (const auto& le : r.levelEntries) {
+			TexprepPackEntry& e = r.index[le.first];
+			if (!r.ambiguous.count(e.hash)) continue;
+			const uint64_t k = texprepLevelsKey(e.hash, le.second);
+			levelKeys[e.hash].insert(k);
+			e.hash = k;
+		}
+		for (auto& g : r.groups) {
+			std::vector<uint64_t> add;
+			for (uint64_t h : g.second)
+				if (levelKeys.count(h)) add.insert(add.end(), levelKeys[h].begin(), levelKeys[h].end());
+			g.second.insert(add.begin(), add.end());
+		}
 		r.st.ambiguous = uint32_t(r.ambiguous.size());
 		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
 		hd.count = uint32_t(r.index.size());
@@ -679,9 +757,12 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 			hashes.insert(hashes.end(), g.second.begin(), g.second.end());
 		}
 		const uint32_t ng = uint32_t(groups.size());
+		const std::vector<uint64_t> amb(r.ambiguous.begin(), r.ambiguous.end());
+		const uint32_t na = uint32_t(amb.size());
 		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() ||
 		    fwrite(&ng, sizeof ng, 1, r.pack) != 1 || fwrite(groups.data(), sizeof(TexprepPackGroup), ng, r.pack) != ng ||
-		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() || fseek(r.pack, 0, SEEK_SET) != 0 ||
+		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() ||
+		    fwrite(&na, sizeof na, 1, r.pack) != 1 || fwrite(amb.data(), sizeof(uint64_t), na, r.pack) != na || fseek(r.pack, 0, SEEK_SET) != 0 ||
 		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
 			r.writeFailed = true;
 	}

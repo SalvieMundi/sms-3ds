@@ -19,7 +19,13 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 6
+#define TEXPREP_PACK_VERSION 7  // (7: I8 textures too, as uploadI8 makes them; the ambiguous list, #278)
+// Textures with the same level 0 and different mip levels (the file select's sea sparkle and another
+// archive's: same image, other small levels): their entries that carry the disc's levels are named
+// by texprepLevelsKey(level 0's hash, the hash of levels 1 and on, both texprepHash) instead, and
+// their level-0 hashes listed after the groups (a uint32 count, then that many uint64), so the game
+// knows which textures to hash the levels of to find theirs.
+inline uint64_t texprepLevelsKey(uint64_t hash, uint64_t levelsHash) { return hash ^ (levelsHash * 0x9E3779B97F4A7C15ull) ^ 0x4C564C53ull; }
 // An entry's kind, in its alpha byte: an ETC1 encode (0), an ETC1A4 one (1), or a 2D picture shrunk
 // ahead to the size it is drawn at (TEXPREP_PICTURE: RGBA8 as the GX decoder makes it, rows from
 // the top, pw x ph its own size, not powers of 2; one level).
@@ -32,6 +38,39 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // (TexconvOptions): the game uses them only under those.
 #define TEXPREP_PLAIN 3
 #define TEXPREP_PLAIN_2D 4
+// Or as drawn flat in 2D but not as a picture (TEXCONV_2D_FLAT: the goop map passes' stamps).
+#define TEXPREP_PLAIN_FLAT 5
+// Or an indirect texture's level 0 exactly as on the disc (pw x ph its GX size, quality its GX
+// format): the renderer reads indirect textures' texels on the CPU (the PICA has no indirect
+// stages), decoding them as the game's own bytes.
+#define TEXPREP_RAW 6
+// The textures a J3D file's MAT3 section has its indirect stages read (by TEX1 index), into ind.
+#include <vector>
+void texprepIndirectTextures(const uint8_t* mat3, uint32_t len, std::vector<bool>& ind);
+// BTI files the game's code draws as indirect textures (the Bowser bath's distortion).
+inline bool texprepIndirectBti(const char* name) {
+	const char* s = name;
+	for (const char* p = name; *p; p++)
+		if (*p == '/') s = p + 1;
+	const char* w = "water_warp";
+	for (size_t i = 0; w[i]; i++)
+		if (!s[i] || (s[i] | 0x20) != w[i]) return false;
+	return true;
+}
+// The model files the game draws in 2D (the goop stamps' models, drawn in the goop map passes; the
+// sun's glare, flat on the screen): their textures made in the 2D forms too, as a BTI file's are.
+// The arena strip (strip_3ds.cpp) may then leave them to the pack.
+inline bool texprepModelIn2D(const char* name) {
+	const char* s = name;
+	for (const char* p = name; *p; p++)
+		if (*p == '/') s = p + 1;
+	auto starts = [s](const char* w) {
+		for (size_t i = 0; w[i]; i++)
+			if (!s[i] || (s[i] | 0x20) != w[i]) return false;
+		return true;
+	};
+	return starts("stamp") || starts("glow");
+}
 struct TexprepPlainHead {
 	uint32_t avg;  // level 0's average colour, 0xRRGGBBAA
 	uint8_t minA, pad[3];
@@ -86,7 +125,7 @@ struct TexprepStats {
 	uint32_t files, filesDone;     // disc files to look through, and looked through
 	uint32_t found, written;        // textures found (each once), entries written to the pack
 	uint32_t thorough;              // encoded with the thorough encoder
-	uint32_t ambiguous;             // level 0s shared by textures with different mip levels (left to the game)
+	uint32_t ambiguous;             // level 0s shared by textures with different mip levels (told apart by texprepLevelsKey)
 	uint64_t bytesWritten;
 	// Where the time went, in ms, summed over the threads: reading the disc image, unpacking (Yaz0,
 	// archives, models), decoding and encoding, and writing the pack.

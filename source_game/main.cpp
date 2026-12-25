@@ -128,6 +128,9 @@ static float s_shotAt[64];
 // autorun.txt play_shots: shots at those game frames of free play (shot-<9000 + frame>.ppm), again
 // for each stage of a stage_tour (the n-th stage after the first adds n * 100000 to the name).
 static int s_playShot[64], s_nPlayShot, s_playShotNext;
+static bool s_census;  // autorun.txt arena_census = on: the arena census once a stage (#278)
+extern "C" void SMS3DS_ArenaCensus(unsigned area);
+extern "C" void GX3DS_TexPathReset(void);  // platform/3ds/census_3ds.cpp
 static uint32_t s_playFrame0;  // the free play's first frame on the current stage
 static int s_playShotStage;     // stages before this one in the run: shot-<stage * 100000 + 9000 + frame>
 static int s_nShot, s_shotNext;
@@ -1389,6 +1392,9 @@ extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.tx
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetRgb5a3(int rgba4);  // gx3ds_backend.cpp: settings.txt texture_rgb5a3
 extern "C" void GX3DS_SetPackTextures(int mode);  // settings.txt pack_textures
+extern "C" void GX3DS_SetEtcDirect(int on);  // settings.txt etc1_direct (#278)
+static bool s_arenaStrip = true;  // settings.txt arena_strip (#278, not in settings.txt): decomp patch 3ds-0088
+extern "C" int SMS3DS_ArenaStripOn(void) { return s_arenaStrip; }
 extern "C" int GX3DS_PackSettingsMatch(void);
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
@@ -1568,7 +1574,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "touch_screen", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -2090,6 +2096,12 @@ static void* game_thread(void*)
 		int packTex = 1;  // pack_textures (#169): on, off, or check (made here and compared with the pack's)
 		if (setting_value(kSettingsPath, "pack_textures", v, sizeof v)) packTex = strcmp(v, "off") == 0 ? 0 : strcmp(v, "check") == 0 ? 2 : 1;
 		GX3DS_SetPackTextures(packTex);
+		{  // etc1_direct (#278, not in settings.txt): the ETC1 pack's copies without a decode first, on by default
+			const bool etcDirect = !setting_value(kSettingsPath, "etc1_direct", v, sizeof v) || strcmp(v, "off") != 0;
+			GX3DS_SetEtcDirect(etcDirect);
+			// arena_strip (#278): a stage archive's pack-served textures without their GameCube pixels
+			s_arenaStrip = !setting_value(kSettingsPath, "arena_strip", v, sizeof v) || strcmp(v, "off") != 0;
+		}
 		const bool packMatch = GX3DS_PackSettingsMatch();
 		fprintf(stderr, "[3ds] textures from the pack: %s (pack_textures)\n",
 		        !packTex ? "off" : !packMatch ? "not used: texture settings differ from the ones the pack is made with"
@@ -2333,6 +2345,7 @@ static void* game_thread(void*)
 					if (h) *h = 0;
 					s_press[s_nPress++] = ScriptPress{float(atof(p)), h ? float(atof(h + 1)) : 0.25f, script_keys(c + 1)};
 				}
+			if (setting_value(kAutoPath, "arena_census", list, sizeof list)) s_census = !strcmp(list, "on");
 			if (setting_value(kAutoPath, "play_shots", list, sizeof list))
 				for (char* p = strtok(list, ","); p && s_nPlayShot < 64; p = strtok(nullptr, ",")) s_playShot[s_nPlayShot++] = atoi(p);
 			if (setting_value(kAutoPath, "shots", list, sizeof list))
@@ -2882,7 +2895,7 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 	flush_log();
 	const char* fail = texprepRun(DISC_PATH, "sdmc:/sms/etc1", limit ? 3 : 2, startup_parallel, &st);
 	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
-	fprintf(stderr, "[3ds] first run: %s: %u textures, %u encoded (%u KB, %u with the thorough encoder, %u shared level 0s left to the game), in %u s (summed over the threads: read %u ms, "
+	fprintf(stderr, "[3ds] first run: %s: %u textures, %u encoded (%u KB, %u with the thorough encoder, %u shared level 0s told apart by their levels), in %u s (summed over the threads: read %u ms, "
 	        "unpack %u, encode %u, write %u)\n", fail ? fail : "pack made", unsigned(st.found), unsigned(st.written), unsigned(st.bytesWritten >> 10),
 	        unsigned(st.thorough), unsigned(st.ambiguous), secs, unsigned(st.msRead), unsigned(st.msUnpack), unsigned(st.msEncode), unsigned(st.msWrite));
 	flush_log();
@@ -3539,7 +3552,7 @@ int main()
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
 		hidScanInput();
-		if (s_nPress || s_nShot || s_nPlayShot || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
+		if (s_nPress || s_nShot || s_nPlayShot || s_census || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
 		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
 			// A teleport once it is time and a stage is in play (the stage's director playing).
@@ -3610,6 +3623,23 @@ int main()
 				}
 				while (s_playFrame0 && s_playShotNext < s_nPlayShot && st[0] - s_playFrame0 >= (uint32_t)s_playShot[s_playShotNext])
 					pica_request_shot(s_playShotStage * 100000 + 9000 + s_playShot[s_playShotNext++]);
+			}
+			if (s_census) {  // once a stage, 250 frames into its free play
+				static unsigned censusArea = ~0u;
+				static uint32_t censusFrom;
+				const SceneState sc = read_scene();
+				const unsigned area = sc.curr_stage << 8 | sc.curr_scen;
+				static unsigned pathArea = ~0u;
+				if (area != pathArea) GX3DS_TexPathReset(), pathArea = area;  // each stage's own texture paths
+				if (area != censusArea && sc.state == 5 && sc.mar_state == 4) {
+					uint32_t st[7];
+					GX3DS_GetStats(st);
+					if (!censusFrom) censusFrom = st[0] ? st[0] : 1;
+					if (st[0] - censusFrom >= 250) {  // (late in a stage_tour slot of 300: most of its textures drawn)
+						SMS3DS_ArenaCensus(area);
+						censusArea = area, censusFrom = 0;
+					}
+				}
 			}
 		}
 		pad3ds_poll();  // the game's PADRead takes this reading (pad_3ds.c)

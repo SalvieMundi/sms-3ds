@@ -126,11 +126,27 @@ bool texconvMake(const uint8_t* data, uint32_t fmt, uint32_t w, uint32_t h, cons
 	// textureForMap's path for a texture neither a movie's nor rewritten lately, step for step.
 	if (o.reduce == 1 || o.reduce == 2) return false;  // (their halvings: made at upload only)
 	const bool persp3d = use == TEXCONV_3D;
-	const bool picture2d = !persp3d && mipLevels == 1 && w <= 256 && h <= 256;
+	const bool picture2d = use == TEXCONV_2D && mipLevels == 1 && w <= 256 && h <= 256;
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64;
 	const bool i8Direct = fmt == 1 && !(picture2d && o.hudHalf) && !(o.reduce == 3 && bigFlat);
-	if (i8Direct) return false;
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);
+	if (i8Direct) {
+		// uploadI8 (i8ToL8, not a movie's): the intensities as PICA_TF_I8, nearest to the power-of-2
+		// size, one level; the average and lowest value over the data's first w*h bytes, as it takes them.
+		std::vector<uint8_t> dec(size_t(w) * h * 4), sc(size_t(pw) * ph * 4);
+		gx::decodeTexture(data, fmt, w, h, nullptr, 0, dec.data());
+		for (uint32_t y = 0; y < ph; y++)
+			for (uint32_t x = 0; x < pw; x++) memcpy(&sc[(size_t(y) * pw + x) * 4], &dec[(size_t(y * h / ph) * w + x * w / pw) * 4], 4);
+		uint64_t sum = 0;
+		uint8_t lo = 255;
+		for (uint32_t i = 0; i < w * h; i++) sum += data[i], lo = data[i] < lo ? data[i] : lo;
+		const uint32_t avg = uint32_t(sum / (w * h));
+		out->avg = avg * 0x01010101u, out->minA = lo;
+		out->data.assign(texconvLevelBytes(PICA_TF_I8, pw, ph), 0);
+		texconvTile(out->data.data(), pw, ph, sc.data(), PICA_TF_I8);
+		out->tf = PICA_TF_I8, out->pw = pw, out->ph = ph, out->levels = 1, out->extra = 0, out->half = false;
+		return true;
+	}
 	int levels = 1;
 	const uint32_t bytes0 = gx::texLevelBytes(fmt, w, h);
 	if (mipLevels > 1) {

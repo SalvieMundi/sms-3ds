@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
 	if (const char* wf = texprepWater(argv[1], argv[2])) fprintf(stderr, "texprep: the map's water patterns: %s\n", wf);
 	printf("texprep: %u textures, %u encoded (%.1f MB) into the pack, in %.1f s on %d threads\n", unsigned(st.found),
 	       unsigned(st.written), st.bytesWritten / 1048576.0, s, threads);
-	printf("  read %.1f s, unpack %.1f s, encode %.1f s, write %.1f s (summed over the threads); %u with the thorough encoder, %u shared level 0s left to the game\n",
+	printf("  read %.1f s, unpack %.1f s, encode %.1f s, write %.1f s (summed over the threads); %u with the thorough encoder, %u shared level 0s told apart by their levels\n",
 	       st.msRead / 1000.0, st.msUnpack / 1000.0, st.msEncode / 1000.0, st.msWrite / 1000.0, unsigned(st.thorough), unsigned(st.ambiguous));
 	return 0;
 }

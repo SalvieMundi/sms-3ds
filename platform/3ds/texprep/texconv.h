@@ -23,7 +23,9 @@ struct TexconvOptions {
 
 // How the texture is drawn: on a model (perspective), or as a 2D picture (orthographic: the HUD
 // and menus).
-enum TexconvUse { TEXCONV_3D = 0, TEXCONV_2D = 1 };
+// TEXCONV_2D_FLAT: orthographic but not a picture (the goop map passes' stamps): no picture's
+// halving or RGBA4, no texture_reduce levels either (those are a model's).
+enum TexconvUse { TEXCONV_3D = 0, TEXCONV_2D = 1, TEXCONV_2D_FLAT = 2 };
 
 // The levels textureForMap gives a w x h texture of GX format fmt whose sampler has the BTI
 // header's minFilter (GXTexFilter) and maxLOD (in eighths): its own mip levels down to 8x8.
