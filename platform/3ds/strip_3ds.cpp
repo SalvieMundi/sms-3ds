@@ -6,8 +6,7 @@
 // set up as before; only the renderer ever looked at the pixels, and for these it takes the pack's
 // copy by the stub's key, without hashing, rechecking or decoding anything.
 //
-// Left whole: textures named Dummy* (filled by the game while it runs: the goop maps, the mirrors'
-// reflections), the goop's own files, palette formats (the GPU has none: the renderer
+// Left whole: the goop's own files (the game writes their maps while it runs), palette formats (the GPU has none: the renderer
 // expands them once, at the first draw), textures whose level 0 is blank (the renderer
 // then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
@@ -202,16 +201,6 @@ bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Tota
 			const uint8_t* sec = d + at;
 			if (len < 0x14) return false;
 			const uint32_t n = be16(sec + 8), hdr = be32(sec + 12), names = be32(sec + 16);
-			// Textures the game fills itself while it runs, named Dummy* (the goop maps, the mirrors'
-			// reflections): it writes and reads their pixels, which must stay where they are, whole.
-			if (names && names + 4 <= len)
-				for (uint32_t i = 0; i < n && i < be16(sec + names) && names + 4 + i * 4 + 4 <= len; i++) {
-					const uint32_t at2 = names + be16(sec + names + 4 + i * 4 + 2);
-					if (at2 + 5 <= len && !strncasecmp(reinterpret_cast<const char*>(sec + at2), "Dummy", 5)) {
-						if (whole.size() <= i) whole.resize(i + 1, false);
-						whole[i] = true;
-					}
-				}
 			// The name table before the headers' end: part of what stays at the front; after it (most
 			// models: after the pixels), moved with the texture data.
 			uint32_t dataMin = hdr + n * 0x20, keepOff = 0, keepLen = 0, keepNew = 0;
