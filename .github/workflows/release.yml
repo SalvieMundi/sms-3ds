@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   macos-tools:
-    runs-on: macos-latest  # an image GitHub still supports (macos-14 was retired); the tools target macOS 11+
+    runs-on: macos-15-intel  # Intel: the arm64 queue went unserved (capacity); clang still builds both slices; tools target macOS 11+
     continue-on-error: true
     timeout-minutes: 30
     steps:
