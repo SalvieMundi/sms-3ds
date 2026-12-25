@@ -40,6 +40,23 @@ inline uint64_t texprepLevelsKey(uint64_t hash, uint64_t levelsHash) { return ha
 #define TEXPREP_PLAIN_2D 4
 // Or as drawn flat in 2D but not as a picture (TEXCONV_2D_FLAT: the goop map passes' stamps).
 #define TEXPREP_PLAIN_FLAT 5
+// Or an indirect texture's level 0 exactly as on the disc (pw x ph its GX size, quality its GX
+// format): the renderer reads indirect textures' texels on the CPU (the PICA has no indirect
+// stages), decoding them as the game's own bytes.
+#define TEXPREP_RAW 6
+// The textures a J3D file's MAT3 section has its indirect stages read (by TEX1 index), into ind.
+#include <vector>
+void texprepIndirectTextures(const uint8_t* mat3, uint32_t len, std::vector<bool>& ind);
+// BTI files the game's code draws as indirect textures (the Bowser bath's distortion).
+inline bool texprepIndirectBti(const char* name) {
+	const char* s = name;
+	for (const char* p = name; *p; p++)
+		if (*p == '/') s = p + 1;
+	const char* w = "water_warp";
+	for (size_t i = 0; w[i]; i++)
+		if (!s[i] || (s[i] | 0x20) != w[i]) return false;
+	return true;
+}
 // The model files the game draws in 2D (the goop stamps' models, drawn in the goop map passes; the
 // sun's glare, flat on the screen): their textures made in the 2D forms too, as a BTI file's are.
 // The arena strip (strip_3ds.cpp) may then leave them to the pack.

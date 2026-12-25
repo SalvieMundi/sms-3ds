@@ -89,7 +89,7 @@ extern "C" void GX3DS_SetTex4(int on) { s_tex4 = on != 0; }
 static int s_plainMode = 1;
 static bool s_plainSettings = true;
 static uint32_t s_plainLoads, s_plainSame, s_plainDiffer, s_plainMissing;
-static uint32_t s_stubDraws, s_stubMissing;  // #278: draws of stripped textures, and those the pack could not serve
+static uint32_t s_stubDraws, s_stubMissing, s_stubIndirect;  // #278: draws of stripped textures, and those the pack could not serve
 static std::mutex s_pfLock;  // the read-ahead textures (GX3DS_PackPrefetch) and these counts
 static uint32_t s_pfHits, s_pfMisses, s_pfFiles, s_pfReads;
 static uint32_t s_pfRelief, s_pfReliefKB;  // pfRelief: times the read-ahead gave way to a texture, KB freed
@@ -926,9 +926,9 @@ static void perfFrameEnd() {
 				        unsigned(s_etcInHead.load() - s_etcInTail.load()), s_etcWorker < 0 ? " (no worker: none encoded)" : "");
 			}
 			if (s_plainMode)
-				fprintf(stderr, "[perf]   textures from the pack (pack_textures %s): %u so far in %.0f ms, %u not there | checked: %u the same, %u different | stripped (#278): %u draws, %u with no pack copy\n",
+				fprintf(stderr, "[perf]   textures from the pack (pack_textures %s): %u so far in %.0f ms, %u not there | checked: %u the same, %u different | stripped (#278): %u draws, %u with no pack copy, %u indirect textures read from it\n",
 				        !s_plainSettings ? "on, but settings differ: none" : s_plainMode == 2 ? "check" : "on", unsigned(s_plainLoads),
-				        double(s_plainTicks) / kTicksPerMs, unsigned(s_plainMissing), unsigned(s_plainSame), unsigned(s_plainDiffer), unsigned(s_stubDraws), unsigned(s_stubMissing));
+				        double(s_plainTicks) / kTicksPerMs, unsigned(s_plainMissing), unsigned(s_plainSame), unsigned(s_plainDiffer), unsigned(s_stubDraws), unsigned(s_stubMissing), unsigned(s_stubIndirect));
 			{
 				std::lock_guard<std::mutex> l(s_pfLock);
 				pfAgeLocked();
@@ -2556,6 +2556,19 @@ extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint3
 	uint32_t lb = 0;
 	for (uint32_t l = 1; l < mips; l++) lb += texLevelBytes(fmt, w >> l, h >> l);
 	return texprepLevelsKey(dh, hashBytes(b + l0, lb));
+}
+// An indirect texture's disc bytes in the pack (TEXPREP_RAW), or null.
+static const TexprepPackEntry* packRawEntry(uint64_t hash, uint32_t w, uint32_t h, uint32_t fmt) {
+	if (!s_etcPackTried) etcPackOpen();
+	if (!s_etcPack) return nullptr;
+	const TexprepPackEntry k{hash, uint16_t(w), uint16_t(h), uint8_t(TEXPREP_RAW), 0, 0, 0, 0};
+	auto it = std::lower_bound(s_etcPackIndex.begin(), s_etcPackIndex.end(), k, texprepEntryLess);
+	return it != s_etcPackIndex.end() && !texprepEntryLess(k, *it) && it->quality == fmt && it->bytes == texLevelBytes(fmt, w, h) ? &*it : nullptr;
+}
+// For the strip: whether an indirect texture's disc bytes are in the pack (as GX3DS_PackServes, pack_textures = on only).
+extern "C" int GX3DS_PackHasRaw(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h) {
+	if (!s_etcPackTried || !s_etcPack || s_plainMode != 1 || !s_plainSettings || s_texReduce != 3) return 0;
+	return packRawEntry(hash, w, h, fmt) != nullptr;
 }
 extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips) {
 	// (pack_textures = on only: in check mode the renderer makes every texture from the archive's bytes)
@@ -6990,17 +7003,12 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr || findEfbCopy(ptr)) return nullptr;
-	if (const TexStub* st = texStub(ptr)) {  // (arena_strip left its pixels to the pack: none to read here)
-		static uint64_t s_said[16];
-		int i = 0;
-		while (i < 16 && s_said[i] && s_said[i] != st->hash) i++;
-		if (i < 16 && !s_said[i]) {
-			s_said[i] = st->hash;
-			fprintf(stderr, "[strip] a stripped %lux%lu GX%lu texture %016llx used as an indirect texture: drawn without its offsets\n",
-			        (unsigned long)st->w, (unsigned long)st->h, (unsigned long)st->fmt, (unsigned long long)st->hash);
-		}
-		return nullptr;
-	}
+	// A stripped one (arena_strip): its disc bytes from the pack's raw entry, read once (it cannot
+	// change) and kept by its key: the decode cache below holds 16 and turns over as a frame's
+	// indirect draws pass, and an SD card read costs ~11 ms on a New 3DS. (A stage's few, ~160 KB
+	// for the whole disc; dropped all at once past 64.)
+	const TexStub* stub = texStub(ptr);
+	static std::unordered_map<uint64_t, std::vector<uint8_t>> s_raw;
 	// Kept across frames (a stage's few indirect textures, drawn many times a frame); the data is
 	// hashed again once a frame, decoded again only when it changed.
 	struct Entry {
@@ -7021,12 +7029,36 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 		hashOut = e->hash;
 		return e->rgba.data();
 	}
-	uint64_t hash = hashBytes(ptr, texLevelBytes(fmt, w, h));
+	uint64_t hash = stub ? stub->hash : hashBytes(ptr, texLevelBytes(fmt, w, h));
 	if (tlut) hash ^= hashBytes(tlut, fmt == 10 ? 2 * 16384 : fmt == 9 ? 2 * 256 : 2 * 16) * 31;
 	hashOut = hash;
 	if (e && e->hash == hash) {
 		e->frame = s_rFrames, e->used = ++clock;
 		return e->rgba.data();
+	}
+	if (stub) {
+		auto it = s_raw.find(stub->hash);
+		if (it == s_raw.end()) {
+			const TexprepPackEntry* pe = packRawEntry(stub->hash, w, h, fmt);
+			std::vector<uint8_t> raw(pe ? pe->bytes : 0);
+			if (pe && packRead(*pe, raw.data(), pe->bytes)) {
+				if (s_raw.size() >= 64) s_raw.clear();
+				it = s_raw.emplace(stub->hash, std::move(raw)).first;
+				s_stubIndirect++;
+			}
+		}
+		if (it == s_raw.end()) {
+			static uint64_t s_said[16];
+			int i = 0;
+			while (i < 16 && s_said[i] && s_said[i] != stub->hash) i++;
+			if (i < 16 && !s_said[i]) {
+				s_said[i] = stub->hash;
+				fprintf(stderr, "[strip] a stripped %lux%lu GX%lu texture %016llx used as an indirect texture, no raw copy: drawn without its offsets\n",
+				        (unsigned long)w, (unsigned long)h, (unsigned long)fmt, (unsigned long long)stub->hash);
+			}
+			return nullptr;
+		}
+		ptr = it->second.data();
 	}
 	if (!e) {  // the least recently used
 		e = &cache[0];

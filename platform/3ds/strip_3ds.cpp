@@ -6,9 +6,8 @@
 // set up as before; only the renderer ever looked at the pixels, and for these it takes the pack's
 // copy by the stub's key, without hashing, rechecking or decoding anything.
 //
-// Left whole: textures a model's materials read as indirect textures, textures named Dummy* (filled
-// by the game while it runs: the goop maps, the mirrors' reflections), the goop's own files and the
-// Bowser bath's indirect texture (water_warp.bti), palette formats (the GPU has none: the renderer
+// Left whole: textures named Dummy* (filled by the game while it runs: the goop maps, the mirrors'
+// reflections), the goop's own files, palette formats (the GPU has none: the renderer
 // expands them once, at the first draw), textures whose level 0 is blank (the renderer
 // then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
@@ -24,6 +23,7 @@
 
 extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
 extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
+extern "C" int GX3DS_PackHasRaw(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h);
 
 namespace {
 
@@ -62,6 +62,7 @@ struct Totals {
 struct Region {
 	uint32_t off, len;
 	bool tex, stub, keep;
+	bool ind;  // read by an indirect stage: its disc bytes from the pack too (TEXPREP_RAW)
 	uint32_t fmt, w, h, mips;
 	uint64_t hash;
 	uint32_t newOff;
@@ -74,7 +75,7 @@ struct Region {
 // pack serves as stubs, into out. False when it stays as it is (nothing to strip, or a layout not
 // followed).
 bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, uint32_t dataMin, uint32_t keepOff, uint32_t keepLen,
-                uint32_t* keepNew, const std::vector<bool>* whole, std::vector<uint8_t>& out, Totals& t)
+                uint32_t* keepNew, const std::vector<bool>* whole, const std::vector<bool>* ind, std::vector<uint8_t>& out, Totals& t)
 {
 	if (reinterpret_cast<uintptr_t>(blk) & 31) return false;
 	std::vector<Region> rs;
@@ -92,18 +93,18 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		uint32_t bytes = 0;
 		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
-		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], fmt, w, ht, mips, 0, 0});
+		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], ind && i < ind->size() && (*ind)[i], fmt, w, ht, mips, 0, 0});
 		// (CI formats, palette and indices both kept: the GPU has no palette formats, so the renderer
 		// expands them once, at the first draw, with the palette then in TMEM; a pack entry would save
 		// only the indices, one 2 KB texture on the disc, in common.szs.)
 		if (p[8] && pals) {  // a palette: kept as it is
 			if (h + palOff < dataMin || h + palOff + pals * 2 > len) return false;
-			rs.push_back(Region{h + palOff, pals * 2, false, false, true, 0, 0, 0, 0, 0, 0});
+			rs.push_back(Region{h + palOff, pals * 2, false, false, true, false, 0, 0, 0, 0, 0, 0});
 		}
 	}
 	if (keepLen) {
 		if (keepOff < dataMin || keepOff + keepLen > len) return false;
-		rs.push_back(Region{keepOff, keepLen, false, false, true, 0xFF, 0, 0, 0, 0, 0});
+		rs.push_back(Region{keepOff, keepLen, false, false, true, false, 0xFF, 0, 0, 0, 0, 0});
 	}
 	std::sort(rs.begin(), rs.end(), [](const Region& a, const Region& b) { return a.off < b.off; });
 	// Pixels used by several headers: one region (the same texture); any other overlap: left alone.
@@ -112,6 +113,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		if (!u.empty() && r.off < u.back().off + u.back().len) {
 			if (r.off != u.back().off || r.len != u.back().len || r.tex != u.back().tex || r.fmt != u.back().fmt) return false;
 			u.back().keep = u.back().keep || r.keep;  // (any header that needs the pixels keeps them)
+			u.back().ind = u.back().ind || r.ind;
 			continue;
 		}
 		u.push_back(r);
@@ -127,7 +129,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 			if (blank) continue;
 		}
 		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h, r.mips);  // (the pack's key: with its levels' hash when ambiguous)
-		if (!GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips)) {
+		if (!GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips) || (r.ind && !GX3DS_PackHasRaw(r.hash, r.fmt, r.w, r.h))) {
 			t.kept += r.len;
 			continue;
 		}
@@ -184,38 +186,6 @@ uint32_t ntabEnd(const uint8_t* sec, uint32_t len, uint32_t at)
 	return end;
 }
 
-// A model's MAT3 section: the TEX1 textures any of its materials reads as an indirect texture (the
-// heat haze's, the goop's and the water's ripples), into whole. The renderer reads those texels
-// itself (indTexels), not through the pack. An indirect entry is matched both to the material of
-// its own index and to the one whose data it is (not told apart here): more kept, never fewer.
-void indirectTextures(const uint8_t* sec, uint32_t len, std::vector<bool>& whole)
-{
-	if (len < 0x4C) return;
-	const uint32_t n = be16(sec + 8), init = be32(sec + 0x0C), ids = be32(sec + 0x10), ind = be32(sec + 0x18), texNo = be32(sec + 0x48);
-	if (!ind || !init || !texNo || ind >= len || init >= len || texNo >= len) return;
-	auto mark = [&](uint32_t initIdx, uint32_t map) {
-		const uint32_t m = init + initIdx * 0x14C;
-		if (map >= 8 || m + 0x14C > len) return;
-		const uint32_t slot = be16(sec + m + 0x84 + map * 2);
-		if (slot == 0xFFFF || texNo + slot * 2 + 2 > len) return;
-		const uint32_t tex = be16(sec + texNo + slot * 2);
-		if (tex < 1024) {
-			if (whole.size() <= tex) whole.resize(tex + 1, false);
-			whole[tex] = true;
-		}
-	};
-	for (uint32_t k = 0; k < n; k++) {
-		const uint32_t e = ind + k * 0x138;
-		if (e + 0x138 > len) break;
-		const uint32_t stages = sec[e + 1];
-		if (!sec[e] || !stages) continue;
-		for (uint32_t st = 0; st < stages && st < 4; st++) {
-			const uint32_t map = sec[e + 4 + st * 4 + 1];
-			mark(k, map);
-			if (ids && ids + k * 2 + 2 <= len) mark(be16(sec + ids + k * 2), map);
-		}
-	}
-}
 
 // A model file (J3D2, big-endian): its TEX1 section stripped, the file again into out.
 bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
@@ -223,11 +193,11 @@ bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Tota
 	if (size < 0x20 || be32(d) != 0x4A334432) return false;  // 'J3D2'
 	uint32_t at = 0x20;
 	const uint32_t sections = be32(d + 12);
-	std::vector<bool> whole;  // TEX1 textures to keep (MAT3 comes before TEX1)
+	std::vector<bool> whole, ind;  // TEX1 textures to keep, and those indirect stages read (MAT3 comes before TEX1)
 	for (uint32_t s = 0; s < sections && at + 8 <= size; s++) {
 		const uint32_t tag = be32(d + at), len = be32(d + at + 4);
 		if (len < 8 || at + len > size) return false;
-		if (tag == 0x4D415433) indirectTextures(d + at, len, whole);  // 'MAT3'
+		if (tag == 0x4D415433) texprepIndirectTextures(d + at, len, ind);  // 'MAT3'
 		if (tag == 0x54455831) {  // 'TEX1'
 			const uint8_t* sec = d + at;
 			if (len < 0x14) return false;
@@ -248,7 +218,7 @@ bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Tota
 			if (names && names < dataMin) dataMin = std::max(dataMin, ntabEnd(sec, len, names));
 			else if (names) keepOff = names, keepLen = ntabEnd(sec, len, names) - names;
 			std::vector<uint8_t> tex;
-			if (!stripBlock(sec, len, hdr, n, dataMin, keepOff, keepLen, &keepNew, &whole, tex, t)) return false;
+			if (!stripBlock(sec, len, hdr, n, dataMin, keepOff, keepLen, &keepNew, &whole, &ind, tex, t)) return false;
 			put32(tex.data() + 4, uint32_t(tex.size()));
 			if (keepLen) put32(tex.data() + 16, keepNew);
 			out.assign(d, d + at);
@@ -263,10 +233,11 @@ bool stripModel(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Tota
 }
 
 // A BTI file (one header at 0, its offsets counted from it): stripped as a block of one texture.
-bool stripBti(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+bool stripBti(const uint8_t* d, uint32_t size, bool indirect, std::vector<uint8_t>& out, Totals& t)
 {
 	uint32_t keepNew = 0;
-	return size > 0x20 && stripBlock(d, size, 0, 1, 0x20, 0, 0, &keepNew, nullptr, out, t);
+	const std::vector<bool> ind(1, indirect);
+	return size > 0x20 && stripBlock(d, size, 0, 1, 0x20, 0, 0, &keepNew, nullptr, &ind, out, t);
 }
 
 bool hasExt(const char* name, const char* ext)
@@ -313,14 +284,13 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		bool stripped = false;
 		out.clear();
 		// (The goop's own files (pollution*.bmd, the goop ball; the layers' maps, map/pollution/<layer>.bti):
-		// the game writes and reads their maps while it runs. And water_warp.bti, the Bowser bath's
-		// distortion: an indirect texture, whose texels the renderer reads on the CPU (indTexels). The
-		// models drawn in 2D (stamp*, glow*: texprepModelIn2D) have their 2D forms in the pack.)
-		if (!strncasecmp(fname, "pollut", 6) || !strncasecmp(fname, "water_warp", 10)) {
+		// the game writes and reads their maps while it runs. The models drawn in 2D (stamp*, glow*:
+		// texprepModelIn2D) have their 2D forms in the pack, the indirect textures their disc bytes.)
+		if (!strncasecmp(fname, "pollut", 6)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {
-			stripped = stripBti(data + off, size, out, t);
+			stripped = stripBti(data + off, size, texprepIndirectBti(fname), out, t);
 		}
 		pos = align32(pos);
 		const uint32_t newLen = stripped ? uint32_t(out.size()) : size;
