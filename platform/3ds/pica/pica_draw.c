@@ -4209,6 +4209,15 @@ void* pica_tex_c3d(PicaTex* t)
 {
 	return !t ? NULL : t->vram && t->vready ? &t->vtex : &t->tex;
 }
+/* The map always samples its mask linear: a game draw that bound the same texture (a native goop map,
+ * bound by the goop pass on a GPU frame) leaves its own filter on it, and nearest made the outline blocky. */
+static C3D_Tex* bot2_map_linear(C3D_Tex* t1)
+{
+	static C3D_Tex m;
+	m = *t1;
+	C3D_TexSetFilter(&m, GPU_LINEAR, GPU_LINEAR);
+	return &m;
+}
 static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int premul)
 {
 	if (!s_botOn || n <= 0) return;
@@ -4253,7 +4262,7 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 		rep = *t;
 		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
 		C3D_TexBind(0, &rep);
-		C3D_TexBind(1, t1);
+		C3D_TexBind(1, bot2_map_linear(t1));
 		stages = 2;
 	} else if (t && t1) {
 		/* a hard edge: (red - threshold) x 4 x 4 (full 16 steps past it), then times the alpha asked */
@@ -4281,7 +4290,7 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 		rep = *t;
 		C3D_TexSetWrap(&rep, GPU_REPEAT, GPU_REPEAT);
 		C3D_TexBind(0, &rep);
-		C3D_TexBind(1, t1);
+		C3D_TexBind(1, bot2_map_linear(t1));
 	} else if (t) {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);

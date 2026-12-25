@@ -2129,8 +2129,8 @@ extern "C" uint8_t* GX3DS_GoopMap(const void* gc, uint32_t w, uint32_t h) {
 alignas(32) static uint8_t s_goopSkip[32];
 extern "C" void* GX3DS_GoopCopySkip(void) { return s_goopSkip; }
 // The game thread, between freeing the stage it leaves and loading the next (GX3DS_StageClear): every
-// native map let go, so an address one had serves no other texture of the next stage as that map (Mario's
-// goop came out white). Freed once the GPU is past them (pica_tex_free).
+// native map let go, so an address one had serves no other texture of the next stage as that map. Freed
+// once the GPU is past them (pica_tex_free).
 static void goopNativeStageClear() {
 	for (GoopNative& n : s_gn) {
 		if (!n.gc.load()) continue;
