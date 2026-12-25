@@ -126,7 +126,7 @@ bool texconvMake(const uint8_t* data, uint32_t fmt, uint32_t w, uint32_t h, cons
 	// textureForMap's path for a texture neither a movie's nor rewritten lately, step for step.
 	if (o.reduce == 1 || o.reduce == 2) return false;  // (their halvings: made at upload only)
 	const bool persp3d = use == TEXCONV_3D;
-	const bool picture2d = !persp3d && mipLevels == 1 && w <= 256 && h <= 256;
+	const bool picture2d = use == TEXCONV_2D && mipLevels == 1 && w <= 256 && h <= 256;
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64;
 	const bool i8Direct = fmt == 1 && !(picture2d && o.hudHalf) && !(o.reduce == 3 && bigFlat);
 	uint32_t pw = pow2Side(w), ph = pow2Side(h);

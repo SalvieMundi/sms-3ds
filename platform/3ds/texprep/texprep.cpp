@@ -227,6 +227,7 @@ struct Found {
 	int mips = 1;             // the levels a draw uses (texconvMipLevels), all of them in the data
 	bool bti = false;         // a BTI file's (drawn as a 2D picture or on a model), else a model's
 	uint64_t levelsHash = 0;  // with levels: the hash of levels 1 and on (texprepLevelsKey)
+	bool flat = false;        // a model drawn in 2D (texprepModelIn2D): its flat form too
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -270,7 +271,8 @@ static void btiHeader(const uint8_t* buf, size_t n, size_t hdr, size_t base, std
 }
 
 // A J3D file (bmd, bdl, bmt...): its TEX1 section's textures.
-static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const std::string& name) {
+	const size_t first = found.size();
 	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return;
 	const uint32_t sections = be32(buf + 0x0C);
 	size_t at = 0x20;
@@ -286,6 +288,8 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found) {
 		if (size < 8) break;
 		at += size;
 	}
+	if (texprepModelIn2D(name.c_str()))
+		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
@@ -336,7 +340,7 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 		return;
 	}
 	if (memcmp(buf, "RARC", 4) == 0) return rarc(buf, n, found, keep, depth);
-	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found);
+	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found, name);
 	if (memcmp(buf, "JEFFjpa1", 8) == 0) return jpa(buf, n, found);
 	if (endsWith(name, ".bti")) btiHeader(buf, n, 0, 0, found);
 }
@@ -437,7 +441,7 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(res.data.data(), 1, res.data.size(), r.pack) != res.data.size())
 			r.writeFailed = true;
 		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
-		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN), uint8_t(res.levels),
+		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
 		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
 		if (res.levels > 1 && !res.extra && t.levelsHash) r.levelEntries.emplace_back(r.index.size() - 1, t.levelsHash);
 		r.at += bytes;
@@ -450,6 +454,7 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 void encodeOne(Run& r, const Found& t) {
 	if (t.tw) return shrinkOne(r, t);
 	if (t.bti) plainOne(r, t, TEXCONV_2D);  // (a BTI file may be drawn either way: both)
+	if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT);
 	if (t.fmt != 14) return plainOne(r, t, TEXCONV_3D);
 	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
 	uint8_t* out = nullptr;

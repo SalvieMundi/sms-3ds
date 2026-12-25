@@ -38,6 +38,22 @@ inline uint64_t texprepLevelsKey(uint64_t hash, uint64_t levelsHash) { return ha
 // (TexconvOptions): the game uses them only under those.
 #define TEXPREP_PLAIN 3
 #define TEXPREP_PLAIN_2D 4
+// Or as drawn flat in 2D but not as a picture (TEXCONV_2D_FLAT: the goop map passes' stamps).
+#define TEXPREP_PLAIN_FLAT 5
+// The model files the game draws in 2D (the goop stamps' models, drawn in the goop map passes; the
+// sun's glare, flat on the screen): their textures made in the 2D forms too, as a BTI file's are.
+// The arena strip (strip_3ds.cpp) may then leave them to the pack.
+inline bool texprepModelIn2D(const char* name) {
+	const char* s = name;
+	for (const char* p = name; *p; p++)
+		if (*p == '/') s = p + 1;
+	auto starts = [s](const char* w) {
+		for (size_t i = 0; w[i]; i++)
+			if (!s[i] || (s[i] | 0x20) != w[i]) return false;
+		return true;
+	};
+	return starts("stamp") || starts("glow");
+}
 struct TexprepPlainHead {
 	uint32_t avg;  // level 0's average colour, 0xRRGGBBAA
 	uint8_t minA, pad[3];

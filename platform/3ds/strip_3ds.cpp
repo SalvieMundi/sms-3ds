@@ -6,11 +6,14 @@
 // set up as before; only the renderer ever looked at the pixels, and for these it takes the pack's
 // copy by the stub's key, without hashing, rechecking or decoding anything.
 //
-// Left whole: .bti files (effect textures, read as indirect textures and the like), textures a
-// model's materials read as indirect textures, textures named Dummy* (filled by the game while it
-// runs: the goop maps, the mirrors' reflections), the goop's models, the goop stamps' models (drawn in 2D in the goop passes), the sun's glare (2D too), palette formats (the GPU has none: the renderer expands them once, at the first draw), textures whose level 0 is blank (the renderer
+// Left whole: textures a model's materials read as indirect textures, textures named Dummy* (filled
+// by the game while it runs: the goop maps, the mirrors' reflections), the goop's own files and the
+// Bowser bath's indirect texture (water_warp.bti), palette formats (the GPU has none: the renderer
+// expands them once, at the first draw), textures whose level 0 is blank (the renderer
 // then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
+
+#include "texprep/texprep.h"
 
 #include <algorithm>
 #include <stdint.h>
@@ -309,15 +312,11 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		const char* fname = strs + (be32(e + 4) & 0xFFFFFF);
 		bool stripped = false;
 		out.clear();
-		// (The goop stamps' models: their textures are drawn as 2D pictures in the goop map passes, a
-		// form the pack does not hold for a model's textures. And the goop's own (pollution*.bmd, the
-		// goop ball): its maps are textures the game writes and reads while it runs. And the sun's glare
-		// (sunset/glow.bmd): drawn flat on the screen as 2D pictures, also a form the pack lacks.)
-		// (And water_warp.bti, the Bowser bath's distortion: an indirect texture, whose texels the
-		// renderer reads on the CPU (indTexels). The goop layers' maps, map/pollution/<layer>.bti, are
-		// pollut* too: the game writes and reads them.)
-		if (!strncasecmp(fname, "stamp", 5) || !strncasecmp(fname, "pollut", 6) ||
-		    !strncasecmp(fname, "glow", 4) || !strncasecmp(fname, "water_warp", 10)) {
+		// (The goop's own files (pollution*.bmd, the goop ball; the layers' maps, map/pollution/<layer>.bti):
+		// the game writes and reads their maps while it runs. And water_warp.bti, the Bowser bath's
+		// distortion: an indirect texture, whose texels the renderer reads on the CPU (indTexels). The
+		// models drawn in 2D (stamp*, glow*: texprepModelIn2D) have their 2D forms in the pack.)
+		if (!strncasecmp(fname, "pollut", 6) || !strncasecmp(fname, "water_warp", 10)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {

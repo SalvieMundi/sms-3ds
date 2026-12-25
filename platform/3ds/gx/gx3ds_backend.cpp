@@ -2854,7 +2854,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
 	if (plainCan) {
 		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
-		plain = PlainWant{packKey, uint8_t(persp3d ? TEXPREP_PLAIN : TEXPREP_PLAIN_2D), uint8_t(levels > 1 ? levels : 1 + extra),
+		plain = PlainWant{packKey, uint8_t(persp3d ? TEXPREP_PLAIN : picture2d ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN_FLAT), uint8_t(levels > 1 ? levels : 1 + extra),
 		                  uint8_t(levels > 1 ? 0 : extra), wantHalf, wantHalf ? pw >> 1 : pw, wantHalf ? ph >> 1 : ph};
 	}
 	if (plainCan && s_plainMode == 1) {
