@@ -80,10 +80,14 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		if (h + 0x20 > len) return false;
 		const uint8_t* p = blk + h;
 		const uint32_t fmt = p[0], w = be16(p + 2), ht = be16(p + 4), pals = be16(p + 0x0A), palOff = be32(p + 0x0C);
-		const uint32_t mips = p[0x18] ? p[0x18] : 1, imgOff = be32(p + 0x1C);
+		// (The levels as the renderer takes them: textureForMap uploads a texture's mip levels only for
+		// GX formats up to RGBA8 but I8, with sides powers of 2. A CMPR texture's are never drawn: it is
+		// the pack's ETC1 encode of level 0, whatever its header holds.)
+		const uint32_t fileMips = p[0x18] ? p[0x18] : 1, imgOff = be32(p + 0x1C);
+		const uint32_t mips = fmt == 1 || fmt > 6 || (w & (w - 1)) || (ht & (ht - 1)) ? 1 : fileMips;
 		if (fmt > 14 || !w || !ht || w > 1024 || ht > 1024) return false;
 		uint32_t bytes = 0;
-		for (uint32_t l = 0; l < mips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);
+		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
 		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], fmt, w, ht, mips, 0, 0});
 		if (p[8] && pals) {  // a palette (CI formats): kept as it is
