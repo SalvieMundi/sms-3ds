@@ -1830,7 +1830,8 @@ static inline const TexStub* texStub(const uint8_t* p) {
 // #290: a GPU-only copy destination (the screen texture, the mirror camera's, Phantamanta's shadow):
 // the game keeps only this marker where the copy's texels would be (decomp patch 3ds-0091). Nothing
 // on the CPU reads them, and this renderer draws the copy's own texture, so the buffer is never
-// decoded: before the first copy its draws are blank, as the hardware's freshly cleared buffer.
+// decoded: before the first copy its draws sample zero, as the game's zeroed buffer did (white, the
+// renderer's no-texture, showed the bath drops' green over Bowser's stage when falling off it).
 static const uint32_t kCopyDestMagic = 0x53334344;  // "S3CD"
 static inline bool texCopyDest(const uint8_t* p) {
 	const uint32_t* m = reinterpret_cast<const uint32_t*>(p);
@@ -2829,7 +2830,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			return c->tex;
 		}
 	}
-	if (copyDest) return nullptr;  // (not copied yet: blank)
+	if (copyDest) {  // not copied yet: all zero, as the cleared memory it stands for (no texture draws white)
+		static PicaTex* s_zero;
+		if (!s_zero && (s_zero = pica_tex_create(8, 8))) {
+			static const uint8_t z[8 * 8 * 4] = {};
+			pica_tex_upload(s_zero, z);
+		}
+		return s_zero;
+	}
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
 	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
 	// mipmaps = all). Without them a tiled texture seen far off at level 0 thrashes the GPU's texture
