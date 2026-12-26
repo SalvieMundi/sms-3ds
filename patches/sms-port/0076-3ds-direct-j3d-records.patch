@@ -1,0 +1,147 @@
+diff -ruN a/platform/gx/src/gx_api.cpp b/platform/gx/src/gx_api.cpp
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -1264,6 +1264,27 @@
+ static int s_j3dMode;  // GXPC_SetNativeJ3D: 0 off, 1 on, 2 check
+ static char s_j3dBuf[16][40];
+ static int s_j3dBufs;
++// #301: the buffers drawn by direct records (settings.txt direct_j3d_buffers): their materials go
++// to the render thread as images the GX thread forwards without taking them into its registers.
++static char s_dirBuf[16][40];
++static int s_dirBufs;
++void GXPC_SetDirectJ3D(const char* buffers) {
++    s_dirBufs = 0;
++    for (const char* b = buffers; b && *b && s_dirBufs < 16;) {
++        while (*b == ' ' || *b == ',') b++;
++        const char* e = b;
++        while (*e && *e != ',') e++;
++        const char* t = e;
++        while (t > b && t[-1] == ' ') t--;
++        if (t > b) {
++            char* name = s_dirBuf[s_dirBufs++];
++            snprintf(name, sizeof s_dirBuf[0], "DrawBuf %.*s", int(t - b), b);
++            for (char* c = name; *c; c++)
++                if (*c == '_') *c = ' ';
++        }
++        b = e;
++    }
++}
+ extern "C" {
+ int SMS3DS_J3DNative;
+ // mode 0 off, 1 on, 2 check, 3 verify (on, the render side's registers checked); buffers: the draw buffers' names less "DrawBuf ", comma-separated,
+@@ -1297,7 +1318,12 @@
+ int SMS3DS_J3DBufferMode(const char* name) {
+     if (!s_j3dMode || !name) return 0;
+     for (int i = 0; i < s_j3dBufs; i++)
+-        if (strcmp(name, s_j3dBuf[i]) == 0) return s_j3dMode;
++        if (strcmp(name, s_j3dBuf[i]) == 0) {
++            if (s_j3dMode == 1 && !GXPC_J3DVerify)
++                for (int k = 0; k < s_dirBufs; k++)
++                    if (strcmp(name, s_dirBuf[k]) == 0) return 4;  // direct records (#301)
++            return s_j3dMode;
++        }
+     return 0;
+ }
+ static bool j3dCanSend() { return g_gxStream && !s_recording && !getPipeRedirect() && !s_mute; }
+@@ -1307,7 +1333,7 @@
+     uint8_t a[9];
+     streamU32(a, uint32_t(reinterpret_cast<uintptr_t>(list)));
+     streamU32(a + 4, size);
+-    a[8] = SMS3DS_J3DNative == 2;
++    a[8] = SMS3DS_J3DNative == 2 ? 1 : SMS3DS_J3DNative == 4 ? 4 : 0;  // check, direct (#301)
+     GXPC_StreamOp(kStreamOpJ3DMat, a, 9);
+     GXPC_StreamNoteDL(list, size);
+     return SMS3DS_J3DNative == 2 ? 2 : 1;
+diff -ruN a/platform/gx/src/gx_fifo.cpp b/platform/gx/src/gx_fifo.cpp
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -1562,6 +1562,13 @@
+ }  // namespace
+ static void natOp(const uint8_t* p);
+ static void natHandOver();
++static void natDirectInto();
++// Direct records (#301): the direct material whose image the render thread has (s_dirCur), not yet
++// in g. At the next command that is not a native op it is taken into g first (natHandOver), as the
++// native path takes every image, so that command's changes go on top of it.
++static const J3DImage* s_dirCur;
++extern "C" uint32_t GXPC_DirectStats[2];  // direct materials sent, taken into g at a hand-over
++uint32_t GXPC_DirectStats[2];
+ static void streamOpRun(const uint8_t* p) {
+     GX_ZONE(p[0] == kStreamOpBlock ? GZ_BLOCK : GZ_STREAMOP);
+     switch (p[0]) {
+@@ -3121,6 +3128,7 @@
+ // Hands the native ops' registers over to g (see above): just before a command that is not one.
+ static void natHandOver() {
+     GX_ZONE(GZ_J3D_HANDOVER);
++    if (s_dirCur && !s_npCheck) natDirectInto();
+     if (!s_np.any || s_npCheck) return;
+     uint64_t t = GXPC_Detail || GXPC_J3DSampleOn ? svcGetSystemTick() : 0;
+     flushBatch();  // the open batch's draws are native ones
+@@ -3308,7 +3316,13 @@
+     return changed;
+ }
+ 
+-static void natMaterial(const uint8_t* list, uint32_t size, bool check) {
++// The direct material taken into the pending state (and so into g at the hand-over).
++static void natDirectInto() {
++    npApply(*s_dirCur);
++    s_dirCur = nullptr;
++    GXPC_DirectStats[1]++;
++}
++static void natMaterial(const uint8_t* list, uint32_t size, bool check, bool direct) {
+     uint64_t t = njNow();
+     NatMat& m = s_natMats[reinterpret_cast<uintptr_t>(list)];
+     if (m.list != list || m.size != size || !natListSame(list, size, m.check)) {
+@@ -3334,6 +3348,32 @@
+         return;
+     }
+     GXPC_J3DStats[NJ_MAT]++;
++    bool xfMem = false;  // (an image loading XF memory takes the native path: the render side keeps no copy to put back)
++    for (const J3DImage::Xf& x : m.img->xf) xfMem |= x.addr < XF_MEM_WORDS;
++    if (direct && !xfMem) {
++        // Forwarded: the render thread applies it, keeping the values it replaces for the GX
++        // path's next record; only its konst colours and texture images go into the pending state,
++        // as the native draws' records carry those (j3dEffKregTex).
++        if (m.img != s_dirCur) {
++            flushBatch();
++            j3dEmitMaterialDirect(m.img);
++            s_dirCur = m.img;
++            GXPC_DirectStats[0]++;
++            for (const J3DImage::Bp& b : m.img->bp)
++                if (b.reg >= 256) npBP(b.reg, b.v, b.mask);
++            for (int t = 0; t < 8; t++)
++                if ((m.img->texMask >> t) & 1) {
++                    s_np.tex[t] = m.img->texImage[t];
++                    s_np.texDirty |= uint8_t(1u << t);
++                    s_np.any = true;
++                }
++        } else {
++            GXPC_J3DStats[NJ_MAT_SAME]++;
++        }
++        njAdd(1, t);
++        return;
++    }
++    if (s_dirCur) natDirectInto();  // (a native material after a direct one: the direct one's state is g's first)
+     if (natApplyImage(*m.img)) {  // (the old path flushes only at a change: the batches merge)
+         j3dEmitMaterial(m.img);
+     } else {
+@@ -4079,7 +4119,7 @@
+     } done{t0};
+     GX_ZONE(p[0] == kStreamOpJ3DMat ? GZ_J3D_MAT : GZ_J3D_SHAPE);
+     if (p[0] == kStreamOpJ3DMat) {
+-        natMaterial(reinterpret_cast<const uint8_t*>(uintptr_t(be32(p + 1))), be32(p + 5), p[9] != 0);
++        natMaterial(reinterpret_cast<const uint8_t*>(uintptr_t(be32(p + 1))), be32(p + 5), p[9] == 1, p[9] == 4);
+     } else if (p[0] == kStreamOpJ3DShape) {
+         SMS3DSJ3DShapeOp op;
+         memcpy(&op, p + 4, kJ3DShapeHead - 4);
+diff -ruN a/platform/gx/src/gx_internal.h b/platform/gx/src/gx_internal.h
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -410,6 +410,7 @@
+ #endif
+ };
+ void j3dEmitMaterial(const J3DImage* img);         // the render thread applies it to its registers
++void j3dEmitMaterialDirect(const J3DImage* img);   // #301: and keeps the values it replaces for the GX path's next record
+ void j3dEmitXF(const uint32_t* pairs, uint32_t n);  // (XF address, word) pairs for it to apply
+ void j3dBatchNative(bool native);  // the batch's draws are native ones: drawn with the render side's
+                                    // registers as the native records left them (else g's kreg,

@@ -407,6 +407,7 @@ static uint32_t s_texEvicts;              // textures evicted for the budget (ev
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
 extern "C" int GX3DS_MatCompMode;  // compiled materials (#301), defined with the TEV cache
 extern "C" uint32_t GX3DS_MatCompStats[4];
+extern "C" uint32_t GXPC_DirectStats[2];  // #301: direct materials sent, taken into the GX thread's registers
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
 extern "C" uint64_t GXPC_DlHashed;
 // Hashing by where the bytes are (patch 0021, and the texture cache below): outside the write stamps'
@@ -634,6 +635,11 @@ static void perfFrameEnd() {
 			        double(GX3DS_MatCompStats[0] - mc0[0]) / frames, double(GX3DS_MatCompStats[1] - mc0[1]) / frames,
 			        (unsigned long)GX3DS_MatCompStats[2], (unsigned long)GX3DS_MatCompStats[3]);
 			memcpy(mc0, GX3DS_MatCompStats, sizeof mc0);
+			static uint32_t dr0[2];
+			fprintf(stderr, "[perf]   direct J3D records per frame (#301): %.1f materials sent, %.1f taken into the GX "
+			        "thread's registers after\n", double(GXPC_DirectStats[0] - dr0[0]) / frames,
+			        double(GXPC_DirectStats[1] - dr0[1]) / frames);
+			memcpy(dr0, GXPC_DirectStats, sizeof dr0);
 		}
 		if (s_fpCheck) {
 			fprintf(stderr, "[perf]   draw state check: %lu draws so far worked out where the last draw's setup would have "
@@ -9854,8 +9860,10 @@ static void rcBatchRoom(size_t bytes) {
 
 static uint32_t s_xrSent[XF_REG_COUNT];  // render side: each XF register's last value sent
 static uint32_t s_xrNative[3];            // ... the registers native J3D changed since (bit r)
+static void directRestore();
 static void renderState(const uint8_t* p) {
 	RZONE(RZ_STATE);
+	directRestore();
 	const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
 	const uint32_t flags = *w++;
 	// The state changed (s_rsGen) only when a value written differs from the one there (#301: a
@@ -10020,6 +10028,7 @@ static std::atomic<bool> s_dropDraws{false};
 // menu drawn with no blending, #87).
 static void renderDrawState(const RecHdr* h) {
 	const DrawRec* d = reinterpret_cast<const DrawRec*>(h + 1);
+	if (!d->native) directRestore();  // (a GX-path draw: the state as the GX path left it, #301)
 	if (d->stateOff) renderState(reinterpret_cast<const uint8_t*>(h) + d->stateOff);
 	if (memcmp(rs.kreg, d->kreg, sizeof rs.kreg) != 0 || memcmp(rs.texImage, d->texImage, sizeof rs.texImage) != 0 ||
 	    rs.copyDest != d->copyDest) {
@@ -10077,7 +10086,7 @@ void j3dStateOut() {
 	if (batchHasVertices()) flushBatch();
 	emitState();
 }
-void j3dEmitMaterial(const J3DImage* img) {
+static void emitJ3DMat(const J3DImage* img, uint8_t direct) {
 	rcInit();
 	emitState();
 	const uint32_t size = (uint32_t(sizeof(RecHdr)) + 8 + 7) & ~7u;
@@ -10086,8 +10095,11 @@ void j3dEmitMaterial(const J3DImage* img) {
 	h->type = RC_J3DMAT;
 	h->size = size;
 	memcpy(p + sizeof(RecHdr), &img, sizeof img);
+	p[sizeof(RecHdr) + sizeof img] = direct;
 	rcCommit(size);
 }
+void j3dEmitMaterial(const J3DImage* img) { emitJ3DMat(img, 0); }
+void j3dEmitMaterialDirect(const J3DImage* img) { emitJ3DMat(img, 1); }
 void j3dEmitXF(const uint32_t* pairs, uint32_t n) {
 	rcInit();
 	const uint32_t size = (uint32_t(sizeof(RecHdr)) + 8 + n * 8 + 7) & ~7u;
@@ -10112,15 +10124,51 @@ static void renderXFWord(uint32_t a, uint32_t v) {
 		s_matXf++;  // (a shape's XF words leave the compiled material in force)
 	}
 }
+// Direct records (#301): the BP registers a direct material's image changed, and their values as
+// the GX path left them, put back before the GX path's next record (directRestore): the GX thread
+// never took the image into its registers, so what it sends next is relative to those values. (XF
+// registers go back the same way through s_xrNative and s_xrSent; konst colours and texture images
+// come with every draw record.)
+static uint32_t s_dirSaved[256], s_dirMark[8];
+static bool s_dirAny;
+static void directRestore() {
+	if (!s_dirAny) return;
+	s_dirAny = false;
+	bool changed = false;
+	for (int k = 0; k < 8; k++)
+		for (uint32_t b = s_dirMark[k]; b; b &= b - 1) {
+			const int i = k * 32 + __builtin_ctz(b);
+			changed |= rs.bp[i] != s_dirSaved[i];
+			rs.bp[i] = s_dirSaved[i];
+		}
+	memset(s_dirMark, 0, sizeof s_dirMark);
+	for (int k = 0; k < 3; k++)
+		for (uint32_t b = s_xrNative[k]; b; b &= b - 1) {
+			const int r = k * 32 + __builtin_ctz(b);
+			changed |= rs.xfReg[r] != s_xrSent[r];
+			rs.xfReg[r] = s_xrSent[r];
+		}
+	memset(s_xrNative, 0, sizeof s_xrNative);
+	if (changed) s_rsGen++;
+}
 static void renderJ3DMat(const uint8_t* body) {
 	RZONE(RZ_J3D);
 	const J3DImage* img;
 	memcpy(&img, body, sizeof img);
+	const bool direct = body[sizeof img] != 0;
 	s_rsGen++;
 	for (const J3DImage::Bp& b : img->bp) {
-		if (b.reg < 256) rs.bp[b.reg] = (rs.bp[b.reg] & ~b.mask) | (b.v & b.mask);
-		else rs.kreg[b.reg - 256] = b.v;
+		if (b.reg < 256) {
+			if (direct && !(s_dirMark[b.reg >> 5] >> (b.reg & 31) & 1)) {
+				s_dirMark[b.reg >> 5] |= 1u << (b.reg & 31);
+				s_dirSaved[b.reg] = rs.bp[b.reg];
+			}
+			rs.bp[b.reg] = (rs.bp[b.reg] & ~b.mask) | (b.v & b.mask);
+		} else {
+			rs.kreg[b.reg - 256] = b.v;
+		}
 	}
+	if (direct) s_dirAny = true;
 	for (const J3DImage::Xf& x : img->xf) renderXFWord(x.addr, x.v);
 	for (int m = 0; m < 8; m++)
 		if ((img->texMask >> m) & 1) rs.texImage[m] = img->texImage[m];
@@ -10250,6 +10298,8 @@ static bool segCopy(bool clear) {
 }
 static uint32_t s_eyeStart;           // the frame's first record (ring position)
 static State* s_rsEye;                // the register file at the frame's start
+static uint32_t s_dirSavedEye[256], s_dirMarkEye[8];
+static bool s_dirAnyEye;
 static uint32_t s_xrSentEye[XF_REG_COUNT], s_xrNativeEye[3];
 static uint32_t s_stereoDropped;      // frames drawn once for their size
 static const float kEyeMaxPx = 12.0f;     // the shift at infinity with the slider all the way up
@@ -10285,6 +10335,7 @@ static void stereoFrameBegin(uint32_t t) {
 	memcpy(s_rsEye, &rs, sizeof(State));
 	memcpy(s_xrSentEye, s_xrSent, sizeof s_xrSent);
 	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
+	memcpy(s_dirSavedEye, s_dirSaved, sizeof s_dirSaved), memcpy(s_dirMarkEye, s_dirMark, sizeof s_dirMark), s_dirAnyEye = s_dirAny;
 	static uint32_t s_logFrames;
 	if (++s_logFrames % 600 == 0)
 		fprintf(stderr, "[3ds] stereo: the right eye left out %u passes both eyes draw the same (%u draws)\n",
@@ -10303,6 +10354,7 @@ static void stereoRewind() {
 	memcpy(&rs, s_rsEye, sizeof(State));
 	memcpy(s_xrSent, s_xrSentEye, sizeof s_xrSent);
 	memcpy(s_xrNative, s_xrNativeEye, sizeof s_xrNative);
+	memcpy(s_dirSaved, s_dirSavedEye, sizeof s_dirSaved), memcpy(s_dirMark, s_dirMarkEye, sizeof s_dirMark), s_dirAny = s_dirAnyEye;
 	xfMemChanged(0, XF_MEM_WORDS - 1);
 	s_rsGen++;
 	s_eye = 1;
@@ -10355,9 +10407,9 @@ static void renderDrain() {
 				if (!s_eyeSkipBot) s_eyeSharedDraws++;
 			}
 			break;
-		case RC_COPY: renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
-		case RC_PEEK: if (!right) renderPeek(body); break;
-		case RC_STAGECLEAR: if (!right) renderStageClear(); break;
+		case RC_COPY: directRestore(), renderCopy(reinterpret_cast<const CopyRec*>(body)); break;  // (the HUD's: renderCopy)
+		case RC_PEEK: directRestore(); if (!right) renderPeek(body); break;
+		case RC_STAGECLEAR: directRestore(); if (!right) renderStageClear(); break;
 		case RC_SCREEN:
 			// The right eye: only a switch of screens (pica_bottom_pass's 0, 1, 2) changes it; its
 			// clips, tile copies (0x40/0x80/0xC0) and marks (3, 4) leave the screen as it was, and
