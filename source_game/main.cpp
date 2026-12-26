@@ -2650,7 +2650,9 @@ static const size_t kMemReserve = 4u << 20;
 // the heap ran out after Sand Bird (79 of 83.5 MB in use, #222). 3 MB moved: the heap gets 84 MB.
 // 27.7 MB (#228) was too tight: stage loads ran linear memory out and textures went unmade (Bianco
 // Hills' third episode's goop map came up fully covered); those now make the read-ahead give way.
-extern "C" { u32 __ctru_linear_heap_size = 29u << 20; }
+// #300: MEM1 shrank by 3 MB (sms-port patch 0059) and linear memory, whose lowest was then 3.1 MB free
+// on a console tour against the heap's ~10 MB, takes those 3 MB: the heap stays the size it was.
+extern "C" { u32 __ctru_linear_heap_size = 32u << 20; }
 static void* s_memReserve;
 static volatile int s_memReserveSpent;
 // The reserve given back, if it is held (1): operator new's handler, and a thread start that found no
