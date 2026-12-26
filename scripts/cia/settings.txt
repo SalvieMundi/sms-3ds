@@ -24,6 +24,9 @@ audio_update_interval = 2
 # with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart
 # from it by a lock, as the GameCube kept them apart by interrupts).
 # audio_thread = game
+# Where the goop maps' CPU work runs: core1 (a thread on core 1, the game thread only setting it
+# up) or game (on the game thread, as the GameCube's CPU ran it).
+# goop_thread = core1
 # With audio not off: every N seconds turn to the next of on, software and silent, and log what
 # each costs ([audio] lines). 0: stay.
 # audio_cycle = 10

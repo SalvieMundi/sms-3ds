@@ -1018,6 +1018,9 @@ static const char kDefaultSettings[] =
     "# with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart\n"
     "# from it by a lock, as the GameCube kept them apart by interrupts).\n"
     "# audio_thread = game\n"
+    "# Where the goop maps' CPU work runs: core1 (a thread on core 1, the game thread only setting it\n"
+    "# up) or game (on the game thread, as the GameCube's CPU ran it).\n"
+    "# goop_thread = core1\n"
     "# With audio not off: every N seconds turn to the next of on, software and silent, and log what\n"
     "# each costs ([audio] lines). 0: stay.\n"
     "# audio_cycle = 10\n"
@@ -1479,6 +1482,7 @@ extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
 extern "C" void SMS3DS_AudioBenchFull(int on);
 extern "C" void SMS3DS_AudioSetUpdateInterval(int subframes);
 extern "C" void SMS3DS_AudioSetThread(int core2);
+extern "C" void SMS3DS_SetGoopThread(int on);  // goopjob_3ds.cpp (#292)
 extern "C" void SMS3DS_AudioExit(void);
 
 // Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
@@ -1563,7 +1567,7 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
+	"audio_cycle", "audio_thread", "goop_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
 	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "gyro_deadzone", "health_meter", "heap_flush",
@@ -1992,6 +1996,9 @@ static void* game_thread(void*)
 		if (mode && (setting_value(SMS_DIR "/autorun.txt", "audio_thread", v, sizeof v) ||
 		             setting_value(kSettingsPath, "audio_thread", v, sizeof v)))
 			SMS3DS_AudioSetThread(strcmp(v, "core2") == 0);
+		// (#292: autorun.txt's first too, for an A/B)
+		if (setting_value(SMS_DIR "/autorun.txt", "goop_thread", v, sizeof v) || setting_value(kSettingsPath, "goop_thread", v, sizeof v))
+			SMS3DS_SetGoopThread(strcmp(v, "game") != 0);
 		static const char* const kAudio[] = {"off", "on (the 3DS DSP)", "software mixer", "silent (no voice plays)"};
 		fprintf(stderr, "[3ds] audio: %s (audio%s)\n", kAudio[mode], cycle > 0 && mode ? ", audio_cycle" : "");
 	}

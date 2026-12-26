@@ -486,6 +486,7 @@ static bool s_perfTimers;
 // written by the game thread alone.
 extern "C" {
 volatile uint32_t SMS3DS_GoopTicks, SMS3DS_GoopCpuLayers, SMS3DS_GoopGpuLayers;
+extern volatile uint32_t SMS3DS_GoopWorkTicks, SMS3DS_GoopWaitTicks;  // goopjob_3ds.cpp
 uint64_t SMS3DS_SystemTick(void) { return svcGetSystemTick(); }
 }
 static inline uint64_t perfTick() { return s_perfTimers ? svcGetSystemTick() : 0; }
@@ -685,12 +686,14 @@ static void perfFrameEnd() {
 			        otherMs, idleMs, cmdOnly, otherMs - idleMs - cmdOnly, cmd * perMs, mainMs);
 		}
 		{  // #292: the goop's frame on the game thread (decomp patch 0096), counted in its time above
-			static uint32_t g0, c0, p0;
+			static uint32_t g0, c0, p0, k0, t0;
 			const uint32_t g = SMS3DS_GoopTicks, c = SMS3DS_GoopCpuLayers, p = SMS3DS_GoopGpuLayers;
+			const uint32_t k = SMS3DS_GoopWorkTicks, t = SMS3DS_GoopWaitTicks;  // (goopjob_3ds.cpp)
 			if (c != c0 || p != p0)
-				fprintf(stderr, "[perf]   goop on the game thread: %.2f ms/frame | layers a frame on the CPU %.2f, by the GPU pass %.2f\n",
-				        double(g - g0) * perMs, double(c - c0) / frames, double(p - p0) / frames);
-			g0 = g, c0 = c, p0 = p;
+				fprintf(stderr, "[perf]   goop on the game thread: %.2f ms/frame (%.2f of it waiting for the goop worker), "
+				        "the worker %.2f | layers a frame on the CPU %.2f, by the GPU pass %.2f\n",
+				        double(g - g0) * perMs, double(t - t0) * perMs, double(k - k0) * perMs, double(c - c0) / frames, double(p - p0) / frames);
+			g0 = g, c0 = c, p0 = p, k0 = k, t0 = t;
 		}
 		// gx commands = display lists (validate a cached one, replay it, record one, run one uncached)
 		// + everything else the parser runs (the game's direct GX commands)
@@ -2137,7 +2140,9 @@ static GoopNative* goopNativeByData(const void* p) {
 }
 // The game thread, as a goop layer is set up (TPollutionLayer::initTex): the map's buffer, w x h
 // bytes, zeroed, or null (no linear memory: the game keeps its own map, drawn as before).
+extern "C" void SMS3DS_GoopJobWait(void);  // goopjob_3ds.cpp (#292)
 extern "C" uint8_t* GX3DS_GoopMap(const void* gc, uint32_t w, uint32_t h) {
+	SMS3DS_GoopJobWait();  // (#292: no goop work on a map made again or freed under it)
 	if (w < 8 || h < 8 || (w & (w - 1)) || (h & (h - 1)) || w > 1024 || h > 1024) return nullptr;
 	static std::mutex s_lock;
 	std::lock_guard<std::mutex> hold(s_lock);
@@ -2186,6 +2191,7 @@ extern "C" void* GX3DS_GoopCopySkip(void) { return s_goopSkip; }
 // native map let go, so an address one had serves no other texture of the next stage as that map. Freed
 // once the GPU is past them (pica_tex_free).
 static void goopNativeStageClear() {
+	SMS3DS_GoopJobWait();
 	for (GoopNative& n : s_gn) {
 		if (!n.gc.load()) continue;
 		n.gc.store(nullptr, std::memory_order_release);
