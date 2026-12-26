@@ -1818,9 +1818,10 @@ extern "C" void GX3DS_SetEtcDirect(int on) { s_etcDirect = on != 0; }
 struct TexStub {
 	uint32_t magic[2];  // kStubMagic, then its complement
 	uint64_t hash;      // the pack's key: the level 0 pixels' hash (hashBytes, as dh below)
-	uint32_t fmt, w, h, levels;
+	uint32_t fmt, w, h, levels;  // levels: kStubBlank set when level 0 was all zero (its levels are what shows)
 };
 static const uint32_t kStubMagic = 0x53334453;  // "S3DS"
+static const uint32_t kStubBlank = 0x80000000;
 static_assert(sizeof(TexStub) == 32, "a stub fills the pixels' 32-byte alignment");
 static inline const TexStub* texStub(const uint8_t* p) {
 	const TexStub* t = reinterpret_cast<const TexStub*>(p);
@@ -2971,8 +2972,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
-		bool blank = !stub;  // (a stripped one's level 0 was not blank: the strip keeps those)
-		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
+		bool blank = stub ? (stub->levels & kStubBlank) != 0 : true;  // (a stripped one's: as its stub says)
+		for (uint32_t i = 0; !stub && i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
 		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : 0;

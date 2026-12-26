@@ -7,8 +7,7 @@
 // copy by the stub's key, without hashing, rechecking or decoding anything.
 //
 // Left whole: the goop's own files (the game writes their maps while it runs), palette formats (the GPU has none: the renderer
-// expands them once, at the first draw), textures whose level 0 is blank (the renderer
-// then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
+// expands them once, at the first draw), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
 
 #include "texprep/texprep.h"
@@ -51,6 +50,7 @@ struct Stub {
 	uint32_t fmt, w, h, levels;
 };
 const uint32_t kStubMagic = 0x53334453;
+const uint32_t kStubBlank = 0x80000000;  // in levels: level 0 all zero, as the renderer's TexStub
 static_assert(sizeof(Stub) == 32, "the renderer's TexStub");
 
 struct Totals {
@@ -61,7 +61,8 @@ struct Totals {
 struct Region {
 	uint32_t off, len;
 	bool tex, stub, keep;
-	bool ind;  // read by an indirect stage: its disc bytes from the pack too (TEXPREP_RAW)
+	bool ind;    // read by an indirect stage: its disc bytes from the pack too (TEXPREP_RAW)
+	bool blank;  // level 0 all zero (the sea's distant waves): the stub says so (kStubBlank)
 	uint32_t fmt, w, h, mips;
 	uint64_t hash;
 	uint32_t newOff;
@@ -99,18 +100,18 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		uint32_t bytes = 0;
 		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
-		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], s_allRaw || (ind && i < ind->size() && (*ind)[i]), fmt, w, ht, mips, 0, 0});
+		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], s_allRaw || (ind && i < ind->size() && (*ind)[i]), false, fmt, w, ht, mips, 0, 0});
 		// (CI formats, palette and indices both kept: the GPU has no palette formats, so the renderer
 		// expands them once, at the first draw, with the palette then in TMEM; a pack entry would save
 		// only the indices, one 2 KB texture on the disc, in common.szs.)
 		if (p[8] && pals) {  // a palette: kept as it is
 			if (h + palOff < dataMin || h + palOff + pals * 2 > len) return false;
-			rs.push_back(Region{h + palOff, pals * 2, false, false, true, false, 0, 0, 0, 0, 0, 0});
+			rs.push_back(Region{h + palOff, pals * 2, false, false, true, false, false, 0, 0, 0, 0, 0, 0});
 		}
 	}
 	if (keepLen) {
 		if (keepOff < dataMin || keepOff + keepLen > len) return false;
-		rs.push_back(Region{keepOff, keepLen, false, false, true, false, 0xFF, 0, 0, 0, 0, 0});
+		rs.push_back(Region{keepOff, keepLen, false, false, true, false, false, 0xFF, 0, 0, 0, 0, 0});
 	}
 	std::sort(rs.begin(), rs.end(), [](const Region& a, const Region& b) { return a.off < b.off; });
 	// Pixels used by several headers: one region (the same texture); any other overlap: left alone.
@@ -130,9 +131,8 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		if (!r.tex || r.keep || r.fmt == 8 || r.fmt == 9 || r.fmt == 10 || r.len <= sizeof(Stub)) continue;
 		const uint32_t l0 = texLevelBytes(r.fmt, r.w, r.h);
 		if (r.mips > 1) {  // a blank level 0 (the sea's distant waves): the renderer draws the levels below
-			bool blank = true;
-			for (uint32_t i = 0; i < l0 && blank; i++) blank = blk[r.off + i] == 0;
-			if (blank) continue;
+			r.blank = true;
+			for (uint32_t i = 0; i < l0 && r.blank; i++) r.blank = blk[r.off + i] == 0;
 		}
 		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h, r.mips);  // (the pack's key: with its levels' hash when ambiguous)
 		if (s_dropMaps && r.fmt == 1 && !GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips)) {
@@ -152,7 +152,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		out.resize(align32(uint32_t(out.size())), 0);
 		r.newOff = uint32_t(out.size());
 		if (r.stub) {
-			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h, r.mips};
+			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h, r.mips | (r.blank ? kStubBlank : 0)};
 			const uint8_t* sp = reinterpret_cast<const uint8_t*>(&s);
 			out.insert(out.end(), sp, sp + sizeof s);
 			t.stubbed++, t.freed += r.len - sizeof s;
