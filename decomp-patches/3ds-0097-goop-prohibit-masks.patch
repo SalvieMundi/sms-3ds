@@ -1,0 +1,117 @@
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1126,6 +1126,12 @@
+ 	u32 total;
+ 	u8 full;      // frames left to scan whole
+ 	u32 rule;     // the draw-back's rule last pass (type, decay, threshold, step): a change scans whole
++	// #292, cleanProhibitArea's texels (height above 200) a tile at a time: a bit a texel, in the
++	// map's own order, and the tiles that have any; made once from the height map (prohibitFor)
++	const u8* prohibitH;
++	u64* prohibit;
++	u32* prohibitTiles;
++	int prohibitN;
+ };
+ static GoopTiles s_tiles[16];
+ static void goopTilesMark(GoopTiles& t, int ax, int bx, int ay, int by)
+@@ -1345,17 +1351,24 @@
+ 	if (mode == GX_MIRROR) { int p = ((u % (2 * n)) + 2 * n) % (2 * n); return p < n ? p : 2 * n - 1 - p; }
+ 	return u < 0 ? 0 : u >= n ? n - 1 : u;
+ }
++// floorf without the library call (the 3DS's VFP has no rounding instruction): the same answer for
++// any value an int holds (#292)
++static inline int goopFloor(float v)
++{
++	const int i = int(v);
++	return i - (float(i) > v ? 1 : 0);
++}
+ static void goopSample(const GoopMat& gm, float s, float t, u8* c, u8* a)
+ {
+ 	const GoopStampTex* tx = gm.tex;
+ 	const int w = tx->w, h = tx->h;
+ 	if (!gm.texLinear) {
+-		const int u = goopWrap(int(floorf(s * w)), w, gm.wrapS), v = goopWrap(int(floorf(t * h)), h, gm.wrapT);
++		const int u = goopWrap(goopFloor(s * w), w, gm.wrapS), v = goopWrap(goopFloor(t * h), h, gm.wrapT);
+ 		*c = tx->c[v * w + u], *a = tx->a[v * w + u];
+ 		return;
+ 	}
+ 	const float fu = s * w - 0.5f, fv = t * h - 0.5f;
+-	const int u0 = int(floorf(fu)), v0 = int(floorf(fv));
++	const int u0 = goopFloor(fu), v0 = goopFloor(fv);
+ 	const int fx = int((fu - u0) * 256.0f), fy = int((fv - v0) * 256.0f);
+ 	const int x0 = goopWrap(u0, w, gm.wrapS), x1 = goopWrap(u0 + 1, w, gm.wrapS);
+ 	const int y0 = goopWrap(v0, h, gm.wrapT), y1 = goopWrap(v0 + 1, h, gm.wrapT);
+@@ -1547,7 +1560,8 @@
+ 	GoopTiles& gt = s_tiles[layer_index];
+ 	const int tiles = (w >> 3) * (h >> 3);
+ 	if (gt.map != map || gt.w != w || gt.h != h) {
+-		free(gt.active), free(gt.count);
++		free(gt.active), free(gt.count), free(gt.prohibit), free(gt.prohibitTiles);
++		gt.prohibit = nullptr, gt.prohibitTiles = nullptr, gt.prohibitH = nullptr, gt.prohibitN = 0;
+ 		gt.active = (u32*)malloc(((tiles + 31) >> 5) * 4);
+ 		gt.count = (u8*)malloc(tiles);
+ 		gt.map = map, gt.w = w, gt.h = h, gt.full = 1;
+@@ -1740,14 +1754,58 @@
+ 				}
+ 		}
+ 	}
+-	// cleanProhibitArea, after a pass with model stamps: no goop where the height map is above 200
++	// cleanProhibitArea, after a pass with model stamps: no goop where the height map is above 200.
++	// (#292: from masks made once, a tile's words cleared where their texels are, instead of every
++	// texel's height read each pass: 6.5 of the 11 ms a frame the Goop Piranha took in Delfino Plaza,
++	// in Azahar.)
+ 	if (models) {
+-		for (int py = 0; py < h; ++py)
+-			for (int px = 0; px < w; ++px)
+-				if (pos.getDepth(px, py) > 200) {
+-					u8& m = map[pos.mapIndex(px, py)];
+-					if (m) m = 0, goopTilesMark(gt, px, px + 1, py, py + 1);
++		if (gt.prohibitH != pos.mHeightMap) {
++			free(gt.prohibit), free(gt.prohibitTiles);
++			gt.prohibit = (u64*)calloc(tiles, sizeof(u64));
++			gt.prohibitTiles = (u32*)malloc(tiles * sizeof(u32));
++			gt.prohibitN = 0, gt.prohibitH = pos.mHeightMap;
++			if (gt.prohibit && gt.prohibitTiles) {
++				for (int py = 0; py < h; ++py)
++					for (int px = 0; px < w; ++px)
++						if (pos.getDepth(px, py) > 200) {
++							const u32 i = pos.mapIndex(px, py);
++							gt.prohibit[i >> 6] |= u64(1) << (i & 63);
++						}
++				for (int t = 0; t < tiles; ++t)
++					if (gt.prohibit[t])
++						gt.prohibitTiles[gt.prohibitN++] = u32(t);
++			} else {
++				free(gt.prohibit), free(gt.prohibitTiles);
++				gt.prohibit = nullptr, gt.prohibitTiles = nullptr, gt.prohibitH = nullptr;
++			}
++		}
++		if (gt.prohibit) {
++			u32* const wp = (u32*)map;
++			for (int n = 0; n < gt.prohibitN; ++n) {
++				const u32 t = gt.prohibitTiles[n];
++				const u64 mk = gt.prohibit[t];
++				u32* const tw = wp + t * 16;
++				bool cleared = false;
++				for (int i = 0; i < 16; ++i) {
++					const u32 nib = u32(mk >> (4 * i)) & 15;
++					if (!nib)
++						continue;
++					// (the nibble's texels as byte lanes of the word, little-endian: texel k at bits 8k)
++					const u32 bm = (nib & 1 ? 0xFFu : 0) | (nib & 2 ? 0xFF00u : 0) | (nib & 4 ? 0xFF0000u : 0) | (nib & 8 ? 0xFF000000u : 0);
++					if (tw[i] & bm)
++						tw[i] &= ~bm, cleared = true;
+ 				}
++				if (cleared)
++					gt.active[t >> 5] |= 1u << (t & 31);
++			}
++		} else {
++			for (int py = 0; py < h; ++py)
++				for (int px = 0; px < w; ++px)
++					if (pos.getDepth(px, py) > 200) {
++						u8& m = map[pos.mapIndex(px, py)];
++						if (m) m = 0, goopTilesMark(gt, px, px + 1, py, py + 1);
++					}
++		}
+ 	}
+ 	if (wrote)
+ 		GX3DS_GoopMapWritten(map);
