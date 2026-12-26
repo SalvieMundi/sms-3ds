@@ -4649,12 +4649,19 @@ struct FoldMemo {
 static constexpr uint32_t kFoldMemoSets = 128;
 static FoldMemo s_foldMemo[kFoldMemoSets][2];
 
-// foldConstantStep's test for a step it could fold, without the setup's copy and the trial
-// translation: most draws have none.
-static bool mayFoldConstantStep(const TevSetup& t) {
+// Whether foldConstantStep (below) can fold anything: a mask's compare step whose konst and the
+// mask's lowest alpha make it the same everywhere (foldConstantStep's own first checks). Asked before
+// its memo's key is hashed: while the goop is partly on (most frames in a goop stage) no step is
+// constant, and the key (the whole TevSetup hashed, ~700 bytes, each translation) went unused:
+// 37 of 465 a frame now get that far in Delfino Plaza.
+static bool foldMayApply(const TevSetup& t) {
 	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
 		const uint32_t ce = t.colorEnv[s0];
-		if (((ce >> 16) & 3) == 3 && !((ce >> 18) & 1) && t.stagePair[s0] >= 0 && (ce & 0xFFFF) == 0x9ECF) return true;
+		const int pm = t.stagePair[s0];
+		if (((ce >> 16) & 3) != 3 || (ce >> 18) & 1 || pm < 0 || (ce & 0xFFFF) != 0x9ECF) continue;
+		if (t.swap[(t.alphaEnv[s0] >> 2) & 3] != 0xE4) continue;
+		const int k = konstScalar(t.ksel[s0] & 31);
+		if (k >= 255 || (k >= 0 && t.pairMinA[pm] > k)) return true;
 	}
 	return false;
 }
@@ -8763,7 +8770,7 @@ static void drawTriangles() {
 			// special case or fallback counts textures.
 			// The answer is remembered per setup (FoldMemo): the trial translation is the costly part,
 			// and the same goop-masked materials draw every frame.
-			if (mayFoldConstantStep(tev)) {
+			if (foldMayApply(tev)) {
 				uint64_t fk = hashBytes(pwhite, sizeof pwhite, hashBytes(&tev, sizeof tev));
 				fk = hashBytes(rs.kreg, sizeof rs.kreg, hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], fk));
 				if (!fk) fk = 1;
