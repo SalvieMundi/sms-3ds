@@ -345,13 +345,17 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
-// header, its image offset counting from that header. Particles are drawn on 3D quads.
+// header, its image offset counting from that header. Particles are drawn on 3D quads, and the
+// screen's own (the shine get's stars, ms_2d_*) as 2D pictures: both forms (#290, the arena strip
+// leaves their pixels to the pack).
 static void jpa(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+	const size_t first = found.size();
 	for (size_t at = 0x20; at + 0x40 <= n; at += 4) {  // (blocks are 4-aligned)
 		if (memcmp(buf + at, "TEX1", 4) != 0) continue;
 		const size_t size = be32(buf + at + 4);
 		if (size >= 0x40 && at + size <= n) btiHeader(buf, at + size, at + 0x20, at + 0x20, found);
 	}
+	for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;
 }
 
 static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vector<Found>& found,

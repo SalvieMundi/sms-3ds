@@ -19,7 +19,7 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 9  // (7: I8 textures too, the ambiguous list, #278; 8: ETC1 entries' TexprepPlainHead; 9: the goop's CPU-read textures' disc bytes, #283)
+#define TEXPREP_PACK_VERSION 10  // (7: I8 textures too, the ambiguous list, #278; 8: ETC1 entries' TexprepPlainHead; 9: the goop's CPU-read textures' disc bytes, #283; 10: particle textures in their 2D forms too, #290)
 // Textures with the same level 0 and different mip levels (the file select's sea sparkle and another
 // archive's: same image, other small levels): their entries that carry the disc's levels are named
 // by texprepLevelsKey(level 0's hash, the hash of levels 1 and on, both texprepHash) instead, and

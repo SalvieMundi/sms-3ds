@@ -240,6 +240,41 @@ bool stripBti(const uint8_t* d, uint32_t size, bool indirect, std::vector<uint8_
 	return size > 0x20 && stripBlock(d, size, 0, 1, 0x20, 0, 0, &keepNew, nullptr, &ind, out, t);
 }
 
+// A particle file (JPA, "JEFFjpa1", big-endian): blocks of a tag and a size after a 32-byte header,
+// a count of them at 0x0C. A TEX1 block holds a name and then one BTI header at +0x20, its offsets
+// counted from that header: each stripped as a block of one texture (#290), the block's size made
+// again. A block shrinks by whole 32-byte steps, so the blocks after it keep their alignment.
+bool stripJpa(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+{
+	if (size < 0x20 || memcmp(d, "JEFFjpa1", 8) != 0) return false;
+	const uint32_t n = be32(d + 0x0C);
+	out.assign(d, d + 0x20);
+	bool any = false;
+	uint32_t at = 0x20;
+	for (uint32_t i = 0; i < n; i++) {
+		if (at + 8 > size) return false;
+		const uint32_t tag = be32(d + at), len = be32(d + at + 4);
+		if (len < 8 || at + len > size) return false;
+		std::vector<uint8_t> tex;
+		uint32_t keepNew = 0;
+		if (tag == 0x54455831 && len > 0x40 && stripBlock(d + at + 0x20, len - 0x20, 0, 1, 0x20, 0, 0, &keepNew, nullptr, nullptr, tex, t)) {
+			uint32_t newLen = 0x20 + uint32_t(tex.size());
+			while ((len - newLen) & 31) newLen++;  // (zero padding after the texture)
+			const size_t b = out.size();
+			out.insert(out.end(), d + at, d + at + 0x20);
+			out.insert(out.end(), tex.begin(), tex.end());
+			out.resize(b + newLen, 0);
+			put32(out.data() + b + 4, newLen);
+			any = true;
+		} else {
+			out.insert(out.end(), d + at, d + at + len);
+		}
+		at += len;
+	}
+	out.insert(out.end(), d + at, d + size);  // (anything after the blocks)
+	return any;
+}
+
 bool hasExt(const char* name, const char* ext)
 {
 	const char* dot = strrchr(name, '.');
@@ -292,6 +327,8 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		if (!strncasecmp(fname, "pollut_ball", 11)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
 			stripped = stripModel(data + off, size, out, t);
+		} else if (hasExt(fname, ".jpa")) {
+			stripped = stripJpa(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {
 			stripped = stripBti(data + off, size, texprepIndirectBti(fname) || texprepGoopCpu(fname), out, t);
 		}
