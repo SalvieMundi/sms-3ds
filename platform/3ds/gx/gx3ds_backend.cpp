@@ -3040,10 +3040,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
 	PlainWant plain{};
 	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && top == 0 && (!s_mapOn || stub) &&
-	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
+	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr) && !stub) && s_texReduce == 3;
 	if (plainCan) {
-		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
-		plain = PlainWant{packKey, uint8_t(persp3d ? TEXPREP_PLAIN : picture2d ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN_FLAT), uint8_t(levels > 1 ? levels : 1 + extra),
+		// A stripped picture kept at full size (a font's sheets, the file select's settings panel's
+		// SAVE, #290): where the pack's 2D form is the halved one (texconv: 256 or less), the full-size
+		// form it holds for the same BTI to draw on a model.
+		const bool halved2d = s_hudHalf && pw >= 16 && ph >= 16 && pw <= 256 && ph <= 256;
+		const bool fullPic = !persp3d && stub && fontSheet(ptr) && halved2d;  // (the panel's own quads draw flat)
+		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16 && !fullPic;
+		plain = PlainWant{packKey, uint8_t(persp3d || fullPic ? TEXPREP_PLAIN : picture2d ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN_FLAT), uint8_t(levels > 1 ? levels : 1 + extra),
 		                  uint8_t(levels > 1 ? 0 : extra), wantHalf, wantHalf ? pw >> 1 : pw, wantHalf ? ph >> 1 : ph};
 	}
 	if (plainCan && s_plainMode == 1) {

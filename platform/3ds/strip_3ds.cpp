@@ -275,6 +275,54 @@ bool stripJpa(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals
 	return any;
 }
 
+// A font (BFN, "FONTbfn1", big-endian): blocks after a 32-byte header, their count at 0x0C, the
+// file's size at 0x08. A GLY1 block's glyph sheets follow its 32-byte header, textureSize bytes
+// each (JUTResFont::loadImage finds sheet i at data + i * textureSize): with the pack holding every
+// sheet, each is a stub and textureSize 32, so that arithmetic lands on the stubs (#290).
+bool stripFont(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+{
+	if (size < 0x20 || memcmp(d, "FONTbfn1", 8) != 0) return false;
+	const uint32_t n = be32(d + 0x0C);
+	out.assign(d, d + 0x20);
+	bool any = false;
+	uint32_t at = 0x20;
+	for (uint32_t i = 0; i < n; i++) {
+		if (at + 8 > size) return false;
+		const uint32_t tag = be32(d + at), len = be32(d + at + 4);
+		if (len < 8 || at + len > size) return false;
+		const uint8_t* g = d + at;
+		const uint32_t page = tag == 0x474C5931 && len >= 0x20 ? be32(g + 0x10) : 0;  // 'GLY1'
+		const uint32_t fmt = page ? be16(g + 0x14) : 0, w = page ? be16(g + 0x1A) : 0, h = page ? be16(g + 0x1C) : 0;
+		const uint32_t pages = page ? (len - 0x20) / page : 0;
+		bool all = pages && w && h && fmt <= 6 && page >= texLevelBytes(fmt, w, h) && !(reinterpret_cast<uintptr_t>(g + 0x20) & 31);
+		std::vector<uint64_t> hash(pages);
+		for (uint32_t p = 0; p < pages && all; p++) {
+			hash[p] = GX3DS_TexHash(g + 0x20 + p * page, fmt, w, h, 1);
+			all = GX3DS_PackServes(hash[p], fmt, w, h, 1) != 0;
+		}
+		if (all) {
+			const size_t b = out.size();
+			out.insert(out.end(), g, g + 0x20);
+			for (uint32_t p = 0; p < pages; p++) {
+				const Stub s{{kStubMagic, ~kStubMagic}, hash[p], fmt, w, h, 1};
+				const uint8_t* sp = reinterpret_cast<const uint8_t*>(&s);
+				out.insert(out.end(), sp, sp + sizeof s);
+				t.stubbed++, t.freed += page - sizeof s;
+			}
+			put32(out.data() + b + 4, uint32_t(out.size() - b));
+			put32(out.data() + b + 0x10, sizeof(Stub));
+			any = true;
+		} else {
+			if (page) t.kept += len - 0x20;
+			out.insert(out.end(), g, g + len);
+		}
+		at += len;
+	}
+	out.insert(out.end(), d + at, d + size);
+	put32(out.data() + 8, uint32_t(out.size()));
+	return any;
+}
+
 bool hasExt(const char* name, const char* ext)
 {
 	const char* dot = strrchr(name, '.');
@@ -327,6 +375,8 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		if (!strncasecmp(fname, "pollut_ball", 11)) {
 		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl") || hasExt(fname, ".bmt")) {  // (.bmt: a material set, J3D2 with MAT3 and TEX1, #290)
 			stripped = stripModel(data + off, size, out, t);
+		} else if (hasExt(fname, ".bfn")) {
+			stripped = stripFont(data + off, size, out, t);
 		} else if (hasExt(fname, ".jpa")) {
 			stripped = stripJpa(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {

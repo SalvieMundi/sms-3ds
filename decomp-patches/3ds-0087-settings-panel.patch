@@ -11,7 +11,7 @@
  
  // rogue includes needed for matching sinit & bss
  #include <MSound/MSSetSound.hpp>
-@@ -185,12 +189,544 @@
+@@ -185,12 +189,549 @@
  // temporary region is short (buffer and local_90 sit adjacent in both);
  // callee-saved GPRs are colored one off in most loops. Function-scope loop
  // counters are worse.
@@ -84,9 +84,14 @@
 +	}
 +	// Drawn near their own size (the arrows, SAVE): kept at full size and format, as the
 +	// fonts are, where the port would halve them and store them in 16 bits (hud_textures).
-+	if (fullSize)
-+		GX3DS_FontSheets((const u8*)t + (t->imageDataOffset ? t->imageDataOffset : 0x20),
-+		                 GXGetTexBufferSize(t->width, t->height, (GXTexFmt)t->format, GX_FALSE, 0));
++	// (A picture the arena strip left to the pack, #290, holds a 32-byte stub where its pixels were: only
++	// that is marked, not the stubs after it, and the pack's full-size copy is drawn.)
++	if (fullSize) {
++		const u8* const px = (const u8*)t + (t->imageDataOffset ? t->imageDataOffset : 0x20);
++		const u32* const w = (const u32*)px;  // (the stub's magic, in the 3DS's byte order, then its complement)
++		const bool stub = w[0] == 0x53334453u && w[1] == ~0x53334453u;
++		GX3DS_FontSheets(px, stub ? 0x20 : GXGetTexBufferSize(t->width, t->height, (GXTexFmt)t->format, GX_FALSE, 0));
++	}
 +	return new JUTTexture(t);
 +}
 +
@@ -556,7 +561,7 @@
  
  	JKRArchive* optionVolume = (JKRArchive*)JKRFileLoader::getVolume("option");
  
-@@ -954,6 +1490,9 @@
+@@ -954,6 +1495,9 @@
  		}
  
  		graphics->setScissor(rect);

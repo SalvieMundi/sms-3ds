@@ -1,0 +1,32 @@
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -248,16 +248,24 @@
+ 	if (result && !param_2 && SMS3DS_ArenaStripOn()) {
+ 		const char* base = strrchr(param_1, '/');
+ 		base = base ? base + 1 : param_1;
+-		if (!strcmp(base, "mario.arc") || !strcmp(base, "common.arc") || !strcmp(base, "yoshi.arc")) {
++		// (#290, loaded with no heap named: nintendo.arc, the boot archive with the system font; the
++		// title, file select and options screens'; the movies' subtitles, with their own font; the
++		// ending's save screen)
++		static const char* const kStrip[] = {"mario.arc", "common.arc", "yoshi.arc", "nintendo.arc", "title.arc",
++		                                     "select.arc", "option.arc", "subtitle.arc", "endsave.arc"};
++		bool listed = false;
++		for (const char* n : kStrip) listed = listed || !strcmp(base, n);
++		if (listed) {
++			JKRHeap* const heap = param_4 ? param_4 : JKRHeap::findFromRoot(result);
+ 			const u32 was = ((u32*)result)[1];  // (big-endian on the disc)
+ 			const u32 old = (was >> 24) | ((was >> 8) & 0xFF00) | ((was << 8) & 0xFF0000) | (was << 24);
+ 			const u32 now = SMS3DS_StripArchive(result, base);
+ 			bool given = true;
+ 			if (now && now < old) {
+-				if (param_4->getHeapType() == 'EXPH')
+-					given = param_4->resize(result, now) >= 0;
+-				else if (param_4->getHeapType() == 'SLID')
+-					given = ((JKRSolidHeap*)param_4)->port_shrinkLast(result, old, now);
++				if (heap && heap->getHeapType() == 'EXPH')
++					given = heap->resize(result, now) >= 0;
++				else if (heap && heap->getHeapType() == 'SLID')
++					given = ((JKRSolidHeap*)heap)->port_shrinkLast(result, old, now);
+ 				else
+ 					given = false;
+ 			}
