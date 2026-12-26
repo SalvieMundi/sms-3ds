@@ -1,0 +1,59 @@
+diff -ruN a/platform/gx/src/gx_fifo.cpp b/platform/gx/src/gx_fifo.cpp
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -3277,23 +3277,35 @@
+ #endif
+ static std::vector<J3DImage*> s_natOldImages;
+ 
+-// Whether applying the image would change a register (as the native ops and g leave them). An
+-// image writing one register twice is taken as a change when the first value differs.
+-static bool natImageChanges(const J3DImage& img) {
++// The image applied to the pending state in one pass (#301): the batch so far is closed at the first
++// write that changes a register, as it holds the state before the material; writes that change
++// nothing are left out (the effective value, g's under the pending one, is the same either way).
++// Whether anything changed.
++static bool natApplyImage(const J3DImage& img) {
++    bool changed = false;
+     for (const J3DImage::Bp& b : img.bp) {
+         const uint32_t i = b.reg;
+         uint32_t cur = i < 256 ? g.bp[i] : g.kreg[i - 256];
+         if (bit(s_np.bpDirty, i)) cur = (cur & ~s_np.bpKnown[i]) | (s_np.bpVal[i] & s_np.bpKnown[i]);
+-        if ((cur & b.mask) != (b.v & b.mask)) return true;
++        if ((cur & b.mask) == (b.v & b.mask)) continue;
++        if (!changed) { flushBatch(); changed = true; }
++        npBP(i, b.v, b.mask);
++    }
++    for (const J3DImage::Xf& x : img.xf) {
++        if (effXF(x.addr) == x.v) continue;
++        if (!changed) { flushBatch(); changed = true; }
++        npXF(x.addr, x.v);
+     }
+-    for (const J3DImage::Xf& x : img.xf)
+-        if (effXF(x.addr) != x.v) return true;
+     for (int m = 0; m < 8; m++)
+         if ((img.texMask >> m) & 1) {
+             const uint8_t* cur = ((s_np.texDirty >> m) & 1) ? s_np.tex[m] : g.texImage[m];
+-            if (cur != img.texImage[m]) return true;
++            if (cur == img.texImage[m]) continue;
++            if (!changed) { flushBatch(); changed = true; }
++            s_np.tex[m] = img.texImage[m];
++            s_np.texDirty |= uint8_t(1u << m);
++            s_np.any = true;
+         }
+-    return false;
++    return changed;
+ }
+ 
+ static void natMaterial(const uint8_t* list, uint32_t size, bool check) {
+@@ -3322,10 +3334,8 @@
+         return;
+     }
+     GXPC_J3DStats[NJ_MAT]++;
+-    if (natImageChanges(*m.img)) {  // (the old path flushes only at a change: the batches merge)
+-        flushBatch();
++    if (natApplyImage(*m.img)) {  // (the old path flushes only at a change: the batches merge)
+         j3dEmitMaterial(m.img);
+-        npApply(*m.img);
+     } else {
+         GXPC_J3DStats[NJ_MAT_SAME]++;
+     }
