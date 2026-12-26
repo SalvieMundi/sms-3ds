@@ -587,8 +587,54 @@ extern "C" int SMS3DS_FarPose(const void* actor, const float* pos, const float* 
 	return 0;
 }
 
+// autorun.txt mem_low = on: each area's lowest points, sampled every 10 frames, printed when the area
+// changes: the game heap's free space and its largest block (SMS3DS_GameHeapFree), linear memory free,
+// and the host heap's most in use. What MEM1 could give back, and where memory runs short.
+extern "C" void SMS3DS_GameHeapFree(long* total, long* largest);  // census_3ds.cpp
+static bool s_memLow;
+static unsigned s_mlArea = ~0u, s_mlFrames;
+static long s_mlHeapMin, s_mlBlockMin;
+static size_t s_mlLinMin, s_mlHostMax;
+// The area's lows so far, printed (at an area change, and when a stage_tour ends: its last area).
+static void memLowReport()
+{
+	if (s_mlArea != ~0u && s_mlFrames)
+		fprintf(stderr, "[memlow] area %u-%u (%u frames): game heap free at least %ld KB, its largest block at least %ld KB | "
+		        "linear free at least %lu KB | host heap in use at most %lu KB\n", s_mlArea >> 8, s_mlArea & 0xFF, s_mlFrames,
+		        s_mlHeapMin >> 10, s_mlBlockMin >> 10, (unsigned long)(s_mlLinMin >> 10), (unsigned long)(s_mlHostMax >> 10));
+	s_mlFrames = 0;
+}
+static void memLowFrame()
+{
+	static unsigned s_n;
+	if (++s_n % 10) return;
+	const SceneState sc = read_scene();
+	const unsigned area = sc.curr_stage << 8 | sc.curr_scen;
+	unsigned& s_area = s_mlArea;
+	unsigned& s_frames = s_mlFrames;
+	long& s_heapMin = s_mlHeapMin;
+	long& s_blockMin = s_mlBlockMin;
+	size_t& s_linMin = s_mlLinMin;
+	size_t& s_hostMax = s_mlHostMax;
+	if (area != s_area) {
+		memLowReport();
+		s_area = area, s_frames = 0;
+		s_heapMin = s_blockMin = 0x7FFFFFFF, s_linMin = ~size_t(0), s_hostMax = 0;
+	}
+	s_frames += 10;
+	long total, largest;
+	SMS3DS_GameHeapFree(&total, &largest);
+	if (total >= 0 && total < s_heapMin) s_heapMin = total;
+	if (largest >= 0 && largest < s_blockMin) s_blockMin = largest;
+	const size_t lin = linearSpaceFree();
+	if (lin < s_linMin) s_linMin = lin;
+	const struct mallinfo mi = mallinfo();
+	if (size_t(mi.uordblks) > s_hostMax) s_hostMax = size_t(mi.uordblks);
+}
+
 extern "C" void SMS3DS_StageFrame(void)
 {
+	if (s_memLow) memLowFrame();
 	if (++s_cullFrames >= 300) {
 		fprintf(stderr, "[3ds] cull_move: %.1f actor moves a frame (%.1f never culled), %.1f culled, %.1f left out, %.1f doubled\n",
 		        double(s_cullSeen) / s_cullFrames, double(s_cullNever) / s_cullFrames, double(s_cullCulled) / s_cullFrames, double(s_cullSkipped) / s_cullFrames,
@@ -2356,6 +2402,7 @@ static void* game_thread(void*)
 		if (setting_value(kAutoPath, "gx_zones", v, sizeof v) && strcmp(v, "on") == 0) GX3DS_StartZoneSampler();
 		if (setting_value(kAutoPath, "profile_auto", v, sizeof v)) s_profAuto = atoi(v);
 		if (setting_value(kAutoPath, "profile_each_stage", v, sizeof v)) s_profEachStage = strcmp(v, "on") == 0;
+		if (setting_value(kAutoPath, "mem_low", v, sizeof v)) s_memLow = strcmp(v, "on") == 0;
 		// profile_steps = gpu: the profile run's windows are the GPU's ceilings (prof_3ds.cpp, kGpuSteps);
 		// reverts: parts of this build put back as before, one window each (kRvSteps); cache: the frame's
 		// cache work three ways (kCacheSteps); fixed: the GPU's fixed work by part (kFixedSteps).
@@ -3626,6 +3673,7 @@ int main()
 			else if (aTick) pad3ds_script &= ~KEY_A, aTick = 0;
 			if (played >= (uint32_t)s_tour[i][2]) {
 				if (++i >= s_nTour) {
+					if (s_memLow) memLowReport();
 					fprintf(stderr, "[3ds] stage_tour: done, quitting\n");
 					break;
 				}
