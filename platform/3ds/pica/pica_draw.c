@@ -4853,84 +4853,6 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->done = NULL;
 	r->doneVal = 0;
 }
-/* Each readback destination's change number: moved once a readback has been written into it, for
- * what the GX thread works out from that memory and keeps while it stays (the goop counters). The
- * memory changes otherwise only when the game sets it up, at a stage's start. */
-/* Each also keeps a count of its memory's byte values (hist), kept up to date as readbacks change
- * bytes (rb_put8): the goop counters take it rather than counting a map again whenever a few of
- * its texels changed (Pianta Village's 512x512 map: ~2.4 ms of the GX thread a frame, every frame,
- * as its enemies goop the ground). Counted from the memory itself when first read back, after a
- * new stage (the game sets the maps up then) and every RB_HIST_RECOUNT readbacks (anything the
- * game wrote into it itself is then counted). hseq is odd while it changes. */
-#define RB_GEN_MAX 32
-#define RB_HIST_RECOUNT 120
-static struct {
-	const uint8_t* dest;
-	uint32_t bytes;
-	volatile uint32_t gen;
-	volatile uint32_t hseq;
-	uint32_t hstage, hreads;
-	uint8_t hvalid;
-	uint32_t hist[256];
-} s_rbGen[RB_GEN_MAX];
-static uint32_t s_rbGenNext = 1, s_rbGenSlot;
-static volatile uint32_t s_rbHistStage = 1;
-static uint32_t* s_rbHist; /* the histogram the readback being converted keeps up to date, or NULL */
-static uint32_t s_rbHistScans;
-void pica_readback_new_stage(void) { s_rbHistStage++; }
-static int rb_slot(const uint8_t* dest, uint32_t bytes)
-{
-	for (int i = 0; i < RB_GEN_MAX; i++)
-		if (s_rbGen[i].dest == dest && s_rbGen[i].bytes == bytes) return i;
-	const int i = (int)(s_rbGenSlot++ % RB_GEN_MAX);
-	s_rbGen[i].hseq++;
-	s_rbGen[i].gen = 0;
-	__dmb();
-	s_rbGen[i].dest = dest;
-	s_rbGen[i].bytes = bytes;
-	s_rbGen[i].hvalid = 0;
-	__dmb();
-	s_rbGen[i].hseq++;
-	return i;
-}
-static void rb_written(const uint8_t* dest, uint32_t bytes)
-{
-	__dmb(); /* its texels before its number */
-	const int i = rb_slot(dest, bytes);
-	s_rbGen[i].gen = s_rbGenNext++;
-}
-int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256])
-{
-	for (int i = 0; i < RB_GEN_MAX; i++) {
-		if (s_rbGen[i].dest != (const uint8_t*)p || s_rbGen[i].bytes != bytes) continue;
-		const uint32_t s1 = s_rbGen[i].hseq;
-		__dmb();
-		if ((s1 & 1) || !s_rbGen[i].hvalid || s_rbGen[i].hstage != s_rbHistStage || s_rbGen[i].gen != gen ||
-		    s_rbGen[i].dest != (const uint8_t*)p)
-			return 0;
-		memcpy(out, s_rbGen[i].hist, sizeof s_rbGen[i].hist);
-		__dmb();
-		if (s_rbGen[i].hseq != s1) return 0;
-		uint32_t sum = 0;
-		for (int v = 0; v < 256; v++) sum += out[v];
-		return sum == bytes;
-	}
-	return 0;
-}
-/* The newest number of a readback written into any part of [p, p + bytes) (they only grow). */
-uint32_t pica_readback_gen(const void* p, uint32_t bytes)
-{
-	const uint8_t* lo = (const uint8_t*)p;
-	uint32_t g = 0;
-	for (int i = 0; i < RB_GEN_MAX; i++) {
-		const uint32_t gi = s_rbGen[i].gen;
-		__dmb();
-		const uint8_t* d = s_rbGen[i].dest;
-		if (d && d < lo + bytes && lo < d + s_rbGen[i].bytes && gi > g) g = gi;
-	}
-	return g;
-}
-
 void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
                             float w, float h, volatile uint32_t* done, uint32_t doneVal)
 {
@@ -5031,37 +4953,9 @@ static void readback_queue(void)
 /* Each destination column's byte within a row of the copy texture's 8x8 tiles (readback_rows). */
 static uint32_t s_rbCol[RB_MAX_W];
 
-/* Whether a readback changed its destination's bytes: each converter stores through rb_put8, which
- * notes a difference from what was there. A readback that wrote the same bytes back (a goop map
- * the game drew again as it was, a tile readback with no tile flagged) leaves the destination's
- * change number as it was, so what the GX thread worked out from that memory stays (the goop
- * counters' histograms: Pianta Village's 512x512 map was counted again every frame). */
-static uint64_t s_rbDiff;
-static inline void rb_put8(uint8_t* d, const void* src)
-{
-	uint64_t a, b;
-	memcpy(&a, src, 8);
-	memcpy(&b, d, 8);
-	const uint64_t x = a ^ b;
-	s_rbDiff |= x;
-	if (x && s_rbHist)
-		for (int k = 0; k < 64; k += 8)
-			if ((uint8_t)(x >> k)) {
-				s_rbHist[(uint8_t)(b >> k)]--;
-				s_rbHist[(uint8_t)(a >> k)]++;
-			}
-	memcpy(d, &a, 8);
-}
-static inline void rb_put1(uint8_t* d, uint8_t v)
-{
-	const uint8_t old = *d;
-	s_rbDiff |= (uint8_t)(old ^ v);
-	if (old != v && s_rbHist) {
-		s_rbHist[old]--;
-		s_rbHist[v]++;
-	}
-	*d = v;
-}
+/* The converters' stores: 8 bytes at once, or one. */
+static inline void rb_put8(uint8_t* d, const void* src) { memcpy(d, src, 8); }
+static inline void rb_put1(uint8_t* d, uint8_t v) { *d = v; }
 
 /* Writes a readback's texels into the game's memory, in GX's one-byte tiled layout (8x4 texels
  * a 32-byte tile). The texture holds its EFB window with the top row at t = 1, which the PICA
@@ -5178,32 +5072,7 @@ static void readback_finish(void)
 			memcpy(r->dest + sizeof h, r->buf, (uint32_t)r->ncols * 256 * r->nrows);
 			memcpy(r->dest, &h, sizeof h);
 		} else {
-			/* Its destination's histogram, counted again here when it has to be (rb_slot). */
-			int hs = -1;
-			if (r->chan < 6 && !r->done) {
-				const uint32_t hb = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
-				hs = rb_slot(r->dest, hb);
-				s_rbGen[hs].hseq++;
-				__dmb();
-				if (!s_rbGen[hs].hvalid || s_rbGen[hs].hstage != s_rbHistStage || ++s_rbGen[hs].hreads >= RB_HIST_RECOUNT) {
-					uint32_t* hist = s_rbGen[hs].hist;
-					memset(hist, 0, sizeof s_rbGen[hs].hist);
-					for (uint32_t k = 0; k < hb; k++) hist[r->dest[k]]++;
-					s_rbGen[hs].hvalid = 1;
-					s_rbGen[hs].hstage = s_rbHistStage;
-					s_rbGen[hs].hreads = 0;
-					s_rbHistScans++;
-				}
-				s_rbHist = s_rbGen[hs].hist;
-			}
-			s_rbDiff = 0;
 			readback_rows(r);
-			if (s_rbDiff) rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
-			if (hs >= 0) {
-				s_rbHist = NULL;
-				__dmb();
-				s_rbGen[hs].hseq++;
-			}
 		}
 		if (r->done) {
 			__dmb();

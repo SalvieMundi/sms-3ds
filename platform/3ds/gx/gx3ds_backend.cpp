@@ -104,14 +104,8 @@ static uint64_t s_arenaDrawVerts, s_arenaUploadBytes; // resident vertices drawn
 // registers read (readTev), the state, key and lookup, the translation (misses), the rest.
 static uint64_t s_tevHits, s_tevMisses, s_tevClears, s_tevPartTicks[4];
 static uint32_t s_tevSymChecks, s_tevSymCompiles, s_tevSymUsed;  // tevSymImprove: checks, compiles, compiled setups drawn
-// Pixel metrics (pixMetricCount): counting since a clear (GX thread), its pixels passed and
-// triangles; the value a draw-sync callback reads (game thread, streamTokenPoll).
-static bool s_pmActive, s_pmInToken;
-// The goop counters' saved results (pixMetricCount): kept while the map's memory takes no readback
-// (pica_readback_gen) and the stage stays (a new stage's maps are set up where the last one's were).
-static std::atomic<uint32_t> s_pmStage{0};
-static uint32_t s_pmHistReused, s_pmRasterReused, s_pmHistKept;
-static uint32_t s_pmCount, s_pmTris, s_pmTokenValue;
+// The game thread is in a draw-sync callback (streamTokenPoll): the peeks answer only there.
+static bool s_inToken;
 static uint32_t s_tevEntries;
 // Vertex reuse in the resident runs drawn (runReuse): what the GPU's post-transform vertex cache
 // could save with duplicate vertices merged. Indices, vertices stored, then the run stats.
@@ -9496,9 +9490,6 @@ static void renderThreadPerf(double frames) {
 		fprintf(stderr, "[perf]   render thread: off (%s), records drawn on the game thread as queued | queue %.0f "
 		        "KB/frame\n", s_rtWanted ? "could not start" : "Left held at launch", kb);
 	}
-	fprintf(stderr, "[perf]   goop counters: %lu histograms and %lu rasterized counts reused so far (map unchanged), %lu "
-	        "histograms kept by the readbacks\n", (unsigned long)s_pmHistReused, (unsigned long)s_pmRasterReused,
-	        (unsigned long)s_pmHistKept);
 	static uint32_t s_toHeap0;
 	fprintf(stderr, "[perf]   %s thread queueing (in batch): registers %.2f, vertices %.2f, indices %.2f ms/frame | "
 	        "%.1f batches/frame moved out of the queue\n", streamOn() ? "GX" : "game", s_perfAvgMs[PERF_QSTATE], s_perfAvgMs[PERF_QVERT],
@@ -10331,389 +10322,11 @@ static void renderMain(void*) {
 	}
 }
 
-// The pixels a counter draw other than one quad passes (TPollutionCounterObj: an object's model
-// textured into its goop map by its own coordinates, drawn from above at a pixel a map texel; the
-// count tells whether the object is clean, which raises Bianco Hills' ramp to the bridge): its
-// triangles rasterised at pixel centres (GX's top-left rule) with the GX thread's matrices, and
-// the map texel under each (nearest) tested. Texgens other than a plain matrix one count 0, as
-// every such draw did before.
-// floorf's result as an int, without the library call (for values well inside int's range).
-static inline int floorInt(float f) {
-	const int i = int(f);
-	return i - (float(i) > f);
-}
-static bool s_pmNative;  // pixMetricCount's map is a native goop map (#283): its layout
-template <class Pass>
-static uint32_t pixMetricRaster(const uint8_t* mem, uint32_t w, uint32_t h, uint32_t fmt, int map, int coord, uint64_t memoKey,
-                                Pass&& passes) {
-	const uint32_t tg = g.xfReg[XFR_TEXGEN + coord];
-	const uint32_t tproj = (tg >> 1) & 1, form = (tg >> 2) & 1, type = (tg >> 4) & 7, row = (tg >> 7) & 31;
-	if (type != 0 || (g.xfReg[XFR_DUALTEX] & 1) || !(row == 0 || (row >= 5 && row <= 12))) return 0;
-	if (row >= 5 && !(s_bfmt & (VF_TEX0 << (row - 5)))) return 0;
-	const VtxFmtLayout& L = vtxFmtLayout(s_bfmt);
-	const uint8_t* base = s_bArena ? s_bArena : s_vdata.data();
-	auto f = [](uint32_t x) {
-		float v;
-		memcpy(&v, &x, 4);
-		return v;
-	};
-	const float p0 = f(g.xfReg[XFR_PROJ]), p1 = f(g.xfReg[XFR_PROJ + 1]), p2 = f(g.xfReg[XFR_PROJ + 2]),
-	            p3 = f(g.xfReg[XFR_PROJ + 3]);
-	const bool ortho = g.xfReg[XFR_PROJ + 6] & 1;
-	const float vsx = f(g.xfReg[XFR_VIEWPORT]), vsy = f(g.xfReg[XFR_VIEWPORT + 1]);
-	const float vcx = f(g.xfReg[XFR_VIEWPORT + 3]) - 342.0f, vcy = f(g.xfReg[XFR_VIEWPORT + 4]) - 342.0f;
-	const uint32_t matA = g.xfReg[XFR_MATIDX_A], matB = g.xfReg[XFR_MATIDX_B];
-	const uint32_t defTm = coord < 4 ? (matA >> (6 + 6 * coord)) & 63 : (matB >> (6 * (coord - 4))) & 63;
-	const uint32_t mode0 = g.bp[bpTexReg(BP_TX_MODE0, map)];
-	const uint32_t wrapS = mode0 & 3, wrapT = (mode0 >> 2) & 3;
-	struct SV {
-		float x, y, iw, u, v;  // screen position, 1/w, texel coordinates over w
-	};
-	auto vert = [&](uint32_t i) {
-		const uint8_t* v = base + size_t(i) * L.stride;
-		float p[3];
-		memcpy(p, v, 12);
-		const uint32_t pm = (s_bfmt & VF_MTX) ? v[L.mtx] : (matA & 63);
-		const float* m = reinterpret_cast<const float*>(&g.xfMem[pm * 4]);
-		const float vx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
-		const float vy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
-		const float vz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
-		float cx, cy, cw;
-		if (ortho) cx = p0 * vx + p1, cy = p2 * vy + p3, cw = 1.0f;
-		else cx = p0 * vx + p1 * vz, cy = p2 * vy + p3 * vz, cw = -vz;
-		SV o;
-		o.iw = cw != 0.0f ? 1.0f / cw : 0.0f;
-		o.x = vsx * cx * o.iw + vcx;
-		o.y = vsy * cy * o.iw + vcy;
-		float sv[4] = {0, 0, 1, 1};
-		if (row == 0) memcpy(sv, p, 12);
-		else memcpy(sv, v + L.tex[row - 5], 8);
-		if (form == 0 && row < 5) sv[2] = 1.0f;
-		const uint32_t tm = (s_bfmt & VF_MTX) ? v[L.mtx + 1 + coord] : defTm;
-		const float* t = reinterpret_cast<const float*>(&g.xfMem[tm * 4]);
-		float s0 = t[0] * sv[0] + t[1] * sv[1] + t[2] * sv[2] + t[3] * sv[3];
-		float t0 = t[4] * sv[0] + t[5] * sv[1] + t[6] * sv[2] + t[7] * sv[3];
-		if (tproj) {
-			const float q = t[8] * sv[0] + t[9] * sv[1] + t[10] * sv[2] + t[11] * sv[3];
-			if (q != 0.0f) s0 /= q, t0 /= q;
-		}
-		o.u = s0 * float(w) * o.iw;
-		o.v = t0 * float(h) * o.iw;
-		return o;
-	};
-	auto texel = [&](int x, int y) -> int {
-		// (sizes are powers of two, as GX textures here are: masks, not the ARM11's software division)
-		auto wrap = [](int c, int n, uint32_t mode) {
-			const bool pow2 = (n & (n - 1)) == 0;
-			if (mode == 1) return pow2 ? c & (n - 1) : ((c % n) + n) % n;
-			if (mode == 2) {
-				const int p = pow2 ? c & (2 * n - 1) : ((c % (2 * n)) + 2 * n) % (2 * n);
-				return p < n ? p : 2 * n - 1 - p;
-			}
-			return c < 0 ? 0 : c >= n ? n - 1 : c;
-		};
-		x = wrap(x, int(w), wrapS), y = wrap(y, int(h), wrapT);
-		if (fmt == 1 && s_pmNative) {  // a native goop map (#283): the PICA's 8x8 tiles, rows from the bottom
-			const uint32_t ry = h - 1 - uint32_t(y), ux = uint32_t(x);
-			return mem[((ry >> 3) * (w >> 3) + (ux >> 3)) * 64 + ((ux & 1) | (ry & 1) << 1 | (ux & 2) << 1 | (ry & 2) << 2 |
-			                                                     (ux & 4) << 2 | (ry & 4) << 3)];
-		}
-		if (fmt == 1) {  // I8: 8x4 tiles of 32 bytes
-			return mem[(uint32_t(y) / 4 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 4) * 8 + x % 8];
-		}
-		const uint8_t b = mem[(uint32_t(y) / 8 * (w / 8) + uint32_t(x) / 8) * 32 + (y % 8) * 4 + (x % 8) / 2];
-		return (x & 1) ? b & 15 : b >> 4;  // I4: 8x8 tiles
-	};
-	uint32_t count = 0;
-	auto tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
-		SV a = vert(i0), b = vert(i1), c = vert(i2);
-		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-		if (area == 0.0f || !(a.iw > 0.0f && b.iw > 0.0f && c.iw > 0.0f)) return;
-		if (area < 0.0f) std::swap(b, c), area = -area;
-		const float ia = 1.0f / area;
-		int x0 = int(floorf(std::min({a.x, b.x, c.x}))), x1 = int(ceilf(std::max({a.x, b.x, c.x})));
-		int y0 = int(floorf(std::min({a.y, b.y, c.y}))), y1 = int(ceilf(std::max({a.y, b.y, c.y})));
-		x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, 1023), y1 = std::min(y1, 1023);
-		// Edge (p, q) of a triangle wound this way: a pixel centre on it counts on a top or left edge.
-		auto topLeft = [](const SV& p, const SV& q) { return (p.y == q.y && q.x < p.x) || q.y > p.y; };
-		const bool tl0 = topLeft(b, c), tl1 = topLeft(c, a), tl2 = topLeft(a, b);
-		for (int y = y0; y < y1; y++) {
-			const float py = float(y) + 0.5f;
-			for (int x = x0; x < x1; x++) {
-				const float px = float(x) + 0.5f;
-				const float e0 = (c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x);
-				const float e1 = (a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x);
-				const float e2 = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
-				if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) continue;
-				if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2)) continue;
-				const float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
-				const float iw = l0 * a.iw + l1 * b.iw + l2 * c.iw;
-				const float u = (l0 * a.u + l1 * b.u + l2 * c.u) / iw, v = (l0 * a.v + l1 * b.v + l2 * c.v) / iw;
-				if (passes(texel(floorInt(u), floorInt(v)))) count++;
-			}
-		}
-	};
-	auto each = [&](auto&& f) {
-		if (s_bArena) {
-			for (const IdxSpan& sp : s_bSpans)
-				for (uint32_t k = 0; k + 2 < sp.n; k += 3) f(sp.idx[k], sp.idx[k + 1], sp.idx[k + 2]);
-		} else {
-			for (size_t k = 0; k + 2 < s_idx.size(); k += 3) f(s_idx[k], s_idx[k + 1], s_idx[k + 2]);
-		}
-	};
-	// The count stays as it was while the map's memory, the stage and the draw's setup (memoKey) and
-	// its vertices where they land on screen with their texel coordinates all do: the counters draw
-	// the same meshes from the same place every frame.
-	struct RasterMemo {
-		const uint8_t* mem;
-		uint64_t key;
-		uint32_t count;
-	};
-	static RasterMemo s_rm[8];
-	static uint32_t s_rmNext;
-	memoKey ^= uint64_t(mode0 & 0xF) << 24 ^ (uint64_t(w) << 12 | h) ^ uint64_t(fmt) << 40;
-	auto mixf = [&](const SV& o) {
-		uint32_t b[5];
-		memcpy(b, &o, sizeof b);
-		for (uint32_t x : b) memoKey = (memoKey ^ x) * 1099511628211ull;
-	};
-	each([&](uint32_t a, uint32_t b, uint32_t c) {
-		mixf(vert(a));
-		mixf(vert(b));
-		mixf(vert(c));
-	});
-	for (const RasterMemo& e : s_rm)
-		if (e.mem == mem && e.key == memoKey) {
-			s_pmRasterReused++;
-			return e.count;
-		}
-	each(tri);
-	s_rm[s_rmNext++ & 7] = {mem, memoKey, count};
-	return count;
-}
-
-// Pixel metrics. The goop counters (TPollutionCounterLayer::drawPollutionLayer) draw each goop map
-// over its own size with an alpha test and read how many pixels passed; the game takes 4 off per
-// polygon it drew, so a read is the pixels passed plus 4 a triangle (as on the GameCube, and in
-// sms-pc-port's occlusion queries). The PICA has no counter: a draw of one quad textured with a
-// one-byte map (I4, I8) is counted on the GX thread from the map's memory, through a table of
-// which texel values pass (the TEV as GX computes it, then the alpha test). Its memory is the
-// readback of the map's last copy, two frames behind. Other draws count their triangles only.
-// With 0 the counters went to -8, each, which the event scripts take as a clean level at once
-// (Sirena Beach's scrubbing episode ended as its timer started) and the unsigned checks as never
-// clean (Noki Bay's goop-sealed rock).
-static void pixMetricCount() {
-	// (a resident batch's indices are in its spans: counted as 0 triangles, a counter the game then
-	// took 4 a polygon off went below 0, read as never clean)
-	const uint32_t tris = uint32_t((s_idx.size() + s_bSpanIdx) / 3);
-	s_pmTris += tris;
-	if (s_bclass != PRIM_TRIS || !tris) return;
-	const bool quad = !s_bArena && s_bcount == 4 && tris == 2;
-	const uint32_t n = ((g.bp[BP_GENMODE] >> 10) & 15) + 1;
-	if (n > 4 || ((g.bp[BP_GENMODE] >> 16) & 7) != 0) return;
-	TevSymIn in;
-	memset(&in, 0, sizeof in);
-	in.numStages = int(n);
-	int map = -1, mapCoord = 0;
-	for (uint32_t s = 0; s < n; s++) {
-		in.ce[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
-		in.ae[s] = g.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
-		in.order[s] = (g.bp[BP_TREF + (s >> 1)] >> ((s & 1) * 12)) & 0x3FF;
-		const uint32_t ks = g.bp[BP_TEV_KSEL + (s >> 1)];
-		in.ksel[s] = (s & 1) ? ((ks >> 14) & 0x3FF) : ((ks >> 4) & 0x3FF);
-		in.stagePair[s] = -1;
-		if ((in.order[s] >> 6) & 1) {
-			const int m = int(in.order[s] & 7);
-			if (map >= 0 && m != map) return;  // one map only
-			map = m;
-			mapCoord = int((in.order[s] >> 3) & 7);
-			in.stagePair[s] = 0;
-		}
-	}
-	if (map < 0) return;
-	const uint32_t img0 = g.bp[bpTexReg(BP_TX_IMAGE0, map)];
-	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
-	const uint8_t* mem = g.texImage[map];
-	if (!mem || fmt > 1) return;
-	// A native goop map (#283): its own buffer, in the PICA's layout (counted whole each time: its
-	// readbacks keep no histogram)
-	const GoopNative* gnat = fmt == 1 ? goopNativeFor(mem) : nullptr;
-	if (gnat && (w != gnat->w || h != gnat->h)) gnat = nullptr;
-	if (gnat) mem = gnat->data;
-	s_pmNative = gnat != nullptr;
-	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t((g.bp[BP_TEV_KSEL + 2 * i] & 15) | (g.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4);
-	for (int r = 0; r < 4; r++) {
-		const uint32_t ra = g.bp[BP_TEV_REG + 2 * r], bg = g.bp[BP_TEV_REG + 2 * r + 1];
-		in.reg[r][0] = int16_t(sext11(ra & 0x7FF));
-		in.reg[r][1] = int16_t(sext11((bg >> 12) & 0x7FF));
-		in.reg[r][2] = int16_t(sext11(bg & 0x7FF));
-		in.reg[r][3] = int16_t(sext11((ra >> 12) & 0x7FF));
-		const uint32_t ka = g.kreg[2 * r], kb = g.kreg[2 * r + 1];
-		in.konst[r][0] = uint8_t(ka & 0xFF);
-		in.konst[r][1] = uint8_t((kb >> 12) & 0xFF);
-		in.konst[r][2] = uint8_t(kb & 0xFF);
-		in.konst[r][3] = uint8_t((ka >> 12) & 0xFF);
-	}
-	in.nPairs = 1;
-	for (int c = 0; c < 2; c++) {
-		const uint32_t mat = g.xfReg[XFR_MAT0 + c];
-		in.rasConst[c][0] = int16_t(mat >> 24);
-		in.rasConst[c][1] = int16_t((mat >> 16) & 0xFF);
-		in.rasConst[c][2] = int16_t((mat >> 8) & 0xFF);
-		in.rasConst[c][3] = int16_t(mat & 0xFF);
-	}
-	// The map's texel values (a histogram), then which of those pass the alpha test: worked out once
-	// per setup and value (the counters' setups stay the same from frame to frame; 256 TEV
-	// evaluations a map every frame doubled Noki Bay's GX thread).
-	// (a word at a time: goop maps are mostly clean, and a zero word is four clean texels)
-	static uint32_t hist[256];
-	memset(hist, 0, sizeof hist);
-	// A map's histogram stays as it was while its memory does: most frames, its copy was left out as
-	// the same as the last and nothing was read back into it (9.7 ms of Bianco Hills' GX thread a
-	// frame on a New 3DS counted them all again).
-	struct HistMemo {
-		const uint8_t* mem;
-		uint32_t gen, stage, shape;
-		uint32_t hist[256];
-	};
-	static HistMemo s_hm[8];
-	static uint32_t s_pmBytes[256];
-	static uint32_t s_hmNext;
-	const uint32_t gen = pica_readback_gen(mem, fmt == 1 ? w * h : w * h / 2), stage = s_pmStage.load(std::memory_order_relaxed);
-	const uint32_t shape = w << 16 | h << 4 | fmt;
-	HistMemo* hm = nullptr;
-	if (quad && !gnat)
-		for (HistMemo& e : s_hm)
-			if (e.mem == mem && e.shape == shape && e.stage == stage) hm = &e;
-	if (hm && hm->gen == gen) {
-		memcpy(hist, hm->hist, sizeof hist);
-		s_pmHistReused++;
-	} else if (quad && !gnat && pica_readback_hist(mem, fmt == 1 ? w * h : w * h / 2, gen, s_pmBytes)) {
-		// The readbacks kept its bytes' count as they changed them (pica_readback_hist): an I4
-		// map's texels are its bytes' two halves.
-		const uint32_t* bh = s_pmBytes;
-		if (fmt == 1) {
-			memcpy(hist, bh, sizeof hist);
-		} else {
-			memset(hist, 0, sizeof hist);
-			for (int b = 0; b < 256; b++) hist[b >> 4] += bh[b], hist[b & 15] += bh[b];
-		}
-		if (!hm) {
-			hm = &s_hm[s_hmNext++ & 7];
-			hm->mem = mem, hm->shape = shape, hm->stage = stage;
-		}
-		hm->gen = gen;
-		memcpy(hm->hist, hist, sizeof hist);
-		s_pmHistKept++;
-	} else if (quad) {
-		const uint32_t bytes = fmt == 1 ? w * h : w * h / 2;
-		uint32_t zeroWords = 0, i = 0;
-		if ((uintptr_t(mem) & 3) == 0) {
-			const uint32_t* wp = reinterpret_cast<const uint32_t*>(mem);
-			for (; i + 4 <= bytes; i += 4) {
-				const uint32_t x = wp[i >> 2];
-				if (!x) {
-					zeroWords++;
-					continue;
-				}
-				for (int k = 0; k < 4; k++) {
-					const uint8_t b = uint8_t(x >> (8 * k));
-					if (fmt == 1) hist[b]++;
-					else hist[b >> 4]++, hist[b & 15]++;
-				}
-			}
-		}
-		for (; i < bytes; i++) {
-			if (fmt == 1) hist[mem[i]]++;
-			else hist[mem[i] >> 4]++, hist[mem[i] & 15]++;
-		}
-		hist[0] += zeroWords * (fmt == 1 ? 4 : 8);
-		if (gnat) {
-		} else if (!hm) {
-			hm = &s_hm[s_hmNext++ & 7];
-			hm->mem = mem, hm->shape = shape, hm->stage = stage;
-		}
-		if (hm) {
-			hm->gen = gen;
-			memcpy(hm->hist, hist, sizeof hist);
-		}
-	}
-	const uint32_t ac = g.bp[BP_ALPHACOMPARE];
-	uint64_t key = 1469598103934665603ull;
-	auto mix = [&](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
-	mix(n | fmt << 8 | uint64_t(ac & 0xFFFFFF) << 16);
-	for (uint32_t st = 0; st < n; st++) {
-		mix(uint64_t(in.ce[st]) | uint64_t(in.ae[st]) << 24 | uint64_t(in.order[st] & 0x3FF) << 48);
-		mix(in.ksel[st]);
-	}
-	for (int r = 0; r < 4; r++) {
-		mix(uint64_t(uint16_t(in.reg[r][0])) | uint64_t(uint16_t(in.reg[r][1])) << 16 | uint64_t(uint16_t(in.reg[r][2])) << 32 |
-		    uint64_t(uint16_t(in.reg[r][3])) << 48);
-		mix(uint64_t(in.konst[r][0]) | uint64_t(in.konst[r][1]) << 8 | uint64_t(in.konst[r][2]) << 16 | uint64_t(in.konst[r][3]) << 24 |
-		    uint64_t(in.swap[r]) << 32);
-	}
-	struct PassTable {
-		uint64_t key;
-		uint32_t used;
-		uint8_t pass[256];  // 0: not worked out yet, 1: fails, 2: passes
-	};
-	static PassTable s_tables[32];
-	static uint32_t s_tableClock;
-	PassTable* t = nullptr;
-	for (PassTable& x : s_tables)
-		if (x.key == key && x.used) t = &x;
-	if (!t) {  // the least recently used one
-		t = &s_tables[0];
-		for (PassTable& x : s_tables)
-			if (x.used < t->used) t = &x;
-		t->key = key;
-		memset(t->pass, 0, sizeof t->pass);
-	}
-	t->used = ++s_tableClock;
-	const uint32_t ref0 = ac & 0xFF, ref1 = (ac >> 8) & 0xFF, c0 = (ac >> 16) & 7, c1 = (ac >> 19) & 7, op = (ac >> 22) & 3;
-	const int prim[4] = {in.rasConst[0][0], in.rasConst[0][1], in.rasConst[0][2], in.rasConst[0][3]};
-	auto passes = [&](int v) {
-		if (!t->pass[v]) {
-			const int tv = fmt == 0 ? v * 17 : v;
-			const int tex[1][4] = {{tv, tv, tv, tv}};
-			const uint32_t a = uint32_t(tevSymGxAlpha(in, tex, prim));
-			const bool p0 = gxCompare(c0, a, ref0), p1 = gxCompare(c1, a, ref1);
-			const bool p = op == 0 ? (p0 && p1) : op == 1 ? (p0 || p1) : op == 2 ? (p0 != p1) : (p0 == p1);
-			t->pass[v] = p ? 2 : 1;
-		}
-		return t->pass[v] == 2;
-	};
-	uint32_t count = 0;
-	if (quad) {
-		for (int v = 0; v < (fmt == 0 ? 16 : 256); v++)
-			if (hist[v] && passes(v)) count += hist[v];
-	} else {
-		static uint32_t s_pmNativeSeq;  // (a native map's count is never taken from the memo: its memory has no change number)
-		const uint64_t mk = gnat ? key ^ (uint64_t(++s_pmNativeSeq) << 32 | 0x283) : key ^ (uint64_t(gen) << 32 | stage);
-		count = pixMetricRaster(mem, w, h, fmt, map, mapCoord, mk, passes);
-
-	}
-	s_pmCount += count;
-	if (s_verbose) {  // each map's count about every 5 s
-		static const uint8_t* s_seen[16];
-		static uint32_t s_when[16];
-		int i = 0;
-		while (i < 16 && s_seen[i] && s_seen[i] != mem) i++;
-		if (i < 16 && (!s_seen[i] || s_rFrames - s_when[i] >= 150)) {
-			s_seen[i] = mem;
-			s_when[i] = s_rFrames;
-			fprintf(stderr, "[gx] pixel count of %p (%ux%u %s): %lu passed\n", (const void*)mem, unsigned(w), unsigned(h),
-			        fmt ? "I8" : "I4", (unsigned long)count);
-		}
-	}
-}
-
 void flushBatch() {
 	if (!s_ready) return;
 	GX_ZONE(GZ_DRAW_REC);
 	PerfScopeExcl ps(PERF_BATCH);
 	if (batchHasVertices()) {
-		if (s_pmActive) pixMetricCount();
 		rcInit();
 		enqueueDraw();
 	}
@@ -11726,7 +11339,7 @@ struct PeekRec {
 
 // Game thread: the point noted for the next frames' snapshots, and the value from the newest one.
 static bool peekRead(int kind, int x, int y, uint32_t* out) {
-	if (!s_pmInToken) return false;  // (not from a callback: no token to snapshot at)
+	if (!s_inToken) return false;  // (not from a callback: no token to snapshot at)
 	s_peekAsked[kind]++;
 	int* b = s_peekBox[kind];
 	if (s_peekBoxCall[kind] != s_peekCall || s_peekWantToken[kind].load(std::memory_order_relaxed) != s_peekToken) {
@@ -11783,7 +11396,6 @@ uint32_t peekZ(int x, int y) {
 // Draw-sync tokens, GX thread -> game thread.
 static const uint32_t kTokens = 256;
 static uint16_t s_tok[kTokens];
-static uint32_t s_tokMetric[kTokens];  // the pixel count as each token passed (pixMetricRead)
 static std::atomic<uint32_t> s_tokHead{0}, s_tokTail{0};
 static uint32_t s_tokDropped;
 static void streamToken(uint16_t t) {
@@ -11794,8 +11406,6 @@ static void streamToken(uint16_t t) {
 	}
 	peekQueue(t);
 	s_tok[h % kTokens] = t;
-	s_tokMetric[h % kTokens] = s_pmCount + 4 * s_pmTris;
-	s_pmActive = false;  // a count runs from its clear to the token its read waits for
 	s_tokHead.store(h + 1, std::memory_order_release);
 	port_irq_kick();
 }
@@ -11805,16 +11415,15 @@ static void streamTokenPoll() {
 		const uint32_t t = s_tokTail.load(std::memory_order_relaxed);
 		if (t == s_tokHead.load(std::memory_order_acquire)) return;
 		const uint16_t token = s_tok[t % kTokens];
-		s_pmTokenValue = s_tokMetric[t % kTokens];
 		s_tokTail.store(t + 1, std::memory_order_release);
 		s_peekToken = token;
 		s_peekCall++;
 		if (!drawSyncCallback) continue;
 		GXPC_DrawSyncCalls++;
 		const uint64_t t0 = svcGetSystemTick();
-		s_pmInToken = true;
+		s_inToken = true;
 		drawSyncCallback(token);
-		s_pmInToken = false;
+		s_inToken = false;
 		GXPC_DrawSyncTicks += svcGetSystemTick() - t0;
 	}
 }
@@ -12574,17 +12183,10 @@ void textureInvalidateAll() {}
 void textureInvalidateRange(const void*, uint32_t) {}
 void textureCpuWrote(const void*, uint32_t) {}
 unsigned efbCopyLookup(const void*, int*, int*) { return 0; }
-// Pixel metrics (GXClearPixMetric, GXReadPixMetric): pixMetricCount below; the read is what that
-// counted (with each draw-sync token: pixMetricToken).
-void pixMetricClear() {
-	s_pmCount = s_pmTris = 0;
-	s_pmActive = true;
-}
-uint32_t pixMetricRead() {
-	if (s_pmInToken) return s_pmTokenValue;
-	s_pmActive = false;
-	return s_pmCount + 4 * s_pmTris;
-}
+// Pixel metrics (GXClearPixMetric, GXReadPixMetric): the goop counters were their only user, and
+// they count on the CPU since #292; no draw is counted.
+void pixMetricClear() {}
+uint32_t pixMetricRead() { return 0; }
 bool rendererReady() { return s_ready; }
 float efbScale() { return 1.0f; }
 
@@ -12710,10 +12312,8 @@ void GX3DS_SetLightMode(int mode) { gx::s_lightMode = mode; }
 // TApplication::proc): the renderer's caches of the stage left behind emptied (stageClear), waited
 // for. Without the GX thread (before the first frame) the next frame's end does it, as GX3DS_NewStage.
 void GX3DS_StageClear(void) {
-	gx::s_pmStage.fetch_add(1);
 	gx::s_gnStage.fetch_add(1);
 	gx::goopNativeStageClear();
-	pica_readback_new_stage();
 	pica_vram_new_stage();
 	if (!gx::s_streamOn) {
 		gx::s_newStage.store(true);
@@ -12735,9 +12335,7 @@ void GX3DS_StageClear(void) {
 }
 void GX3DS_NewStage(void) {
 	gx::s_newStage.store(true);
-	gx::s_pmStage.fetch_add(1);
 	gx::s_gnStage.fetch_add(1);
-	pica_readback_new_stage();
 	pica_vram_new_stage();
 }
 void GX3DS_SetSkipTev(unsigned id, unsigned to) {

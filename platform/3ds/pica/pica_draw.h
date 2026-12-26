@@ -196,13 +196,6 @@ void pica_efb_readback_raw_z(PicaTex* t, void* dest, uint32_t cap, int dw, int d
                              volatile uint32_t* done, uint32_t doneVal);
 /* The depth (24 bits) at destination texel (x, y) of a readback written by pica_efb_readback_raw_z. */
 uint32_t pica_rb_raw_z24(const void* dest, int x, int y);
-/* The newest change number of the readbacks written into any part of [p, p + bytes) (0: none lately). */
-uint32_t pica_readback_gen(const void* p, uint32_t bytes);
-/* 1 with out[v] = how many of [p, p + bytes)'s bytes hold v, as of change number gen, when the
- * readbacks keep that count for exactly that memory; 0: count it yourself. */
-int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256]);
-/* A new stage: the readbacks' byte counts are counted from memory again (the game set it up). */
-void pica_readback_new_stage(void);
 /* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
  * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
 void pica_bottom_pass(int mode);
