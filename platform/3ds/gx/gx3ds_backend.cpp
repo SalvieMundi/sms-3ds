@@ -1818,13 +1818,30 @@ extern "C" void GX3DS_SetEtcDirect(int on) { s_etcDirect = on != 0; }
 struct TexStub {
 	uint32_t magic[2];  // kStubMagic, then its complement
 	uint64_t hash;      // the pack's key: the level 0 pixels' hash (hashBytes, as dh below)
-	uint32_t fmt, w, h, levels;
+	uint32_t fmt, w, h, levels;  // levels: kStubBlank set when level 0 was all zero (its levels are what shows)
 };
 static const uint32_t kStubMagic = 0x53334453;  // "S3DS"
+static const uint32_t kStubBlank = 0x80000000;
 static_assert(sizeof(TexStub) == 32, "a stub fills the pixels' 32-byte alignment");
 static inline const TexStub* texStub(const uint8_t* p) {
 	const TexStub* t = reinterpret_cast<const TexStub*>(p);
 	return p && t->magic[0] == kStubMagic && t->magic[1] == ~kStubMagic ? t : nullptr;
+}
+
+// #290: a GPU-only copy destination (the screen texture, the mirror camera's, Phantamanta's shadow):
+// the game keeps only this marker where the copy's texels would be (decomp patch 3ds-0091). Nothing
+// on the CPU reads them, and this renderer draws the copy's own texture, so the buffer is never
+// decoded: before the first copy its draws sample zero, as the game's zeroed buffer did (white, the
+// renderer's no-texture, showed the bath drops' green over Bowser's stage when falling off it).
+static const uint32_t kCopyDestMagic = 0x53334344;  // "S3CD"
+static inline bool texCopyDest(const uint8_t* p) {
+	const uint32_t* m = reinterpret_cast<const uint32_t*>(p);
+	return p && m[0] == kCopyDestMagic && m[1] == ~kCopyDestMagic;
+}
+extern "C" void GX3DS_MarkCopyDest(void* pixels) {
+	uint32_t* m = static_cast<uint32_t*>(pixels);
+	m[0] = kCopyDestMagic, m[1] = ~kCopyDestMagic;
+	for (int i = 2; i < 8; i++) m[i] = 0;
 }
 
 // Whether the texture settings are the ones the pack is made with (main.cpp, after setting them all).
@@ -2778,6 +2795,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		*copy = c;
 		return c->tex;
 	}
+	const bool copyDest = texCopyDest(ptr);
 	if (EfbCopy* c = findEfbCopy(ptr)) {
 		// The CPU rewrote the destination since the copy (a new stage loaded its own data there,
 		// as the goop map of the next level): the memory, not the old snapshot. Write stamps are
@@ -2799,7 +2817,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				fprintf(stderr, "[copy] dest %p: CPU writes to its edge pages only (other data): copy kept\n", ptr);
 			}
 		}
-		if (inner) {
+		if (inner && !copyDest) {  // (a copy-only destination's memory is never the texture)
 			if (s_tracing)
 				fprintf(tf(), "[trace]   copy to %p (fmt %u) dropped: its memory was written after the copy (copy clock %lu, now %lu)\n",
 				        ptr, unsigned(c->fmt), (unsigned long)c->clock, (unsigned long)writeClock());
@@ -2812,6 +2830,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			*copy = c;
 			return c->tex;
 		}
+	}
+	if (copyDest) {  // not copied yet: all zero, as the cleared memory it stands for (no texture draws white)
+		static PicaTex* s_zero;
+		if (!s_zero && (s_zero = pica_tex_create(8, 8))) {
+			static const uint8_t z[8 * 8 * 4] = {};
+			pica_tex_upload(s_zero, z);
+		}
+		return s_zero;
 	}
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
 	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
@@ -2946,8 +2972,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool i8Direct = fmt == 1 && (movie >= 0 || (!(picture2d && s_hudHalf) && !half3d && !(s_texReduce == 3 && bigFlat)));
 	int levels = 1, top = 0;
 	if (mipLevels > 1) {
-		bool blank = !stub;  // (a stripped one's level 0 was not blank: the strip keeps those)
-		for (uint32_t i = 0; i < bytes && blank; i++) blank = ptr[i] == 0;
+		bool blank = stub ? (stub->levels & kStubBlank) != 0 : true;  // (a stripped one's: as its stub says)
+		for (uint32_t i = 0; !stub && i < bytes && blank; i++) blank = ptr[i] == 0;
 		if (blank || s_mips == 2 || (s_mips == 1 && mipLevels >= 3 && w * h <= 256u * 256u)) levels = mipLevels;
 		// Level 0 blank (the sea's distant waves): its levels are what shows, kept whole.
 		if (levels > 1 && !blank) top = s_texReduce == 1 || s_texReduce == 2 ? 1 : 0;
@@ -3015,10 +3041,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// pack_textures: what the pack would hold for this texture (texconvMake's path, step for step).
 	PlainWant plain{};
 	const bool plainCan = s_plainMode && s_plainSettings && !rewritten && movie < 0 && !tlut && top == 0 && (!s_mapOn || stub) &&
-	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr)) && s_texReduce == 3;
+	                      !recentUpload && !(fmt == 14 && persp3d) && !(picture2d && fontSheet(ptr) && !stub) && s_texReduce == 3;
 	if (plainCan) {
-		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16;
-		plain = PlainWant{packKey, uint8_t(persp3d ? TEXPREP_PLAIN : picture2d ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN_FLAT), uint8_t(levels > 1 ? levels : 1 + extra),
+		// A stripped picture kept at full size (a font's sheets, the file select's settings panel's
+		// SAVE, #290): where the pack's 2D form is the halved one (texconv: 256 or less), the full-size
+		// form it holds for the same BTI to draw on a model.
+		const bool halved2d = s_hudHalf && pw >= 16 && ph >= 16 && pw <= 256 && ph <= 256;
+		const bool fullPic = !persp3d && stub && fontSheet(ptr) && halved2d;  // (the panel's own quads draw flat)
+		const bool wantHalf = picture2d && s_hudHalf && pw >= 16 && ph >= 16 && !fullPic;
+		plain = PlainWant{packKey, uint8_t(persp3d || fullPic ? TEXPREP_PLAIN : picture2d ? TEXPREP_PLAIN_2D : TEXPREP_PLAIN_FLAT), uint8_t(levels > 1 ? levels : 1 + extra),
 		                  uint8_t(levels > 1 ? 0 : extra), wantHalf, wantHalf ? pw >> 1 : pw, wantHalf ? ph >> 1 : ph};
 	}
 	if (plainCan && s_plainMode == 1) {
@@ -3384,7 +3415,7 @@ static uint32_t traceTexAvg(int map) {
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* ptr = rs.texImage[map];
-	if (!ptr || findEfbCopy(ptr)) return 0;
+	if (!ptr || findEfbCopy(ptr) || texCopyDest(ptr)) return 0;
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
 	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
 	static std::vector<uint8_t> buf;
@@ -7157,7 +7188,7 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 	const uint32_t fmt = (img0 >> 20) & 15;
 	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
 	const uint8_t* ptr = rs.texImage[map];
-	if (!ptr || findEfbCopy(ptr)) return nullptr;
+	if (!ptr || findEfbCopy(ptr) || texCopyDest(ptr)) return nullptr;
 	// A stripped one (arena_strip): its disc bytes from the pack's raw entry, read once (it cannot
 	// change) and kept by its key: the decode cache below holds 16 and turns over as a frame's
 	// indirect draws pass, and an SD card read costs ~11 ms on a New 3DS. (A stage's few, ~160 KB

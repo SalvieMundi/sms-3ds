@@ -1,0 +1,54 @@
+--- a/src/Map/BathWaterManager.cpp
++++ b/src/Map/BathWaterManager.cpp
+@@ -18,6 +18,9 @@
+ #include <Player/MarioAccess.hpp>
+ #include <Camera/Camera.hpp>
+ #include <dolphin/mtx.h>
++#if defined(__3DS__)
++extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
++#endif
+ #include <dolphin/gx.h>
+ #include <dolphin/gd/GDBase.h>
+ #include <dolphin/gx/GXCommandList.h>
+@@ -880,7 +883,13 @@
+ 	TBathWaterFlatRenderer(TBathWaterGlobalParams* params)
+ 	{
+ 		unk2C = params;
++#if defined(__3DS__)
++		// #290: the mist's copy only feeds the GPU (the port keeps it): a marker, not its texels.
++		unk28 = new (0x20) char[0x20];
++		GX3DS_MarkCopyDest(unk28);
++#else
+ 		unk28 = new (0x20) char[0x14A000];
++#endif
+ 		unk24 = JKRGetResource("/scene/map/map/ball.bti");
+ 		init_tobj_resource(&unk4, unk24);
+ 	}
+@@ -1102,7 +1111,13 @@
+ 		unk80134 = params;
+ 		unk80138 = screen_tex;
+ 		unk800AE = 0;
++#if defined(__3DS__)
++		// #290: the mist's copy, as the flat renderer's: a marker, not its texels.
++		unk80150 = new (0x20) char[0x20];
++		GX3DS_MarkCopyDest(unk80150);
++#else
+ 		unk80150 = new (0x20) char[0x55668];
++#endif
+ 		unk80154 = new (0x20) char[0x30023];
+ 		unk800A4 = new (0x20) char[0x10000];
+ #if defined(__3DS__)
+@@ -1112,7 +1127,13 @@
+ 		memset(unk800A4, 0, 0x10000);
+ 		DCStoreRange(unk800A4, 0x10000);
+ #endif
++#if defined(__3DS__)
++		// #290: the drops' A8 copy only feeds the GPU (A8 is never read back): a marker.
++		unk800A8 = new (0x20) char[0x20];
++		GX3DS_MarkCopyDest(unk800A8);
++#else
+ 		unk800A8 = new (0x20) char[0x55668];
++#endif
+ 		unk80144 = J3DModelLoaderDataBase::load(
+ 		    JKRGetResource("/scene/map/map/ball.bmd"),
+ 		    J3DMLF_UseUniqueMaterials | (4 << J3DMLF_TevStageNumShift));

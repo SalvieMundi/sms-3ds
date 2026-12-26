@@ -1,0 +1,28 @@
+--- a/src/Map/BathWaterManager.cpp
++++ b/src/Map/BathWaterManager.cpp
+@@ -19,6 +19,7 @@
+ #include <Camera/Camera.hpp>
+ #include <dolphin/mtx.h>
+ #if defined(__3DS__)
++#include <malloc.h>  // (memalign: the bath depth copy, #290)
+ extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
+ #endif
+ #include <dolphin/gx.h>
+@@ -1119,7 +1120,17 @@
+ 		unk80150 = new (0x20) char[0x55668];
+ #endif
+ 		unk80154 = new (0x20) char[0x30023];
++#if defined(__3DS__)
++		// #290: the depth copy the CPU reads (makeHeightMap) lives in the port's memory, not the
++		// game's arena, which keeps no texture data. One buffer for the session: a readback lands
++		// two frames after its copy, so freeing it at a stage change would let one write freed
++		// memory (the zeroing below and SMS3DS_BathHeightReady cover a late one into it).
++		static void* s_bathDepth;
++		if (!s_bathDepth) s_bathDepth = memalign(0x20, 0x10000);
++		unk800A4 = s_bathDepth;
++#else
+ 		unk800A4 = new (0x20) char[0x10000];
++#endif
+ #if defined(__3DS__)
+ 		// Zeroed so the first frames, before the first depth copy lands, read as "not ready"
+ 		// (makeHeightMap) instead of as heights: after a stage change this memory still holds the

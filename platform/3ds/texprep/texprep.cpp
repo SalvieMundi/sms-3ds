@@ -345,12 +345,40 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 }
 
 // A particle file (JPA, "JEFFjpa1"): each TEX1 block holds a name (0x14 bytes) and then one BTI
-// header, its image offset counting from that header. Particles are drawn on 3D quads.
+// header, its image offset counting from that header. Particles are drawn on 3D quads, and the
+// screen's own (the shine get's stars, ms_2d_*) as 2D pictures: both forms (#290, the arena strip
+// leaves their pixels to the pack).
 static void jpa(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+	const size_t first = found.size();
 	for (size_t at = 0x20; at + 0x40 <= n; at += 4) {  // (blocks are 4-aligned)
 		if (memcmp(buf + at, "TEX1", 4) != 0) continue;
 		const size_t size = be32(buf + at + 4);
 		if (size >= 0x40 && at + size <= n) btiHeader(buf, at + size, at + 0x20, at + 0x20, found);
+	}
+	for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;
+}
+
+// A font (BFN, "FONTbfn1"): blocks of a tag and a size after a 32-byte header, a count of them at
+// 0x0C. A GLY1 block's glyph sheets (pages) follow its 32-byte header, textureSize bytes each, all
+// of one format and size: each a 2D picture, drawn at its own size (#290: the arena strip leaves
+// the font's pixels to the pack).
+static void bfn(const uint8_t* buf, size_t n, std::vector<Found>& found) {
+	const uint32_t blocks = be32(buf + 0x0C);
+	size_t at = 0x20;
+	for (uint32_t i = 0; i < blocks && at + 0x20 <= n; i++) {
+		const size_t size = be32(buf + at + 4);
+		if (size < 8 || at + size > n) return;
+		if (memcmp(buf + at, "GLY1", 4) == 0) {
+			const uint8_t* g = buf + at;
+			const uint32_t page = be32(g + 0x10), fmt = be16(g + 0x14), w = be16(g + 0x1A), h = be16(g + 0x1C);
+			if (page && w && h && w <= 1024 && h <= 1024 && fmt <= 6 && page >= texLevelBytes(fmt, w, h))
+				for (size_t p = at + 0x20; p + page <= at + size; p += page) {
+					Found f{buf + p, w, h, texprepHash(buf + p, texLevelBytes(fmt, w, h)), fmt};
+					f.bti = true;
+					found.push_back(f);
+				}
+		}
+		at += size;
 	}
 }
 
@@ -394,6 +422,7 @@ static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vec
 	if (memcmp(buf, "RARC", 4) == 0) return rarc(buf, n, found, keep, depth);
 	if (memcmp(buf, "J3D", 3) == 0) return j3d(buf, n, found, name);
 	if (memcmp(buf, "JEFFjpa1", 8) == 0) return jpa(buf, n, found);
+	if (memcmp(buf, "FONTbfn1", 8) == 0) return bfn(buf, n, found);
 	if (endsWith(name, ".bti")) {
 		const size_t before = found.size();
 		btiHeader(buf, n, 0, 0, found);
@@ -468,7 +497,7 @@ std::atomic<bool> s_stop{false};
 bool wanted(const std::string& p) {
 	// Only what can hold models or textures (stage and object archives, BTI files).
 	return endsWith(p, ".szs") || endsWith(p, ".arc") || endsWith(p, ".bmd") || endsWith(p, ".bdl") || endsWith(p, ".bti") ||
-	       endsWith(p, ".bmt") || endsWith(p, ".jpa");
+	       endsWith(p, ".bmt") || endsWith(p, ".jpa") || endsWith(p, ".bfn");
 }
 
 // A picture on kShrinkList: decoded as the game decodes it, shrunk, into the pack.

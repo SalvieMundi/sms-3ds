@@ -7,8 +7,7 @@
 // copy by the stub's key, without hashing, rechecking or decoding anything.
 //
 // Left whole: the goop's own files (the game writes their maps while it runs), palette formats (the GPU has none: the renderer
-// expands them once, at the first draw), textures whose level 0 is blank (the renderer
-// then draws their lower levels), pixels shared in a way this does not follow, and anything the pack
+// expands them once, at the first draw), pixels shared in a way this does not follow, and anything the pack
 // cannot serve as a model's texture would ask for (GX3DS_PackServes).
 
 #include "texprep/texprep.h"
@@ -51,6 +50,7 @@ struct Stub {
 	uint32_t fmt, w, h, levels;
 };
 const uint32_t kStubMagic = 0x53334453;
+const uint32_t kStubBlank = 0x80000000;  // in levels: level 0 all zero, as the renderer's TexStub
 static_assert(sizeof(Stub) == 32, "the renderer's TexStub");
 
 struct Totals {
@@ -61,7 +61,8 @@ struct Totals {
 struct Region {
 	uint32_t off, len;
 	bool tex, stub, keep;
-	bool ind;  // read by an indirect stage: its disc bytes from the pack too (TEXPREP_RAW)
+	bool ind;    // read by an indirect stage: its disc bytes from the pack too (TEXPREP_RAW)
+	bool blank;  // level 0 all zero (the sea's distant waves): the stub says so (kStubBlank)
 	uint32_t fmt, w, h, mips;
 	uint64_t hash;
 	uint32_t newOff;
@@ -99,18 +100,18 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		uint32_t bytes = 0;
 		for (uint32_t l = 0; l < fileMips && (w >> l) && (ht >> l); l++) bytes += texLevelBytes(fmt, w >> l, ht >> l);  // (all the file holds)
 		if (!bytes || h + imgOff < dataMin || h + imgOff + bytes > len) return false;
-		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], s_allRaw || (ind && i < ind->size() && (*ind)[i]), fmt, w, ht, mips, 0, 0});
+		rs.push_back(Region{h + imgOff, bytes, true, false, whole && i < whole->size() && (*whole)[i], s_allRaw || (ind && i < ind->size() && (*ind)[i]), false, fmt, w, ht, mips, 0, 0});
 		// (CI formats, palette and indices both kept: the GPU has no palette formats, so the renderer
 		// expands them once, at the first draw, with the palette then in TMEM; a pack entry would save
 		// only the indices, one 2 KB texture on the disc, in common.szs.)
 		if (p[8] && pals) {  // a palette: kept as it is
 			if (h + palOff < dataMin || h + palOff + pals * 2 > len) return false;
-			rs.push_back(Region{h + palOff, pals * 2, false, false, true, false, 0, 0, 0, 0, 0, 0});
+			rs.push_back(Region{h + palOff, pals * 2, false, false, true, false, false, 0, 0, 0, 0, 0, 0});
 		}
 	}
 	if (keepLen) {
 		if (keepOff < dataMin || keepOff + keepLen > len) return false;
-		rs.push_back(Region{keepOff, keepLen, false, false, true, false, 0xFF, 0, 0, 0, 0, 0});
+		rs.push_back(Region{keepOff, keepLen, false, false, true, false, false, 0xFF, 0, 0, 0, 0, 0});
 	}
 	std::sort(rs.begin(), rs.end(), [](const Region& a, const Region& b) { return a.off < b.off; });
 	// Pixels used by several headers: one region (the same texture); any other overlap: left alone.
@@ -127,12 +128,13 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 	if (u.empty() || u.front().off < dataMin) return false;
 	bool any = false;
 	for (Region& r : u) {
-		if (!r.tex || r.keep || r.fmt == 8 || r.fmt == 9 || r.fmt == 10 || r.len <= sizeof(Stub)) continue;
+		// (A texture of one 32-byte tile, the least any is, as well: its stub frees nothing but leaves the
+		// renderer one way to every texture, #290.)
+		if (!r.tex || r.keep || r.fmt == 8 || r.fmt == 9 || r.fmt == 10 || r.len < sizeof(Stub)) continue;
 		const uint32_t l0 = texLevelBytes(r.fmt, r.w, r.h);
 		if (r.mips > 1) {  // a blank level 0 (the sea's distant waves): the renderer draws the levels below
-			bool blank = true;
-			for (uint32_t i = 0; i < l0 && blank; i++) blank = blk[r.off + i] == 0;
-			if (blank) continue;
+			r.blank = true;
+			for (uint32_t i = 0; i < l0 && r.blank; i++) r.blank = blk[r.off + i] == 0;
 		}
 		r.hash = GX3DS_TexHash(blk + r.off, r.fmt, r.w, r.h, r.mips);  // (the pack's key: with its levels' hash when ambiguous)
 		if (s_dropMaps && r.fmt == 1 && !GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips)) {
@@ -152,7 +154,7 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		out.resize(align32(uint32_t(out.size())), 0);
 		r.newOff = uint32_t(out.size());
 		if (r.stub) {
-			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h, r.mips};
+			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h, r.mips | (r.blank ? kStubBlank : 0)};
 			const uint8_t* sp = reinterpret_cast<const uint8_t*>(&s);
 			out.insert(out.end(), sp, sp + sizeof s);
 			t.stubbed++, t.freed += r.len - sizeof s;
@@ -240,6 +242,89 @@ bool stripBti(const uint8_t* d, uint32_t size, bool indirect, std::vector<uint8_
 	return size > 0x20 && stripBlock(d, size, 0, 1, 0x20, 0, 0, &keepNew, nullptr, &ind, out, t);
 }
 
+// A particle file (JPA, "JEFFjpa1", big-endian): blocks of a tag and a size after a 32-byte header,
+// a count of them at 0x0C. A TEX1 block holds a name and then one BTI header at +0x20, its offsets
+// counted from that header: each stripped as a block of one texture (#290), the block's size made
+// again. A block shrinks by whole 32-byte steps, so the blocks after it keep their alignment.
+bool stripJpa(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+{
+	if (size < 0x20 || memcmp(d, "JEFFjpa1", 8) != 0) return false;
+	const uint32_t n = be32(d + 0x0C);
+	out.assign(d, d + 0x20);
+	bool any = false;
+	uint32_t at = 0x20;
+	for (uint32_t i = 0; i < n; i++) {
+		if (at + 8 > size) return false;
+		const uint32_t tag = be32(d + at), len = be32(d + at + 4);
+		if (len < 8 || at + len > size) return false;
+		std::vector<uint8_t> tex;
+		uint32_t keepNew = 0;
+		if (tag == 0x54455831 && len > 0x40 && stripBlock(d + at + 0x20, len - 0x20, 0, 1, 0x20, 0, 0, &keepNew, nullptr, nullptr, tex, t)) {
+			uint32_t newLen = 0x20 + uint32_t(tex.size());
+			while ((len - newLen) & 31) newLen++;  // (zero padding after the texture)
+			const size_t b = out.size();
+			out.insert(out.end(), d + at, d + at + 0x20);
+			out.insert(out.end(), tex.begin(), tex.end());
+			out.resize(b + newLen, 0);
+			put32(out.data() + b + 4, newLen);
+			any = true;
+		} else {
+			out.insert(out.end(), d + at, d + at + len);
+		}
+		at += len;
+	}
+	out.insert(out.end(), d + at, d + size);  // (anything after the blocks)
+	return any;
+}
+
+// A font (BFN, "FONTbfn1", big-endian): blocks after a 32-byte header, their count at 0x0C, the
+// file's size at 0x08. A GLY1 block's glyph sheets follow its 32-byte header, textureSize bytes
+// each (JUTResFont::loadImage finds sheet i at data + i * textureSize): with the pack holding every
+// sheet, each is a stub and textureSize 32, so that arithmetic lands on the stubs (#290).
+bool stripFont(const uint8_t* d, uint32_t size, std::vector<uint8_t>& out, Totals& t)
+{
+	if (size < 0x20 || memcmp(d, "FONTbfn1", 8) != 0) return false;
+	const uint32_t n = be32(d + 0x0C);
+	out.assign(d, d + 0x20);
+	bool any = false;
+	uint32_t at = 0x20;
+	for (uint32_t i = 0; i < n; i++) {
+		if (at + 8 > size) return false;
+		const uint32_t tag = be32(d + at), len = be32(d + at + 4);
+		if (len < 8 || at + len > size) return false;
+		const uint8_t* g = d + at;
+		const uint32_t page = tag == 0x474C5931 && len >= 0x20 ? be32(g + 0x10) : 0;  // 'GLY1'
+		const uint32_t fmt = page ? be16(g + 0x14) : 0, w = page ? be16(g + 0x1A) : 0, h = page ? be16(g + 0x1C) : 0;
+		const uint32_t pages = page ? (len - 0x20) / page : 0;
+		bool all = pages && w && h && fmt <= 6 && page >= texLevelBytes(fmt, w, h) && !(reinterpret_cast<uintptr_t>(g + 0x20) & 31);
+		std::vector<uint64_t> hash(pages);
+		for (uint32_t p = 0; p < pages && all; p++) {
+			hash[p] = GX3DS_TexHash(g + 0x20 + p * page, fmt, w, h, 1);
+			all = GX3DS_PackServes(hash[p], fmt, w, h, 1) != 0;
+		}
+		if (all) {
+			const size_t b = out.size();
+			out.insert(out.end(), g, g + 0x20);
+			for (uint32_t p = 0; p < pages; p++) {
+				const Stub s{{kStubMagic, ~kStubMagic}, hash[p], fmt, w, h, 1};
+				const uint8_t* sp = reinterpret_cast<const uint8_t*>(&s);
+				out.insert(out.end(), sp, sp + sizeof s);
+				t.stubbed++, t.freed += page - sizeof s;
+			}
+			put32(out.data() + b + 4, uint32_t(out.size() - b));
+			put32(out.data() + b + 0x10, sizeof(Stub));
+			any = true;
+		} else {
+			if (page) t.kept += len - 0x20;
+			out.insert(out.end(), g, g + len);
+		}
+		at += len;
+	}
+	out.insert(out.end(), d + at, d + size);
+	put32(out.data() + 8, uint32_t(out.size()));
+	return any;
+}
+
 bool hasExt(const char* name, const char* ext)
 {
 	const char* dot = strrchr(name, '.');
@@ -283,15 +368,18 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		const char* fname = strs + (be32(e + 4) & 0xFFFFFF);
 		bool stripped = false;
 		out.clear();
-		// (The goop ball (pollut_ball*): left whole, the game reading its maps. The goop layers' own
-		// files (pollution*): their maps dropped (s_dropMaps), their other textures as any. The
-		// textures the goop's CPU frame reads (texprepGoopCpu: the stamps' shapes and models): left to
-		// the pack only with their disc bytes there, which the CPU frame then reads (#283).)
+		// (The goop layers' own files (pollution*): their maps dropped (s_dropMaps), their other
+		// textures as any. The textures the goop's CPU frame reads (texprepGoopCpu: the stamps' shapes
+		// and models, Petey's goop ball among them, #290): left to the pack only with their disc bytes
+		// there, which the CPU frame then reads (#283).)
 		s_dropMaps = !strncasecmp(fname, "pollution", 9);
 		s_allRaw = texprepGoopCpu(fname) && !hasExt(fname, ".bti");
-		if (!strncasecmp(fname, "pollut_ball", 11)) {
-		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
+		if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl") || hasExt(fname, ".bmt")) {  // (.bmt: a material set, J3D2 with MAT3 and TEX1, #290)
 			stripped = stripModel(data + off, size, out, t);
+		} else if (hasExt(fname, ".bfn")) {
+			stripped = stripFont(data + off, size, out, t);
+		} else if (hasExt(fname, ".jpa")) {
+			stripped = stripJpa(data + off, size, out, t);
 		} else if (hasExt(fname, ".bti")) {
 			stripped = stripBti(data + off, size, texprepIndirectBti(fname) || texprepGoopCpu(fname), out, t);
 		}

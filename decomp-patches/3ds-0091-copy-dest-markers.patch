@@ -1,0 +1,95 @@
+--- a/src/MarioUtil/ScreenUtil.cpp
++++ b/src/MarioUtil/ScreenUtil.cpp
+@@ -103,6 +103,11 @@
+ // calcDashBlurValue is only reached through TMario::thinkDashEffect, which
+ // is empty in retail, so it is left alone.)
+ #include "port_framerate.h"
++
++#if defined(__3DS__)
++#include <JSystem/JKernel/JKRHeap.hpp>  // (operator new with an alignment: new (0x20) below)
++extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
++#endif
+ static inline f32 AfterEffectPortChase(f32 rate)
+ {
+ 	return port_frame_chase(rate);
+@@ -249,8 +254,25 @@
+ void TScreenTexture::load(JSUMemoryInputStream& stream)
+ {
+ 	JDrama::TViewObj::load(stream);
++#if defined(__3DS__)
++	// #290: only the copy draws this texture (the port keeps it), so a marker, not its texels.
++	{
++		ResTIMG* img = (ResTIMG*)new (0x20) u8[sizeof(ResTIMG) + 0x20];
++		memset(img, 0, sizeof(ResTIMG));
++		img->format          = GX_TF_RGB565;
++		img->width           = (u16)SMSGetGameRenderWidth() / 2;
++		img->height          = (u16)SMSGetGameRenderHeight() / 2;
++		img->minFilter       = 1;
++		img->magFilter       = 1;
++		img->mipmapCount     = 1;
++		img->imageDataOffset = sizeof(ResTIMG);
++		GX3DS_MarkCopyDest((u8*)img + sizeof(ResTIMG));
++		unk10 = new JUTTexture(img);
++	}
++#else
+ 	unk10           = new JUTTexture((u16)SMSGetGameRenderWidth() / 2,
+ 	                                 (u16)SMSGetGameRenderHeight() / 2, GX_TF_RGB565);
++#endif
+ 	gpScreenTexture = this;
+ }
+ 
+--- a/src/Map/MapMirror.cpp
++++ b/src/Map/MapMirror.cpp
+@@ -18,6 +18,10 @@
+ #include <MSound/MSoundBGM.hpp>
+ #include <M3DUtil/InfectiousStrings.hpp>
+ 
++#if defined(__3DS__)
++extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
++#endif
++
+ // Parked TU-local (BATCH_BRIEF rule): the mirror plane makeMirrorViewMtx
+ // reflects through. The levels are measured, not decorative --
+ // TMirrorModelManager::perform inlines makeMirrorViewMtx twice, once at depth
+@@ -160,8 +164,14 @@
+     , unk90(0.0f)
+     , unk94(nullptr)
+ {
++#if defined(__3DS__)
++	// #290: only the copy draws the mirror's picture (the port keeps it): a marker, not its texels.
++	unk94 = (ResTIMG*)new (0x20) u8[0x20 + sizeof(ResTIMG)];
++	GX3DS_MarkCopyDest((u8*)unk94 + sizeof(ResTIMG));
++#else
+ 	unk94 = (ResTIMG*)new (0x20)
+ 	    u8[GXGetTexBufferSize(0x100, 0x100, 5, 0, 0) + sizeof(ResTIMG)];
++#endif
+ 	memset(unk94, 0, sizeof(ResTIMG));
+ 	unk94->format          = GX_TF_RGB5A3;
+ 	unk94->alphaEnabled    = true;
+--- a/src/Enemy/bossManta.cpp
++++ b/src/Enemy/bossManta.cpp
+@@ -36,6 +36,10 @@
+ #include <M3DUtil/InfectiousStrings.hpp>
+ #include <Map/MapCollisionEntry.hpp>
+ 
++#if defined(__3DS__)
++extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
++#endif
++
+ // .data order: sFrameRate before sScale (marioUS.MAP).
+ f32 TBossManta::sFrameRate[6] = { 0.3f, 0.5f, 1.2f, 2.0f, 5.0f, 5.3f };
+ f32 TBossManta::sScale[] = { 20.0f, 10.0f, 5.0f, 2.0f, 1.0f, 1.0f };
+@@ -1166,7 +1170,13 @@
+     , unk88(this)
+     , unk90(this)
+ {
++#if defined(__3DS__)
++	// #290: the shadow's A8 copy only feeds the GPU (the port keeps it): a marker, not its texels.
++	unk7C = new (0x20) u8[0x20];
++	GX3DS_MarkCopyDest(unk7C);
++#else
+ 	unk7C = new (0x20) u8[SMSGetGameRenderWidth() * SMSGetGameRenderHeight()];
++#endif
+ 	unk74 = new JGeometry::TVec3<f32>[7];
+ 	unk78 = new JGeometry::TVec3<f32>[2];
+ }

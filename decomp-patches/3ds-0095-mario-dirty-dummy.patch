@@ -1,0 +1,38 @@
+--- a/src/Player/MarioDraw.cpp
++++ b/src/Player/MarioDraw.cpp
+@@ -1310,6 +1310,35 @@
+ 	mJointIdMHead    = mBodyModelData->getJointName()->getIndex("M_head");
+ 
+ 	mBodyPollutionTex = (ResTIMG*)JKRFileLoader::getGlbResource(cDirtyFileName);
++#if defined(__3DS__)
++	// 3DS port (#290): Mario's models stay loaded all session (mario.arc), and SMS_ChangeTextureAll
++	// points their goop texture (H_ma_rak_dummy) at the stage's own H_ma_rak.bti. A stage without one
++	// left them pointing into the stage before's archive, freed since (after Ricco, Gelato Beach's
++	// draws read what then lay there: on the GameCube whatever bytes, here a texture stub's 32 bytes,
++	// the pack then holding nothing for it). Such a stage gets Mario's own dummy back, as at the
++	// first stage: the body's, kept here before anything changed it (all 19 of the disc's
++	// H_ma_rak_dummy are the same picture), its pixels' offset made relative to this copy.
++	{
++		static ResTIMG s_dirtyDummy;
++		static bool s_dirtyDummyKept;
++		if (!s_dirtyDummyKept) {
++			J3DTexture* tx = mBodyModelData->getTexture();
++			for (u16 i = 0; tx && i < tx->getNum(); ++i) {
++				if (strcmp(cDirtyTexName, mBodyModelData->unkA8->getName(i)) != 0)
++					continue;
++				const ResTIMG* r = tx->getResTIMG(i);
++				s_dirtyDummy = *r;
++				s_dirtyDummy.imageDataOffset = (u32)r + r->imageDataOffset - (u32)&s_dirtyDummy;
++				if (r->paletteOffset)
++					s_dirtyDummy.paletteOffset = (u32)r + r->paletteOffset - (u32)&s_dirtyDummy;
++				s_dirtyDummyKept = true;
++				break;
++			}
++		}
++		if (mBodyPollutionTex == nullptr && s_dirtyDummyKept)
++			mBodyPollutionTex = &s_dirtyDummy;
++	}
++#endif
+ 	if (mBodyPollutionTex != nullptr) {
+ 		SMS_ChangeTextureAll(mBodyModelData, cDirtyTexName, *mBodyPollutionTex);
+ 	}

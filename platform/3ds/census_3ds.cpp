@@ -54,7 +54,15 @@ struct ArcTex {
 	const u8* p;
 	u32 bytes;
 	u32 flags;  // the renderer's TP_ bits (gx3ds_backend.cpp), 0: never drawn
+	u8 kept;    // why its pixels are still here (#290): a Kept, kStubbed when the strip left a stub
 };
+// The groups #290 strips one at a time: what an archive texture still holding its pixels is.
+enum Kept { kKeptBall, kKeptPalette, kKeptTiny, kKeptBlank, kKeptOther, kKeptGroups, kStubbed = 0xFF };
+// (palette: the only palette-format files left are the memory card's save icon and banner, common's
+// card/mario_icon.bti and mariobnr.bti; the game copies their bytes into the save file and never draws
+// them, so they stay whole, #290: save data, not textures)
+const char* const kKeptName[kKeptGroups] = {"goop-ball", "palette (save icon/banner)", "tiny", "blank-level0", "pack-miss/other"};
+bool s_inBall;  // the file being noted is the goop ball's (pollut_ball*: left whole by the strip)
 const u32 kMaxTex = 6000;
 ArcTex* s_tex;
 u32 s_nTex;
@@ -80,10 +88,25 @@ bool noteTimg(const u8* h, const u8* end, bool be)
 	u32 mips = h[0x18];
 	if (!w || !ht || w > 1024 || ht > 1024 || fmt > 14 || !off) return false;
 	if (!mips) mips = 1;
+	// (A stub (strip_3ds.cpp's TexStub, in the 3DS's order) is 32 bytes whatever the header says.)
+	const u32* sw = (const u32*)(h + off);
+	if (h + off + 8 <= end && !((uintptr_t)sw & 3) && sw[0] == 0x53334453u && sw[1] == ~0x53334453u) {
+		if (s_tex && s_nTex < kMaxTex) s_tex[s_nTex++] = ArcTex{h + off, 32, 0, (u8)kStubbed};
+		return true;
+	}
 	u32 b = 0;
 	for (u32 l = 0; l < mips && (w >> l) && (ht >> l); l++) b += levelBytes(fmt, w >> l, ht >> l);
 	if (!b || h + off + b > end) return false;
-	if (s_tex && s_nTex < kMaxTex) s_tex[s_nTex++] = ArcTex{h + off, b, 0};
+	// The strip's own tests, in its order (strip_3ds.cpp stripBlock).
+	u8 kept = kKeptOther;
+	const u32 l0 = levelBytes(fmt, w, ht);
+	bool blank = mips > 1 && fmt != 1 && fmt <= 6 && !(w & (w - 1)) && !(ht & (ht - 1));
+	for (u32 i = 0; i < l0 && blank; i++) blank = h[off + i] == 0;
+	if (s_inBall) kept = kKeptBall;
+	else if (fmt >= 8 && fmt <= 10) kept = kKeptPalette;
+	else if (b <= 32) kept = kKeptTiny;
+	else if (blank) kept = kKeptBlank;
+	if (s_tex && s_nTex < kMaxTex) s_tex[s_nTex++] = ArcTex{h + off, b, 0, kept};
 	return true;
 }
 
@@ -173,7 +196,7 @@ extern "C" void SMS3DS_ArenaCensus(unsigned area)
 	s_nTex = 0;
 	struct Arc { const char* name; u32 bytes, files, resident; char mode; };
 	Arc top[6] = {};
-	u32 nArc = 0, total = 0;
+	u32 nArc = 0, total = 0, fontKB = 0, fonts = 0;
 	for (JSUListIterator<JKRFileLoader> it = JKRFileLoader::getVolumeList().getFirst(); it != JKRFileLoader::getVolumeList().getEnd(); ++it) {
 		JKRFileLoader* v = it.getObject();
 		if (!v || v->getVolumeType() != 'RARC') continue;
@@ -193,6 +216,9 @@ extern "C" void SMS3DS_ArenaCensus(unsigned area)
 			if (!d || !e.mSize) continue;
 			resident++;
 			const char* name = str + (e.mFlagsAndNameOffset & 0xFFFFFF);
+			s_inBall = !strncasecmp(name, "pollut_ball", 11);
+			const char* dot = strrchr(name, '.');
+			if (dot && !strcasecmp(dot, ".bfn")) fontKB += e.mSize, fonts++;
 			if (isModel(name)) addModel(d, e.mSize, kb);
 			else {
 				const Kind k = kindOf(name);
@@ -267,6 +293,16 @@ extern "C" void SMS3DS_ArenaCensus(unsigned area)
 		char tl[600];
 		int m = snprintf(tl, sizeof tl, "[census]   archive textures (KB/count):");
 		for (int c = 0; c < 10; c++) m += snprintf(tl + m, sizeof tl - m, " %s %lu/%lu", name[c], (unsigned long)(ck[c] >> 10), (unsigned long)cn[c]);
+		fprintf(stderr, "%s\n", tl);
+		// #290: what still holds pixels, by the strip's groups (one address once: shared pixels).
+		u32 gn[kKeptGroups] = {}, gb[kKeptGroups] = {}, sn = 0;
+		for (u32 i = 0; i < s_nTex; i++) {
+			if (s_tex[i].kept == kStubbed) sn++;
+			else gn[s_tex[i].kept]++, gb[s_tex[i].kept] += s_tex[i].bytes;
+		}
+		m = snprintf(tl, sizeof tl, "[census]   kept in the arena (#290, KB/count): stubbed %lu (%lu KB of stubs) |", (unsigned long)sn, (unsigned long)(sn * 32 >> 10));
+		for (int g = 0; g < kKeptGroups; g++) m += snprintf(tl + m, sizeof tl - m, " %s %lu/%lu", kKeptName[g], (unsigned long)(gb[g] >> 10), (unsigned long)gn[g]);
+		m += snprintf(tl + m, sizeof tl - m, " | fonts (.bfn) %lu/%lu", (unsigned long)(fontKB >> 10), (unsigned long)fonts);
 		fprintf(stderr, "%s\n", tl);
 		fprintf(stderr, "[census]   textures made at run time: %lu, KB: pack/etc %lu goop-pass %lu movie %lu written %lu other %lu\n",
 		        (unsigned long)run.n, (unsigned long)(run.kb[0] >> 10), (unsigned long)(run.kb[1] >> 10), (unsigned long)(run.kb[2] >> 10),
