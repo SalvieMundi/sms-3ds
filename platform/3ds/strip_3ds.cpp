@@ -325,7 +325,7 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		s_dropMaps = !strncasecmp(fname, "pollution", 9);
 		s_allRaw = texprepGoopCpu(fname) && !hasExt(fname, ".bti");
 		if (!strncasecmp(fname, "pollut_ball", 11)) {
-		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl")) {
+		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl") || hasExt(fname, ".bmt")) {  // (.bmt: a material set, J3D2 with MAT3 and TEX1, #290)
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".jpa")) {
 			stripped = stripJpa(data + off, size, out, t);
