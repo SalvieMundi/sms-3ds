@@ -128,7 +128,9 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 	if (u.empty() || u.front().off < dataMin) return false;
 	bool any = false;
 	for (Region& r : u) {
-		if (!r.tex || r.keep || r.fmt == 8 || r.fmt == 9 || r.fmt == 10 || r.len <= sizeof(Stub)) continue;
+		// (A texture of one 32-byte tile, the least any is, as well: its stub frees nothing but leaves the
+		// renderer one way to every texture, #290.)
+		if (!r.tex || r.keep || r.fmt == 8 || r.fmt == 9 || r.fmt == 10 || r.len < sizeof(Stub)) continue;
 		const uint32_t l0 = texLevelBytes(r.fmt, r.w, r.h);
 		if (r.mips > 1) {  // a blank level 0 (the sea's distant waves): the renderer draws the levels below
 			r.blank = true;
