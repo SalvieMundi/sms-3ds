@@ -1308,6 +1308,7 @@ struct TexKeyHash {
 };
 struct TexEntry {
 	PicaTex* tex = nullptr;
+	uint32_t slot = 0;  // #291: a stripped texture's pack slot (s_slots), 0 for the rest
 	// tex's average RGBA and lowest alpha, set where it is uploaded (hasAvg false: not known). Here, not
 	// in maps keyed by the texture: two map lookups a textured draw, and the maps were never pruned, so
 	// a new texture at a freed one's address took its values.
@@ -1414,16 +1415,22 @@ static bool fontSheet(const void* p) {
 	return false;
 }
 static std::unordered_map<TexKey, TexEntry, TexKeyHash> s_texCache;
-// The entries last found, in front of s_texCache: its lookup (a division by the bucket count and a
-// walk through nodes scattered in memory) cost about 2 us a textured draw on a console. An entry's
-// address holds while it is in the map; any erase makes every slot stale (s_texFrontGen).
-struct TexFront {
-	TexKey key;
+// #291: a stripped texture's cache entry by its stub's slot, so its binds go straight to it: no goop
+// map, copy or cache lookup, no hashing. (A 256-entry cache in front of s_texCache's lookup, about
+// 2 us a bind on a console, went with it: only textures the game makes still go through the map.)
+// One slot is one texture in the pack, so the same disc texture in several archives (Mario's goop
+// dummy, in 19 of them) is one entry and one 3DS texture.
+// Its key in s_texCache has the slot in place of an address (slotTag): no texture is at those.
+// Sized when the pack's index is read; an entry erased from s_texCache leaves its slot (slotForget).
+struct SlotRef {
 	TexEntry* e;
-	uint32_t gen;
+	TexKey key;
 };
-static TexFront s_texFront[256];
-static uint32_t s_texFrontGen = 1;
+static std::vector<SlotRef> s_slots;
+static inline const uint8_t* slotTag(uint32_t slot) { return reinterpret_cast<const uint8_t*>(uintptr_t(slot) << 5 | 1); }
+static inline void slotForget(const TexEntry& e) {
+	if (e.slot && e.slot < s_slots.size() && s_slots[e.slot].e == &e) s_slots[e.slot].e = nullptr;
+}
 static uint32_t s_texBytes;
 static std::vector<uint8_t> s_decodeBuf, s_scaleBuf, s_chainBuf[2];  // (s_chainBuf: texture_reduce = auto's levels)
 static uint32_t s_texUploads, s_copyTexDraws, s_texSerial;
@@ -1488,6 +1495,7 @@ static void etcPackOpenLocked() {
 	if (fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION &&
 	    hd.count < 65536 && fseek(f, long(hd.indexOffset), SEEK_SET) == 0) {
 		s_etcPackIndex.resize(hd.count);
+		s_slots.assign(size_t(hd.count) + 1, SlotRef{});  // (#291)
 		if (fread(s_etcPackIndex.data(), sizeof(TexprepPackEntry), hd.count, f) == hd.count) {
 			s_etcPack = f;
 			uint32_t ng = 0;
@@ -1818,14 +1826,29 @@ extern "C" void GX3DS_SetEtcDirect(int on) { s_etcDirect = on != 0; }
 struct TexStub {
 	uint32_t magic[2];  // kStubMagic, then its complement
 	uint64_t hash;      // the pack's key: the level 0 pixels' hash (hashBytes, as dh below)
-	uint32_t fmt, w, h, levels;  // levels: kStubBlank set when level 0 was all zero (its levels are what shows)
+	// levels: the mip levels in bits 0-7, kStubBlank set when level 0 was all zero (its levels are
+	// what shows), and in bits 8-27 its slot (#291): 1 + the position of its entry in the pack's
+	// index (GX3DS_PackServes), 0 when it has none (a goop layer's map nothing reads).
+	uint32_t fmt, w, h, levels;
 };
 static const uint32_t kStubMagic = 0x53334453;  // "S3DS"
 static const uint32_t kStubBlank = 0x80000000;
+static const uint32_t kStubSlotShift = 8, kStubSlotMask = 0xFFFFF;
 static_assert(sizeof(TexStub) == 32, "a stub fills the pixels' 32-byte alignment");
 static inline const TexStub* texStub(const uint8_t* p) {
 	const TexStub* t = reinterpret_cast<const TexStub*>(p);
 	return p && t->magic[0] == kStubMagic && t->magic[1] == ~kStubMagic ? t : nullptr;
+}
+// #291: a stub's slot (0: none, or past the pack's index), and the texture cache's key for the
+// texture at p: by its slot when it has one, else by its address. Every lookup of s_texCache by a
+// texture's address goes through it (the stage map's goop surface, the draw trace).
+static inline uint32_t stubSlot(const TexStub* t) {
+	const uint32_t slot = t ? (t->levels >> kStubSlotShift) & kStubSlotMask : 0;
+	return slot < s_slots.size() ? slot : 0;
+}
+static inline TexKey texKeyAt(const uint8_t* p, uint32_t fmt, uint32_t w, uint32_t h, uint32_t tlutAddr = 0, uint32_t tlutFmt = 0) {
+	const uint32_t slot = stubSlot(texStub(p));
+	return TexKey{slot ? slotTag(slot) : p, fmt, w, h, tlutAddr, tlutFmt};
 }
 
 // #290: a GPU-only copy destination (the screen texture, the mirror camera's, Phantamanta's shadow):
@@ -2179,7 +2202,7 @@ static PicaTex* goopNativeServe(GoopNative* n) {
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh,
                                 void** surfTex, void** mapTex, float* st, uint32_t* copied, int* chan) {
 	if (GoopNative* n = goopNativeByData(map)) {  // (#283: the map itself, as any texture: s = u, t = v)
-		auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
+		auto it = s_texCache.find(texKeyAt(static_cast<const uint8_t*>(surf), sfmt, sw, sh));
 		if (it == s_texCache.end() || !it->second.tex) return 0;
 		st[0] = 1, st[1] = 0, st[2] = 1, st[3] = 0;
 		*mapTex = pica_tex_c3d(goopNativeServe(n)), *surfTex = pica_tex_c3d(it->second.tex);
@@ -2189,7 +2212,7 @@ extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt
 	}
 	EfbCopy* c = findEfbCopy(map);
 	if (!c || !c->tex) return 0;
-	auto it = s_texCache.find(TexKey{static_cast<const uint8_t*>(surf), sfmt, sw, sh, 0, 0});
+	auto it = s_texCache.find(texKeyAt(static_cast<const uint8_t*>(surf), sfmt, sw, sh));
 	if (it == s_texCache.end() || !it->second.tex) return 0;
 	copyMap(c, st[0], st[1], st[2], st[3]);
 	*mapTex = pica_tex_c3d(c->tex), *surfTex = pica_tex_c3d(it->second.tex), *copied = c->copiedFrame;
@@ -2245,7 +2268,8 @@ static void evictTextures() {
 		if (victim == s_texCache.end()) return;  // everything is in use this frame
 		s_texBytes -= pica_tex_bytes(victim->second.tex);
 		pica_tex_free(victim->second.tex);
-		s_texFrontGen++, s_texCache.erase(victim);
+		slotForget(victim->second);
+		s_texCache.erase(victim);
 		s_texEvicts++;
 	}
 }
@@ -2272,7 +2296,8 @@ static void stageSweep(uint32_t from, const char* when) {
 			kt += b >> 10;
 			nt++;
 			pica_tex_free(it->second.tex);
-			it = (s_texFrontGen++, s_texCache.erase(it));
+			slotForget(it->second);
+			it = s_texCache.erase(it);
 		} else {
 			++it;
 		}
@@ -2736,7 +2761,7 @@ extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_
 	     it != s_etcPackIndex.end() && it->hash == hash; ++it) {
 		if (it->pw != pw || it->ph != ph) continue;
 		if (fmt == 14 ? (mips <= 1 && s_etc1On && s_etcDirect && it->alpha <= 1 && it->quality >= s_etcFloor) : it->alpha == TEXPREP_PLAIN)
-			return 1;
+			return 1 + int(it - s_etcPackIndex.begin());  // its slot (#291)
 	}
 	return 0;
 }
@@ -2784,7 +2809,14 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const uint8_t* ptr = rs.texImage[map];
 	if (!ptr) return nullptr;
 	*copy = nullptr;
-	GoopNative* gn = goopNativeFor(ptr);
+	// #291: a stripped texture with a slot, other than I8, is neither a goop map nor a copy's
+	// destination (those are the port's own buffers and markers): straight to its entry, below. A goop
+	// map (I8) the pack holds has a stub and a slot too, its disc state (Pianta Village's, all goop):
+	// the layer's own buffer is still what it draws.
+	const TexStub* const stub = texStub(ptr);  // (#278: its pixels stripped, the pack's copy by its hash)
+	const uint32_t slot = stubSlot(stub);
+	const bool direct = slot && fmt != 1;
+	GoopNative* gn = direct ? nullptr : goopNativeFor(ptr);
 	// (only a texture that is that map: I8 of its size; another one at an address a map had is not it)
 	if (gn && (fmt != 1 || w != gn->w || h != gn->h)) gn = nullptr;
 	if (GoopNative* n = gn) {  // #283: the map's own buffer, unless this frame's copy is newer
@@ -2795,8 +2827,8 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		*copy = c;
 		return c->tex;
 	}
-	const bool copyDest = texCopyDest(ptr);
-	if (EfbCopy* c = findEfbCopy(ptr)) {
+	const bool copyDest = !direct && texCopyDest(ptr);
+	if (EfbCopy* c = direct ? nullptr : findEfbCopy(ptr)) {
 		// The CPU rewrote the destination since the copy (a new stage loaded its own data there,
 		// as the goop map of the next level): the memory, not the old snapshot. Write stamps are
 		// per 4 KiB page (sms-pc-port's gx_fifo.cpp), so only pages the texture covers whole count
@@ -2857,14 +2889,20 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		while (mipLevels <= maxLod && (w >> mipLevels) >= 8 && (h >> mipLevels) >= 8) mipLevels++;
 	}
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
-	TexKey key{ptr, fmt, w, h, ci ? (tlutReg & 0x3FF) : 0, ci ? ((tlutReg >> 10) & 3) : 0};
+	const TexKey key = texKeyAt(ptr, fmt, w, h, ci ? (tlutReg & 0x3FF) : 0, ci ? ((tlutReg >> 10) & 3) : 0);
 	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
 	uint32_t tlutBytes = fmt == 8 ? 32 : fmt == 9 ? 512 : 0x8000;
 	if (tlut && ((tlutReg & 0x3FF) << 9) + tlutBytes > TMEM_TLUT_SIZE) tlutBytes = TMEM_TLUT_SIZE - ((tlutReg & 0x3FF) << 9);
 
-	TexFront& front = s_texFront[(uintptr_t(ptr) >> 5 ^ uintptr_t(ptr) >> 13 ^ w * 7 ^ fmt) & 255];
-	if (front.gen != s_texFrontGen || !(front.key == key)) front = TexFront{key, &s_texCache[key], s_texFrontGen};
-	TexEntry& e = *front.e;
+	TexEntry* ep;
+	if (slot) {
+		SlotRef& sr = s_slots[slot];
+		if (!sr.e || !(sr.key == key)) sr = SlotRef{&s_texCache[key], key}, sr.e->slot = slot;
+		ep = sr.e;
+	} else {
+		ep = &s_texCache[key];  // (the rest: textures the game makes, a few binds a frame)
+	}
+	TexEntry& e = *ep;
 	e.usedFrame = s_rFrames;
 	e.draws++;
 	s_mapEntry[map & 7] = &e;
@@ -2901,7 +2939,6 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	const bool reduceChange = e.tex && e.half && s_mapOn;
 	if (e.tex && e.checkedFrame == s_rFrames && !reduceChange) return e.tex;
 	const uint32_t bytes = texLevelBytes(fmt, w, h);
-	const TexStub* const stub = texStub(ptr);  // (#278: its pixels stripped, the pack's copy by its hash)
 	if (stub && e.tex && e.dataHash == stub->hash && !reduceChange) {
 		e.checkedFrame = s_rFrames;
 		return e.tex;
@@ -3013,7 +3050,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			e.tex = pica_tex_create_fmt(tw, th2, PICA_TF_RGBA8);
 			e.hasAvg = false;
 			if (!e.tex) {
-				s_texFrontGen++, s_texCache.erase(key);
+				slotForget(e), s_texCache.erase(key);
 				return nullptr;
 			}
 			pica_tex_upload(e.tex, buf.data());
@@ -3070,7 +3107,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			e.hasAvg = false;
 			if (!e.tex) {
 				free(blob);
-				s_texFrontGen++, s_texCache.erase(key);
+				slotForget(e), s_texCache.erase(key);
 				return nullptr;
 			}
 			const uint8_t* q = blob + sizeof hd;
@@ -3210,7 +3247,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		if (e.tex && extra) pica_tex_level0_only(e.tex);
 		if (e.tex && s_texReduce == 3) pica_tex_set_vram_skip(e.tex, e.reduce);
 		if (!e.tex) {
-			s_texFrontGen++, s_texCache.erase(key);
+			slotForget(e), s_texCache.erase(key);
 			return nullptr;
 		}
 		s_texBytes += pica_tex_bytes(e.tex);
@@ -3366,7 +3403,7 @@ static void traceTexCheck(FILE* out, int u, int map, PicaTex* t) {
 	if (std::find(s_checked.begin(), s_checked.end(), t) != s_checked.end()) return;
 	s_checked.push_back(t);
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
-	const TexKey key{ptr, fmt, w, h, ci ? (tlutReg & 0x3FF) : 0, ci ? ((tlutReg >> 10) & 3) : 0};
+	const TexKey key = texKeyAt(ptr, fmt, w, h, ci ? (tlutReg & 0x3FF) : 0, ci ? ((tlutReg >> 10) & 3) : 0);
 	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
 	auto it = s_texCache.find(key);
 	const char* data = "not in the cache";

@@ -20,6 +20,7 @@
 #include <vector>
 
 extern "C" uint64_t GX3DS_TexHash(const void* p, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
+// (its answer: 0 when the pack cannot serve it, else its slot, 1 + its place in the pack's index)
 extern "C" int GX3DS_PackServes(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips);
 extern "C" int GX3DS_PackHasRaw(uint64_t hash, uint32_t fmt, uint32_t w, uint32_t h);
 
@@ -51,6 +52,7 @@ struct Stub {
 };
 const uint32_t kStubMagic = 0x53334453;
 const uint32_t kStubBlank = 0x80000000;  // in levels: level 0 all zero, as the renderer's TexStub
+const uint32_t kStubSlotShift = 8, kStubSlotMask = 0xFFFFF;  // in levels: its pack slot (#291), as the renderer's
 static_assert(sizeof(Stub) == 32, "the renderer's TexStub");
 
 struct Totals {
@@ -154,7 +156,11 @@ bool stripBlock(const uint8_t* blk, uint32_t len, uint32_t hdrOff, uint32_t n, u
 		out.resize(align32(uint32_t(out.size())), 0);
 		r.newOff = uint32_t(out.size());
 		if (r.stub) {
-			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h, r.mips | (r.blank ? kStubBlank : 0)};
+			// (its slot: where the pack's index holds it, so its binds go straight to it, #291; 0 for a
+			// goop layer's map, which the pack does not hold)
+			const uint32_t slot = uint32_t(GX3DS_PackServes(r.hash, r.fmt, r.w, r.h, r.mips));
+			const Stub s{{kStubMagic, ~kStubMagic}, r.hash, r.fmt, r.w, r.h,
+			             r.mips | (slot <= kStubSlotMask ? slot << kStubSlotShift : 0) | (r.blank ? kStubBlank : 0)};
 			const uint8_t* sp = reinterpret_cast<const uint8_t*>(&s);
 			out.insert(out.end(), sp, sp + sizeof s);
 			t.stubbed++, t.freed += r.len - sizeof s;
