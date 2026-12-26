@@ -1827,6 +1827,21 @@ static inline const TexStub* texStub(const uint8_t* p) {
 	return p && t->magic[0] == kStubMagic && t->magic[1] == ~kStubMagic ? t : nullptr;
 }
 
+// #290: a GPU-only copy destination (the screen texture, the mirror camera's, Phantamanta's shadow):
+// the game keeps only this marker where the copy's texels would be (decomp patch 3ds-0091). Nothing
+// on the CPU reads them, and this renderer draws the copy's own texture, so the buffer is never
+// decoded: before the first copy its draws are blank, as the hardware's freshly cleared buffer.
+static const uint32_t kCopyDestMagic = 0x53334344;  // "S3CD"
+static inline bool texCopyDest(const uint8_t* p) {
+	const uint32_t* m = reinterpret_cast<const uint32_t*>(p);
+	return p && m[0] == kCopyDestMagic && m[1] == ~kCopyDestMagic;
+}
+extern "C" void GX3DS_MarkCopyDest(void* pixels) {
+	uint32_t* m = static_cast<uint32_t*>(pixels);
+	m[0] = kCopyDestMagic, m[1] = ~kCopyDestMagic;
+	for (int i = 2; i < 8; i++) m[i] = 0;
+}
+
 // Whether the texture settings are the ones the pack is made with (main.cpp, after setting them all).
 extern "C" int GX3DS_PackSettingsMatch() {
 	const TexconvOptions o;
@@ -2778,6 +2793,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 		*copy = c;
 		return c->tex;
 	}
+	const bool copyDest = texCopyDest(ptr);
 	if (EfbCopy* c = findEfbCopy(ptr)) {
 		// The CPU rewrote the destination since the copy (a new stage loaded its own data there,
 		// as the goop map of the next level): the memory, not the old snapshot. Write stamps are
@@ -2799,7 +2815,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 				fprintf(stderr, "[copy] dest %p: CPU writes to its edge pages only (other data): copy kept\n", ptr);
 			}
 		}
-		if (inner) {
+		if (inner && !copyDest) {  // (a copy-only destination's memory is never the texture)
 			if (s_tracing)
 				fprintf(tf(), "[trace]   copy to %p (fmt %u) dropped: its memory was written after the copy (copy clock %lu, now %lu)\n",
 				        ptr, unsigned(c->fmt), (unsigned long)c->clock, (unsigned long)writeClock());
@@ -2813,6 +2829,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 			return c->tex;
 		}
 	}
+	if (copyDest) return nullptr;  // (not copied yet: blank)
 	// Mip levels: a mipmapped texture (min filter with mipmaps, max LOD of 1 or more) up to the
 	// PICA's 8x8, the levels the GPU may pick, as the GameCube draws it (s_mips 2, settings.txt
 	// mipmaps = all). Without them a tiled texture seen far off at level 0 thrashes the GPU's texture
@@ -3384,7 +3401,7 @@ static uint32_t traceTexAvg(int map) {
 	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
 	const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 15;
 	const uint8_t* ptr = rs.texImage[map];
-	if (!ptr || findEfbCopy(ptr)) return 0;
+	if (!ptr || findEfbCopy(ptr) || texCopyDest(ptr)) return 0;
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
 	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
 	static std::vector<uint8_t> buf;
@@ -7157,7 +7174,7 @@ static const uint8_t* indTexels(int map, uint32_t& w, uint32_t& h, bool repeat[2
 	const uint32_t fmt = (img0 >> 20) & 15;
 	repeat[0] = (mode & 3) != 0, repeat[1] = ((mode >> 2) & 3) != 0;
 	const uint8_t* ptr = rs.texImage[map];
-	if (!ptr || findEfbCopy(ptr)) return nullptr;
+	if (!ptr || findEfbCopy(ptr) || texCopyDest(ptr)) return nullptr;
 	// A stripped one (arena_strip): its disc bytes from the pack's raw entry, read once (it cannot
 	// change) and kept by its key: the decode cache below holds 16 and turns over as a frame's
 	// indirect draws pass, and an SD card read costs ~11 ms on a New 3DS. (A stage's few, ~160 KB
