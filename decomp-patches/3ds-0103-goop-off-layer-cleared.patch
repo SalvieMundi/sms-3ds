@@ -1,0 +1,39 @@
+diff -ruN a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1136,6 +1136,7 @@
+ 	u64* prohibit;
+ 	u32* prohibitTiles;
+ 	int prohibitN;
++	const u8* offCleared;  // the map cleared while its layer is off (#296), until the layer's next frame
+ };
+ static GoopTiles s_tiles[16];
+ static void goopTilesMark(GoopTiles& t, int ax, int bx, int ay, int by)
+@@ -1786,8 +1787,26 @@
+ void TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
+ {
+ 	SMS3DS_GoopJobWait();  // (#292: the last layer's job done: the caches and tiles this thread's again)
+-	if (layer_index < 0 || layer_index >= 16 || !mIsLayerEnabled[layer_index])
++	if (layer_index < 0 || layer_index >= 16)
+ 		return;
++	if (!mIsLayerEnabled[layer_index]) {
++		// #296: the game's pass drew nothing for a layer turned off, but its copy still ran: the EFB
++		// there, cleared to black by the copy before it, went into the map every frame, so the goop
++		// left was wiped (the Airstrip's at its episode's end, its decay cut short by offLayer).
++		// Here the map is cleared once, until the layer is on again.
++		TPollutionLayer* off = (TPollutionLayer*)mLayers[layer_index];
++		u8* om = off ? off->mPollutionMap : nullptr;
++		GoopTiles& ot = s_tiles[layer_index];
++		if (om && ot.offCleared != om) {
++			const int ow = off->mPos.getWidth(), oh = off->mPos.getHeight();
++			memset(om, 0, size_t(ow) * size_t(oh));
++			ot.offCleared = om;
++			ot.full = 1;  // (its tile counts rebuilt from the cleared map at its next frame)
++			GX3DS_GoopMapWritten(om);
++		}
++		return;
++	}
++	s_tiles[layer_index].offCleared = nullptr;
+ 	const bool models = mLayerModelStampTaskNum[layer_index] != 0;
+ 	bool stamps = false;
+ 	for (int i = 0; i < mTexStampNum && !stamps; ++i)
