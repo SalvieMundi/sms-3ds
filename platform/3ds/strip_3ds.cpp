@@ -366,14 +366,13 @@ extern "C" uint32_t SMS3DS_StripArchive(void* arc, const char* name)
 		const char* fname = strs + (be32(e + 4) & 0xFFFFFF);
 		bool stripped = false;
 		out.clear();
-		// (The goop ball (pollut_ball*): left whole, the game reading its maps. The goop layers' own
-		// files (pollution*): their maps dropped (s_dropMaps), their other textures as any. The
-		// textures the goop's CPU frame reads (texprepGoopCpu: the stamps' shapes and models): left to
-		// the pack only with their disc bytes there, which the CPU frame then reads (#283).)
+		// (The goop layers' own files (pollution*): their maps dropped (s_dropMaps), their other
+		// textures as any. The textures the goop's CPU frame reads (texprepGoopCpu: the stamps' shapes
+		// and models, Petey's goop ball among them, #290): left to the pack only with their disc bytes
+		// there, which the CPU frame then reads (#283).)
 		s_dropMaps = !strncasecmp(fname, "pollution", 9);
 		s_allRaw = texprepGoopCpu(fname) && !hasExt(fname, ".bti");
-		if (!strncasecmp(fname, "pollut_ball", 11)) {
-		} else if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl") || hasExt(fname, ".bmt")) {  // (.bmt: a material set, J3D2 with MAT3 and TEX1, #290)
+		if (hasExt(fname, ".bmd") || hasExt(fname, ".bdl") || hasExt(fname, ".bmt")) {  // (.bmt: a material set, J3D2 with MAT3 and TEX1, #290)
 			stripped = stripModel(data + off, size, out, t);
 		} else if (hasExt(fname, ".bfn")) {
 			stripped = stripFont(data + off, size, out, t);

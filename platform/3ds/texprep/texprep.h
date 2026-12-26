@@ -19,7 +19,7 @@ void texprepPath(char* out, size_t n, const char* dir, uint64_t hash, uint32_t p
 // instead of one per texture (an SD card open costs 25-35 ms). A header, the encodes (each
 // archive's together), then the index, sorted by (hash, pw, ph, alpha) for a binary search.
 #define TEXPREP_PACK_NAME "etc1.pak"
-#define TEXPREP_PACK_VERSION 11  // (7: I8 textures too, the ambiguous list, #278; 8: ETC1 entries' TexprepPlainHead; 9: the goop's CPU-read textures' disc bytes, #283; 10: particle textures in their 2D forms too, #290; 11: the fonts' glyph sheets, #290)
+#define TEXPREP_PACK_VERSION 12  // (7: I8 textures too, the ambiguous list, #278; 8: ETC1 entries' TexprepPlainHead; 9: the goop's CPU-read textures' disc bytes, #283; 10: particle textures in their 2D forms too, #290; 11: the fonts' glyph sheets, #290; 12: the goop ball's disc bytes, #290)
 // Textures with the same level 0 and different mip levels (the file select's sea sparkle and another
 // archive's: same image, other small levels): their entries that carry the disc's levels are named
 // by texprepLevelsKey(level 0's hash, the hash of levels 1 and on, both texprepHash) instead, and
@@ -66,7 +66,7 @@ inline bool texprepGoopCpu(const char* name) {
 	for (const char* p = name; *p; p++)
 		if (*p == '/') s = p + 1;
 	static const char* const names[] = {"clean.bti", "down_osen.bti", "stamp_keeper_model1.bmd", "stamp_koopa_sign_model1.bmd",
-	                                    "bosspakuPollut_white.bmd", "bgeso_dirty_white.bmd"};
+	                                    "bosspakuPollut_white.bmd", "bgeso_dirty_white.bmd", "pollut_ball.bmd", "pollut_ball_stamp.bmd"};
 	for (const char* n : names) {
 		size_t i = 0;
 		while (n[i] && s[i] && (s[i] | 0x20) == (n[i] | 0x20)) i++;

@@ -58,7 +58,10 @@ struct ArcTex {
 };
 // The groups #290 strips one at a time: what an archive texture still holding its pixels is.
 enum Kept { kKeptBall, kKeptPalette, kKeptTiny, kKeptBlank, kKeptOther, kKeptGroups, kStubbed = 0xFF };
-const char* const kKeptName[kKeptGroups] = {"goop-ball", "palette", "tiny", "blank-level0", "pack-miss/other"};
+// (palette: the only palette-format files left are the memory card's save icon and banner, common's
+// card/mario_icon.bti and mariobnr.bti; the game copies their bytes into the save file and never draws
+// them, so they stay whole, #290: save data, not textures)
+const char* const kKeptName[kKeptGroups] = {"goop-ball", "palette (save icon/banner)", "tiny", "blank-level0", "pack-miss/other"};
 bool s_inBall;  // the file being noted is the goop ball's (pollut_ball*: left whole by the strip)
 const u32 kMaxTex = 6000;
 ArcTex* s_tex;
