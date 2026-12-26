@@ -24,6 +24,9 @@ audio_update_interval = 2
 # with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart
 # from it by a lock, as the GameCube kept them apart by interrupts).
 # audio_thread = game
+# Where the goop maps' CPU work runs: core1 (a thread on core 1, the game thread only setting it
+# up) or game (on the game thread, as the GameCube's CPU ran it).
+# goop_thread = core1
 # With audio not off: every N seconds turn to the next of on, software and silent, and log what
 # each costs ([audio] lines). 0: stay.
 # audio_cycle = 10
@@ -104,16 +107,6 @@ etc1_min_quality = 0
 # the GPU reads them faster while the processor uses memory, as it always does in play), or
 # read from main memory only (off). The same picture either way.
 vertex_vram = on
-
-# Maps the game draws and copies back each frame (the goop's, one byte a texel) of one size
-# kept together, one in each colour channel of a shared texture (on: less video memory, the
-# same picture), or each in a texture of its own (off).
-goop_pack = on
-
-# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as
-# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did
-# before).
-map_passes = full
 
 # The HUD's and menus' pictures (not the fonts), made for 640x480: at half size (half, the
 # default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).

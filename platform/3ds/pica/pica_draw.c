@@ -90,8 +90,7 @@ static int s_ready, s_failed, s_in_frame;
 void pica_set_big_ring(int on) { if (!s_ready) s_vringBytes = (on ? 5120u : 3584u) << 10; }
 /* The part of the EFB texture the game draws into (settings.txt render_size), from its first column
  * and its EFB-bottom row: the texture keeps its power-of-two size, and fewer pixels drawn is less
- * GPU fill, at the cost of finer detail and of coarser screen copies (the water's; map passes keep
- * the goop's maps at their own resolution: pica_efb_map_pass). */
+ * GPU fill, at the cost of finer detail and of coarser screen copies (the water's). */
 static uint16_t s_efbW = EFB_TEX_W, s_efbH = EFB_TEX_H;
 static int s_aspect43; /* settings.txt aspect = 4:3: the picture pillarboxed rather than stretched to 5:3 */
 void pica_set_render_size(int w, int h)
@@ -101,20 +100,18 @@ void pica_set_render_size(int w, int h)
 	s_efbH = (uint16_t)(h < 64 ? 64 : h > EFB_TEX_H ? EFB_TEX_H : h);
 }
 void pica_set_aspect_43(int on) { if (!s_ready) s_aspect43 = on; }
-/* A map pass (pica_efb_map_pass): EFB texels per GX pixel across and down, the GX top row at the
- * texture's top; 0 outside one. Otherwise the drawn part's scale (render_size) with the GX top row
- * at its top. efb_kx/ky/top: that mapping, for every conversion from GX pixels to EFB texels. */
-static float s_mapKx, s_mapKy;
-static inline float efb_kx(void) { return s_mapKx > 0.0f ? s_mapKx : (float)s_efbW / PICA_EFB_WIDTH; }
-static inline float efb_ky(void) { return s_mapKy > 0.0f ? s_mapKy : (float)s_efbH / PICA_EFB_HEIGHT; }
+/* The drawn part's scale (render_size), the GX top row at its top. efb_kx/ky/top: that mapping, for
+ * every conversion from GX pixels to EFB texels. */
+static inline float efb_kx(void) { return (float)s_efbW / PICA_EFB_WIDTH; }
+static inline float efb_ky(void) { return (float)s_efbH / PICA_EFB_HEIGHT; }
 void pica_render_scale(float* kx, float* ky)
 {
 	*kx = (float)s_efbW / PICA_EFB_WIDTH;
 	*ky = (float)s_efbH / PICA_EFB_HEIGHT;
 }
-static inline float efb_top(void) { return s_mapKx > 0.0f ? (float)EFB_TEX_H : (float)s_efbH; }
-static inline uint16_t efb_vw(void) { return s_mapKx > 0.0f ? EFB_TEX_W : s_efbW; }
-static inline uint16_t efb_vh(void) { return s_mapKx > 0.0f ? EFB_TEX_H : s_efbH; }
+static inline float efb_top(void) { return (float)s_efbH; }
+static inline uint16_t efb_vw(void) { return s_efbW; }
+static inline uint16_t efb_vh(void) { return s_efbH; }
 /* How much wider than tall one EFB pixel shows on the top screen: the 640x448 EFB over 400 (or, 4:3,
  * 320) of the screen's columns and its 240 rows. 2D drawn to look round on it divides its width by this. */
 float pica_efb_pixel_aspect(void) { return (s_aspect43 ? 320.0f : 400.0f) / PICA_EFB_WIDTH * PICA_EFB_HEIGHT / 240.0f; }
@@ -217,8 +214,7 @@ static C3D_Tex s_efbTex;
 static uint8_t* s_spareAt[2];   /* colour, depth: the stretches' starts (the buffers' starts) */
 static uint32_t s_spareBytes;   /* each stretch's size (0: none, render_size as wide as the EFB) */
 static uint32_t s_spareRows;    /* the rows they are (picture columns from EFB_TEX_W - s_spareRows on) */
-static int s_spareLend;         /* lent now: no map pass of this stage has needed the rows */
-static int s_spareKept;         /* a map pass of this stage needed them: not lent until the next stage */
+static int s_spareLend;         /* lent now */
 static uint32_t s_spareFrom;    /* lent from this frame on (efb_spare_frame) */
 #define SPARE_WAIT 120          /* frames into a stage before they are lent */
 static DVLB_s* s_dvlb;
@@ -655,11 +651,6 @@ struct PicaTex {
 	uint8_t vskip, vskipNow, level0Only;
 	uint8_t v8; /* L4 (and I4) data whose VRAM copy is L8, expanded on the way (vram_copy): the GPU reads L4 only
 	             * from FCRAM (vram_try) */
-	/* goop_pack: one-byte maps of one size sharing an RGBA8 copy texture, a channel each. A map's
-	 * texture is then a view (pack: the texture it shares, chan1: its channel + 1), whose tex and
-	 * rt are the shared one's; the shared one's packUsed has a bit per channel taken. */
-	struct PicaTex* pack;
-	uint8_t chan1, packUsed;
 	/* An image smaller than the texture, in its corner (pica_tex_set_uv_scale): draws scale their
 	 * coordinates by (us, ut). 0: the image fills the texture. */
 	float us, ut;
@@ -686,7 +677,6 @@ static int s_nvlater[2];
 static void pool_free(void* p);
 
 static void copy_region_take_back(void);
-static void pack_release(PicaTex* v);
 static void release_dead(void)
 {
 	/* Runs just before C3D_FrameBegin, outside a frame (citro3d panics on C3D_RenderTargetDelete
@@ -695,11 +685,6 @@ static void release_dead(void)
 	 * the frame that could still draw with them, so they can go. */
 	for (int i = 0; i < s_ndead[1]; i++) {
 		PicaTex* t = s_dead[1][i];
-		if (t->pack) { /* a packed map: its channel free, the shared texture with the last of them */
-			pack_release(t);
-			free(t);
-			continue;
-		}
 		if (t->vram) vram_drop(t);
 		if (t->vpending) vram_unpend(t);
 		if (t->rt) {
@@ -970,19 +955,11 @@ static int pool_find(const void* p)
 }
 /* The EFB's spare rows (#218): stored sideways, the EFB's colour and depth buffers each start with
  * the rows past the picture's last column (112 rows, 112 KB each, at render_size 400x240). Nothing
- * draws there but a map pass wider than the picture (Ricco Harbor's, Pianta Village's and Delfino
- * Airstrip's goop maps), so until a stage draws one they are lent to copies of resident vertices,
- * and only to them: segments come and go whole, where textures would leave the stretch in pieces.
- * Lent only once a stage has drawn SPARE_WAIT frames without such a pass: the stages that have one
- * draw it each frame from the start, and keep their vertex copies where they would be without the
- * rows. Lent from the start, the copies were laid out around them, and when a map pass took them
- * back a few seconds in, the larger ones found no gap left in the pool (Sirena Beach: 1845 KB of
- * copies, then 954 KB for good, where it held 1316 KB without the lending; console, 22 Dec).
- * Taken back at that map pass all the same (efb_spare_take), should one come later: the segments
- * there go back to FCRAM at once, and the GPU, running its commands in order, has read them for
- * every draw queued before the pass writes there. The EFB's clears leave the lent rows alone
- * (efb_clear). */
-static uint32_t s_spareUsed, s_spareTakes; /* (for [perf]) bytes lent now; take-backs so far */
+ * draws there (the goop maps' passes, wider than the picture, did until #292 drew them on the CPU),
+ * so they are lent to copies of resident vertices, and only to them: segments come and go whole,
+ * where textures would leave the stretch in pieces. Lent SPARE_WAIT frames into a stage, once its
+ * first copies are laid out. The EFB's clears leave the lent rows alone (efb_clear). */
+static uint32_t s_spareUsed; /* (for [perf]) bytes lent now */
 #define SPARE_BLKS 96
 typedef struct {
 	uint8_t* p;
@@ -1050,12 +1027,10 @@ static void efb_clear(void)
 	fb->colorBuf = c, fb->depthBuf = d, fb->height = h;
 }
 
-static void efb_spare_take(void);
-void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB, uint32_t* takes)
+void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB)
 {
 	*lentKB = s_spareLend ? ((s_spareAt[0] != NULL) + (s_spareAt[1] != NULL)) * s_spareBytes >> 10 : 0;
 	*usedKB = s_spareUsed >> 10;
-	*takes = s_spareTakes;
 }
 
 /* The entries for the memory between the pool's pieces are never freed. An EFB copy's own memory from
@@ -1653,7 +1628,7 @@ static int vm_seg_drop(int si)
 	VSeg* g = &s_vs[si];
 	if (g->pg < 0) return 1;
 	if (s_nvlater[0] < VRAM_LATER) s_vlater[0][s_nvlater[0]++] = g->vram;
-	else if (!s_spareLend && efb_spare_has(g->vram)) efb_spare_free(g->vram); /* (taken back: efb_spare_take) */
+	else if (!s_spareLend && efb_spare_has(g->vram)) efb_spare_free(g->vram); /* (not lent: a new stage) */
 	else return 0;
 	VPage* p = &s_vp[g->pg];
 	for (int16_t* at = &p->first; *at >= 0; at = &s_vs[*at].next)
@@ -3666,15 +3641,13 @@ static int effect_same(const PicaState* a, const PicaState* b)
 }
 
 /* What each unit's operands read (4 bits a unit): 0 as they say, 1 red for alpha (an intensity
- * texture, PICA_TF_I8 or I4: grey in L8 or L4, so the GPU reads its alpha as 1: alpha_in_red),
- * 2 + c channel c for every one (a packed map, goop_pack). */
+ * texture, PICA_TF_I8 or I4: grey in L8 or L4, so the GPU reads its alpha as 1: alpha_in_red). */
 static unsigned unit_chans(const PicaState* st)
 {
 	unsigned m = 0;
 	for (int u = 0; u < PICA_MAX_TEX && u < 3; u++) {
 		const PicaTex* t = st->tex[u];
-		if (t && t->chan1) m |= (1u + t->chan1) << (4 * u);
-		else if (alpha_in_red(t)) m |= 1u << (4 * u);
+		if (alpha_in_red(t)) m |= 1u << (4 * u);
 	}
 	return m;
 }
@@ -3686,13 +3659,6 @@ static unsigned unit_chans(const PicaState* st)
 static uint16_t red_alpha_ops(uint16_t src, uint16_t op, unsigned chans, unsigned fromA, unsigned fromOneMinusA,
                               unsigned toR, unsigned toOneMinusR, int rgb)
 {
-	/* A packed map's channel c: every operand reading the texture reads c (one minus: one minus c). */
-	static const uint8_t rgbPos[4] = {GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B, GPU_TEVOP_RGB_SRC_ALPHA};
-	static const uint8_t rgbNeg[4] = {GPU_TEVOP_RGB_ONE_MINUS_SRC_R, GPU_TEVOP_RGB_ONE_MINUS_SRC_G,
-	                                  GPU_TEVOP_RGB_ONE_MINUS_SRC_B, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA};
-	static const uint8_t aPos[4] = {GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA};
-	static const uint8_t aNeg[4] = {GPU_TEVOP_A_ONE_MINUS_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_G, GPU_TEVOP_A_ONE_MINUS_SRC_B,
-	                                GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA};
 	for (int k = 0; k < 3; k++) {
 		const unsigned unit = ((src >> (4 * k)) & 0xF) - GPU_TEXTURE0;
 		if (unit >= 3) continue;
@@ -3701,22 +3667,7 @@ static uint16_t red_alpha_ops(uint16_t src, uint16_t op, unsigned chans, unsigne
 		const int sh = 4 * k;
 		const unsigned o = (op >> sh) & 0xF;
 		unsigned to = o;
-		if (code == 1) {
-			if (o == fromA || o == fromOneMinusA) to = o == fromA ? toR : toOneMinusR;
-		} else {
-			const unsigned c = code - 2;
-			if (rgb) {
-				if (o == GPU_TEVOP_RGB_SRC_COLOR || o == GPU_TEVOP_RGB_SRC_ALPHA || o == GPU_TEVOP_RGB_SRC_R ||
-				    o == GPU_TEVOP_RGB_SRC_G || o == GPU_TEVOP_RGB_SRC_B)
-					to = rgbPos[c];
-				else if (o == GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR || o == GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA ||
-				         o == GPU_TEVOP_RGB_ONE_MINUS_SRC_R || o == GPU_TEVOP_RGB_ONE_MINUS_SRC_G ||
-				         o == GPU_TEVOP_RGB_ONE_MINUS_SRC_B)
-					to = rgbNeg[c];
-			} else {
-				to = (o & 1) ? aNeg[c] : aPos[c]; /* alpha operands: even a channel, odd one minus it */
-			}
-		}
+		if (o == fromA || o == fromOneMinusA) to = o == fromA ? toR : toOneMinusR;
 		op = (uint16_t)((op & ~(0xFu << sh)) | (to << sh));
 	}
 	return op;
@@ -4027,21 +3978,6 @@ static void flush_rings(void)
 	s_iflushed = s_iused;
 }
 
-void pica_efb_map_pass(float right, float bottom)
-{
-	/* Texel for texel where the texture has room, else as fine as it has. */
-	const float kx = right > 0.0f ? fminf(1.0f, EFB_TEX_W / right) : 0.0f;
-	const float ky = bottom > 0.0f ? fminf(1.0f, EFB_TEX_H / bottom) : 0.0f;
-	if (kx > 0.0f && ky > 0.0f && right * kx > (float)(EFB_TEX_W - s_spareRows)) efb_spare_take();
-	if (kx == s_mapKx && ky == s_mapKy) return;
-	s_mapKx = kx > 0.0f && ky > 0.0f ? kx : 0.0f;
-	s_mapKy = kx > 0.0f && ky > 0.0f ? ky : 0.0f;
-	efb_proj_make();
-	if (!s_ready) return;
-	set_cpu_proj(&s_projEfb); /* the CPU path's projection uniform again */
-	s_last_valid = 0;        /* the scissor again */
-	if (s_in_frame) draw_on(game_rt());
-}
 
 /* A rectangle of the bottom screen's picture in its tiles: GX pixels (the 640x448 over the portrait
  * 240x320, as efb_proj_make's tilted projection lays them) to whole 8x8 tiles, 30 to a tile row. */
@@ -4187,23 +4123,12 @@ static void bottom_tris(C3D_Tex* t, const float* xy, const float* uv, int n, uin
 /* The map's goop (pica_bottom_tris2): t's colour times rgba's, where t1's red (a one-byte map, as an EFB
  * copy keeps it whatever its PICA format) reaches threshold at rgba's alpha, else nothing; t1 at its own
  * coordinates. Threshold below 0 (the water): t1's red a plain mask, times t's alpha and rgba's. */
-static uint8_t s_bot2Threshold, s_bot2Soft, s_bot2Chan;
-void pica_bottom_map_chan(int chan) { s_bot2Chan = (uint8_t)(chan & 3); }
-/* tex1's map as an alpha operand: its own channel (goop_pack shares a texture between maps of a size) */
-static GPU_TEVOP_A bot2_map_op(void)
-{
-	static const GPU_TEVOP_A op[4] = {GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA};
-	return op[s_bot2Chan];
-}
+static uint8_t s_bot2Threshold, s_bot2Soft;
 void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold)
 {
 	s_bot2Soft = threshold < 0; /* (no threshold: tex1 as a plain mask, times tex's alpha) */
 	s_bot2Threshold = (uint8_t)(threshold < 0 ? 0 : threshold > 255 ? 255 : threshold);
 	bottom_tris2((C3D_Tex*)tex, (C3D_Tex*)tex1, xy, uv, uv1, n, rgba, 0);
-}
-int pica_tex_map_chan(PicaTex* t)
-{
-	return t && t->chan1 ? t->chan1 - 1 : 0;
 }
 void* pica_tex_c3d(PicaTex* t)
 {
@@ -4249,7 +4174,7 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
 		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
 		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE1, 0);
-		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, bot2_map_op(), 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, 0);
 		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
 		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
 		C3D_TexEnvInit(e1);
@@ -4270,7 +4195,7 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, 0);
 		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
 		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE1, GPU_CONSTANT, 0);
-		C3D_TexEnvOpAlpha(env, bot2_map_op(), GPU_TEVOP_A_SRC_ALPHA, 0);
+		C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA, 0);
 		C3D_TexEnvFunc(env, C3D_Alpha, GPU_SUBTRACT);
 		C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_4);
 		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
@@ -4309,7 +4234,6 @@ static void bottom_tris2(C3D_Tex* t, C3D_Tex* t1, const float* xy, const float* 
 	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
 	C3D_DrawElements(GPU_TRIANGLES, n * 3, C3D_UNSIGNED_SHORT, idx);
 	s_last_valid = 0;
-	s_bot2Chan = 0;
 }
 
 void pica_efb_uv(float x, float y, float* s, float* t)
@@ -4359,25 +4283,13 @@ static void* copy_arena_alloc(uint32_t bytes, PicaTex* t)
 void pica_vram_new_stage(void)
 {
 	s_lendBackReq = 1;
-	s_spareLend = s_spareKept = 0; /* (lent again SPARE_WAIT frames on: efb_spare_frame) */
+	s_spareLend = 0; /* (lent again SPARE_WAIT frames on: efb_spare_frame) */
 	s_spareFrom = s_frameNo + SPARE_WAIT;
 }
-/* At a frame start: lent once the stage has gone SPARE_WAIT frames without needing them. */
+/* At a frame start: lent once the stage has gone SPARE_WAIT frames. */
 static void efb_spare_frame(void)
 {
-	if (!s_spareLend && !s_spareKept && s_spareBytes && (int32_t)(s_frameNo - s_spareFrom) >= 0) s_spareLend = 1;
-}
-/* A map pass draws on the EFB's spare rows: the vertex segments there go, now (see s_spareAt). */
-static void efb_spare_take(void)
-{
-	s_spareKept = 1;
-	if (!s_spareLend) return;
-	s_spareLend = 0;
-	s_spareTakes++;
-	for (int i = 0; i < VM_SEGS; i++)
-		if (s_vs[i].pg >= 0 && efb_spare_has(s_vs[i].vram)) vm_seg_drop(i);
-	fprintf(stderr, "[pica] the EFB's spare rows taken back for a map pass (%lu KB of vertex copies there)\n",
-	        (unsigned long)(s_spareUsed >> 10));
+	if (!s_spareLend && s_spareBytes && (int32_t)(s_frameNo - s_spareFrom) >= 0) s_spareLend = 1;
 }
 static void copy_region_take_back(void)
 {
@@ -4482,72 +4394,9 @@ static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRo
 PicaTex* pica_copy_tex_create(uint32_t tw, uint32_t th, int rgb565) { return copy_tex_create(tw, th, rgb565, 1); }
 PicaTex* pica_copy_tex_try(uint32_t tw, uint32_t th, int rgb565) { return copy_tex_create(tw, th, rgb565, 0); }
 
-/* goop_pack (on by default). A one-byte map's copy (the goop's R8) is drawn into an RGBA8 texture
- * with its value in all four channels, three bytes of every four the same: maps of one size share a
- * texture instead, a channel each, copied in through a colour write mask, sampled through combiner
- * operands that read their channel (unit_chans) and read back from it. Exact: each map keeps a
- * texture of its own size, so wrapping and filtering at its edges are as before, and the channel
- * holds the value every channel held. Ricco Harbor's two 512x256 maps take 512 KB of VRAM instead
- * of 1 MB, Bianco Hills' two 256x256 ones 256 KB instead of 512. */
-static int s_goopPack = 1;
-void pica_set_goop_pack(int on) { s_goopPack = on; }
-#define MAX_PACKS 16
-static PicaTex* s_packs[MAX_PACKS]; /* shared textures with a channel free or taken */
-static uint32_t s_packViews, s_packShared;
-PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th)
-{
-	if (!s_goopPack) return copy_tex_create(tw, th, 0, 1);
-	PicaTex* b = NULL;
-	int slot = -1;
-	for (int i = 0; i < MAX_PACKS; i++) {
-		PicaTex* p = s_packs[i];
-		if (!p) {
-			if (slot < 0) slot = i;
-			continue;
-		}
-		if (!b && p->tex.width == tw && p->tex.height == th && p->packUsed != 0xF) b = p;
-	}
-	if (!b) {
-		if (slot < 0) return copy_tex_create(tw, th, 0, 1);
-		b = copy_tex_create(tw, th, 0, 1);
-		if (!b) return NULL;
-		s_packs[slot] = b;
-		s_packShared++;
-	}
-	PicaTex* v = (PicaTex*)calloc(1, sizeof *v);
-	if (!v) return NULL;
-	int c = 0;
-	while (b->packUsed & (1u << c)) c++;
-	b->packUsed |= (uint8_t)(1u << c);
-	v->tex = b->tex;
-	v->rt = b->rt;
-	v->bytes = b->bytes;
-	v->fmt = b->fmt;
-	v->copyLinear = b->copyLinear;
-	v->copyPool = b->copyPool;
-	v->copyRegion = b->copyRegion;
-	v->pack = b;
-	v->chan1 = (uint8_t)(c + 1);
-	s_packViews++;
-	return v;
-}
-/* (release_dead, two frame starts after the map was freed: no frame still draws with it) */
-static void pack_release(PicaTex* v)
-{
-	PicaTex* b = v->pack;
-	b->packUsed &= (uint8_t)~(1u << (v->chan1 - 1));
-	s_packViews--;
-	if (b->packUsed) return;
-	for (int i = 0; i < MAX_PACKS; i++)
-		if (s_packs[i] == b) s_packs[i] = NULL;
-	s_packShared--;
-	pica_tex_free(b);
-}
-void pica_goop_pack_stats(uint32_t* maps, uint32_t* textures)
-{
-	*maps = s_packViews;
-	*textures = s_packShared;
-}
+/* A one-byte map's copy (an A8 screen the GPU reads, Sirena Beach's Phantamanta shadow, the bath
+ * water): a copy texture of its own, its value in every channel. */
+PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th) { return copy_tex_create(tw, th, 0, 1); }
 static PicaTex* copy_tex_create(uint32_t tw, uint32_t th, int rgb565, int makeRoom)
 {
 	if (!pica_init()) return NULL;
@@ -4619,7 +4468,6 @@ void pica_copy_arena(uint32_t* usedKB, uint32_t* peakKB, uint32_t* totalKB)
  * target, as the present pass (the whole EFB) and EFB copies (their source rectangle) do.
  * alpha_one: alpha 1 instead of the EFB's (formats without alpha). */
 static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, float y, float w, float h);
-static unsigned s_quadMask = GPU_WRITE_COLOR; /* the channels draw_efb_quad_ch writes (a packed map's: its own) */
 static void draw_efb_quad(int alpha_one, C3D_Tex* src)
 {
 	draw_efb_quad_ch(alpha_one, src, -1, 0.0f, 0.0f, PICA_EFB_WIDTH, PICA_EFB_HEIGHT);
@@ -4703,7 +4551,7 @@ static void draw_efb_quad_ch(int alpha_one, C3D_Tex* src, int chan, float x, flo
 	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	C3D_DepthTest(false, GPU_ALWAYS, (GPU_WRITEMASK)s_quadMask);
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 	/* The quad over the whole target, whatever the game draws' mapping (a map pass's differs; the
 	 * present's own, onto the top screen, stays). */
@@ -4731,9 +4579,7 @@ void pica_efb_copy_to_ch(PicaTex* dst, int alpha_one, int chan, const float win[
 	/* A draw pass, not a texture copy: it stays in the frame's command list (no CPU wait) and
 	 * can fix alpha, as the GameCube's copy does for EFB formats without alpha. */
 	draw_on(dst->rt);
-	if (dst->chan1) s_quadMask = 1u << (dst->chan1 - 1); /* GPU_WRITE_RED << channel */
 	draw_efb_quad_ch(alpha_one, &s_efbTex, chan, x, y / yscale, w, h / yscale);
-	s_quadMask = GPU_WRITE_COLOR;
 	draw_on(game_rt());
 	{
 		char what[96];
@@ -4911,8 +4757,8 @@ void pica_present(void)
 	s_clear_pending = 1; /* the GameCube clears the EFB as it copies it out */
 }
 
-/* EFB copy readback. The CPU reads some copies back (the goop map: TPollutionLayer reads its
- * R8 copy to tell where the floor is polluted), but copies live in VRAM snapshots. A copy asked
+/* EFB copy readback. The CPU reads some copies back (Bowser's bath's depth, the GX peeks' small
+ * windows: Sirena Beach's sun check), but copies live in VRAM snapshots. A copy asked
  * for here is fetched into linear memory by a GPU transfer queued after its frame's draws
  * (overlapped frames only), and once that frame has finished, converted to the GX tiled layout
  * of a one-byte format (8x4 texel tiles) and written to the copy's destination: two frames
@@ -4931,33 +4777,8 @@ typedef struct {
 	uint16_t tc0, tr0, ncols, nrows;
 	volatile uint32_t* done; /* set to doneVal once written (pica_efb_readback_flag), else NULL */
 	uint32_t doneVal;
-	uint32_t tag; /* pica_efb_readback_tag, 0: none */
-	/* Packed (readback_pack_draw): the texels drawn four to a pixel into pack, an RGBA8 target, its
-	 * pixel X on row Y holding texels pu0 + 4X .. pu0 + 4X + 3 of memory row pv0 + Y, first in
-	 * memory first; fetched instead of the copy texture, a quarter of the bytes. */
-	PicaTex* pack;
-	uint16_t pu0, pv0;
-	/* By tile (readback_tiles_draw): mask, one pixel a tile of pack, non-zero where pack differs
-	 * from its slot's last pack; fetched into mbuf. Converted by tile only if that last pack is the
-	 * one the destination last took in whole (seq follows it). */
-	PicaTex* mask;
-	uint8_t* mbuf;
-	int8_t slot;
-	uint32_t seq;
-	uint8_t full; /* converted whole: the destination's memory was written since its last readback */
-	/* (pica_efb_readback_rect) The part of the copy's source rectangle, in GX EFB pixels, the frame's
-	 * map pass may have changed: the draws after the map's own last copy drawn back (rok), else unknown. */
-	uint8_t rok, nrect;
-	int16_t rlo, rhi; /* the draw-back changes the texels above rlo and below rhi */
-	float rr[16][4];
-	/* (pica_efb_readback_native) Written in the PICA's own L8 layout (8x8 tiles, Morton order, rows
-	 * from the bottom) into dest, an npw x nph texture the GPU samples as it is (#283), not GX's. */
-	uint16_t npw, nph;
 } Readback;
-/* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
- * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
- * the goop drew cleaned (from the copies) while the game, reading memory, still found it there:
- * Mario slipped and the goop still spawned enemies. */
+/* Readbacks a frame: the peeks and a Z copy (the goop maps' were up to ten a frame until #292). */
 #define MAX_READBACK 32
 #define RB_MAX_W 1024 /* GX copies are at most 1024 wide */
 /* Asked for this frame, queued with the frame the GPU runs, arrived (to convert) */
@@ -4993,386 +4814,9 @@ static void rb_buf_free(uint8_t* p)
 	LIN_UNLOCK();
 }
 
-/* Readback packing (#79). The convert's cost on a New 3DS follows the bytes fetched, not the order
- * they are read in (a convert reading the tiles in order was no faster): Pianta Village's
- * 512x512 goop map fetched 512 KB of RGBA8 for one byte a texel, 7.2 ms of the render thread a
- * frame. So the GPU first draws the map's channel four texels to a pixel into a quarter-width
- * target, which is fetched instead. In the target's 8x8 tiles two neighbouring pixels are 8
- * bytes in a row: one row of a GX tile, copied whole. Only readbacks that take the texture's
- * columns one for one (the goop maps' exact copies); the others are fetched as they are. */
-static int rb_u(const Readback* r, int x);
-static int rb_v(const Readback* r, int y);
-static int s_rbPack = 1;
-void pica_set_readback_pack(int on) { s_rbPack = on != 0; }
-/* readback_tiles (#79, on by default). A goop map changes every frame in some stages (Pianta
- * Village's enemies add goop, Delfino Plaza's statue goop is pasted again each frame), but only a
- * little of it: 0.1-1.7% of its 32-byte tiles in Azahar logs. The CPU's share of a readback (the
- * cache invalidate and the convert of the packed texels, Pianta's 5.1 ms a frame on a console)
- * follows the bytes it reads. So the GPU also compares each pack with the map's last one and
- * shrinks the difference to one pixel a pack tile (readback_tiles_draw), the render thread reads
- * that mask first and converts only the tiles it flags: the others already hold the same texels in
- * the game's memory. Exact: the comparison is texel for texel, and a tile is left only when the
- * last pack was converted into memory in whole or by its own flags, with nothing written there
- * since (pica_efb_readback_full). */
-static int s_rbTiles = 1;
-void pica_set_readback_tiles(int on) { s_rbTiles = on != 0; }
-static int s_rbSlot = -1; /* rb_pack_target's slot */
-static int s_rbRectCheck; /* (testing, pica_set_readback_rect_check) */
-/* The next readback's changed rectangle (gx3ds_backend.cpp, at a map pass's copy): with it a map is
- * converted only in the pack tiles the rectangle reaches, and the GPU's comparison (readback_tiles_draw)
- * is left out. ok 0: not known. */
-#define RB_RECTS 16
-static int s_rbRectNextOk, s_rbRectNextN, s_rbRectNextLo, s_rbRectNextHi;
-static float s_rbRectNext[RB_RECTS][4];
-void pica_efb_readback_rect(int ok, const float* rects, int n, int lo, int hi)
-{
-	s_rbRectNextOk = ok;
-	if (n > RB_RECTS) n = RB_RECTS;
-	s_rbRectNextN = ok ? n : 0;
-	if (ok && n) memcpy(s_rbRectNext, rects, sizeof(float) * 4 * (size_t)n);
-	s_rbRectNextLo = lo, s_rbRectNextHi = hi;
-}
-/* Only maps 512 texels wide or more (a pack 128 pixels wide): there the convert is what costs
- * (Pianta Village's 512x512 map, 2.5 ms a frame on a console). On a 256x256 map the comparison's
- * GPU passes and target switches cost about as much as they save, and Delfino Plaza is limited by
- * its GPU: by tile, it took 0.4 ms a frame longer (console A/B, two runs). */
-#define RB_TILES_MIN_PW 128
-/* A new stage's frame (pica_readback_stage_sweep): the second pack targets, masks and scratch are
- * made only 2 s on, once the stage's textures have taken their VRAM (made with its first frames,
- * they kept 272 KB of Pianta Village's textures in FCRAM). */
-static uint32_t s_rbStageFrame;
-static uint32_t s_rbTilesDone, s_rbTilesAll, s_rbTileReads, s_rbWholeReads;
-#define RB_PACKS 16
-static struct {
-	const void* dest;
-	PicaTex* t;
-	uint32_t used; /* s_frameNo */
-	/* By tile (#79): the pack before t (other), drawn as seq - 1; t is drawn as seq; the
-	 * destination holds pack applied (its seq) in whole; mask is t's difference from other. */
-	PicaTex* other;
-	PicaTex* mask;
-	uint32_t seq, otherSeq, applied;
-	/* (pica_efb_readback_rect) The pack tiles holding a texel the map's draw-back changes (above
-	 * actLo, below actHi) in the memory as of pack actSeq: a bit a tile, 128 to a row. */
-	uint32_t actSeq;
-	int16_t actLo, actHi;
-	uint32_t act[128][4];
-} s_rbPacks[RB_PACKS];
-static void rb_slot_free(int i)
-{
-	pica_tex_free(s_rbPacks[i].t);
-	if (s_rbPacks[i].other) pica_tex_free(s_rbPacks[i].other);
-	if (s_rbPacks[i].mask) pica_tex_free(s_rbPacks[i].mask);
-	s_rbPacks[i].t = s_rbPacks[i].other = s_rbPacks[i].mask = NULL;
-	s_rbPacks[i].seq = s_rbPacks[i].otherSeq = s_rbPacks[i].applied = 0;
-}
-static uint32_t pow2_at_least(uint32_t n)
-{
-	uint32_t p = 8;
-	while (p < n) p <<= 1;
-	return p;
-}
-/* A pack target of pw x ph for dest: its own from earlier frames, or a new one (the one unused
- * longest given up, or one unused for a few seconds: another stage's maps). */
-static PicaTex* rb_pack_target(const void* dest, uint32_t pw, uint32_t ph)
-{
-	int slot = -1;
-	for (int i = 0; i < RB_PACKS; i++)
-		if (s_rbPacks[i].t && s_rbPacks[i].used + 300 < s_frameNo) {
-			rb_slot_free(i);
-			s_rbPacks[i].dest = NULL;
-		}
-	for (int i = 0; i < RB_PACKS && slot < 0; i++)
-		if (s_rbPacks[i].dest == dest) slot = i;
-	if (slot >= 0 && s_rbPacks[slot].t &&
-	    (s_rbPacks[slot].t->tex.width != pw || s_rbPacks[slot].t->tex.height != ph))
-		rb_slot_free(slot);
-	if (slot < 0) {
-		for (int i = 0; i < RB_PACKS && slot < 0; i++)
-			if (!s_rbPacks[i].t) slot = i;
-		if (slot < 0) {
-			slot = 0;
-			for (int i = 1; i < RB_PACKS; i++)
-				if (s_rbPacks[i].used < s_rbPacks[slot].used) slot = i;
-			if (s_rbPacks[slot].used == s_frameNo) return NULL; /* all in use this frame */
-			rb_slot_free(slot);
-		}
-	}
-	/* By tile: this pack drawn into the target not drawn last, so the last one stays to compare
-	 * with. Without room for a second target, one as before. */
-	if (s_rbTiles && s_rbPacks[slot].t && s_rbPacks[slot].dest == dest && pw >= (s_rbRectCheck ? 32u : RB_TILES_MIN_PW) && ph >= 64 &&
-	    s_frameNo > s_rbStageFrame + 120) {
-		if (!s_rbPacks[slot].other) s_rbPacks[slot].other = copy_tex_create(pw, ph, 0, 0);
-		if (s_rbPacks[slot].other) {
-			PicaTex* const last = s_rbPacks[slot].t;
-			s_rbPacks[slot].t = s_rbPacks[slot].other;
-			s_rbPacks[slot].other = last;
-			s_rbPacks[slot].otherSeq = s_rbPacks[slot].seq;
-		}
-	}
-	if (!s_rbPacks[slot].t) {
-		s_rbPacks[slot].t = copy_tex_create(pw, ph, 0, 0);
-		if (!s_rbPacks[slot].t) {
-			s_rbPacks[slot].dest = NULL; /* (copy_tex_create logs it, once a size) */
-			return NULL;
-		}
-	}
-	if (s_rbPacks[slot].dest != dest) {
-		s_rbPacks[slot].seq = s_rbPacks[slot].otherSeq = s_rbPacks[slot].applied = 0;
-		if (s_rbPacks[slot].other) {
-			pica_tex_free(s_rbPacks[slot].other);
-			s_rbPacks[slot].other = NULL;
-		}
-	}
-	s_rbPacks[slot].dest = dest;
-	s_rbPacks[slot].used = s_frameNo;
-	s_rbPacks[slot].seq++;
-	s_rbSlot = slot;
-	return s_rbPacks[slot].t;
-}
-/* Draws a readback's texels into its pack target, if it takes the texture's columns one for one.
- * Four quads over the target, one per byte of a pixel (write masks: RGBA8 is stored A, B, G, R,
- * so texel k goes to alpha, blue, green, red), each sampling the map's channel nearest at the
- * texel centres: pixel X of pass k reads column pu0 + 4X + k, row Y reads memory row pv0 + Y (the
- * PICA stores row t = 1 first: memory row v is at t = 1 - (v + 0.5) / th). */
-/* Scratch targets for readback_tiles_draw, shared by size: each is drawn and read within one map's
- * passes, which the GPU runs in order. Given back when unused for a few seconds. */
-#define RB_SCRATCH 8
-static struct { PicaTex* t; uint32_t used; } s_rbScratch[RB_SCRATCH];
-static PicaTex* rb_scratch(uint32_t w, uint32_t h)
-{
-	int free_ = -1;
-	for (int i = 0; i < RB_SCRATCH; i++) {
-		PicaTex* t = s_rbScratch[i].t;
-		if (t && s_rbScratch[i].used + 300 < s_frameNo) {
-			pica_tex_free(t);
-			s_rbScratch[i].t = t = NULL;
-		}
-		if (t && t->tex.width == w && t->tex.height == h) {
-			s_rbScratch[i].used = s_frameNo;
-			return t;
-		}
-		if (!t && free_ < 0) free_ = i;
-	}
-	if (free_ < 0) return NULL;
-	s_rbScratch[free_].t = copy_tex_create(w, h, 0, 0);
-	s_rbScratch[free_].used = s_frameNo;
-	return s_rbScratch[free_].t;
-}
-/* A new stage (gx3ds_backend.cpp, stageSweep): the pack targets, masks and scratch targets not used
- * in this frame (the stages before's), freed now instead of after 300 frames: the new stage loads its textures and
- * copies first (Pianta Village's 512x256 map's copy found no VRAM when Bianco Hills' were kept). */
-void pica_readback_stage_sweep(void)
-{
-	s_rbStageFrame = s_frameNo;
-	for (int i = 0; i < RB_PACKS; i++)
-		if (s_rbPacks[i].t && s_rbPacks[i].used != s_frameNo) {
-			rb_slot_free(i);
-			s_rbPacks[i].dest = NULL;
-		}
-	for (int i = 0; i < RB_SCRATCH; i++)
-		if (s_rbScratch[i].t && s_rbScratch[i].used != s_frameNo) {
-			pica_tex_free(s_rbScratch[i].t);
-			s_rbScratch[i].t = NULL;
-		}
-}
-/* One quad over the whole of dst, units 0 and 1 sampling the whole of a and b (memory row 0 at
- * t = 1, as readback_pack_draw). op 0: a - b, op 1: b - a added to dst (the two make |a - b| a
- * channel), each scaled 64 times so any difference is at least 64; op 2: a filtered, each pixel
- * the mean of a 2x2 block, scaled 4 times so a block with one non-zero texel stays non-zero. */
-static int rb_quad(PicaTex* dst, C3D_Tex* a, C3D_Tex* b, int op, float dy0, float dy1, float sr0, float sr1)
-{
-	PicaVtx* v;
-	uint16_t* idx;
-	const uint32_t keep = s_dropped;
-	const int ok = pica_alloc(4, 6, &v, &idx);
-	s_dropped = keep; /* not a game draw */
-	if (!ok) return 0;
-	/* dst rows dy0..dy1 and source rows sr0..sr1, as fractions of each one's height */
-	const float ya = dy0 * PICA_EFB_HEIGHT, yb = dy1 * PICA_EFB_HEIGHT;
-	const float corners[4][2] = {{0, ya}, {PICA_EFB_WIDTH, ya}, {PICA_EFB_WIDTH, yb}, {0, yb}};
-	for (int i = 0; i < 4; i++) {
-		v[i].x = corners[i][0];
-		v[i].y = corners[i][1];
-		v[i].z = 0.0f;
-		v[i].w = 1.0f;
-		memset(v[i].tc, 0, sizeof v[i].tc);
-		v[i].tc[0][0] = v[i].tc[1][0] = i == 1 || i == 2 ? 1.0f : 0.0f;
-		v[i].tc[0][1] = v[i].tc[1][1] = i >= 2 ? 1.0f - sr1 : 1.0f - sr0;
-		v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
-	}
-	static const uint16_t q[6] = {0, 1, 2, 0, 2, 3};
-	memcpy(idx, q, sizeof q);
-	draw_on(dst->rt);
-	const u32 pa = a->param, pb = b ? b->param : 0;
-	C3D_TexSetFilter(a, op == 2 ? GPU_LINEAR : GPU_NEAREST, op == 2 ? GPU_LINEAR : GPU_NEAREST);
-	C3D_TexSetWrap(a, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-	C3D_TexBind(0, a);
-	if (b) {
-		C3D_TexSetFilter(b, GPU_NEAREST, GPU_NEAREST);
-		C3D_TexSetWrap(b, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-		C3D_TexBind(1, b);
-	}
-	C3D_TexEnv* env = C3D_GetTexEnv(0);
-	C3D_TexEnvInit(env);
-	int next = 1;
-	if (op == 2) {
-		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-		C3D_TexEnvScale(env, C3D_Both, GPU_TEVSCALE_4);
-	} else {
-		C3D_TexEnvSrc(env, C3D_Both, op == 0 ? GPU_TEXTURE0 : GPU_TEXTURE1, op == 0 ? GPU_TEXTURE1 : GPU_TEXTURE0, 0);
-		C3D_TexEnvFunc(env, C3D_Both, GPU_SUBTRACT);
-		C3D_TexEnvScale(env, C3D_Both, GPU_TEVSCALE_4);
-		for (; next < 3; next++) {
-			C3D_TexEnv* e = C3D_GetTexEnv(next);
-			C3D_TexEnvInit(e);
-			C3D_TexEnvSrc(e, C3D_Both, GPU_PREVIOUS, 0, 0);
-			C3D_TexEnvFunc(e, C3D_Both, GPU_REPLACE);
-			C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_4);
-		}
-	}
-	passthrough_from(next);
-	C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-	C3D_CullFace(GPU_CULL_NONE);
-	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	if (op == 1) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ONE);
-	else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-	set_cpu_proj(&s_projQuad);
-	cpu_mode();
-	set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
-	C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, idx);
-	a->param = pa;
-	if (b) b->param = pb;
-	return 1;
-}
-/* readback_tiles: the pack just drawn (slot's t) against the one before it (other), shrunk to one
- * pixel a pack tile into the slot's mask (pw / 8 x ph / 8), in strips of 64 rows so the scratch
- * targets stay small (Pianta Village's 128x512 pack: 32 KB, not 256): |t - other| (scratch d),
- * then three 2x2 means (scratch, scratch, the strip's 8 rows of the mask). */
-#define RB_STRIP 64
-static PicaTex* readback_tiles_draw(int slot)
-{
-	PicaTex* t = s_rbPacks[slot].t;
-	PicaTex* o = s_rbPacks[slot].other;
-	if (!s_rbTiles || !t || !o || !s_rbPacks[slot].otherSeq || s_rbPacks[slot].otherSeq + 1 != s_rbPacks[slot].seq)
-		return NULL;
-	const uint32_t pw = t->tex.width, ph = t->tex.height;
-	if (!s_rbPacks[slot].mask) s_rbPacks[slot].mask = copy_tex_create(pw / 8, ph / 8, 0, 0);
-	PicaTex* m = s_rbPacks[slot].mask;
-	PicaTex* d = rb_scratch(pw, RB_STRIP);
-	PicaTex* h1 = rb_scratch(pw / 2, RB_STRIP / 2);
-	PicaTex* h2 = rb_scratch(pw / 4, RB_STRIP / 4);
-	if (!m || !d || !h1 || !h2) return NULL;
-	const C3D_Mtx* proj = s_cpuProj;
-	int ok = 1;
-	for (uint32_t y = 0; y < ph && ok; y += RB_STRIP) {
-		const float r0 = (float)y / ph, r1 = (float)(y + RB_STRIP) / ph;
-		ok = rb_quad(d, &t->tex, &o->tex, 0, 0, 1, r0, r1) && rb_quad(d, &t->tex, &o->tex, 1, 0, 1, r0, r1) &&
-		     rb_quad(h1, &d->tex, NULL, 2, 0, 1, 0, 1) && rb_quad(h2, &h1->tex, NULL, 2, 0, 1, 0, 1) &&
-		     rb_quad(m, &h2->tex, NULL, 2, r0, r1, 0, 1);
-	}
-	set_cpu_proj(proj);
-	s_last_valid = 0;
-	draw_on(game_rt());
-	gpu_check("readback tiles", NULL, 6, NULL);
-	return ok ? m : NULL;
-}
-
-static void readback_pack_draw(Readback* r)
-{
-	r->pack = NULL;
-	r->mask = NULL;
-	r->slot = -1;
-	r->seq = 0;
-	if (!s_rbPack || r->chan > 3 || r->dw % 8 || r->dw > RB_MAX_W || !s_in_frame || test_skips(SKIP_COPY)) return;
-	const int u0 = rb_u(r, 0);
-	for (int x = 1; x < r->dw; x++)
-		if (rb_u(r, x) != u0 + x) return;
-	const int va = rb_v(r, 0), vb = rb_v(r, r->dh - 1);
-	const int v0 = va < vb ? va : vb, rows = (va < vb ? vb - va : va - vb) + 1;
-	const uint32_t pw = pow2_at_least((uint32_t)r->dw / 4), ph = pow2_at_least((uint32_t)rows);
-	if (ph > 1024) return;
-	s_rbSlot = -1;
-	PicaTex* pk = rb_pack_target(r->dest, pw, ph);
-	if (!pk) return;
-	r->pack = pk;
-	r->slot = (int8_t)s_rbSlot;
-	r->seq = s_rbSlot >= 0 ? s_rbPacks[s_rbSlot].seq : 0;
-	r->pu0 = (uint16_t)u0;
-	r->pv0 = (uint16_t)v0;
-
-	C3D_Tex* src = &r->tex->tex;
-	const u32 param = src->param;
-	C3D_TexSetFilter(src, GPU_NEAREST, GPU_NEAREST);
-	C3D_TexSetWrap(src, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-	draw_on(pk->rt);
-	static const int rgbOp[4] = {GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B, GPU_TEVOP_RGB_SRC_ALPHA};
-	static const int aOp[4] = {GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA};
-	static const unsigned mask[4] = {GPU_WRITE_ALPHA, GPU_WRITE_BLUE, GPU_WRITE_GREEN, GPU_WRITE_RED};
-	const C3D_Mtx* proj = s_cpuProj;
-	const float tw = src->width, th = src->height;
-	for (int k = 0; k < 4; k++) {
-		PicaVtx* v;
-		uint16_t* idx;
-		const uint32_t keep = s_dropped;
-		const int ok = pica_alloc(4, 6, &v, &idx);
-		s_dropped = keep; /* not a game draw */
-		if (!ok) break;
-		/* The quad's corners are pixel edges: column X's centre X + 0.5 samples u0 + 4X + k + 0.5. */
-		const float s0 = ((float)u0 + k - 1.5f) / tw, s1 = ((float)u0 + k - 1.5f + 4.0f * pw) / tw;
-		const float t0 = 1.0f - (float)v0 / th, t1 = 1.0f - ((float)v0 + ph) / th;
-		static const float corners[4][2] = {{0, 0}, {PICA_EFB_WIDTH, 0}, {PICA_EFB_WIDTH, PICA_EFB_HEIGHT},
-		                                    {0, PICA_EFB_HEIGHT}};
-		for (int i = 0; i < 4; i++) {
-			v[i].x = corners[i][0];
-			v[i].y = corners[i][1];
-			v[i].z = 0.0f;
-			v[i].w = 1.0f;
-			memset(v[i].tc, 0, sizeof v[i].tc);
-			v[i].tc[0][0] = i == 1 || i == 2 ? s1 : s0;
-			v[i].tc[0][1] = i >= 2 ? t1 : t0;
-			v[i].rgba[0] = v[i].rgba[1] = v[i].rgba[2] = v[i].rgba[3] = 255;
-		}
-		static const uint16_t q[6] = {0, 1, 2, 0, 2, 3};
-		memcpy(idx, q, sizeof q);
-		C3D_TexEnv* env = C3D_GetTexEnv(0);
-		C3D_TexEnvInit(env);
-		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
-		C3D_TexEnvOpRgb(env, (GPU_TEVOP_RGB)rgbOp[r->chan], 0, 0);
-		C3D_TexEnvOpAlpha(env, (GPU_TEVOP_A)aOp[r->chan], 0, 0);
-		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-		passthrough_from(1);
-		C3D_TexBind(0, src);
-		C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-		C3D_CullFace(GPU_CULL_NONE);
-		C3D_AlphaTest(false, GPU_ALWAYS, 0);
-		C3D_DepthTest(false, GPU_ALWAYS, (GPU_WRITEMASK)mask[k]);
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-		set_cpu_proj(&s_projQuad);
-		cpu_mode();
-		set_buffer(v, sizeof(PicaVtx), 5, 0x43210);
-		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, idx);
-	}
-	set_cpu_proj(proj);
-	src->param = param;
-	s_last_valid = 0;
-	draw_on(game_rt());
-	gpu_check("readback pack", NULL, 6, NULL);
-	if (r->slot >= 0 && (!r->rok || s_rbRectCheck)) r->mask = readback_tiles_draw(r->slot);
-}
-
-static uint16_t s_rbNativeW, s_rbNativeH; /* pica_efb_readback_native, for the next readback */
-void pica_efb_readback_native(int pw, int ph)
-{
-	s_rbNativeW = (uint16_t)pw, s_rbNativeH = (uint16_t)ph;
-}
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h)
 {
-	const uint16_t npw = s_rbNativeW, nph = s_rbNativeH;
-	s_rbNativeW = s_rbNativeH = 0;
 	if (!t || !dest || dw <= 0 || dh <= 0 || w <= 0 || h <= 0 || t->tex.fmt != GPU_RGBA8 || t->ww <= 0 || t->wh <= 0)
 		return;
 	if (!s_ovl) {
@@ -5394,8 +4838,7 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->dw = (uint16_t)dw;
 	r->dh = (uint16_t)dh;
 	r->tilesPerRow = (uint16_t)tilesPerRow;
-	/* A packed map's value is in its channel only (every channel held it, so luminance too). */
-	r->chan = (uint8_t)(t->chan1 && chan <= 4 ? t->chan1 - 1 : chan);
+	r->chan = (uint8_t)chan;
 	r->tw = t->tex.width;
 	r->th = t->tex.height;
 	r->x = x;
@@ -5409,176 +4852,6 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	r->buf = NULL;
 	r->done = NULL;
 	r->doneVal = 0;
-	r->tag = 0;
-	r->mbuf = NULL;
-	r->full = 0;
-	r->rok = (uint8_t)s_rbRectNextOk;
-	r->nrect = (uint8_t)s_rbRectNextN;
-	r->rlo = (int16_t)s_rbRectNextLo, r->rhi = (int16_t)s_rbRectNextHi;
-	if (r->nrect) memcpy(r->rr, s_rbRectNext, sizeof(float) * 4 * r->nrect);
-	s_rbRectNextOk = 0;
-	r->npw = npw, r->nph = nph;
-	if (npw) { /* (fetched whole and converted straight: no pack, no tiles) */
-		r->pack = NULL, r->mask = NULL, r->slot = -1, r->seq = 0, r->rok = 0;
-		return;
-	}
-	readback_pack_draw(r);
-}
-/* The destination's memory was written since its last readback (the stage set it up again): this
- * one converted whole. */
-void pica_efb_readback_full(const void* dest)
-{
-	for (int i = 0; i < s_nrbCur; i++)
-		if (s_rbCur[i].dest == (const uint8_t*)dest) s_rbCur[i].full = 1;
-}
-
-/* What each map's readbacks wrote, as a hash: a goop map drawn from its own last copy with the
- * same draws as the frame before, and copied out the same as the frame before, is the same every
- * frame those draws stay the same (gx3ds_backend.cpp, mapSame). */
-#define RB_SAME_MAX 32
-typedef struct {
-	const uint8_t* dest;
-	uint64_t hash;
-	uint32_t tag;
-	int same;
-} RbSame;
-static RbSame s_rbSame[RB_SAME_MAX];
-static int s_nrbSame;
-/* Each readback destination's change number: moved once a readback has been written into it, for
- * what the GX thread works out from that memory and keeps while it stays (the goop counters). The
- * memory changes otherwise only when the game sets it up, at a stage's start. */
-/* Each also keeps a count of its memory's byte values (hist), kept up to date as readbacks change
- * bytes (rb_put8): the goop counters take it rather than counting a map again whenever a few of
- * its texels changed (Pianta Village's 512x512 map: ~2.4 ms of the GX thread a frame, every frame,
- * as its enemies goop the ground). Counted from the memory itself when first read back, after a
- * new stage (the game sets the maps up then) and every RB_HIST_RECOUNT readbacks (anything the
- * game wrote into it itself is then counted). hseq is odd while it changes. */
-#define RB_GEN_MAX 32
-#define RB_HIST_RECOUNT 120
-static struct {
-	const uint8_t* dest;
-	uint32_t bytes;
-	volatile uint32_t gen;
-	volatile uint32_t hseq;
-	uint32_t hstage, hreads;
-	uint8_t hvalid;
-	uint32_t hist[256];
-} s_rbGen[RB_GEN_MAX];
-static uint32_t s_rbGenNext = 1, s_rbGenSlot;
-static volatile uint32_t s_rbHistStage = 1;
-static uint32_t* s_rbHist; /* the histogram the readback being converted keeps up to date, or NULL */
-static uint32_t s_rbHistScans;
-void pica_readback_new_stage(void) { s_rbHistStage++; }
-static int rb_slot(const uint8_t* dest, uint32_t bytes)
-{
-	for (int i = 0; i < RB_GEN_MAX; i++)
-		if (s_rbGen[i].dest == dest && s_rbGen[i].bytes == bytes) return i;
-	const int i = (int)(s_rbGenSlot++ % RB_GEN_MAX);
-	s_rbGen[i].hseq++;
-	s_rbGen[i].gen = 0;
-	__dmb();
-	s_rbGen[i].dest = dest;
-	s_rbGen[i].bytes = bytes;
-	s_rbGen[i].hvalid = 0;
-	__dmb();
-	s_rbGen[i].hseq++;
-	return i;
-}
-static void rb_written(const uint8_t* dest, uint32_t bytes)
-{
-	__dmb(); /* its texels before its number */
-	const int i = rb_slot(dest, bytes);
-	s_rbGen[i].gen = s_rbGenNext++;
-}
-int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256])
-{
-	for (int i = 0; i < RB_GEN_MAX; i++) {
-		if (s_rbGen[i].dest != (const uint8_t*)p || s_rbGen[i].bytes != bytes) continue;
-		const uint32_t s1 = s_rbGen[i].hseq;
-		__dmb();
-		if ((s1 & 1) || !s_rbGen[i].hvalid || s_rbGen[i].hstage != s_rbHistStage || s_rbGen[i].gen != gen ||
-		    s_rbGen[i].dest != (const uint8_t*)p)
-			return 0;
-		memcpy(out, s_rbGen[i].hist, sizeof s_rbGen[i].hist);
-		__dmb();
-		if (s_rbGen[i].hseq != s1) return 0;
-		uint32_t sum = 0;
-		for (int v = 0; v < 256; v++) sum += out[v];
-		return sum == bytes;
-	}
-	return 0;
-}
-/* The newest number of a readback written into any part of [p, p + bytes) (they only grow). */
-uint32_t pica_readback_gen(const void* p, uint32_t bytes)
-{
-	const uint8_t* lo = (const uint8_t*)p;
-	uint32_t g = 0;
-	for (int i = 0; i < RB_GEN_MAX; i++) {
-		const uint32_t gi = s_rbGen[i].gen;
-		__dmb();
-		const uint8_t* d = s_rbGen[i].dest;
-		if (d && d < lo + bytes && lo < d + s_rbGen[i].bytes && gi > g) g = gi;
-	}
-	return g;
-}
-
-void pica_efb_readback_tag(const void* dest, uint32_t tag)
-{
-	for (int i = 0; i < s_nrbCur; i++)
-		if (s_rbCur[i].dest == (const uint8_t*)dest) s_rbCur[i].tag = tag;
-}
-int pica_efb_readback_same(const void* dest, uint32_t* tag)
-{
-	for (int i = 0; i < s_nrbSame; i++)
-		if (s_rbSame[i].dest == (const uint8_t*)dest) {
-			*tag = s_rbSame[i].tag;
-			return s_rbSame[i].same;
-		}
-	return 0;
-}
-/* As rb_same_note, with the answer known from the tile mask: no tile flagged, the same as the last. */
-static void rb_same_known(const Readback* r, int same)
-{
-	static uint64_t s_unique = 0x9E3779B97F4A7C15ull;
-	RbSame* e = NULL;
-	for (int i = 0; i < s_nrbSame && !e; i++)
-		if (s_rbSame[i].dest == r->dest) e = &s_rbSame[i];
-	if (!e) {
-		if (s_nrbSame >= RB_SAME_MAX) return;
-		e = &s_rbSame[s_nrbSame++];
-		e->dest = r->dest;
-		e->tag = 0;
-		e->same = 0;
-		same = 0;
-	}
-	e->same = same && e->tag && e->tag + 1 == r->tag;
-	if (!same) e->hash = s_unique++; /* a later hashed readback never matches it */
-	e->tag = r->tag;
-}
-static void rb_same_note(const Readback* r, uint32_t bytes)
-{
-	/* 64-bit FNV-1a over words (the bytes are whole 32-byte tiles) */
-	uint64_t h = 14695981039346656037ull;
-	const uint32_t* w = (const uint32_t*)r->dest;
-	for (uint32_t k = 0; k < bytes / 4; k++) h = (h ^ w[k]) * 1099511628211ull;
-	RbSame* e = NULL;
-	for (int i = 0; i < s_nrbSame && !e; i++)
-		if (s_rbSame[i].dest == r->dest) e = &s_rbSame[i];
-	if (!e) {
-		if (s_nrbSame < RB_SAME_MAX) e = &s_rbSame[s_nrbSame++];
-		else { /* the oldest tag gives way */
-			e = &s_rbSame[0];
-			for (int i = 1; i < s_nrbSame; i++)
-				if (s_rbSame[i].tag < e->tag) e = &s_rbSame[i];
-		}
-		e->dest = r->dest;
-		e->tag = 0;
-		e->same = 0;
-		e->hash = ~h;
-	}
-	e->same = e->tag && e->tag + 1 == r->tag && e->hash == h;
-	e->hash = h;
-	e->tag = r->tag;
 }
 void pica_efb_readback_flag(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y,
                             float w, float h, volatile uint32_t* done, uint32_t doneVal)
@@ -5657,20 +4930,8 @@ static void readback_queue(void)
 	for (int i = 0; i < s_nrbCur; i++) {
 		Readback* r = &s_rbCur[i];
 		const uint8_t* tex = (const uint8_t*)r->tex->tex.data;
-		uint32_t texRow = (uint32_t)r->tw * 32;
-		if (r->pack && !r->pack->dead) {
-			/* The pack target's tiles the destination reads: from the first, dw / 4 pixels across. */
-			tex = (const uint8_t*)r->pack->tex.data;
-			texRow = (uint32_t)r->pack->tex.width * 32;
-			const int va = rb_v(r, 0), vb = rb_v(r, r->dh - 1);
-			const int rows = (va < vb ? vb - va : va - vb) + 1;
-			r->tc0 = r->tr0 = 0;
-			r->ncols = (uint16_t)((r->dw / 4 + 7) / 8);
-			r->nrows = (uint16_t)((rows + 7) / 8);
-		} else {
-			r->pack = NULL;
-			readback_region(r);
-		}
+		const uint32_t texRow = (uint32_t)r->tw * 32;
+		readback_region(r);
 		const uint32_t width = (uint32_t)r->ncols * 256;
 		const uint32_t size = width * r->nrows;
 		r->buf = rb_buf_alloc(size);
@@ -5683,265 +4944,18 @@ static void readback_queue(void)
 		const uint8_t* src = tex + r->tr0 * texRow + r->tc0 * 256u;
 		GX_TextureCopy((u32*)src, GX_BUFFER_DIM(width >> 4, (texRow - width) >> 4), (u32*)r->buf,
 		               GX_BUFFER_DIM(width >> 4, 0), size, 8);
-		r->mbuf = NULL;
-		if (r->pack && r->mask && !r->mask->dead && !r->full) {
-			const uint32_t mb = r->mask->tex.size;
-			LIN_LOCK();
-			r->mbuf = (uint8_t*)linearAlloc(mb);
-			LIN_UNLOCK();
-			if (r->mbuf) {
-				if (!s_heapFlush) cache_invalidate(r->mbuf, mb);
-				GX_TextureCopy((u32*)r->mask->tex.data, GX_BUFFER_DIM(mb >> 4, 0), (u32*)r->mbuf,
-				               GX_BUFFER_DIM(mb >> 4, 0), mb, 8);
-			}
-		}
 	}
 	memcpy(s_rbRun, s_rbCur, sizeof(Readback) * (size_t)s_nrbCur);
 	s_nrbRun = s_nrbCur;
 	s_nrbCur = 0;
 }
 
-/* A one-byte GX texture (8x4 tiles) as a PGM image, for looking at what the readback writes.
- * Off unless asked for (pica_set_readback_dumps): each file cost about a second of SD writes. */
-static int s_rbDumps, s_rbDumpAll;
-void pica_set_readback_dumps(int on) { s_rbDumps = on; }
-/* Each map's next readback written as goop-<its address>.pgm (autorun.txt goop_dump_at). */
-void pica_request_goop_dumps(void) { s_rbDumpAll = 1; }
-static void rb_dump(const char* tag, const Readback* r)
-{
-	if (!s_rbDumps && !s_rbDumpAll) return;
-	char path[64];
-	snprintf(path, sizeof path, "sdmc:/sms/goop-%s.pgm", tag);
-	FILE* f = fopen(path, "wb");
-	if (!f) return;
-	fprintf(f, "P5 %u %u 255\n", r->dw, r->dh);
-	for (int y = 0; y < r->dh; y++)
-		for (int x = 0; x < r->dw; x++)
-			fputc(r->dest[((uint32_t)(y >> 2) * r->tilesPerRow + (x >> 3)) * 32 + (y & 3) * 8 + (x & 7)], f);
-	fclose(f);
-	fprintf(stderr, "[pica] goop map written to %s\n", path);
-}
-
 /* Each destination column's byte within a row of the copy texture's 8x8 tiles (readback_rows). */
 static uint32_t s_rbCol[RB_MAX_W];
 
-/* A packed readback (readback_pack_draw) into the game's memory: destination row y's eight texels
- * from column 8g are pack pixels 2g and 2g + 1 of its row, 8 bytes in a row in the target's tiles. */
-/* Whether a readback changed its destination's bytes: each converter stores through rb_put8, which
- * notes a difference from what was there. A readback that wrote the same bytes back (a goop map
- * the game drew again as it was, a tile readback with no tile flagged) leaves the destination's
- * change number as it was, so what the GX thread worked out from that memory stays (the goop
- * counters' histograms: Pianta Village's 512x512 map was counted again every frame). */
-static uint64_t s_rbDiff;
-static inline void rb_put8(uint8_t* d, const void* src)
-{
-	uint64_t a, b;
-	memcpy(&a, src, 8);
-	memcpy(&b, d, 8);
-	const uint64_t x = a ^ b;
-	s_rbDiff |= x;
-	if (x && s_rbHist)
-		for (int k = 0; k < 64; k += 8)
-			if ((uint8_t)(x >> k)) {
-				s_rbHist[(uint8_t)(b >> k)]--;
-				s_rbHist[(uint8_t)(a >> k)]++;
-			}
-	memcpy(d, &a, 8);
-}
-static inline void rb_put1(uint8_t* d, uint8_t v)
-{
-	const uint8_t old = *d;
-	s_rbDiff |= (uint8_t)(old ^ v);
-	if (old != v && s_rbHist) {
-		s_rbHist[old]--;
-		s_rbHist[v]++;
-	}
-	*d = v;
-}
-
-static void readback_rows_packed(const Readback* r)
-{
-	const uint32_t tileRow = (uint32_t)r->tilesPerRow * 32, rowBytes = (uint32_t)r->ncols * 256;
-	const int groups = r->dw / 8;
-	uint32_t col[RB_MAX_W / 8];
-	for (int g = 0; g < groups; g++) {
-		const uint32_t px = (uint32_t)g * 2, xx = px & 7;
-		col[g] = (px >> 3) * 256 + ((xx & 2) << 1 | (xx & 4) << 2) * 4;
-	}
-	for (int y = 0; y < r->dh; y++) {
-		const uint32_t Y = (uint32_t)(rb_v(r, y) - r->pv0), yy = Y & 7;
-		const uint8_t* prow = r->buf + (Y >> 3) * rowBytes + ((yy & 1) << 1 | (yy & 2) << 2 | (yy & 4) << 3) * 4;
-		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (int g = 0; g < groups; g++) rb_put8(drow + g * 32, prow + col[g]);
-	}
-}
-
-/* readback_tiles: a packed readback converted only where its mask flags the pack tile (8x8 pack
- * pixels: 32 texels across, 8 rows). Returns the tiles flagged, or -1 when it can't be used (the
- * destination doesn't hold the slot's last pack) or more than half the tiles changed: then
- * converted whole. */
-void pica_set_readback_rect_check(int on) { s_rbRectCheck = on != 0; }
-static uint32_t s_rbRectMiss, s_rbRectTiles, s_rbRectReads, s_rbRectChecked, s_rbMaskTiles;
-/* Sets slot sl's bits (act) from the destination's memory: the tiles holding a texel above r->rlo and
- * below r->rhi, the ones the map's draw-back changes with nothing drawn there. only: just those
- * tiles (the ones just converted), else all, the bits then taken as of the memory's pack. */
-static void rb_active_scan(const Readback* r, int sl, uint8_t (*only)[128])
-{
-	const uint32_t nc = r->ncols, nr = r->nrows, tileRow = (uint32_t)r->tilesPerRow * 32;
-	const int groups = r->dw / 8;
-	const uint32_t lo = (uint32_t)(r->rlo + 1), span = (uint32_t)(r->rhi - r->rlo - 1);
-	uint32_t (*act)[4] = s_rbPacks[sl].act;
-	if (!only) memset(act, 0, sizeof s_rbPacks[sl].act);
-	else
-		for (uint32_t ty = 0; ty < nr; ty++)
-			for (uint32_t tx = 0; tx < nc; tx++)
-				if (only[ty][tx]) act[ty][tx >> 5] &= ~(1u << (tx & 31));
-	for (int y = 0; y < r->dh; y++) {
-		const uint32_t ty = (uint32_t)(rb_v(r, y) - r->pv0) >> 3;
-		if (ty >= nr) continue;
-		const uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (uint32_t tx = 0; tx < nc; tx++) {
-			if (only ? !only[ty][tx] : (act[ty][tx >> 5] >> (tx & 31) & 1)) continue;
-			for (int g = (int)tx * 4; g < (int)tx * 4 + 4 && g < groups; g++) {
-				const uint8_t* b = drow + g * 32;
-				int hit = 0;
-				for (int k = 0; k < 8; k++) hit |= (uint32_t)b[k] - lo < span;
-				if (hit) {
-					act[ty][tx >> 5] |= 1u << (tx & 31);
-					break;
-				}
-			}
-		}
-	}
-	if (!only) {
-		s_rbPacks[sl].actSeq = s_rbPacks[sl].applied;
-		s_rbPacks[sl].actLo = r->rlo, s_rbPacks[sl].actHi = r->rhi;
-	}
-}
-static int readback_rows_tiles(const Readback* r)
-{
-	if (r->slot < 0 || r->full || (!r->mbuf && !r->rok)) return -1;
-	const int sl = r->slot;
-	if (s_rbPacks[sl].dest != r->dest || !s_rbPacks[sl].applied || s_rbPacks[sl].applied + 1 != r->seq) return -1;
-	const PicaTex* m = s_rbPacks[sl].mask;
-	const int useMask = r->mbuf && m && m == r->mask;
-	if (!useMask && !r->rok) return -1;
-	const uint32_t nc = r->ncols, nr = r->nrows;
-	if (nc > 128 || nr > 128) return -1;
-	if (useMask && (nc > m->tex.width || nr > m->tex.height)) return -1;
-	static uint8_t flag[128][128];
-	static uint8_t rowAny[128];
-	static uint8_t rflag[128][128];
-	int n = 0;
-	if (r->rok) {
-		/* The rectangles' pack tiles: tile (tx, ty) holds the map's columns 32tx .. 32tx + 31 (its
-		 * groups 4tx .. 4tx + 3) on the rows whose pack row Y has Y >> 3 == ty. */
-		memset(rflag, 0, sizeof rflag);
-		const float sx = r->dw / r->w, sy = r->dh / r->h;
-		for (int k = 0; k < r->nrect; k++) {
-			const float* q = r->rr[k];
-			int dx0 = (int)floorf((q[0] - r->x) * sx), dx1 = (int)ceilf((q[2] - r->x) * sx);
-			int dy0 = (int)floorf((q[1] - r->y) * sy), dy1 = (int)ceilf((q[3] - r->y) * sy);
-			if (dx0 < 0) dx0 = 0;
-			if (dy0 < 0) dy0 = 0;
-			if (dx1 > r->dw) dx1 = r->dw;
-			if (dy1 > r->dh) dy1 = r->dh;
-			if (dx1 <= dx0 || dy1 <= dy0) continue;
-			const uint32_t tx0 = (uint32_t)dx0 / 32, tx1 = (uint32_t)(dx1 - 1) / 32;
-			for (int y = dy0; y < dy1; y++) {
-				const uint32_t ty = (uint32_t)(rb_v(r, y) - r->pv0) >> 3;
-				if (ty >= nr) continue;
-				for (uint32_t tx = tx0; tx <= tx1 && tx < nc; tx++) rflag[ty][tx] = 1;
-			}
-		}
-		/* and the tiles the draw-back changes by itself (fading goop): known from the memory, which
-		 * holds the pack before this one */
-		if (r->rhi > r->rlo + 1) {
-			if (s_rbPacks[sl].actSeq != s_rbPacks[sl].applied || s_rbPacks[sl].actLo != r->rlo || s_rbPacks[sl].actHi != r->rhi)
-				rb_active_scan(r, sl, NULL);
-			for (uint32_t ty = 0; ty < nr; ty++)
-				for (uint32_t tx = 0; tx < nc; tx++)
-					if (s_rbPacks[sl].act[ty][tx >> 5] >> (tx & 31) & 1) rflag[ty][tx] = 1;
-		}
-	}
-	if (!useMask) {
-		for (uint32_t ty = 0; ty < nr; ty++) {
-			rowAny[ty] = 0;
-			for (uint32_t tx = 0; tx < nc; tx++) {
-				flag[ty][tx] = rflag[ty][tx];
-				rowAny[ty] |= rflag[ty][tx];
-				n += rflag[ty][tx];
-			}
-		}
-		s_rbRectReads++;
-		s_rbRectTiles += (uint32_t)n;
-		goto flagged;
-	}
-	const uint32_t mw = m->tex.width, mb = m->tex.size;
-	cache_invalidate(r->mbuf, mb);
-	for (uint32_t ty = 0; ty < nr; ty++) {
-		rowAny[ty] = 0;
-		const uint32_t yy = ty & 7, yb = (yy & 1) << 1 | (yy & 2) << 2 | (yy & 4) << 3;
-		for (uint32_t tx = 0; tx < nc; tx++) {
-			const uint32_t xx = tx & 7, xb = (xx & 1) | (xx & 2) << 1 | (xx & 4) << 2;
-			const uint8_t* px = r->mbuf + ((ty >> 3) * (mw >> 3) + (tx >> 3)) * 256 + (xb | yb) * 4;
-			const uint8_t f = (px[0] | px[1] | px[2] | px[3]) != 0;
-			flag[ty][tx] = f;
-			rowAny[ty] |= f;
-			n += f;
-			if (r->rok) { /* (readback_rect_check) a changed tile the rectangle missed */
-				s_rbMaskTiles += f;
-				if (f && !rflag[ty][tx]) {
-					s_rbRectMiss++;
-				}
-			}
-		}
-	}
-	if (r->rok) s_rbRectChecked++;
-flagged:
-	/* Most of the map changed (a boss splitting into goop-making enemies): converted whole, in
-	 * one pass over the rows, instead of tile by tile. */
-	if ((uint32_t)n * 2 > nc * nr) return -1;
-	const uint32_t rowBytes = nc * 256;
-	/* Only the flagged tiles' cache lines dropped, unless there are many: a call a tile row, from its
-	 * first flagged tile to its last (each call is a kernel call; one a tile cost more than the
-	 * bytes it spared). */
-	if ((uint32_t)n * 8 > nc * nr) cache_invalidate(r->buf, rowBytes * nr);
-	else
-		for (uint32_t ty = 0; ty < nr; ty++) {
-			if (!rowAny[ty]) continue;
-			uint32_t a = 0, b = nc - 1;
-			while (!flag[ty][a]) a++;
-			while (!flag[ty][b]) b--;
-			cache_invalidate(r->buf + ty * rowBytes + a * 256, (b - a + 1) * 256);
-		}
-	if (!n) {
-		if (r->rok) s_rbPacks[sl].actSeq = r->seq; /* (memory unchanged: the bits still hold) */
-		return 0;
-	}
-	const uint32_t tileRow = (uint32_t)r->tilesPerRow * 32;
-	const int groups = r->dw / 8;
-	for (int y = 0; y < r->dh; y++) {
-		const uint32_t Y = (uint32_t)(rb_v(r, y) - r->pv0), ty = Y >> 3, yy = Y & 7;
-		if (ty >= nr || !rowAny[ty]) continue;
-		const uint8_t* prow = r->buf + ty * rowBytes + ((yy & 1) << 1 | (yy & 2) << 2 | (yy & 4) << 3) * 4;
-		uint8_t* drow = r->dest + (uint32_t)(y >> 2) * tileRow + (uint32_t)(y & 3) * 8;
-		for (uint32_t tx = 0; tx < nc; tx++) {
-			if (!flag[ty][tx]) continue;
-			/* groups 4tx .. 4tx + 3: pack pixels 8tx .. 8tx + 7 */
-			for (int g = (int)tx * 4; g < (int)tx * 4 + 4 && g < groups; g++) {
-				const uint32_t px = (uint32_t)g * 2, xx = px & 7;
-				rb_put8(drow + g * 32, prow + tx * 256 + ((xx & 2) << 1 | (xx & 4) << 2) * 4);
-			}
-		}
-	}
-	if (r->rok && r->rhi > r->rlo + 1 && s_rbPacks[sl].actSeq == s_rbPacks[sl].applied && s_rbPacks[sl].actLo == r->rlo &&
-	    s_rbPacks[sl].actHi == r->rhi) {
-		rb_active_scan(r, sl, flag);
-		s_rbPacks[sl].actSeq = r->seq;
-	}
-	return n;
-}
+/* The converters' stores: 8 bytes at once, or one. */
+static inline void rb_put8(uint8_t* d, const void* src) { memcpy(d, src, 8); }
+static inline void rb_put1(uint8_t* d, uint8_t v) { *d = v; }
 
 /* Writes a readback's texels into the game's memory, in GX's one-byte tiled layout (8x4 texels
  * a 32-byte tile). The texture holds its EFB window with the top row at t = 1, which the PICA
@@ -5999,38 +5013,6 @@ static void readback_rows(const Readback* r)
 	}
 }
 
-/* A readback into a native map (pica_efb_readback_native): the copy's texels written where the PICA
- * samples them, texel (x, y) at tile ((nph-1-y)/8, x/8), Morton order inside the tile. */
-static void readback_rows_native(const Readback* r)
-{
-	static const int byteOf[4] = {3, 2, 1, 0};
-	const int lum = r->chan > 3;
-	const int dw = r->dw < r->npw ? r->dw : r->npw, dh = r->dh < r->nph ? r->dh : r->nph, tw = r->tw, th = r->th;
-	const uint32_t rowBytes = (uint32_t)r->ncols * 256, tilesX = r->npw >> 3;
-	const uint32_t chanByte = lum ? 0 : (uint32_t)byteOf[r->chan];
-	const float sx = r->w / r->dw, sy = r->h / r->dh;
-	const float ku = tw / r->ww, kv = th / r->wh;
-	for (int x = 0; x < dw && x < RB_MAX_W; x++) {
-		int u = (int)((r->x + (x + 0.5f) * sx - r->wx) * ku);
-		u = u < 0 ? 0 : u > tw - 1 ? tw - 1 : u;
-		const int ux = u & 7;
-		s_rbCol[x] = ((uint32_t)((u >> 3) - r->tc0) * 64 + (uint32_t)((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2)) * 4 + chanByte;
-	}
-	for (int y = 0; y < dh; y++) {
-		int v = (int)((r->y + (y + 0.5f) * sy - r->wy) * kv);
-		v = v < 0 ? 0 : v > th - 1 ? th - 1 : v;
-		const int vy = v & 7;
-		const uint8_t* trow = r->buf + (uint32_t)((v >> 3) - r->tr0) * rowBytes + (uint32_t)((vy & 1) << 1 | (vy & 2) << 2 | (vy & 4) << 3) * 4;
-		const uint32_t ry = (uint32_t)(r->nph - 1 - y), ty = ry & 7;
-		uint8_t* drow = r->dest + (ry >> 3) * tilesX * 64 + ((ty & 1) << 1 | (ty & 2) << 2 | (ty & 4) << 3);
-		for (int x = 0; x < dw && x < RB_MAX_W; x++) {
-			const uint8_t* px = trow + s_rbCol[x];
-			const uint8_t val = lum ? (uint8_t)((px[3] * 77 + px[2] * 150 + px[1] * 29) >> 8) : *px;
-			drow[(uint32_t)(x >> 3) * 64 + ((x & 1) | (x & 2) << 1 | (x & 4) << 2)] = val;
-		}
-	}
-}
-
 /* A depth copy's readback (chan 6) as GX's Z24X8: 4x4 texel tiles of 64 bytes, the first 32 the
  * texels' X and depth's high byte, the next 32 its middle and low bytes. The copy texture's texels
  * hold the depth buffer's bytes as they were (low, middle, high, stencil). */
@@ -6078,130 +5060,19 @@ static void readback_finish(void)
 {
 	for (int i = 0; i < s_nrbArrived; i++) {
 		Readback* r = &s_rbArrived[i];
-		if (!r->buf) {
-			if (r->mbuf) {
-				LIN_LOCK();
-				linearFree(r->mbuf);
-				LIN_UNLOCK();
-				r->mbuf = NULL;
-			}
-			continue;
-		}
+		if (!r->buf) continue;
 		end_mark(PICA_END_RB_CONVERT);
-		if (r->npw) { /* a native map (#283): the GPU samples dest itself */
-			if (r->mbuf) {
-				LIN_LOCK();
-				linearFree(r->mbuf);
-				LIN_UNLOCK();
-				r->mbuf = NULL;
-			}
-			cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
-			readback_rows_native(r);
-			cache_flush(r->dest, (uint32_t)r->npw * r->nph);
-			s_texGen++; /* (the texture cache emptied at the next bind) */
-			if (r->done) {
-				__dmb();
-				*r->done = r->doneVal;
-			}
-			rb_buf_free(r->buf);
-			r->buf = NULL;
-			s_rbDone++;
-			continue;
-		}
-		int tiles = -1;
-		s_rbDiff = 0;
-		/* Its destination's histogram, counted again here when it has to be (rb_slot). */
-		int hs = -1;
-		if (r->chan < 6 && !r->done) {
-			const uint32_t hb = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
-			hs = rb_slot(r->dest, hb);
-			s_rbGen[hs].hseq++;
-			__dmb();
-			if (!s_rbGen[hs].hvalid || s_rbGen[hs].hstage != s_rbHistStage || ++s_rbGen[hs].hreads >= RB_HIST_RECOUNT) {
-				uint32_t* h = s_rbGen[hs].hist;
-				memset(h, 0, sizeof s_rbGen[hs].hist);
-				for (uint32_t k = 0; k < hb; k++) h[r->dest[k]]++;
-				s_rbGen[hs].hvalid = 1;
-				s_rbGen[hs].hstage = s_rbHistStage;
-				s_rbGen[hs].hreads = 0;
-				s_rbHistScans++;
-			}
-			s_rbHist = s_rbGen[hs].hist;
-		}
-		if (r->pack && r->chan < 6) tiles = readback_rows_tiles(r);
-		if (r->mbuf) {
-			LIN_LOCK();
-			linearFree(r->mbuf);
-			LIN_UNLOCK();
-			r->mbuf = NULL;
-		}
-		if (tiles < 0) cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
+		cache_invalidate(r->buf, (uint32_t)r->ncols * 256 * r->nrows);
 		end_mark(PICA_END_RB_INVAL);
-		if (r->chan == 6) {  /* a depth copy */
+		if (r->chan == 6) { /* a depth copy */
 			readback_rows_z24(r);
-			goto published;
-		}
-		if (r->chan == 7) {
+		} else if (r->chan == 7) {
 			RbRawHdr h = {RB_RAW_MAGIC, r->dw, r->dh, r->tw, r->th, r->tc0, r->tr0, r->ncols, 0,
 			              r->x, r->y, r->w, r->h, r->wx, r->wy, r->ww, r->wh};
 			memcpy(r->dest + sizeof h, r->buf, (uint32_t)r->ncols * 256 * r->nrows);
 			memcpy(r->dest, &h, sizeof h);
-		published:
-			if (r->done) {
-				__dmb();
-				*r->done = r->doneVal;
-			}
-			rb_buf_free(r->buf);
-			r->buf = NULL;
-			s_rbDone++;
-			continue;
-		}
-		const uint32_t bytes = (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32;
-		uint32_t before = 0, after = 0, maxv = 0;
-		const int logIt = s_rbDone % 150 == 0 && !r->done; /* (not the GX peeks' small windows) */
-		if (logIt)
-			for (uint32_t k = 0; k < bytes; k++) before += r->dest[k] > 100;
-		if (s_rbDone == 0 && !r->pack) rb_dump("cpu", r);
-		if (tiles >= 0) {
-			s_rbTileReads++;
-			s_rbTilesDone += (uint32_t)tiles;
-			s_rbTilesAll += (uint32_t)r->ncols * r->nrows;
-		} else if (r->pack) {
-			readback_rows_packed(r);
-			s_rbWholeReads++;
 		} else {
 			readback_rows(r);
-		}
-		/* The destination now holds this pack (by tile: its flags brought it from the last one). */
-		for (int k = 0; k < RB_PACKS; k++)
-			if (s_rbPacks[k].dest == r->dest) s_rbPacks[k].applied = r->pack && r->slot == k ? r->seq : 0;
-		if (s_rbDiff) rb_written(r->dest, (uint32_t)((r->dh + 3) / 4) * r->tilesPerRow * 32);
-		if (hs >= 0) {
-			s_rbHist = NULL;
-			__dmb();
-			s_rbGen[hs].hseq++;
-		}
-		if (r->tag) {
-			if (tiles >= 0) rb_same_known(r, tiles == 0);
-			else rb_same_note(r, bytes);
-		}
-		if (s_rbDumpAll) {
-			char tag[16];
-			snprintf(tag, sizeof tag, "%08lx", (unsigned long)(uintptr_t)r->dest);
-			rb_dump(tag, r);
-		} else if (s_rbDumps && (s_rbDone == 0 || s_rbDone == 1 || s_rbDone == 30 || s_rbDone == 300)) {
-			char tag[16];
-			snprintf(tag, sizeof tag, "gpu%u", (unsigned)s_rbDone);
-			rb_dump(tag, r);
-		}
-		if (logIt) {
-			for (uint32_t k = 0; k < bytes; k++) {
-				after += r->dest[k] > 100;
-				if (r->dest[k] > maxv) maxv = r->dest[k];
-			}
-			fprintf(stderr, "[pica] readback %u: %p %ux%u chan %u, texels over 100: %lu before, %lu after (max %lu)\n",
-			        (unsigned)s_rbDone, (void*)r->dest, r->dw, r->dh, r->chan, (unsigned long)before,
-			        (unsigned long)after, (unsigned long)maxv);
 		}
 		if (r->done) {
 			__dmb();
@@ -6211,22 +5082,7 @@ static void readback_finish(void)
 		r->buf = NULL;
 		s_rbDone++;
 	}
-	if (s_nrbArrived) s_rbDumpAll = 0;
 	s_nrbArrived = 0;
-	if (s_rbTileReads + s_rbWholeReads >= (s_rbRectCheck ? 300u : 1800u)) {
-		fprintf(stderr, "[pica] goop readbacks by the draws' rectangle: %lu (%lu tiles converted)%s", (unsigned long)s_rbRectReads,
-		        (unsigned long)s_rbRectTiles, s_rbRectCheck ? "" : "\n");
-		if (s_rbRectCheck)
-			fprintf(stderr, "; checked against the GPU's comparison in %lu: %lu changed tiles, %lu outside the rectangle\n",
-			        (unsigned long)s_rbRectChecked, (unsigned long)s_rbMaskTiles, (unsigned long)s_rbRectMiss);
-		s_rbRectReads = s_rbRectTiles = s_rbRectChecked = s_rbMaskTiles = 0;
-		fprintf(stderr, "[pica] goop readbacks: %lu by tile (%lu of %lu tiles converted, %.2f%%), %lu whole | %lu dropped "
-		        "so far (no linear memory)\n",
-		        (unsigned long)s_rbTileReads, (unsigned long)s_rbTilesDone, (unsigned long)s_rbTilesAll,
-		        s_rbTilesAll ? 100.0 * s_rbTilesDone / s_rbTilesAll : 0.0, (unsigned long)s_rbWholeReads,
-		        (unsigned long)s_rbDropped);
-		s_rbTileReads = s_rbWholeReads = s_rbTilesDone = s_rbTilesAll = 0;
-	}
 }
 
 void pica_efb_readback_raw_z(PicaTex* t, void* dest, uint32_t cap, int dw, int dh, float x, float y, float w, float h,

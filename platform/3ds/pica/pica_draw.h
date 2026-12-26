@@ -137,9 +137,6 @@ void* pica_tex_data(PicaTex* t);
 void pica_tex_written(PicaTex* t);
 /* Kept in linear FCRAM, never copied into VRAM (a texture the CPU rewrites as it likes: #283's maps). */
 void pica_tex_no_vram(PicaTex* t);
-/* The next pica_efb_readback is written in the PICA's own L8 layout into its destination, a pw x ph
- * texture the GPU samples directly (#283's native goop maps), not in GX's tiles. */
-void pica_efb_readback_native(int pw, int ph);
 /* The image fills (us, ut) of the texture from its corner at image row 0 (a picture copied at its
  * own size into a power-of-two texture): draws scale their coordinates by them. 0, 0: no scale. */
 void pica_tex_set_uv_scale(PicaTex* t, float us, float ut);
@@ -154,23 +151,19 @@ uint32_t pica_tex_phys(const PicaTex* t, int vram);
  * the whole of it, the window's top row at t = 1. pica_copy_tex_layout gives the texture's size
  * and the window for a copy of the rectangle (x, y, w, h) (half: the GX copy halves it). exact:
  * a window of the EFB texture's own texels around the rectangle (power-of-two sides), so a copy
- * drawn back and copied again comes back unchanged (maps the game edits this way, as the
- * goop's); otherwise the window is the rectangle, at the EFB texture's resolution or the GX
+ * drawn back and copied again comes back unchanged (one-byte maps: the A8 screens); otherwise the window is the rectangle, at the EFB texture's resolution or the GX
  * copy's size when smaller, each side the nearest power of two. rgb565: a copy without alpha
  * (half the bytes). yscale: GX rows per EFB row in the pass that drew it (more than 1 when its
- * viewport reaches past the EFB's PICA_EFB_HEIGHT rows, which the pass was drawn squeezed into:
- * a goop map 512 rows tall); the window stays in GX rows. pica_efb_uv maps an EFB pixel position
+ * viewport reaches past the EFB's PICA_EFB_HEIGHT rows, which the pass was drawn squeezed into);
+ * the window stays in GX rows. pica_efb_uv maps an EFB pixel position
  * to texture coordinates in the EFB texture. */
 void pica_copy_tex_layout(float x, float y, float w, float h, int half, int exact, float yscale, uint16_t* tw,
                           uint16_t* th, float win[4]);
 PicaTex* pica_copy_tex_create(uint32_t tw, uint32_t th, int rgb565);
 /* The same where there is room already: no textures made to give way (a coarser copy's retries). */
 PicaTex* pica_copy_tex_try(uint32_t tw, uint32_t th, int rgb565);
-/* A one-byte map's copy texture (RGBA8): with goop_pack on, a channel of one shared with maps of its
- * size. Freed with pica_tex_free as any. */
+/* A one-byte map's copy texture (RGBA8, its value in every channel). Freed with pica_tex_free as any. */
 PicaTex* pica_copy_tex_create_map(uint32_t tw, uint32_t th);
-void pica_set_goop_pack(int on);
-void pica_goop_pack_stats(uint32_t* maps, uint32_t* textures);
 int pica_copy_tex_fits(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
 /* Whether t is of that format and at least tw x th (a copy's texture kept at another size). */
 int pica_copy_tex_at_least(const PicaTex* t, uint32_t tw, uint32_t th, int rgb565);
@@ -184,11 +177,6 @@ void pica_efb_copy_to_ch(PicaTex* dst, int alpha_one, int chan, const float win[
  * of them). */
 void pica_efb_depth_copy_to(PicaTex* dst, const float win[4], float yscale);
 void pica_efb_uv(float x, float y, float* s, float* t);
-/* A map pass over GX pixels (0, 0) to (right, bottom): until called again with 0, 0, they go onto
- * the EFB texture texel for texel (or as finely as its 512x256 holds them), the GX top row at its
- * top, rather than at render_size's scale. The draws, scissors, clears and copies in between use
- * it (a map the game draws back and copies, such as a goop map, kept at its own resolution). */
-void pica_efb_map_pass(float right, float bottom);
 /* Asks for the copy just made into t (an RGBA8 copy texture) to be written to the game's memory
  * at dest (two frames later): dw x dh texels of a one-byte GX format (8x4 tiles, tilesPerRow
  * tiles a row), channel chan (0-3: r, g, b, a; 4: luminance) of the source rectangle (EFB
@@ -208,19 +196,6 @@ void pica_efb_readback_raw_z(PicaTex* t, void* dest, uint32_t cap, int dw, int d
                              volatile uint32_t* done, uint32_t doneVal);
 /* The depth (24 bits) at destination texel (x, y) of a readback written by pica_efb_readback_raw_z. */
 uint32_t pica_rb_raw_z24(const void* dest, int x, int y);
-/* The readback asked for dest this frame tagged (the backend's frame number), for
- * pica_efb_readback_same. */
-void pica_efb_readback_tag(const void* dest, uint32_t tag);
-/* The newest change number of the readbacks written into any part of [p, p + bytes) (0: none lately). */
-uint32_t pica_readback_gen(const void* p, uint32_t bytes);
-/* 1 with out[v] = how many of [p, p + bytes)'s bytes hold v, as of change number gen, when the
- * readbacks keep that count for exactly that memory; 0: count it yourself. */
-int pica_readback_hist(const void* p, uint32_t bytes, uint32_t gen, uint32_t out[256]);
-/* A new stage: the readbacks' byte counts are counted from memory again (the game set it up). */
-void pica_readback_new_stage(void);
-/* 1 when dest's latest readback wrote exactly what the one before it did and that one was tagged
- * one less (two copies in a row came out the same); *tag: the latest one's tag. */
-int pica_efb_readback_same(const void* dest, uint32_t* tag);
 /* The draws that follow on the bottom screen (1: the HUD there, settings.txt hud_screen) or the
  * EFB (0). Its picture is made at the first call; without VRAM for it the draws stay on the EFB. */
 void pica_bottom_pass(int mode);
@@ -236,11 +211,6 @@ void pica_bottom_tris(void* tex /* C3D_Tex* */, const float* xy, const float* uv
 void pica_bottom_tris2(void* tex, void* tex1, const float* xy, const float* uv, const float* uv1, int n, uint32_t rgba, int threshold);
 /* The citro3d texture a draw would sample for t (its VRAM copy once there) */
 void* pica_tex_c3d(PicaTex* t);
-/* The channel a one-byte map's copy keeps its value in (0 red .. 3 alpha): its own in a texture it shares
- * with maps of its size (goop_pack), else red. */
-int pica_tex_map_chan(PicaTex* t);
-/* The channel of tex1 the next pica_bottom_tris2 reads its map from (0 red .. 3 alpha); back to red after it. */
-void pica_bottom_map_chan(int chan);
 /* A rectangle (GX pixels) for pica_bottom_pass's save and restore modes; 0 when the cache cannot hold it. */
 int pica_bottom_rect(int slot, int x0, int y0, int x1, int y1);
 /* 1 once after the bottom screen's picture was cleared for a frame without the HUD (then 0 again). */
@@ -268,9 +238,8 @@ void pica_vram_new_stage(void);
  * page's bytes [from, end) of arena generation gen: where to draw the page from (its copy or it). */
 void pica_set_vertex_vram(int on);
 const void* pica_vertex_vram(const void* page, uint32_t gen, uint32_t from, uint32_t end);
-/* The EFB's spare rows lent to resident vertices (pica_draw.c, s_spareAt): KB lent now (0 once a
- * stage's map pass took them back), KB of copies there, take-backs so far. */
-void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB, uint32_t* takes);
+/* The EFB's spare rows lent to resident vertices (pica_draw.c, s_spareAt): KB lent now, KB of copies there. */
+void pica_efb_spare_stats(uint32_t* lentKB, uint32_t* usedKB);
 void pica_vertex_vram_stats(uint32_t* kb, uint32_t* segs, uint32_t* permille, uint32_t* copies, uint32_t* gaveTex,
                             uint32_t* gaveCopies, uint32_t* swaps);
 /* Testing (autorun.txt copy_arena_kb): a smaller arena, set before the renderer starts. */
@@ -468,8 +437,6 @@ void pica_set_vram_check(int on);
 /* Unchanged GPU settings skipped piece by piece (on by default); off: a draw whose state differs
  * at all sends all of it again, as before. */
 void pica_set_state_skip(int on);
-/* Writes the goop map readbacks as sdmc:/sms/goop-*.pgm files at readbacks 0, 1, 30 and 300. */
-void pica_set_readback_dumps(int on);
 uint32_t pica_vram_copies(void);
 uint32_t pica_vram_evicted(void);
 uint32_t pica_vram_animated(void);
@@ -510,19 +477,6 @@ void pica_fixed_stats(uint32_t out[7]);
 /* On: every draw is submitted and waited for on its own, and one the GPU never finishes is logged
  * ([gpucheck] lines) with its layout, textures and combiner stages. Very slow. */
 void pica_set_gpu_check(int on);
-/* Readbacks of one-channel maps packed four texels to a pixel on the GPU before they are fetched
- * (on by default; off: fetched as RGBA8, as before: for A/B runs). */
-void pica_set_readback_pack(int on);
-/* Packed readbacks compared with the map's last on the GPU and converted only in the tiles that
- * changed (#79; on by default; off: converted whole, for A/B runs). */
-void pica_set_readback_tiles(int on);
-void pica_efb_readback_rect(int ok, const float* rects, int n, int lo, int hi);
-void pica_set_readback_rect_check(int on); /* autorun.txt readback_rect_check (testing) */
-/* The destination of this frame's readback was written by the CPU since its last readback (the
- * stage set it up again): it is converted whole, not only where the map changed. */
-void pica_efb_readback_full(const void* dest);
-/* A new stage: the readbacks' pack, mask and scratch targets not used in this frame freed. */
-void pica_readback_stage_sweep(void);
 /* Quitting: no more GPU work is submitted from any thread after this. */
 void pica_request_stop(void);
 
@@ -547,7 +501,6 @@ enum PicaRenderZone {
 	RZ_XFORM,       /* drawGpu's vertex and index copies into the ring */
 	RZ_SUBMIT,      /* pica_draw_gx, where not split below */
 	RZ_CPU_PATH,    /* a draw transformed on the CPU */
-	RZ_MAP_NOTE,    /* map pass bookkeeping after a draw (mpNoteDraw) */
 	RZ_J3D,         /* native J3D records: materials, XF words, verify signatures */
 	RZ_COPY,        /* an EFB copy record, besides its parts below */
 	RZ_COPY_GPU,    /* the copy's GPU work */

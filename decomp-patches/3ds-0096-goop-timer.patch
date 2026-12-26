@@ -1,0 +1,30 @@
+--- a/src/Map/PollutionManager.cpp
++++ b/src/Map/PollutionManager.cpp
+@@ -100,6 +100,10 @@
+ 
+ #ifdef __3DS__
+ void SMS3DS_GoopCopyOn(int layer, bool on);  // MarDirectorInitECT.cpp (#283)
++// #292: the goop's frame on the game thread, layers done on the CPU and by the GPU pass, for the
++// [perf] report (gx3ds_backend.cpp). One writer, this thread; read as running totals.
++extern "C" volatile u32 SMS3DS_GoopTicks, SMS3DS_GoopCpuLayers, SMS3DS_GoopGpuLayers;
++extern "C" u64 SMS3DS_SystemTick(void);  // svcGetSystemTick
+ #endif
+ void TPollutionManager::perform(u32 cue, JDrama::TGraphics* graphics)
+ {
+@@ -114,10 +118,16 @@
+ 		// #283: the layer's frame on the CPU when it can be, its map's copy then left out
+ 		// (MarDirectorInitECT.cpp); else the GPU pass, copied and read back as before.
+ 		{
++			const u64 t0 = SMS3DS_SystemTick();
+ 			const bool cpu = getCounterLayer().countTexDegreeCpu(layer);
+ 			SMS3DS_GoopCopyOn(layer, !cpu);
+ 			if (!cpu)
+ 				getCounterLayer().countTexDegree(layer);
++			SMS3DS_GoopTicks += u32(SMS3DS_SystemTick() - t0);
++			if (cpu)
++				SMS3DS_GoopCpuLayers += 1;
++			else
++				SMS3DS_GoopGpuLayers += 1;
+ 		}
+ #else
+ 		getCounterLayer().countTexDegree(layer);

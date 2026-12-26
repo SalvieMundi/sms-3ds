@@ -1,0 +1,476 @@
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1441,7 +1441,49 @@
+ }
+ 
+ // One model's stamp into a layer's map (goopModelCheck said the CPU can draw it)
+-static void goopDrawModel(const GoopModel& g, J3DModel* model, const TPollutionLayer* layer, u8* map, int w, int h, GoopTiles& gt)
++// #292: the goop's frame split in two. The game thread (countTexDegreeCpu) checks the tasks, moves the
++// timers and puts the model stamps' vertices where they land on the map, as the game's state stands;
++// the texel work (the draw-back, the model, texture and revival stamps, cleanProhibitArea, in the GPU
++// pass's order) runs as a job on core 1 (goopjob_3ds.cpp) while the game goes on with its frame. The
++// next layer's frame waits for it first, so the caches and maps are one thread's at a time.
++struct GoopTri { const GoopMat* gm; GoopVtx v[3]; };
++struct GoopStampJob { const GoopStampSized* sz; int x1, y1, qw, ax, bx, ay, by, lo, hi; bool clean; };
++struct GoopRect { int ax, bx, ay, by; };
++struct GoopJob {
++	const TPollutionLayer* layer;
++	u8* map;
++	int w, h, tiles;
++	GoopTiles* gt;
++	int type, thr, step;
++	u16 flags;
++	bool models;
++	GoopTri* tri;
++	int nTri, capTri;
++	GoopStampJob* stamp;
++	int nStamp, capStamp;
++	GoopRect rev[16];
++	int nRev;
++};
++static GoopJob s_job;
++template <class T> static bool goopGrow(T*& a, int n, int& cap)
++{
++	if (n < cap) return true;
++	const int c = cap ? cap * 2 : 256;
++	T* b = (T*)realloc(a, size_t(c) * sizeof(T));
++	if (!b) return false;
++	a = b, cap = c;
++	return true;
++}
++static void goopEmitTri(const GoopMat& gm, const GoopVtx& v0, const GoopVtx& v1, const GoopVtx& v2)
++{
++	if (!goopGrow(s_job.tri, s_job.nTri, s_job.capTri)) return;
++	GoopTri& t = s_job.tri[s_job.nTri++];
++	t.gm = &gm, t.v[0] = v0, t.v[1] = v1, t.v[2] = v2;
++}
++extern "C" void SMS3DS_GoopJobRun(void (*fn)(void*), void* arg);  // goopjob_3ds.cpp (#292)
++extern "C" void SMS3DS_GoopJobWait(void);
++
++static void goopDrawModel(const GoopModel& g, J3DModel* model, const TPollutionLayer* layer)
+ {
+ 	J3DModelData* d = g.d;
+ 	const TPollutionPos& pos = layer->mPos;
+@@ -1512,13 +1554,13 @@
+ 						}
+ 					}
+ 					if (prim == GX_TRIANGLES) {
+-						if (vi % 3 == 2) goopFillTri(gm, prev2, prev1, v, map, pos, w, h, gt);
++						if (vi % 3 == 2) goopEmitTri(gm, prev2, prev1, v);
+ 					} else if (prim == GX_TRIANGLESTRIP) {
+-						if (vi >= 2) { if (vi & 1) goopFillTri(gm, prev1, prev2, v, map, pos, w, h, gt); else goopFillTri(gm, prev2, prev1, v, map, pos, w, h, gt); }
++						if (vi >= 2) { if (vi & 1) goopEmitTri(gm, prev1, prev2, v); else goopEmitTri(gm, prev2, prev1, v); }
+ 					} else if (prim == GX_TRIANGLEFAN) {
+-						if (vi >= 2) goopFillTri(gm, first, prev1, v, map, pos, w, h, gt);
++						if (vi >= 2) goopEmitTri(gm, first, prev1, v);
+ 					} else if (vi % 4 == 3) { // quads: two triangles
+-						goopFillTri(gm, first, prev2, prev1, map, pos, w, h, gt), goopFillTri(gm, first, prev1, v, map, pos, w, h, gt);
++						goopEmitTri(gm, first, prev2, prev1), goopEmitTri(gm, first, prev1, v);
+ 					}
+ 					if (prim == GX_QUADS ? vi % 4 == 0 : vi == 0) first = v;
+ 					prev2 = prev1, prev1 = v;
+@@ -1528,79 +1570,21 @@
+ 	}
+ }
+ 
+-bool TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
++// The job (core 1, or the game thread with goop_thread = game): the texel work of one layer's frame.
++static void goopJobRun(void*)
+ {
+-	if (layer_index < 0 || layer_index >= 16)
+-		return false;
+-	if (!mIsLayerEnabled[layer_index])
+-		return true; // (its pass draws nothing either; its map is not drawn)
+-	const bool models = mLayerModelStampTaskNum[layer_index] != 0;
+-	for (int i = 0; models && i < mModelStampTaskNum; ++i)
+-		if (mModelStampTaskQueue[i].mLayerIdx == layer_index && !goopModelCheck(mModelStampTaskQueue[i].mModel)->ok)
+-			return s_tiles[layer_index].full = 3, false;
+-	for (int i = 0; i < mJointObjStampTaskNum; ++i)
+-		if (mJointObjStampTaskQueue[i].mLayerIdx == layer_index)
+-			return s_tiles[layer_index].full = 3, false;
+-	bool stamps = false;
+-	for (int i = 0; i < mTexStampNum; ++i) {
+-		const TPollutionTexStamp& st = mTexStamps[i];
+-		for (int k = 0; k < st.mTaskNum; ++k)
+-			if (st.mTaskQueue[k].mLayerIdx == layer_index) {
+-				if (!goopTexReadable(st.mStampShapeTex))
+-					return s_tiles[layer_index].full = 3, false;
+-				stamps = true;
+-			}
+-	}
+-	TPollutionLayer* layer = (TPollutionLayer*)mLayers[layer_index];
++	GoopJob& j = s_job;
++	const TPollutionLayer* layer = j.layer;
+ 	const TPollutionPos& pos = layer->mPos;
+-	u8* map = layer->mPollutionMap;
+-	const int w = pos.getWidth(), h = pos.getHeight();
+-	if (!map || w < 8 || h < 8 || (w & 7) || (h & 7))
+-		return false;
+-	GoopTiles& gt = s_tiles[layer_index];
+-	const int tiles = (w >> 3) * (h >> 3);
+-	if (gt.map != map || gt.w != w || gt.h != h) {
+-		free(gt.active), free(gt.count), free(gt.prohibit), free(gt.prohibitTiles);
+-		gt.prohibit = nullptr, gt.prohibitTiles = nullptr, gt.prohibitH = nullptr, gt.prohibitN = 0;
+-		gt.active = (u32*)malloc(((tiles + 31) >> 5) * 4);
+-		gt.count = (u8*)malloc(tiles);
+-		gt.map = map, gt.w = w, gt.h = h, gt.full = 1;
+-		if (!gt.active || !gt.count) {
+-			free(gt.active), free(gt.count);
+-			gt = GoopTiles();
+-			return false;
+-		}
+-	}
+-	if (gt.full) {
+-		memset(gt.active, 0xFF, ((tiles + 31) >> 5) * 4);
+-		memset(gt.count, 0, tiles);
+-		gt.total = 0;
+-		gt.full--;
+-	}
+-
+-	// The revival stamps: their timers move as drawRevivalTexStamp's do (once a stamp each layer's pass)
+-	bool revive = false;
+-	for (int i = 0; i < getRevivalTexStampNum(); ++i) {
+-		TPollutionRevivalTexStamp& rs = mRevivalTexStamps[i];
+-		bool due = true;
+-		if (rs.mStampInterval > 0) {
+-			++rs.mStampTimer;
+-			if (rs.mStampTimer >= rs.mStampInterval)
+-				rs.mStampTimer = 0;
+-			else
+-				due = false;
+-		}
+-		if (due && rs.mTargetLayer == layer_index && rs.isThing())
+-			revive = true;
+-	}
++	u8* const map = j.map;
++	const int w = j.w, h = j.h, tiles = j.tiles;
++	GoopTiles& gt = *j.gt;
+ 	bool wrote = false;
+ 
+ 	// The draw-back and the counter, over the tiles it can still change
+ 	{
+-		const u16 flags = layer->mFlags;
+-		const int type = layer->getPollutionType();
+-		const int thr = layer->mPerFrameChangeThreshold;
+-		const int step = (flags & TPollutionLayer::FLAG_DECAY) ? 2 : layer->mPerFrameChangeDelta;
++		const u16 flags = j.flags;
++		const int type = j.type, thr = j.thr, step = j.step;
+ 		// (a texel settled under one rule may change under another: startDecay at Bianco's end, the
+ 		// goop going away, found nothing to do in the tiles settled before it)
+ 		const u32 rule = u32(type) | ((flags & TPollutionLayer::FLAG_DECAY) ? 0x100u : 0u) | u32(thr & 255) << 16 | u32(step & 255) << 24;
+@@ -1655,110 +1639,78 @@
+ 					gt.active[wi] &= ~(1u << bi);
+ 			}
+ 		}
+-		*mCounters[layer_index] = gt.total;
+ 	}
+ 
+-	// The model stamps (drawModelStamp's draw buffer, left unread: its entries are cleared)
+-	if (models) {
+-		for (int i = 0; i < mModelStampTaskNum; ++i)
+-			if (mModelStampTaskQueue[i].mLayerIdx == layer_index)
+-				goopDrawModel(*goopModelCheck(mModelStampTaskQueue[i].mModel), mModelStampTaskQueue[i].mModel, layer, map, w, h, gt);
+-		getModelStampDrawBuffer(layer_index)->frameInit();
+-		wrote = true;
+-	}
++	// The model stamps, their triangles as the game thread placed them
++	for (int i = 0; i < j.nTri; ++i)
++		goopFillTri(*j.tri[i].gm, j.tri[i].v[0], j.tri[i].v[1], j.tri[i].v[2], map, pos, w, h, gt);
++	wrote |= j.models;
+ 
+ 	// The texture stamps: a texel of the stamp's shape where the height map lies strictly between its
+ 	// height range, its intensity (clean, type 0) or white (pollute) blended by its alpha
+-	if (stamps) {
++	if (j.nStamp) {
+ 		const u8* hmap = pos.mHeightMap;
+-		const int range = layer->getUnk48();
+ 		const int lw = pos.mLog2Width;
++		const u32 tilesX = u32(w) >> 3;
+ 		// a texel's two addresses, the map's (mapIndex) and the height map's (index), each a column's
+ 		// part plus a row's
+ 		static u32 colMap[1024], colH[1024];
+-		for (int i = 0; i < mTexStampNum; ++i) {
+-			const TPollutionTexStamp& st = mTexStamps[i];
+-			const ResTIMG* tex = st.mStampShapeTex;
+-			const GoopStampTex* dt = nullptr;
+-			for (int k = 0; k < st.mTaskNum; ++k) {
+-				const TPollutionLayerTaskInfo& tk = st.mTaskQueue[k];
+-				if (tk.mLayerIdx != layer_index)
+-					continue;
+-				if (!dt && !(dt = goopStampTex(tex)))
+-					break;
+-				int lo = tk.mY - range, hi = tk.mY + range;
+-				lo = lo < 0 ? 0 : lo, hi = hi > 255 ? 255 : hi;
+-				const s16 x1 = s16(tk.mX - tk.mSize / 2), y1 = s16(tk.mZ - tk.mSize / 2);
+-				const s16 x2 = s16(tk.mX + tk.mSize / 2), y2 = s16(tk.mZ + tk.mSize / 2);
+-				const int qw = x2 - x1, qh = y2 - y1;
+-				if (qw <= 0 || qh <= 0)
+-					continue;
+-				const int ax = x1 < 0 ? 0 : x1, bx = x2 > w ? w : x2, ay = y1 < 0 ? 0 : y1, by = y2 > h ? h : y2;
+-				if (bx - ax > 1024 || by - ay > 1024)
+-					continue;
+-				goopTilesMark(gt, ax, bx, ay, by);
+-				const GoopStampSized* sz = goopStampSized(dt, qw, qh, tex->magFilter != 0);
+-				if (!sz)
+-					continue;
+-				const u32 tilesX = u32(w) >> 3;
+-				for (int px = ax; px < bx; ++px) {
+-					const int c = px - ax;
+-					const u32 ux = u32(px);
+-					colMap[c] = (ux >> 3) * 64 + ((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2);
+-					colH[c] = (ux >> 3) * 32 + (ux & 7);
+-				}
+-				const bool clean = st.mStampType == 0;
+-				const int dx = ax - x1;
+-				for (int py = ay; py < by; ++py) {
+-					const u32 ry = u32(h - 1 - py), uz = u32(py);
+-					const u32 rm = (ry >> 3) * tilesX * 64 + ((ry & 1) << 1 | (ry & 2) << 2 | (ry & 4) << 3);
+-					const u8* hrow = hmap + (uz & 3) * 8 + ((uz >> 2) << (lw - 3)) * 32;
+-					const u8* sa = sz->a + (py - y1) * qw + dx;
+-					const u8* sc = sz->c + (py - y1) * qw + dx;
+-					const int s0 = sz->span[2 * (py - y1)] - dx, s1 = sz->span[2 * (py - y1) + 1] - dx;
+-					const int cb = s0 > 0 ? s0 : 0, ce = s1 < bx - ax ? s1 : bx - ax;
+-					for (int c = cb; c < ce; ++c) {
+-						const int a = sa[c];
+-						if (!a)
+-							continue;
+-						const int hv = hrow[colH[c]];
+-						if (!(hv > lo && hi > hv))
+-							continue;
+-						u8& m = map[rm + colMap[c]];
+-						const u8 v = goopBlend(clean ? sc[c] : 255, a, m);
+-						if (v != m)
+-							m = v, wrote = true;
+-					}
++		for (int i = 0; i < j.nStamp; ++i) {
++			const GoopStampJob& sj = j.stamp[i];
++			const int ax = sj.ax, bx = sj.bx, ay = sj.ay, by = sj.by, x1 = sj.x1, y1 = sj.y1, qw = sj.qw, lo = sj.lo, hi = sj.hi;
++			goopTilesMark(gt, ax, bx, ay, by);
++			const GoopStampSized* sz = sj.sz;
++			if (!sz)
++				continue;
++			for (int px = ax; px < bx; ++px) {
++				const int c = px - ax;
++				const u32 ux = u32(px);
++				colMap[c] = (ux >> 3) * 64 + ((ux & 1) | (ux & 2) << 1 | (ux & 4) << 2);
++				colH[c] = (ux >> 3) * 32 + (ux & 7);
++			}
++			const bool clean = sj.clean;
++			const int dx = ax - x1;
++			for (int py = ay; py < by; ++py) {
++				const u32 ry = u32(h - 1 - py), uz = u32(py);
++				const u32 rm = (ry >> 3) * tilesX * 64 + ((ry & 1) << 1 | (ry & 2) << 2 | (ry & 4) << 3);
++				const u8* hrow = hmap + (uz & 3) * 8 + ((uz >> 2) << (lw - 3)) * 32;
++				const u8* sa = sz->a + (py - y1) * qw + dx;
++				const u8* sc = sz->c + (py - y1) * qw + dx;
++				const int s0 = sz->span[2 * (py - y1)] - dx, s1 = sz->span[2 * (py - y1) + 1] - dx;
++				const int cb = s0 > 0 ? s0 : 0, ce = s1 < bx - ax ? s1 : bx - ax;
++				for (int c = cb; c < ce; ++c) {
++					const int a = sa[c];
++					if (!a)
++						continue;
++					const int hv = hrow[colH[c]];
++					if (!(hv > lo && hi > hv))
++						continue;
++					u8& m = map[rm + colMap[c]];
++					const u8 v = goopBlend(clean ? sc[c] : 255, a, m);
++					if (v != m)
++						m = v, wrote = true;
+ 				}
+ 			}
+ 		}
+ 	}
+ 
+ 	// The revival stamps: white at alpha 0x14 over their rectangle (their texture unread)
+-	if (revive) {
+-		for (int i = 0; i < getRevivalTexStampNum(); ++i) {
+-			const TPollutionRevivalTexStamp& rs = mRevivalTexStamps[i];
+-			if (rs.mTargetLayer != layer_index || !rs.isThing())
+-				continue;
+-			if (rs.mStampInterval > 0 && rs.mStampTimer != 0)
+-				continue; // (not due this pass: its timer reset only when due)
+-			const int ax = rs.mLeft < 0 ? 0 : rs.mLeft, bx = rs.mLeft + rs.mWidth > w ? w : rs.mLeft + rs.mWidth;
+-			const int ay = rs.mTop < 0 ? 0 : rs.mTop, by = rs.mTop + rs.mHeight > h ? h : rs.mTop + rs.mHeight;
+-			goopTilesMark(gt, ax, bx, ay, by);
+-			for (int py = ay; py < by; ++py)
+-				for (int px = ax; px < bx; ++px) {
+-					u8& m = map[pos.mapIndex(px, py)];
+-					const u8 v = goopBlend(255, 0x14, m);
+-					if (v != m)
+-						m = v, wrote = true;
+-				}
+-		}
++	for (int i = 0; i < j.nRev; ++i) {
++		const GoopRect& r = j.rev[i];
++		goopTilesMark(gt, r.ax, r.bx, r.ay, r.by);
++		for (int py = r.ay; py < r.by; ++py)
++			for (int px = r.ax; px < r.bx; ++px) {
++				u8& m = map[pos.mapIndex(px, py)];
++				const u8 v = goopBlend(255, 0x14, m);
++				if (v != m)
++					m = v, wrote = true;
++			}
+ 	}
+ 	// cleanProhibitArea, after a pass with model stamps: no goop where the height map is above 200.
+ 	// (#292: from masks made once, a tile's words cleared where their texels are, instead of every
+ 	// texel's height read each pass: 6.5 of the 11 ms a frame the Goop Piranha took in Delfino Plaza,
+ 	// in Azahar.)
+-	if (models) {
++	if (j.models) {
+ 		if (gt.prohibitH != pos.mHeightMap) {
+ 			free(gt.prohibit), free(gt.prohibitTiles);
+ 			gt.prohibit = (u64*)calloc(tiles, sizeof(u64));
+@@ -1809,6 +1761,131 @@
+ 	}
+ 	if (wrote)
+ 		GX3DS_GoopMapWritten(map);
++}
++
++bool TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
++{
++	SMS3DS_GoopJobWait();  // (#292: the last layer's job done: the caches and tiles this thread's again)
++	if (layer_index < 0 || layer_index >= 16)
++		return false;
++	if (!mIsLayerEnabled[layer_index])
++		return true; // (its pass draws nothing either; its map is not drawn)
++	const bool models = mLayerModelStampTaskNum[layer_index] != 0;
++	for (int i = 0; models && i < mModelStampTaskNum; ++i)
++		if (mModelStampTaskQueue[i].mLayerIdx == layer_index && !goopModelCheck(mModelStampTaskQueue[i].mModel)->ok)
++			return s_tiles[layer_index].full = 3, false;
++	for (int i = 0; i < mJointObjStampTaskNum; ++i)
++		if (mJointObjStampTaskQueue[i].mLayerIdx == layer_index)
++			return s_tiles[layer_index].full = 3, false;
++	bool stamps = false;
++	for (int i = 0; i < mTexStampNum; ++i) {
++		const TPollutionTexStamp& st = mTexStamps[i];
++		for (int k = 0; k < st.mTaskNum; ++k)
++			if (st.mTaskQueue[k].mLayerIdx == layer_index) {
++				if (!goopTexReadable(st.mStampShapeTex))
++					return s_tiles[layer_index].full = 3, false;
++				stamps = true;
++			}
++	}
++	TPollutionLayer* layer = (TPollutionLayer*)mLayers[layer_index];
++	const TPollutionPos& pos = layer->mPos;
++	u8* map = layer->mPollutionMap;
++	const int w = pos.getWidth(), h = pos.getHeight();
++	if (!map || w < 8 || h < 8 || (w & 7) || (h & 7))
++		return false;
++	GoopTiles& gt = s_tiles[layer_index];
++	const int tiles = (w >> 3) * (h >> 3);
++	if (gt.map != map || gt.w != w || gt.h != h) {
++		free(gt.active), free(gt.count), free(gt.prohibit), free(gt.prohibitTiles);
++		gt.prohibit = nullptr, gt.prohibitTiles = nullptr, gt.prohibitH = nullptr, gt.prohibitN = 0;
++		gt.active = (u32*)malloc(((tiles + 31) >> 5) * 4);
++		gt.count = (u8*)malloc(tiles);
++		gt.map = map, gt.w = w, gt.h = h, gt.full = 1;
++		if (!gt.active || !gt.count) {
++			free(gt.active), free(gt.count);
++			gt = GoopTiles();
++			return false;
++		}
++	}
++	if (gt.full) {
++		memset(gt.active, 0xFF, ((tiles + 31) >> 5) * 4);
++		memset(gt.count, 0, tiles);
++		gt.total = 0;
++		gt.full--;
++	}
++
++	// The revival stamps: their timers move as drawRevivalTexStamp's do (once a stamp each layer's pass)
++	GoopJob& job = s_job;
++	job.nRev = 0;
++	for (int i = 0; i < getRevivalTexStampNum(); ++i) {
++		TPollutionRevivalTexStamp& rs = mRevivalTexStamps[i];
++		bool due = true;
++		if (rs.mStampInterval > 0) {
++			++rs.mStampTimer;
++			if (rs.mStampTimer >= rs.mStampInterval)
++				rs.mStampTimer = 0;
++			else
++				due = false;
++		}
++		if (due && rs.mTargetLayer == layer_index && rs.isThing() && job.nRev < 16) {
++			GoopRect& r = job.rev[job.nRev++];
++			r.ax = rs.mLeft < 0 ? 0 : rs.mLeft, r.bx = rs.mLeft + rs.mWidth > w ? w : rs.mLeft + rs.mWidth;
++			r.ay = rs.mTop < 0 ? 0 : rs.mTop, r.by = rs.mTop + rs.mHeight > h ? h : rs.mTop + rs.mHeight;
++		}
++	}
++	// the goop it counted last frame (the job counts this frame's; the GPU pass's readback was as late)
++	*mCounters[layer_index] = gt.total;
++
++	// The model stamps' triangles, from the models as they stand now (drawModelStamp's draw buffer, left
++	// unread: its entries are cleared)
++	job.nTri = 0;
++	if (models) {
++		for (int i = 0; i < mModelStampTaskNum; ++i)
++			if (mModelStampTaskQueue[i].mLayerIdx == layer_index)
++				goopDrawModel(*goopModelCheck(mModelStampTaskQueue[i].mModel), mModelStampTaskQueue[i].mModel, layer);
++		getModelStampDrawBuffer(layer_index)->frameInit();
++	}
++
++	// The texture stamps' rectangles and their shapes at the size they land
++	job.nStamp = 0;
++	if (stamps) {
++		const int range = layer->getUnk48();
++		for (int i = 0; i < mTexStampNum; ++i) {
++			const TPollutionTexStamp& st = mTexStamps[i];
++			const ResTIMG* tex = st.mStampShapeTex;
++			const GoopStampTex* dt = nullptr;
++			for (int k = 0; k < st.mTaskNum; ++k) {
++				const TPollutionLayerTaskInfo& tk = st.mTaskQueue[k];
++				if (tk.mLayerIdx != layer_index)
++					continue;
++				if (!dt && !(dt = goopStampTex(tex)))
++					break;
++				int lo = tk.mY - range, hi = tk.mY + range;
++				lo = lo < 0 ? 0 : lo, hi = hi > 255 ? 255 : hi;
++				const s16 x1 = s16(tk.mX - tk.mSize / 2), y1 = s16(tk.mZ - tk.mSize / 2);
++				const s16 x2 = s16(tk.mX + tk.mSize / 2), y2 = s16(tk.mZ + tk.mSize / 2);
++				const int qw = x2 - x1, qh = y2 - y1;
++				if (qw <= 0 || qh <= 0)
++					continue;
++				const int ax = x1 < 0 ? 0 : x1, bx = x2 > w ? w : x2, ay = y1 < 0 ? 0 : y1, by = y2 > h ? h : y2;
++				if (bx - ax > 1024 || by - ay > 1024)
++					continue;
++				if (!goopGrow(job.stamp, job.nStamp, job.capStamp))
++					break;
++				GoopStampJob& sj = job.stamp[job.nStamp++];
++				sj.sz = goopStampSized(dt, qw, qh, tex->magFilter != 0);
++				sj.x1 = x1, sj.y1 = y1, sj.qw = qw, sj.ax = ax, sj.bx = bx, sj.ay = ay, sj.by = by, sj.lo = lo, sj.hi = hi;
++				sj.clean = st.mStampType == 0;
++			}
++		}
++	}
++
++	job.layer = layer, job.map = map, job.w = w, job.h = h, job.tiles = tiles, job.gt = &gt, job.models = models;
++	job.flags = layer->mFlags;
++	job.type = layer->getPollutionType();
++	job.thr = layer->mPerFrameChangeThreshold;
++	job.step = (job.flags & TPollutionLayer::FLAG_DECAY) ? 2 : layer->mPerFrameChangeDelta;
++	SMS3DS_GoopJobRun(goopJobRun, nullptr);
+ 	return true;
+ }
+ #endif
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -116,6 +116,9 @@
+ // Other directors (logos, menus, movies) stay at 30.
+ extern "C" int port_frame_rate;
+ #include "port_framerate.h"
++#ifdef __3DS__
++extern "C" void SMS3DS_GoopJobWait(void);  // goopjob_3ds.cpp (#292)
++#endif
+ f32 SMSGetVSyncTimesPerSec();
+ f32 SMSGetAnmFrameRate();
+ 
+@@ -820,6 +823,9 @@
+ 
+ 		if (!iVar9)
+ 			nextState = gameLoop();
++#ifdef __3DS__
++		SMS3DS_GoopJobWait();  // (#292: the goop worker done with the stage before it is freed)
++#endif
+ 
+ 		// The director lives in mHeap, which the switch below frees wholesale,
+ 		// so retail destroys it in place (dtor flag -1) instead of deleting it.

@@ -1,0 +1,235 @@
+diff -ruN a/include/Map/PollutionCount.hpp b/include/Map/PollutionCount.hpp
+--- a/include/Map/PollutionCount.hpp
++++ b/include/Map/PollutionCount.hpp
+@@ -42,6 +42,9 @@
+ 
+ 	void draw(int index) const;
+ 	void countObjDegree() const;
++#ifdef __3DS__
++	void countObjDegreeCpu() const;  // #292: the counters from the maps' bytes, no draw
++#endif
+ 	void registerPollutionObj(TPollutionObj* obj, u32* counter_ptr);
+ 	void init(int max_counters);
+ 
+diff -ruN a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1900,4 +1900,165 @@
+ 	job.step = (job.flags & TPollutionLayer::FLAG_DECAY) ? 2 : layer->mPerFrameChangeDelta;
+ 	SMS3DS_GoopJobRun(goopJobRun, nullptr);
+ }
++
++// #292: the object counters (a building's goop, Bianco Hills' ramp to the bridge, the Airstrip's
++// buildings) from the map's bytes. countObjDegree drew each object's shapes from above, a pixel 32
++// units across from the object's corner, textured into its layer's map by their own coordinates, and
++// read how many pixels passed the alpha test (a texel above 0); the renderer answered that count by
++// rasterising those triangles on the GX thread (pixMetricCount). The shapes and the layer's
++// vertices never move, so the texels the pixels sample are worked out once an object (its triangles
++// rasterised as GX does: pixel centres, the top-left rule, the nearest texel, clamped), and each
++// frame's count is how many of them hold goop: no draw, nothing for the GX or render thread.
++struct GoopObjTexels {
++	const TPollutionObj* obj;
++	const u8* map;
++	u32* off;     // the map's bytes the covered pixels sample (TPollutionPos::mapIndex)
++	int n, cap;
++	int tris;     // the triangles drawn: the game takes 4 off a polygon, as GX's count adds them
++};
++static GoopObjTexels s_objTexels[16];
++struct GoopObjVtx {
++	f32 x, y, u, v;
++};
++static inline f32 goopMin3(f32 p, f32 q, f32 r) { return p < q ? (p < r ? p : r) : (q < r ? q : r); }
++static inline f32 goopMax3(f32 p, f32 q, f32 r) { return p > q ? (p > r ? p : r) : (q > r ? q : r); }
++// Edge (p, q) of a triangle wound this way: a pixel centre on it counts on a top or left edge.
++static inline bool goopTopLeft(const GoopObjVtx& p, const GoopObjVtx& q) { return (p.y == q.y && q.x < p.x) || q.y > p.y; }
++static void goopObjTri(GoopObjTexels& e, const TPollutionPos& pos, int w, int h, GoopObjVtx a, GoopObjVtx b, GoopObjVtx c)
++{
++	e.tris++;
++	f32 area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
++	if (area == 0.0f)
++		return;
++	if (area < 0.0f) {
++		const GoopObjVtx t = b;
++		b = c, c = t, area = -area;
++	}
++	const f32 ia = 1.0f / area;
++	int xa = int(floorf(goopMin3(a.x, b.x, c.x))), xb = int(ceilf(goopMax3(a.x, b.x, c.x)));
++	int ya = int(floorf(goopMin3(a.y, b.y, c.y))), yb = int(ceilf(goopMax3(a.y, b.y, c.y)));
++	xa = xa < 0 ? 0 : xa, ya = ya < 0 ? 0 : ya, xb = xb > 1023 ? 1023 : xb, yb = yb > 1023 ? 1023 : yb;
++	const bool tl0 = goopTopLeft(b, c), tl1 = goopTopLeft(c, a), tl2 = goopTopLeft(a, b);
++	for (int y = ya; y < yb; ++y) {
++		const f32 py = f32(y) + 0.5f;
++		for (int x = xa; x < xb; ++x) {
++			const f32 px = f32(x) + 0.5f;
++			const f32 e0 = (c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x);
++			const f32 e1 = (a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x);
++			const f32 e2 = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
++			if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f)
++				continue;
++			if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2))
++				continue;
++			const f32 l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
++			int tu = int(floorf(l0 * a.u + l1 * b.u + l2 * c.u)), tv = int(floorf(l0 * a.v + l1 * b.v + l2 * c.v));
++			tu = tu < 0 ? 0 : tu >= w ? w - 1 : tu, tv = tv < 0 ? 0 : tv >= h ? h - 1 : tv;
++			if (!goopGrow(e.off, e.n, e.cap))
++				return;
++			e.off[e.n++] = pos.mapIndex(tu, tv);
++		}
++	}
++}
++// An object's texels, from its shapes (false: a shape this cannot read, warned once).
++static bool goopObjBuild(GoopObjTexels& e, TPollutionObj* o)
++{
++	e.n = 0, e.tris = 0, e.obj = o;
++	TPollutionLayer* layer = o->mLayer;
++	J3DModelData* d = layer->getModelData();
++	const ResTIMG* img = layer->getPollutionImage();
++	const int w = img->width, h = img->height;
++	const TPollutionPos& pos = layer->mPos;
++	if (w != pos.getWidth() || h != pos.getHeight())
++		return goopWarnOnce(4, "an object counter whose map is not its layer's size"), false;
++	const Vec& mn = o->getJoint()->getMin();
++	const GXVtxAttrFmtList* fPos = goopVtxFmt(d, GX_VA_POS);
++	const GXVtxAttrFmtList* fTex = goopVtxFmt(d, GX_VA_TEX0);
++	const u8* posArr = (const u8*)d->getVtxPosArray();
++	const u8* texArr = (const u8*)d->getVertexData().getVtxTexCoordArray(0);
++	if (!fPos || !fTex || !posArr || !texArr || fPos->cnt != GX_POS_XYZ)
++		return goopWarnOnce(5, "an object counter whose shapes have no positions or map coordinates"), false;
++	for (int j = 0; j < o->getShapeNum(); ++j) {
++		J3DShape* shape = o->getShape(j);
++		for (u16 k = 0; k < shape->getMtxGroupNum(); ++k) {
++			const u8* p = shape->getShapeDraw(k)->getDisplayList();
++			const u8* end = p + shape->getShapeDraw(k)->getDisplayListSize();
++			while (p < end) {
++				const u8 cmd = *p++;
++				if (cmd == 0)
++					continue;
++				const u8 prim = cmd & 0xF8;
++				if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_TRIANGLEFAN && prim != GX_QUADS)
++					return goopWarnOnce(6, "an object counter shape drawn with lines or points"), false;
++				const int n = (p[0] << 8) | p[1];
++				p += 2;
++				GoopObjVtx first = {}, prev1 = {}, prev2 = {};
++				for (int vi = 0; vi < n; ++vi) {
++					GoopObjVtx v = {};
++					for (GXVtxDescList* dsc = shape->getVtxDesc(); dsc->attr != GX_VA_NULL; ++dsc) {
++						if (dsc->type == GX_NONE)
++							continue;
++						if (dsc->type == GX_DIRECT) {
++							if (dsc->attr > GX_VA_TEX7MTXIDX)
++								return goopWarnOnce(7, "an object counter shape with a direct vertex attribute"), false;
++							p++;  // (a matrix index: the counter's draw loads one matrix, PNMTX0)
++							continue;
++						}
++						const int idx = dsc->type == GX_INDEX16 ? (p[0] << 8) | p[1] : p[0];
++						p += dsc->type == GX_INDEX16 ? 2 : 1;
++						if (dsc->attr == GX_VA_POS) {
++							const u8* q = posArr + size_t(idx) * 3 * goopCompBytes(fPos->type);
++							const f32 x = goopComp(q, fPos->type, fPos->frac, 0), z = goopComp(q, fPos->type, fPos->frac, 2);
++							v.x = (x - mn.x) / 32.0f, v.y = (z - mn.z) / 32.0f;  // (initCountObjDegree's matrix)
++						} else if (dsc->attr == GX_VA_TEX0) {
++							const int nc = fTex->cnt == GX_TEX_ST ? 2 : 1;
++							const u8* q = texArr + size_t(idx) * nc * goopCompBytes(fTex->type);
++							v.u = goopComp(q, fTex->type, fTex->frac, 0) * f32(w);
++							v.v = (nc == 2 ? goopComp(q, fTex->type, fTex->frac, 1) : 0.0f) * f32(h);
++						}
++					}
++					if (prim == GX_TRIANGLES) {
++						if (vi % 3 == 2) goopObjTri(e, pos, w, h, prev2, prev1, v);
++					} else if (prim == GX_TRIANGLESTRIP) {
++						if (vi >= 2) {
++							if (vi & 1) goopObjTri(e, pos, w, h, prev1, prev2, v);
++							else goopObjTri(e, pos, w, h, prev2, prev1, v);
++						}
++					} else if (prim == GX_TRIANGLEFAN) {
++						if (vi >= 2) goopObjTri(e, pos, w, h, first, prev1, v);
++					} else if (vi % 4 == 3) {
++						goopObjTri(e, pos, w, h, first, prev2, prev1), goopObjTri(e, pos, w, h, first, prev1, v);
++					}
++					if (prim == GX_QUADS ? vi % 4 == 0 : vi == 0)
++						first = v;
++					prev2 = prev1, prev1 = v;
++				}
++			}
++		}
++	}
++	e.map = layer->mPollutionMap;
++	return true;
++}
++
++// Each frame (TPollutionManager::perform, the cue countObjDegree drew at): the counters as the game's
++// draw-sync callback left them, the pixels passed less 4 a polygon plus the 4 a triangle GX added.
++// The map is read as the goop worker may be writing it: a texel is its value before or after, as the
++// GPU's draw read it.
++void TPollutionCounterObj::countObjDegreeCpu() const
++{
++	for (u16 i = 0; i < mCounterNum && i < 16; ++i) {
++		TPollutionObj* o = mObjects[i];
++		GoopObjTexels& e = s_objTexels[i];
++		if (e.obj != o || e.map != o->mLayer->mPollutionMap) {
++			if (!goopObjBuild(e, o)) {
++				e.obj = nullptr;
++				continue;  // (its counter left as it was: the object never counted clean by mistake)
++			}
++		}
++		const u8* map = e.map;
++		u32 c = 0;
++		for (int k = 0; k < e.n; ++k)
++			c += map[e.off[k]] != 0;
++		*mCounters[i] = c + u32(e.tris) * 4 - mPolygonCount[i] * 4;
++	}
++}
+ #endif
+diff -ruN a/src/Map/PollutionManager.cpp b/src/Map/PollutionManager.cpp
+--- a/src/Map/PollutionManager.cpp
++++ b/src/Map/PollutionManager.cpp
+@@ -107,7 +107,14 @@
+ void TPollutionManager::perform(u32 cue, JDrama::TGraphics* graphics)
+ {
+ 	if (cue & CUE_UNK1000000) {
++#ifdef __3DS__
++		// #292: the object counters from the maps' bytes (PollutionCount.cpp): no draw, no pixel count
++		const u64 t0 = SMS3DS_SystemTick();
++		getCounterObj().countObjDegreeCpu();
++		SMS3DS_GoopTicks += u32(SMS3DS_SystemTick() - t0);
++#else
+ 		getCounterObj().countObjDegree();
++#endif
+ 	} else if (cue & CUE_SEMITRANSPARENT_PRIO_2) {
+ 		u8 layer = cue >> CUE_OFFSET_POLLUTION_LAYER;
+ 		if (layer == 0)
+diff -ruN a/src/System/MarDirectorInitECT.cpp b/src/System/MarDirectorInitECT.cpp
+--- a/src/System/MarDirectorInitECT.cpp
++++ b/src/System/MarDirectorInitECT.cpp
+@@ -53,6 +53,16 @@
+ 	JDrama::TViewObjPtrListT<JDrama::TViewObj>* graffitiGroup
+ 	    = (JDrama::TViewObjPtrListT<JDrama::TViewObj>*)ECTSearch(
+ 	        "落書きグループ");
++#ifdef __3DS__
++	// #292: the goop's counters and layers are done on the CPU (TPollutionManager::perform): only
++	// their cues, no copy, viewport, projection or draw for them.
++	param_1->push_back(graffitiGroup, CUE_UNK1000000);
++	for (int i = 0; i < gpPollution->getJointModelNum(); ++i)
++		param_2->push_back(graffitiGroup, (i << CUE_OFFSET_POLLUTION_LAYER)
++		                                      | CUE_SEMITRANSPARENT_PRIO_2
++		                                      | CUE_DRAW);
++	return;
++#endif
+ 	JDrama::TViewObj* drawInit = (JDrama::TViewObj*)ECTSearch("SMS Draw Init");
+ 
+ 	JDrama::TEfbCtrlTex* graffitiEfbTex
+@@ -73,14 +83,6 @@
+ 	param_1->push_back(graffitiEfbTex, CUE_DRAW);
+ 
+ 	for (int i = 0; i < gpPollution->getJointModelNum(); ++i) {
+-#ifdef __3DS__
+-		// #292: each layer's frame is done on the CPU (TPollutionManager::perform), into its map's
+-		// own buffer: no viewport, projection, draw or copy of the map for it, only its cue.
+-		param_2->push_back(graffitiGroup, (i << CUE_OFFSET_POLLUTION_LAYER)
+-		                                      | CUE_SEMITRANSPARENT_PRIO_2
+-		                                      | CUE_DRAW);
+-		continue;
+-#endif
+ 		JDrama::TEfbCtrlTex* efbTex = new JDrama::TEfbCtrlTex("graffito");
+ 		scene->insert(efbTex);
+ 

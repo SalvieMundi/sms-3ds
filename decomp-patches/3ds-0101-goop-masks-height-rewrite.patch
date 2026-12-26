@@ -1,0 +1,58 @@
+diff -ruN a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1118,6 +1118,8 @@
+ // texels, so a frame scans only those tiles and the counter is the sum. Scanned whole again (full) at
+ // the first CPU frames after a GPU one (its readback may land a frame or two late) and when the map
+ // changes.
++// Moved each time the game rewrites a layer's height map (PollutionObj.cpp, updateDepthMap).
++extern "C" { volatile u32 SMS3DS_GoopHeightGen; }
+ struct GoopTiles {
+ 	const u8* map;
+ 	int w, h;
+@@ -1127,8 +1129,10 @@
+ 	u8 full;      // frames left to scan whole
+ 	u32 rule;     // the draw-back's rule last pass (type, decay, threshold, step): a change scans whole
+ 	// #292, cleanProhibitArea's texels (height above 200) a tile at a time: a bit a texel, in the
+-	// map's own order, and the tiles that have any; made once from the height map (prohibitFor)
++	// map's own order, and the tiles that have any; made from the height map, again when the game
++	// rewrites it (TPollutionObj::updateDepthMap: the Airstrip's raised ground at its episode's end)
+ 	const u8* prohibitH;
++	u32 prohibitGen;
+ 	u64* prohibit;
+ 	u32* prohibitTiles;
+ 	int prohibitN;
+@@ -1711,7 +1715,8 @@
+ 	// texel's height read each pass: 6.5 of the 11 ms a frame the Goop Piranha took in Delfino Plaza,
+ 	// in Azahar.)
+ 	if (j.models) {
+-		if (gt.prohibitH != pos.mHeightMap) {
++		if (gt.prohibitH != pos.mHeightMap || gt.prohibitGen != SMS3DS_GoopHeightGen) {
++			gt.prohibitGen = SMS3DS_GoopHeightGen;
+ 			free(gt.prohibit), free(gt.prohibitTiles);
+ 			gt.prohibit = (u64*)calloc(tiles, sizeof(u64));
+ 			gt.prohibitTiles = (u32*)malloc(tiles * sizeof(u32));
+diff -ruN a/src/Map/PollutionObj.cpp b/src/Map/PollutionObj.cpp
+--- a/src/Map/PollutionObj.cpp
++++ b/src/Map/PollutionObj.cpp
+@@ -51,6 +51,9 @@
+ 	return 0xFF;
+ }
+ 
++#ifdef __3DS__
++extern "C" volatile u32 SMS3DS_GoopHeightGen;  // PollutionCount.cpp (#292)
++#endif
+ void TPollutionObj::updateDepthMap()
+ {
+ 	for (int z = mMinT; z < mMaxT; ++z) {
+@@ -59,6 +62,10 @@
+ 			mLayer->getPos().setDepth(x, z, depth);
+ 		}
+ 	}
++#ifdef __3DS__
++	// #292: the goop's high-ground masks are made from the height map: made again (PollutionCount.cpp)
++	SMS3DS_GoopHeightGen++;
++#endif
+ }
+ 
+ bool TPollutionObj::isCleaned() const

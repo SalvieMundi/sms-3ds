@@ -50,11 +50,7 @@ void pica_set_vram_placement(int byUse);
 void pica_set_vram_check(int on);
 void pica_set_vertex_vram_check(int on);
 void pica_set_state_skip(int on);
-void pica_set_readback_dumps(int on);
-void pica_set_readback_tiles(int on);
-void pica_set_readback_rect_check(int on);
 }
-extern "C" int g_rectAb;
 extern "C" {
 void pica_set_overlap(int on);
 void pica_set_big_ring(int on);
@@ -145,8 +141,6 @@ static int s_coloursMode[2];
 static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-screen display lists drawn from then on
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
 static float s_traceAt = -1.0f;  // autorun.txt trace_at = <seconds>: that frame's GX commands traced (sdmc:/sms/trace-N.txt)
-static float s_goopDumpAt = -1.0f;  // autorun.txt goop_dump_at = <seconds>: each map's next readback written (sdmc:/sms/goop-<address>.pgm)
-extern "C" void pica_request_goop_dumps(void);  // pica_draw.c
 // autorun.txt teleport = <seconds>:<x>,<y>,<z>[,<degrees>];...: Mario put at that point (and turned to
 // face that way, in degrees as the bottom screen shows them) in the first frame of play from that many
 // seconds after launch on, in order (no spaces, as every value). The bottom screen and the log's [mar]
@@ -1018,6 +1012,9 @@ static const char kDefaultSettings[] =
     "# with the game thread on its core) or core2 (a thread on core 2, the game's sound code kept apart\n"
     "# from it by a lock, as the GameCube kept them apart by interrupts).\n"
     "# audio_thread = game\n"
+    "# Where the goop maps' CPU work runs: core1 (a thread on core 1, the game thread only setting it\n"
+    "# up) or game (on the game thread, as the GameCube's CPU ran it).\n"
+    "# goop_thread = core1\n"
     "# With audio not off: every N seconds turn to the next of on, software and silent, and log what\n"
     "# each costs ([audio] lines). 0: stay.\n"
     "# audio_cycle = 10\n"
@@ -1099,16 +1096,7 @@ static const char kDefaultSettings[] =
     "# read from main memory only (off). The same picture either way.\n"
     "vertex_vram = on\n"
     "\n"
-    "# Maps the game draws and copies back each frame (the goop's, one byte a texel) of one size\n"
-    "# kept together, one in each colour channel of a shared texture (on: less video memory, the\n"
-    "# same picture), or each in a texture of its own (off).\n"
-    "goop_pack = on\n"
-    "\n"
-    "# Maps the game draws and copies back each frame (the goop's) drawn at their own resolution, as\n"
-    "# the GameCube does (full), or at render_size's scale (screen: coarser goop, as the 3DS port did\n"
-    "# before).\n"
-    "map_passes = full\n"
-    "\n"
+
     "# The HUD's and menus' pictures (not the fonts), made for 640x480: at half size (half, the\n"
     "# default: a quarter of the memory, and smoother at the 3DS's resolution) or as they are (full).\n"
     "hud_textures = half\n"
@@ -1362,7 +1350,6 @@ extern "C" void GX3DS_SetEtc1MinQuality(int db);  // and etc1_min_quality
 extern "C" void GX3DS_SetEtc1Now(int on);  // gx3ds_backend.cpp: autorun.txt etc1_now
 extern "C" void GX3DS_SetTinySkinned(float px);
 extern "C" void pica_set_vertex_vram(int on);  // settings.txt vertex_vram (pica_draw.c)
-extern "C" void pica_set_goop_pack(int on);  // settings.txt goop_pack (pica_draw.c)
 extern "C" void pica_set_screen_vram(int on);  // settings.txt screen_vram (pica_draw.c, #210)
 extern "C" void pica_set_screen_copy_one(int on);  // settings.txt screen_copy (pica_draw.c, #219)
 extern "C" void pica_set_screen_bits(int bits);  // settings.txt screen_bits (pica_draw.c)
@@ -1384,10 +1371,8 @@ extern "C" int __wrap_DVDOpen(char* name, void* fi) {
 }  // gx3ds_backend.cpp: settings.txt hud_screen
 extern "C" void GX3DS_SetStereo(int on);          // gx3ds_backend.cpp: settings.txt stereo
 extern "C" void GX3DS_SetHudRedraw(int always);  // gx3ds_backend.cpp: settings.txt hud_redraw
-extern "C" void GX3DS_SetMapPasses(int on);  // gx3ds_backend.cpp: settings.txt map_passes
 extern "C" void GX3DS_SetTex4(int on);   // gx3ds_backend.cpp: settings.txt texture_4bit
 extern "C" void GX3DS_SetChunkCull(int on);  // gx3ds_backend.cpp: autorun.txt chunk_cull
-extern "C" void GX3DS_SetMapSame(int on);  // gx3ds_backend.cpp: autorun.txt map_same
 extern "C" void GX3DS_SetSpatialOrder(int on);  // gx3ds_backend.cpp: autorun.txt triangle_order
 extern "C" void GX3DS_SetTex16(int on);  // gx3ds_backend.cpp: settings.txt texture_16bit
 extern "C" void GX3DS_SetRgb5a3(int rgba4);  // gx3ds_backend.cpp: settings.txt texture_rgb5a3
@@ -1479,6 +1464,7 @@ extern "C" int SMS3DS_AudioInit(int mode, int cycleSeconds);
 extern "C" void SMS3DS_AudioBenchFull(int on);
 extern "C" void SMS3DS_AudioSetUpdateInterval(int subframes);
 extern "C" void SMS3DS_AudioSetThread(int core2);
+extern "C" void SMS3DS_SetGoopThread(int on);  // goopjob_3ds.cpp (#292)
 extern "C" void SMS3DS_AudioExit(void);
 
 // Delfino Plaza's Shine shadow volume: shells drawn (decomp patch 3ds-0012; 0: all of them, as the
@@ -1563,14 +1549,14 @@ static bool setting_line(const char* line, const char* name, size_t n, char* out
 // port's reader of the same file (port_runtime.cpp, patch 0065) asks here before calling a key it
 // doesn't know unknown, so only misspelt or retired keys are logged (#157). A new 3DS setting goes here.
 static const char* const k3dsSettings[] = {
-	"audio_cycle", "audio_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
-	"etc1_min_quality", "etc1_textures", "game_memory", "goop_pack", "gpu_projective", "grass_matrices",
+	"audio_cycle", "audio_thread", "goop_thread", "cull_clock", "cull_far", "cull_far_objects", "cull_move", "cull_move_dist", "cull_shadow", "cull_sound", "far_move", "far_move_dist", "far_pose", "far_pose_dist", "audio_update_interval", "debug_input", "draw_state_check",
+	"etc1_min_quality", "etc1_textures", "game_memory", "gpu_projective", "grass_matrices",
 	"gx_fast_state_lists", "gx_poll", "gx_queue_kb", "gx_state_block_compiled", "gx_state_block_ops",
 	"gx_state_blocks", "gyro", "gyro_sensitivity_h", "gyro_sensitivity_v", "gyro_deadzone", "health_meter", "heap_flush",
 	"hud_redraw", "hud_screen", "hud_texture_format", "hud_textures", "indirect_heat_haze",
 	"indirect_heat_haze_piece", "indirect_heat_haze_sharp", "indirect_heat_haze_vertices",
 	"indirect_shadow_mario", "indirect_water", "indirect_water_piece", "indirect_water_vertices",
-	"input_record", "list_refill", "long_frame_ms", "map_passes", "mipmaps", "movie_decode", "movie_overlap",
+	"input_record", "list_refill", "long_frame_ms", "mipmaps", "movie_decode", "movie_overlap",
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
@@ -1992,6 +1978,9 @@ static void* game_thread(void*)
 		if (mode && (setting_value(SMS_DIR "/autorun.txt", "audio_thread", v, sizeof v) ||
 		             setting_value(kSettingsPath, "audio_thread", v, sizeof v)))
 			SMS3DS_AudioSetThread(strcmp(v, "core2") == 0);
+		// (#292: autorun.txt's first too, for an A/B)
+		if (setting_value(SMS_DIR "/autorun.txt", "goop_thread", v, sizeof v) || setting_value(kSettingsPath, "goop_thread", v, sizeof v))
+			SMS3DS_SetGoopThread(strcmp(v, "game") != 0);
 		static const char* const kAudio[] = {"off", "on (the 3DS DSP)", "software mixer", "silent (no voice plays)"};
 		fprintf(stderr, "[3ds] audio: %s (audio%s)\n", kAudio[mode], cycle > 0 && mode ? ", audio_cycle" : "");
 	}
@@ -2065,9 +2054,6 @@ static void* game_thread(void*)
 		const bool vertexVram = !setting_value(kSettingsPath, "vertex_vram", v, sizeof v) || strcmp(v, "off") != 0;
 		pica_set_vertex_vram(vertexVram);
 		fprintf(stderr, "[3ds] resident vertices copied into free VRAM: %s (vertex_vram)\n", vertexVram ? "on" : "off");
-		const bool goopPack = !setting_value(kSettingsPath, "goop_pack", v, sizeof v) || strcmp(v, "off") != 0;
-		pica_set_goop_pack(goopPack);
-		fprintf(stderr, "[3ds] maps' copies of one size share a texture, a channel each: %s (goop_pack)\n", goopPack ? "on" : "off");
 		fprintf(stderr, "[3ds] textures reduced: %s (texture_reduce%s)\n",
 		        reduce == 3   ? "each while its draws show it at 2 texels a pixel or more"
 		        : reduce == 2 ? "mipmapped ones without level 0, large ones without levels at half size"
@@ -2075,16 +2061,12 @@ static void* game_thread(void*)
 		                      : "none, as on the GameCube",
 		        reduce ? ", lossy" : "");
 		fprintf(stderr, "[3ds] mipmapped textures: %s (mipmaps)\n", mips == 2 ? "all with their mip levels" : mips ? "the small ones with their mip levels" : "level 0 only");
-		bool mapFull = true;
-		if (setting_value(kSettingsPath, "map_passes", v, sizeof v)) mapFull = strcmp(v, "screen") != 0;
-		GX3DS_SetMapPasses(mapFull);
 		bool hudHalf = true, hudRgba4 = true;
 		if (setting_value(kSettingsPath, "hud_textures", v, sizeof v)) hudHalf = strcmp(v, "full") != 0;
 		if (setting_value(kSettingsPath, "hud_texture_format", v, sizeof v)) hudRgba4 = strcmp(v, "exact") != 0;
 		GX3DS_SetHudTextures(hudHalf, hudRgba4);
 		fprintf(stderr, "[3ds] HUD pictures: %s, %s (hud_textures, hud_texture_format)\n", hudHalf ? "half size" : "full size",
 		        hudRgba4 ? "16 bits where 32 would hold them" : "exact");
-		fprintf(stderr, "[3ds] goop maps drawn %s (map_passes)\n", mapFull ? "at their own resolution" : "at render_size's scale");
 		int tex16 = 1;  // CMPR only, unless settings.txt says on or off
 		if (setting_value(kSettingsPath, "texture_16bit", v, sizeof v)) tex16 = strcmp(v, "on") == 0 ? 2 : strcmp(v, "off") == 0 ? 0 : 1;
 		GX3DS_SetTex16(tex16);
@@ -2281,28 +2263,6 @@ static void* game_thread(void*)
 			GX3DS_SetChunkCull(0);
 			fprintf(stderr, "[3ds] autorun.txt: no off-screen culling within batches (chunk_cull)\n");
 		}
-		// autorun.txt map_same = off: goop maps copied and read back every frame, as before copies the
-		// same as the last were left out (testing).
-		if (setting_value(kAutoPath, "map_same", v, sizeof v) && strcmp(v, "off") == 0) {
-			GX3DS_SetMapSame(0);
-			fprintf(stderr, "[3ds] autorun.txt: goop map copies made every frame (map_same)\n");
-		}
-		// autorun.txt readback_tiles = off: goop maps' readbacks converted whole every time, as before
-		// they were converted by the tiles that changed (#79; testing, A/B runs).
-		if (setting_value(kAutoPath, "readback_tiles", v, sizeof v) && strcmp(v, "off") == 0) {
-			pica_set_readback_tiles(0);
-			fprintf(stderr, "[3ds] autorun.txt: goop readbacks converted whole (readback_tiles)\n");
-		}
-		// autorun.txt readback_rect_check = on: each goop readback converted by its draws' rectangle is
-		// also compared on the GPU, and the changed tiles the rectangle missed counted (testing).
-		if (setting_value(kAutoPath, "readback_rect_ab", v, sizeof v) && strcmp(v, "on") == 0) {
-			g_rectAb = 1;
-			fprintf(stderr, "[3ds] autorun.txt: goop readbacks by rectangle on and off every 300 frames (readback_rect_ab)\n");
-		}
-		if (setting_value(kAutoPath, "readback_rect_check", v, sizeof v) && strcmp(v, "on") == 0) {
-			pica_set_readback_rect_check(1);
-			fprintf(stderr, "[3ds] autorun.txt: goop readbacks' rectangles checked against the GPU's comparison (readback_rect_check)\n");
-		}
 
 		// autorun.txt vram_placement = first | use: VRAM textures first come, first served (as before
 		// pica_draw.c's vram_place ranked them), or to those draws bind most, to compare (testing).
@@ -2351,7 +2311,6 @@ static void* game_thread(void*)
 			if (setting_value(kAutoPath, "shots", list, sizeof list))
 				for (char* p = strtok(list, ","); p && s_nShot < 64; p = strtok(nullptr, ",")) s_shotAt[s_nShot++] = float(atof(p));
 			if (setting_value(kAutoPath, "trace_at", list, sizeof list)) s_traceAt = float(atof(list));
-			if (setting_value(kAutoPath, "goop_dump_at", list, sizeof list)) s_goopDumpAt = float(atof(list));
 			if (setting_value(kAutoPath, "cpu_path_at", list, sizeof list)) s_cpuPathAt = float(atof(list));
 			if (setting_value(kAutoPath, "native_j3d_off_at", list, sizeof list)) s_j3dOffAt = float(atof(list));
 			if (setting_value(kAutoPath, "cull_off_at", list, sizeof list)) s_cullOffAt = float(atof(list));
@@ -3315,13 +3274,11 @@ int main()
 		printf("Y held: GPU check after every draw (slow)\n");
 		fprintf(stderr, "[3ds] Y held at launch: GPU check after every draw\n");
 	}
-	// Holding X at launch logs each new TEV setup, unsupported TEV pattern and EFB copy kind, and
-	// writes the goop map readbacks to the SD card.
+	// Holding X at launch logs each new TEV setup, unsupported TEV pattern and EFB copy kind.
 	if (testHeld & KEY_X) {
 		GX3DS_SetVerboseLog(1);
-		pica_set_readback_dumps(1);
 		printf("X held: detailed renderer log\n");
-		fprintf(stderr, "[3ds] X held at launch: [tevdump]/[tev]/[copy] lines and goop map files on\n");
+		fprintf(stderr, "[3ds] X held at launch: [tevdump]/[tev]/[copy] lines on\n");
 	}
 	// Holding R at launch sends frames to the GPU in parts as they are made (experimental: GSP
 	// stopped reporting GPU completions with it, at level loads).
@@ -3552,7 +3509,7 @@ int main()
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
 		hidScanInput();
-		if (s_nPress || s_nShot || s_nPlayShot || s_census || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
+		if (s_nPress || s_nShot || s_nPlayShot || s_census || s_traceAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
 		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
 			// A teleport once it is time and a stage is in play (the stage's director playing).
@@ -3594,10 +3551,6 @@ int main()
 			if (s_traceAt >= 0.0f && t >= s_traceAt) {
 				GX3DS_TraceNextFrame();
 				s_traceAt = -1.0f;
-			}
-			if (s_goopDumpAt >= 0.0f && t >= s_goopDumpAt) {
-				pica_request_goop_dumps();
-				s_goopDumpAt = -1.0f;
 			}
 			u32 keys = 0;
 			for (int i = 0; i < s_nPress; i++)
