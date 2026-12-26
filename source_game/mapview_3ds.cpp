@@ -24,7 +24,7 @@
 #include "../platform/3ds/texprep/texprep.h"
 
 extern "C" int GX3DS_MapGoopTex(const void* map, const void* surf, uint32_t sfmt, uint32_t sw, uint32_t sh, void** surfTex,
-                                void** mapTex, float* st, uint32_t* copied, int* chan);
+                                void** mapTex, float* st, uint32_t* copied);
 
 namespace {
 
@@ -516,7 +516,7 @@ bool markersLoad() {
 
 // The goop (decomp patch 3ds-0080, SMS3DS_MapGoop): the stage's flat goop layers, handed over by the game
 // thread each frame of play (SMS3DS_MapGoopSet). Drawn as the world draws them, from the renderer's own
-// textures (GX3DS_MapGoopTex): the goop's surface for its colour, the goop map's copy for its alpha.
+// textures (GX3DS_MapGoopTex): the goop's surface for its colour, the goop map itself for its alpha.
 constexpr int kGoopMax = 16;
 constexpr float kGoopTile = 160.f;  // the goop's surface repeats once every this many pixels of the map
 struct GoopSrc {
@@ -694,7 +694,6 @@ struct PaintState {
 		float goopXy[kGoopMax][4];  // its place on the screen
 		float goopSt[kGoopMax][4];  // where the copy lies in its texture (GX3DS_MapGoopTex)
 		int goopThreshold[kGoopMax];
-		int goopChan[kGoopMax];  // the channel its map's copy keeps it in (goop_pack: Ricco Harbor's two share one)
 		int nSpot;
 		float spot[2 * kSpotsMax];
 		uint8_t spotKind[kSpotsMax];
@@ -864,7 +863,7 @@ int prepare() {
 			if (x1 < 0 || y1 < 0 || x0 > kScreenW || y0 > kScreenH) continue;
 			if (!g.surf) continue;
 			uint32_t copied = 0;
-			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied, &S.goopChan[S.nGoop])) continue;
+			if (!GX3DS_MapGoopTex(g.map, g.surf, g.sfmt, g.sw, g.sh, &S.goopSurf[S.nGoop], &S.goopMap[S.nGoop], S.goopSt[S.nGoop], &copied)) continue;
 			goopSig = goopSig * 31u + copied;
 			S.goopThreshold[S.nGoop] = g.threshold;
 			S.goopXy[S.nGoop][0] = x0, S.goopXy[S.nGoop][1] = y0, S.goopXy[S.nGoop][2] = x1, S.goopXy[S.nGoop][3] = y1;
@@ -978,7 +977,6 @@ void paintNow() {
 				uv[2 * k] = u[k] * ru, uv[2 * k + 1] = (1.f - v[k]) * rv;
 				uv1[2 * k] = m[1] + m[0] * u[k], uv1[2 * k + 1] = m[3] + m[2] * v[k];
 			}
-			pica_bottom_map_chan(S.goopChan[i]);
 			pica_bottom_tris2(S.goopSurf[i], S.goopMap[i], xy, uv, uv1, 2, 0xFFFFFF00u | sa, S.goopThreshold[i]);
 		}
 		// the markers: those under water (decomp patch 3ds-0079) before the water, so it washes over them,

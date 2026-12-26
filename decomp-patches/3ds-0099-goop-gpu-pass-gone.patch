@@ -1,0 +1,218 @@
+diff -ruN a/include/Map/PollutionCount.hpp b/include/Map/PollutionCount.hpp
+--- a/include/Map/PollutionCount.hpp
++++ b/include/Map/PollutionCount.hpp
+@@ -150,7 +150,7 @@
+ 	void drawModelStamp(int);
+ 	void countTexDegree(int);
+ #ifdef __3DS__
+-	bool countTexDegreeCpu(int);  // #283: the layer's frame on the CPU (false: the GPU pass is needed)
++	void countTexDegreeCpu(int);  // #283: the layer's frame on the CPU, its only one since #292
+ #endif
+ 	void resetTask();
+ 	void setTevColorInByStampType(u16) const;
+diff -ruN a/src/Map/PollutionCount.cpp b/src/Map/PollutionCount.cpp
+--- a/src/Map/PollutionCount.cpp
++++ b/src/Map/PollutionCount.cpp
+@@ -1763,36 +1763,39 @@
+ 		GX3DS_GoopMapWritten(map);
+ }
+ 
+-bool TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
++// #292: the only way a layer's frame is done; the GPU pass (countTexDegree) is no longer called. What
++// this cannot draw is left out with a warning, once, rather than sent to the GPU: a fallback that never
++// ran in any stage tried (the goop enemies, Shadow Mario, the bosses), kept only by the copy and readback
++// machinery it needed. The joint stamps are not looked at: their one user (the Airstrip's end,
++// TAirportEventSink::finishControl) turns the layer off in the same breath, so none is ever drawn
++// (countTexDegree skipped them for that too), and resetTask clears their queue.
++static void goopWarnOnce(int kind, const char* what)
++{
++	static u32 s_warned;
++	if (s_warned & (1u << kind))
++		return;
++	s_warned |= 1u << kind;
++	OSReport("[goop] %s: left out of the goop's frame (#292)\n", what);
++}
++
++void TPollutionCounterLayer::countTexDegreeCpu(int layer_index)
+ {
+ 	SMS3DS_GoopJobWait();  // (#292: the last layer's job done: the caches and tiles this thread's again)
+-	if (layer_index < 0 || layer_index >= 16)
+-		return false;
+-	if (!mIsLayerEnabled[layer_index])
+-		return true; // (its pass draws nothing either; its map is not drawn)
++	if (layer_index < 0 || layer_index >= 16 || !mIsLayerEnabled[layer_index])
++		return;
+ 	const bool models = mLayerModelStampTaskNum[layer_index] != 0;
+-	for (int i = 0; models && i < mModelStampTaskNum; ++i)
+-		if (mModelStampTaskQueue[i].mLayerIdx == layer_index && !goopModelCheck(mModelStampTaskQueue[i].mModel)->ok)
+-			return s_tiles[layer_index].full = 3, false;
+-	for (int i = 0; i < mJointObjStampTaskNum; ++i)
+-		if (mJointObjStampTaskQueue[i].mLayerIdx == layer_index)
+-			return s_tiles[layer_index].full = 3, false;
+ 	bool stamps = false;
+-	for (int i = 0; i < mTexStampNum; ++i) {
+-		const TPollutionTexStamp& st = mTexStamps[i];
+-		for (int k = 0; k < st.mTaskNum; ++k)
+-			if (st.mTaskQueue[k].mLayerIdx == layer_index) {
+-				if (!goopTexReadable(st.mStampShapeTex))
+-					return s_tiles[layer_index].full = 3, false;
+-				stamps = true;
+-			}
+-	}
++	for (int i = 0; i < mTexStampNum && !stamps; ++i)
++		for (int k = 0; k < mTexStamps[i].mTaskNum && !stamps; ++k)
++			stamps = mTexStamps[i].mTaskQueue[k].mLayerIdx == layer_index;
+ 	TPollutionLayer* layer = (TPollutionLayer*)mLayers[layer_index];
+ 	const TPollutionPos& pos = layer->mPos;
+ 	u8* map = layer->mPollutionMap;
+ 	const int w = pos.getWidth(), h = pos.getHeight();
+-	if (!map || w < 8 || h < 8 || (w & 7) || (h & 7))
+-		return false;
++	if (!map || w < 8 || h < 8 || (w & 7) || (h & 7)) {
++		goopWarnOnce(0, "a layer whose map is not a whole number of 8x8 tiles");
++		return;
++	}
+ 	GoopTiles& gt = s_tiles[layer_index];
+ 	const int tiles = (w >> 3) * (h >> 3);
+ 	if (gt.map != map || gt.w != w || gt.h != h) {
+@@ -1804,7 +1807,8 @@
+ 		if (!gt.active || !gt.count) {
+ 			free(gt.active), free(gt.count);
+ 			gt = GoopTiles();
+-			return false;
++			goopWarnOnce(1, "a layer with no memory for its tile lists");
++			return;
+ 		}
+ 	}
+ 	if (gt.full) {
+@@ -1841,8 +1845,13 @@
+ 	job.nTri = 0;
+ 	if (models) {
+ 		for (int i = 0; i < mModelStampTaskNum; ++i)
+-			if (mModelStampTaskQueue[i].mLayerIdx == layer_index)
+-				goopDrawModel(*goopModelCheck(mModelStampTaskQueue[i].mModel), mModelStampTaskQueue[i].mModel, layer);
++			if (mModelStampTaskQueue[i].mLayerIdx == layer_index) {
++				const GoopModel* g = goopModelCheck(mModelStampTaskQueue[i].mModel);
++				if (g->ok)
++					goopDrawModel(*g, mModelStampTaskQueue[i].mModel, layer);
++				else
++					goopWarnOnce(2, "a model stamp whose model cannot be read");
++			}
+ 		getModelStampDrawBuffer(layer_index)->frameInit();
+ 	}
+ 
+@@ -1858,6 +1867,10 @@
+ 				const TPollutionLayerTaskInfo& tk = st.mTaskQueue[k];
+ 				if (tk.mLayerIdx != layer_index)
+ 					continue;
++				if (!dt && !goopTexReadable(tex)) {
++					goopWarnOnce(3, "a texture stamp in a format that cannot be read");
++					break;
++				}
+ 				if (!dt && !(dt = goopStampTex(tex)))
+ 					break;
+ 				int lo = tk.mY - range, hi = tk.mY + range;
+@@ -1886,6 +1899,5 @@
+ 	job.thr = layer->mPerFrameChangeThreshold;
+ 	job.step = (job.flags & TPollutionLayer::FLAG_DECAY) ? 2 : layer->mPerFrameChangeDelta;
+ 	SMS3DS_GoopJobRun(goopJobRun, nullptr);
+-	return true;
+ }
+ #endif
+diff -ruN a/src/Map/PollutionManager.cpp b/src/Map/PollutionManager.cpp
+--- a/src/Map/PollutionManager.cpp
++++ b/src/Map/PollutionManager.cpp
+@@ -99,10 +99,9 @@
+ void TPollutionManager::draw() { }
+ 
+ #ifdef __3DS__
+-void SMS3DS_GoopCopyOn(int layer, bool on);  // MarDirectorInitECT.cpp (#283)
+-// #292: the goop's frame on the game thread, layers done on the CPU and by the GPU pass, for the
+-// [perf] report (gx3ds_backend.cpp). One writer, this thread; read as running totals.
+-extern "C" volatile u32 SMS3DS_GoopTicks, SMS3DS_GoopCpuLayers, SMS3DS_GoopGpuLayers;
++// #292: the goop's frame on the game thread and the layers done, for the [perf] report
++// (gx3ds_backend.cpp). One writer, this thread; read as running totals.
++extern "C" volatile u32 SMS3DS_GoopTicks, SMS3DS_GoopLayers;
+ extern "C" u64 SMS3DS_SystemTick(void);  // svcGetSystemTick
+ #endif
+ void TPollutionManager::perform(u32 cue, JDrama::TGraphics* graphics)
+@@ -115,19 +114,13 @@
+ 			getCounterLayer().calcViewMtx();
+ 
+ #ifdef __3DS__
+-		// #283: the layer's frame on the CPU when it can be, its map's copy then left out
+-		// (MarDirectorInitECT.cpp); else the GPU pass, copied and read back as before.
++		// #283/#292: the layer's frame on the CPU (the goop worker), its only one: no GPU pass, no
++		// copy of its map (MarDirectorInitECT.cpp no longer sets one up).
+ 		{
+ 			const u64 t0 = SMS3DS_SystemTick();
+-			const bool cpu = getCounterLayer().countTexDegreeCpu(layer);
+-			SMS3DS_GoopCopyOn(layer, !cpu);
+-			if (!cpu)
+-				getCounterLayer().countTexDegree(layer);
++			getCounterLayer().countTexDegreeCpu(layer);
+ 			SMS3DS_GoopTicks += u32(SMS3DS_SystemTick() - t0);
+-			if (cpu)
+-				SMS3DS_GoopCpuLayers += 1;
+-			else
+-				SMS3DS_GoopGpuLayers += 1;
++			SMS3DS_GoopLayers += 1;
+ 		}
+ #else
+ 		getCounterLayer().countTexDegree(layer);
+diff -ruN a/src/System/MarDirectorInitECT.cpp b/src/System/MarDirectorInitECT.cpp
+--- a/src/System/MarDirectorInitECT.cpp
++++ b/src/System/MarDirectorInitECT.cpp
+@@ -30,22 +30,6 @@
+ 	return ref;
+ }
+ 
+-#ifdef __3DS__
+-// #283: each goop layer's map copy (its TEfbCtrlTex), sent for a frame its layer was done on the CPU
+-// (PollutionManager.cpp) to the renderer's do-nothing destination: the copy keeps its place in the
+-// frame's order of copies, which the renderer tells goop passes by (left out, the passes after it were
+-// taken for the wrong ones and drawn at the wrong scale: the screen flickered).
+-extern "C" void* GX3DS_GoopCopySkip(void);  // gx3ds_backend.cpp
+-static JDrama::TEfbCtrlTex* s_goopEfb[16];
+-static u8* s_goopEfbImg[16];
+-static int s_goopEfbN;
+-void SMS3DS_GoopCopyOn(int layer, bool on)
+-{
+-	if (layer >= 0 && layer < s_goopEfbN && s_goopEfb[layer])
+-		s_goopEfb[layer]->setImgPtr(on ? s_goopEfbImg[layer] : GX3DS_GoopCopySkip());
+-}
+-#endif
+-
+ // TODO: 24 bytes of frame short (0x200 vs 0x218) after the ECTSearch
+ // level (+32 over three sites). Retail converts the TOrthoProj width before
+ // the height and keeps one fewer vtable spilled; inert: size.mWidth/mHeight
+@@ -88,22 +72,21 @@
+ 	param_1->push_back(graffitiGroup, CUE_UNK1000000);
+ 	param_1->push_back(graffitiEfbTex, CUE_DRAW);
+ 
++	for (int i = 0; i < gpPollution->getJointModelNum(); ++i) {
+ #ifdef __3DS__
+-	s_goopEfbN = 0;
++		// #292: each layer's frame is done on the CPU (TPollutionManager::perform), into its map's
++		// own buffer: no viewport, projection, draw or copy of the map for it, only its cue.
++		param_2->push_back(graffitiGroup, (i << CUE_OFFSET_POLLUTION_LAYER)
++		                                      | CUE_SEMITRANSPARENT_PRIO_2
++		                                      | CUE_DRAW);
++		continue;
+ #endif
+-	for (int i = 0; i < gpPollution->getJointModelNum(); ++i) {
+ 		JDrama::TEfbCtrlTex* efbTex = new JDrama::TEfbCtrlTex("graffito");
+ 		scene->insert(efbTex);
+ 
+ 		const ResTIMG* img = gpPollution->getLayer(i)->getPollutionImage();
+ 
+ 		efbTex->setImgPtr((u8*)img + img->imageDataOffset);
+-#ifdef __3DS__
+-		if (i < 16) {
+-			s_goopEfb[i] = efbTex, s_goopEfbImg[i] = (u8*)img + img->imageDataOffset;
+-			s_goopEfbN = i + 1;
+-		}
+-#endif
+ 		JDrama::TSize size(img->width, img->height);
+ 		efbTex->setDstSize(size);
+ 		efbTex->setTexFmt(GX_CTF_R8);
