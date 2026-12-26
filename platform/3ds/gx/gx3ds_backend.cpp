@@ -482,6 +482,12 @@ static inline void perfAdd(PerfPhase ph, uint64_t ticks) {
 // 3DS, 1.3 us in Azahar. Off unless settings.txt says perf_timers = on (GX3DS_SetPerfTimers); the
 // frame, the threads' busy and idle time and the waits are always timed.
 static bool s_perfTimers;
+// #292: the goop's frame on the game thread (decomp patch 0096): ticks and layers, running totals
+// written by the game thread alone.
+extern "C" {
+volatile uint32_t SMS3DS_GoopTicks, SMS3DS_GoopCpuLayers, SMS3DS_GoopGpuLayers;
+uint64_t SMS3DS_SystemTick(void) { return svcGetSystemTick(); }
+}
 static inline uint64_t perfTick() { return s_perfTimers ? svcGetSystemTick() : 0; }
 struct PerfScope {
 	PerfPhase ph;
@@ -677,6 +683,14 @@ static void perfFrameEnd() {
 			        "[perf]   other %.1f = idle %.1f + gx commands %.1f + game %.1f ms/frame (gx commands incl. our draw "
 			        "work: %.1f; status screen redraw, main thread: %.1f)\n",
 			        otherMs, idleMs, cmdOnly, otherMs - idleMs - cmdOnly, cmd * perMs, mainMs);
+		}
+		{  // #292: the goop's frame on the game thread (decomp patch 0096), counted in its time above
+			static uint32_t g0, c0, p0;
+			const uint32_t g = SMS3DS_GoopTicks, c = SMS3DS_GoopCpuLayers, p = SMS3DS_GoopGpuLayers;
+			if (c != c0 || p != p0)
+				fprintf(stderr, "[perf]   goop on the game thread: %.2f ms/frame | layers a frame on the CPU %.2f, by the GPU pass %.2f\n",
+				        double(g - g0) * perMs, double(c - c0) / frames, double(p - p0) / frames);
+			g0 = g, c0 = c, p0 = p;
 		}
 		// gx commands = display lists (validate a cached one, replay it, record one, run one uncached)
 		// + everything else the parser runs (the game's direct GX commands)
