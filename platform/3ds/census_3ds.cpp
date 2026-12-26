@@ -189,6 +189,15 @@ bool isModel(const char* name)
 }  // namespace
 
 // Logs one [census] block: the archives' resident bytes by kind, the biggest archives, and the heaps.
+// The game heap's free space (the application's heap, as the census reads it) and its largest free
+// block: the stage's objects come from it, and a stage fails to load when no block is big enough.
+extern "C" void SMS3DS_GameHeapFree(long* total, long* largest)
+{
+	JKRHeap* app = SMSGetApplication() ? SMSGetApplication()->mHeap : nullptr;
+	*total = app ? long(app->getTotalFreeSize()) : -1L;
+	*largest = app ? long(app->getFreeSize()) : -1L;
+}
+
 extern "C" void SMS3DS_ArenaCensus(unsigned area)
 {
 	u32 kb[kKinds] = {};
