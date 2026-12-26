@@ -8943,13 +8943,18 @@ static void drawTriangles() {
 			for (int p = 0; p < s_fp.tp->nPairs; p++) anyCopy |= pcopy[p] != nullptr;
 			if (mcValid && GX3DS_MatCompMode == 2 && now) {
 				const TevCacheEntry* was = mc->e;
+				// (The setup compared without its per-texture notes, pairConst to pairMinA: the TEV cache's
+				// key leaves them out, so an entry first made for another texture carries that one's.)
+				const size_t n0 = offsetof(TevSetup, pairConst), n1 = offsetof(TevSetup, nUnits);
+				const uint8_t* wt = reinterpret_cast<const uint8_t*>(&was->tev);
+				const uint8_t* nt = reinterpret_cast<const uint8_t*>(&now->tev);
 				if (memcmp(&was->st, &now->st, sizeof was->st) != 0 || was->translated != now->translated ||
-				    memcmp(&was->tev, &now->tev, sizeof was->tev) != 0) {
+				    memcmp(wt, nt, n0) != 0 || memcmp(wt + n1, nt + n1, sizeof(TevSetup) - n1) != 0) {
 					static uint32_t logged;
 					if (logged++ < 20)
 						fprintf(stderr, "[matcomp] check: image %p, format %08lx: the compiled setup differs from the full path's "
 						        "(state %d, setup %d)\n", s_matImg, (unsigned long)r_fmt,
-						        memcmp(&was->st, &now->st, sizeof was->st) != 0, memcmp(&was->tev, &now->tev, sizeof was->tev) != 0);
+						        memcmp(&was->st, &now->st, sizeof was->st) != 0, memcmp(wt, nt, n0) != 0);
 					GX3DS_MatCompStats[3]++;
 				}
 			} else if (now && !anyCopy && s_fp.tp->nPairs <= 8) {
@@ -10126,10 +10131,11 @@ static void renderXFWord(uint32_t a, uint32_t v) {
 }
 // Direct records (#301): the BP registers a direct material's image changed, and their values as
 // the GX path left them, put back before the GX path's next record (directRestore): the GX thread
-// never took the image into its registers, so what it sends next is relative to those values. (XF
-// registers go back the same way through s_xrNative and s_xrSent; konst colours and texture images
-// come with every draw record.)
+// never took the image into its registers, so what it sends next is relative to those values. The
+// matrix memory words it loads (a texture matrix) are kept and put back the same way; XF registers go
+// back through s_xrNative and s_xrSent; konst colours and texture images come with every draw record.
 static uint32_t s_dirSaved[256], s_dirMark[8];
+static uint32_t s_dirXfSaved[XF_MEM_WORDS], s_dirXfMark[(XF_MEM_WORDS + 31) / 32];
 static bool s_dirAny;
 static void directRestore() {
 	if (!s_dirAny) return;
@@ -10142,6 +10148,15 @@ static void directRestore() {
 			rs.bp[i] = s_dirSaved[i];
 		}
 	memset(s_dirMark, 0, sizeof s_dirMark);
+	for (int k = 0; k < (XF_MEM_WORDS + 31) / 32; k++)
+		for (uint32_t b = s_dirXfMark[k]; b; b &= b - 1) {
+			const uint32_t a = uint32_t(k * 32 + __builtin_ctz(b));
+			if (rs.xfMem[a] != s_dirXfSaved[a]) {
+				renderXFWord(a, s_dirXfSaved[a]);
+				changed = true;
+			}
+		}
+	memset(s_dirXfMark, 0, sizeof s_dirXfMark);
 	for (int k = 0; k < 3; k++)
 		for (uint32_t b = s_xrNative[k]; b; b &= b - 1) {
 			const int r = k * 32 + __builtin_ctz(b);
@@ -10169,7 +10184,13 @@ static void renderJ3DMat(const uint8_t* body) {
 		}
 	}
 	if (direct) s_dirAny = true;
-	for (const J3DImage::Xf& x : img->xf) renderXFWord(x.addr, x.v);
+	for (const J3DImage::Xf& x : img->xf) {
+		if (direct && x.addr < XF_MEM_WORDS && !(s_dirXfMark[x.addr >> 5] >> (x.addr & 31) & 1)) {
+			s_dirXfMark[x.addr >> 5] |= 1u << (x.addr & 31);
+			s_dirXfSaved[x.addr] = rs.xfMem[x.addr];
+		}
+		renderXFWord(x.addr, x.v);
+	}
 	for (int m = 0; m < 8; m++)
 		if ((img->texMask >> m) & 1) rs.texImage[m] = img->texImage[m];
 	s_matImg = img;  // (compiled materials: the state is this image's until something else changes it)
@@ -10299,6 +10320,7 @@ static bool segCopy(bool clear) {
 static uint32_t s_eyeStart;           // the frame's first record (ring position)
 static State* s_rsEye;                // the register file at the frame's start
 static uint32_t s_dirSavedEye[256], s_dirMarkEye[8];
+static uint32_t s_dirXfSavedEye[XF_MEM_WORDS], s_dirXfMarkEye[(XF_MEM_WORDS + 31) / 32];
 static bool s_dirAnyEye;
 static uint32_t s_xrSentEye[XF_REG_COUNT], s_xrNativeEye[3];
 static uint32_t s_stereoDropped;      // frames drawn once for their size
@@ -10336,6 +10358,7 @@ static void stereoFrameBegin(uint32_t t) {
 	memcpy(s_xrSentEye, s_xrSent, sizeof s_xrSent);
 	memcpy(s_xrNativeEye, s_xrNative, sizeof s_xrNative);
 	memcpy(s_dirSavedEye, s_dirSaved, sizeof s_dirSaved), memcpy(s_dirMarkEye, s_dirMark, sizeof s_dirMark), s_dirAnyEye = s_dirAny;
+	memcpy(s_dirXfSavedEye, s_dirXfSaved, sizeof s_dirXfSaved), memcpy(s_dirXfMarkEye, s_dirXfMark, sizeof s_dirXfMark);
 	static uint32_t s_logFrames;
 	if (++s_logFrames % 600 == 0)
 		fprintf(stderr, "[3ds] stereo: the right eye left out %u passes both eyes draw the same (%u draws)\n",
@@ -10355,6 +10378,7 @@ static void stereoRewind() {
 	memcpy(s_xrSent, s_xrSentEye, sizeof s_xrSent);
 	memcpy(s_xrNative, s_xrNativeEye, sizeof s_xrNative);
 	memcpy(s_dirSaved, s_dirSavedEye, sizeof s_dirSaved), memcpy(s_dirMark, s_dirMarkEye, sizeof s_dirMark), s_dirAny = s_dirAnyEye;
+	memcpy(s_dirXfSaved, s_dirXfSavedEye, sizeof s_dirXfSaved), memcpy(s_dirXfMark, s_dirXfMarkEye, sizeof s_dirXfMark);
 	xfMemChanged(0, XF_MEM_WORDS - 1);
 	s_rsGen++;
 	s_eye = 1;

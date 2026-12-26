@@ -92,13 +92,11 @@ diff -ruN a/platform/gx/src/gx_fifo.cpp b/platform/gx/src/gx_fifo.cpp
      uint64_t t = njNow();
      NatMat& m = s_natMats[reinterpret_cast<uintptr_t>(list)];
      if (m.list != list || m.size != size || !natListSame(list, size, m.check)) {
-@@ -3334,6 +3348,32 @@
+@@ -3334,6 +3348,30 @@
          return;
      }
      GXPC_J3DStats[NJ_MAT]++;
-+    bool xfMem = false;  // (an image loading XF memory takes the native path: the render side keeps no copy to put back)
-+    for (const J3DImage::Xf& x : m.img->xf) xfMem |= x.addr < XF_MEM_WORDS;
-+    if (direct && !xfMem) {
++    if (direct) {
 +        // Forwarded: the render thread applies it, keeping the values it replaces for the GX
 +        // path's next record; only its konst colours and texture images go into the pending state,
 +        // as the native draws' records carry those (j3dEffKregTex).
@@ -125,7 +123,7 @@ diff -ruN a/platform/gx/src/gx_fifo.cpp b/platform/gx/src/gx_fifo.cpp
      if (natApplyImage(*m.img)) {  // (the old path flushes only at a change: the batches merge)
          j3dEmitMaterial(m.img);
      } else {
-@@ -4079,7 +4119,7 @@
+@@ -4079,7 +4117,7 @@
      } done{t0};
      GX_ZONE(p[0] == kStreamOpJ3DMat ? GZ_J3D_MAT : GZ_J3D_SHAPE);
      if (p[0] == kStreamOpJ3DMat) {
