@@ -1461,7 +1461,7 @@ extern "C" void GXPC_SetNativeJ3D(int mode, const char* buffers);
 extern "C" void GXPC_SetDirectJ3D(const char* buffers);  // #301: buffers drawn by direct records
 // #301: the draw buffers whose materials go to the render thread as direct records (forwarded by
 // the GX thread, compiled on the render thread). settings.txt direct_j3d_buffers ("" for none).
-#define SMS3DS_DIRECT_J3D_BUFFERS "MapOpa,StaticMapObj_SunOpa,ChrOpa,MapXlu"
+#define SMS3DS_DIRECT_J3D_BUFFERS "MapOpa,StaticMapObj_SunOpa,ChrOpa,MapXlu,Sky_Opa,Sky_Xlu"
 extern "C" int GX3DS_MatCompMode;  // #301: compiled materials (settings.txt material_compiled = on, off, check)
 extern "C" int GXPC_J3DPackages;  // patch 0037: native shapes from compiled blocks (settings.txt native_j3d_packages)
 extern "C" int GXPC_DlRefillOn;   // patch 0061: lists whose arrays alone change refilled (settings.txt list_refill)
