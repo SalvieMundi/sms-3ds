@@ -405,6 +405,8 @@ extern "C" uint32_t GXPC_RecheckCaught[2];  // #249: list / compiled-shape reche
 static uint32_t s_texRecheckCaught;         // #249: texture rechecks that caught a change (texGet)
 static uint32_t s_texEvicts;              // textures evicted for the budget (evictTextures, #101)
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
+extern "C" int GX3DS_MatCompMode;  // compiled materials (#301), defined with the TEV cache
+extern "C" uint32_t GX3DS_MatCompStats[4];
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
 extern "C" uint64_t GXPC_DlHashed;
 // Hashing by where the bytes are (patch 0021, and the texture cache below): outside the write stamps'
@@ -625,6 +627,14 @@ static void perfFrameEnd() {
 		        double(s_tevClears - c0) / frames, unsigned(s_tevEntries), part[0], part[1], part[2], part[3],
 		        double(s_drawsSameState - sd0) / frames, double(s_drawsCounted - dc0) / frames,
 		        double(s_drawsFast - df0) / frames);
+		if (GX3DS_MatCompMode) {
+			static uint32_t mc0[4];
+			fprintf(stderr, "[perf]   compiled materials per frame (#301, %s): %.1f draws took one, %.1f made | check: %lu "
+			        "compared so far, %lu differing\n", GX3DS_MatCompMode == 2 ? "check" : "on",
+			        double(GX3DS_MatCompStats[0] - mc0[0]) / frames, double(GX3DS_MatCompStats[1] - mc0[1]) / frames,
+			        (unsigned long)GX3DS_MatCompStats[2], (unsigned long)GX3DS_MatCompStats[3]);
+			memcpy(mc0, GX3DS_MatCompStats, sizeof mc0);
+		}
 		if (s_fpCheck) {
 			fprintf(stderr, "[perf]   draw state check: %lu draws so far worked out where the last draw's setup would have "
 			        "been taken, %lu differing\n", (unsigned long)s_fpChecked, (unsigned long)s_fpDiffer);
@@ -6199,6 +6209,32 @@ struct TevFront {
 };
 static TevFront s_tevFront[256];
 static uint32_t s_tevFrontGen = 1;
+// Compiled materials (#301, stage 2a): a J3D material's image, once the render side has worked out
+// its TEV setup and PICA state for a vertex format and pass, keeps them; its later draws take them
+// without reading the TEV registers, hashing them and looking them up. Used only while nothing but
+// the image (and XF words a shape loads: matrix indices, vertex spec) changed the render state
+// since the image was applied, its textures are the ones it was compiled with (none an EFB copy),
+// and the TEV cache entry it names is still there (s_tevFrontGen). settings.txt material_compiled:
+// 0 off, 1 on, 2 check (the full path runs and its result is compared).
+extern "C" { int GX3DS_MatCompMode = 1; uint32_t GX3DS_MatCompStats[4]; }  // hits, made, check runs, check differences
+static const void* s_matImg;
+static uint32_t s_matGen, s_matXf;
+struct MatComp {
+	const void* img;
+	uint32_t fmt, scissor[2], stencil, rowBits, gen;
+	int opaque;
+	uint64_t tevKey;
+	const struct TevCacheEntry* e;
+	int nPairs;
+	uint8_t pairMap[8];
+	PicaTex* ptex[8];
+};
+enum { kMatCompSlots = 512 };
+static MatComp s_matComp[kMatCompSlots];
+static inline MatComp& matCompSlot(const void* img, uint32_t fmt, int opaque) {
+	const uint32_t h = (uint32_t(uintptr_t(img)) * 2654435761u) ^ (fmt * 40503u) ^ uint32_t(opaque);
+	return s_matComp[(h >> 7) & (kMatCompSlots - 1)];
+}
 
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
@@ -8680,103 +8716,136 @@ static void drawTriangles() {
 		memset(utex, 0, sizeof utex);
 		memset(ucopy, 0, sizeof ucopy);
 		memset(ucoord, 0, sizeof ucoord);
-		readTev(tev);
-		{
-			const uint64_t t = perfTick() - perfTev0;
-			perfAdd(PERF_TEV, t);
-			s_tevPartTicks[0] += t;
-		}
-		for (int p = 0; p < kMaxPairs; p++) pwhite[p] = true;
-		if (!debug) {
-			PerfScope ps(PERF_TEX);
-			RZONE(RZ_TEX);
-			for (int p = 0; p < tev.nPairs; p++) {
-				ptex[p] = textureForMap(tev.pairMap[p], &pcopy[p]);
-				pwhite[p] = ptex[p] == nullptr;
-				if (ptex[p] && !pcopy[p]) {
-					const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, tev.pairMap[p])];
-					tev.pairTexels[p] = ((img0 & 0x3FF) + 1) * (((img0 >> 10) & 0x3FF) + 1);
-					tev.pairFmt[p] = uint8_t((img0 >> 20) & 15);
-					// (Not a movie plane served in its place: no values for that.)
-					const TexEntry* me = s_mapEntry[tev.pairMap[p] & 7];
-					if (me && me->tex == ptex[p] && me->hasAvg) {
-						for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((me->avg >> (24 - 8 * i)) & 0xFF);
-						tev.pairMinA[p] = me->minA;
-					}
-				}
-			}
-			// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
-			// textures it leaves unread left out, when what remains translates exactly; before any
-			// special case or fallback counts textures.
-			// The answer is remembered per setup (FoldMemo): the trial translation is the costly part,
-			// and the same goop-masked materials draw every frame.
-			if (foldMayApply(tev)) {
-				uint64_t fk = hashBytes(pwhite, sizeof pwhite, hashBytes(&tev, sizeof tev));
-				fk = hashBytes(rs.kreg, sizeof rs.kreg, hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], fk));
-				if (!fk) fk = 1;
-				FoldMemo* set = s_foldMemo[fk % kFoldMemoSets];
-				if (set[1].key == fk) std::swap(set[0], set[1]);
-				if (set[0].key != fk) {
-					set[1] = set[0];
-					FoldMemo& fm = set[0];
-					fm.key = fk;
-					fm.fold = false;
-					memset(fm.unread, 0, sizeof fm.unread);
-					TevSetup folded = tev;
-					if (foldConstantStep(folded, fm.unread)) {
-						bool w[kMaxPairs];
-						for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || fm.unread[p];
-						PicaState trial = st;
-						resetTev(trial, folded);
-						TevSetup t2 = folded;
-						fm.fold = translateTev(t2, w, trial);
-					}
-					memcpy(fm.colorEnv, folded.colorEnv, sizeof fm.colorEnv);
-				}
-				const FoldMemo& fm = set[0];
-				if (fm.fold) {
-					tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
-					           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
-					memcpy(tev.colorEnv, fm.colorEnv, sizeof fm.colorEnv);
-					for (int p = 0; p < tev.nPairs; p++)
-						if (fm.unread[p]) {
-							ptex[p] = nullptr;
-							pwhite[p] = true;
-						}
-				}
-			}
-		}
-		// A movie with stages of its own after the conversion (isThpPrefix): the frame as RGB.
-		if (!debug && isThpPrefix(tev)) {
-			const int pu = tev.stagePair[0], pv = tev.stagePair[1], py = tev.stagePair[2];
-			if (ptex[pu] && ptex[pv] && ptex[py] && !pcopy[pu] && !pcopy[pv] && !pcopy[py])
-				if (PicaTex* rgb = thpRgbTexture(tev)) {
-					thpPrefixToTexture(tev);
-					ptex[py] = rgb;
-					pwhite[pu] = pwhite[pv] = true;  // no stage reads them now
-					tevLogOnce("movie converted on the CPU for the stages after it", 4, tev.numStages, tev.colorEnv[0],
-					           tev.alphaEnv[0]);
-				}
-		}
-		perfTev0 = perfTick();
-
-		const uint64_t tevKey = tevCacheKey(pwhite, tev.nPairs, debug, ptex);
-		// The last batch's entry when the key repeats (the map's elements stay where they are until it
-		// is cleared), else a lookup.
 		static uint64_t s_lastTevKey;
 		static const TevCacheEntry* s_lastTevEntry;
+		// Compiled materials (#301): the image's setup taken as it was worked out, when it holds.
+		uint64_t tevKey = 0;
 		const TevCacheEntry* hitEntry = nullptr;
-		if (s_lastTevEntry && tevKey == s_lastTevKey) {
-			hitEntry = s_lastTevEntry;
-		} else {
-			TevFront& f = s_tevFront[(tevKey ^ tevKey >> 32) & 255];
-			if (f.gen == s_tevFrontGen && f.key == tevKey) {
-				hitEntry = f.e;
+		const bool matCur = GX3DS_MatCompMode && s_matImg && s_rsGen == s_matGen + s_matXf && !debug && !s_verbose &&
+		                    !s_tracing && !s_fpCheck;
+		MatComp* mc = matCur ? &matCompSlot(s_matImg, r_fmt, s_opaque) : nullptr;
+		uint32_t mcRow = 0;
+		if (mc) {
+			const float rows = efbRowScale();
+			memcpy(&mcRow, &rows, 4);
+		}
+		bool matHit = false, mcValid = false;
+		if (mc && mc->img == s_matImg && mc->fmt == r_fmt && mc->opaque == s_opaque && mc->gen == s_tevFrontGen &&
+		    mc->rowBits == mcRow && mc->scissor[0] == rs.bp[BP_SCISSOR_TL] && mc->scissor[1] == rs.bp[BP_SCISSOR_BR] &&
+		    mc->stencil == rs.bp[BP_3DS_STENCIL]) {
+			PerfScope ps(PERF_TEX);
+			RZONE(RZ_TEX);
+			mcValid = true;
+			for (int p = 0; p < mc->nPairs && mcValid; p++) {
+				ptex[p] = textureForMap(mc->pairMap[p], &pcopy[p]);
+				pwhite[p] = ptex[p] == nullptr;
+				if (ptex[p] != mc->ptex[p] || pcopy[p]) mcValid = false;
+			}
+			if (mcValid && GX3DS_MatCompMode == 1) {
+				matHit = true;
+				hitEntry = mc->e;
+				tevKey = mc->tevKey;
+				GX3DS_MatCompStats[0]++;
+			} else if (mcValid) {
+				GX3DS_MatCompStats[2]++;
+			}
+		}
+		if (!matHit) {
+			readTev(tev);
+			{
+				const uint64_t t = perfTick() - perfTev0;
+				perfAdd(PERF_TEV, t);
+				s_tevPartTicks[0] += t;
+			}
+			for (int p = 0; p < kMaxPairs; p++) pwhite[p] = true;
+			if (!debug) {
+				PerfScope ps(PERF_TEX);
+				RZONE(RZ_TEX);
+				for (int p = 0; p < tev.nPairs; p++) {
+					ptex[p] = textureForMap(tev.pairMap[p], &pcopy[p]);
+					pwhite[p] = ptex[p] == nullptr;
+					if (ptex[p] && !pcopy[p]) {
+						const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, tev.pairMap[p])];
+						tev.pairTexels[p] = ((img0 & 0x3FF) + 1) * (((img0 >> 10) & 0x3FF) + 1);
+						tev.pairFmt[p] = uint8_t((img0 >> 20) & 15);
+						// (Not a movie plane served in its place: no values for that.)
+						const TexEntry* me = s_mapEntry[tev.pairMap[p] & 7];
+						if (me && me->tex == ptex[p] && me->hasAvg) {
+							for (int i = 0; i < 4; i++) tev.pairConst[p][i] = int16_t((me->avg >> (24 - 8 * i)) & 0xFF);
+							tev.pairMinA[p] = me->minA;
+						}
+					}
+				}
+				// A mask's step that is the same everywhere (the goop all on or all off), folded, and the
+				// textures it leaves unread left out, when what remains translates exactly; before any
+				// special case or fallback counts textures.
+				// The answer is remembered per setup (FoldMemo): the trial translation is the costly part,
+				// and the same goop-masked materials draw every frame.
+				if (foldMayApply(tev)) {
+					uint64_t fk = hashBytes(pwhite, sizeof pwhite, hashBytes(&tev, sizeof tev));
+					fk = hashBytes(rs.kreg, sizeof rs.kreg, hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], fk));
+					if (!fk) fk = 1;
+					FoldMemo* set = s_foldMemo[fk % kFoldMemoSets];
+					if (set[1].key == fk) std::swap(set[0], set[1]);
+					if (set[0].key != fk) {
+						set[1] = set[0];
+						FoldMemo& fm = set[0];
+						fm.key = fk;
+						fm.fold = false;
+						memset(fm.unread, 0, sizeof fm.unread);
+						TevSetup folded = tev;
+						if (foldConstantStep(folded, fm.unread)) {
+							bool w[kMaxPairs];
+							for (int p = 0; p < kMaxPairs; p++) w[p] = pwhite[p] || fm.unread[p];
+							PicaState trial = st;
+							resetTev(trial, folded);
+							TevSetup t2 = folded;
+							fm.fold = translateTev(t2, w, trial);
+						}
+						memcpy(fm.colorEnv, folded.colorEnv, sizeof fm.colorEnv);
+					}
+					const FoldMemo& fm = set[0];
+					if (fm.fold) {
+						tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
+						           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
+						memcpy(tev.colorEnv, fm.colorEnv, sizeof fm.colorEnv);
+						for (int p = 0; p < tev.nPairs; p++)
+							if (fm.unread[p]) {
+								ptex[p] = nullptr;
+								pwhite[p] = true;
+							}
+					}
+				}
+			}
+			// A movie with stages of its own after the conversion (isThpPrefix): the frame as RGB.
+			if (!debug && isThpPrefix(tev)) {
+				const int pu = tev.stagePair[0], pv = tev.stagePair[1], py = tev.stagePair[2];
+				if (ptex[pu] && ptex[pv] && ptex[py] && !pcopy[pu] && !pcopy[pv] && !pcopy[py])
+					if (PicaTex* rgb = thpRgbTexture(tev)) {
+						thpPrefixToTexture(tev);
+						ptex[py] = rgb;
+						pwhite[pu] = pwhite[pv] = true;  // no stage reads them now
+						tevLogOnce("movie converted on the CPU for the stages after it", 4, tev.numStages, tev.colorEnv[0],
+						           tev.alphaEnv[0]);
+					}
+			}
+			perfTev0 = perfTick();
+
+			tevKey = tevCacheKey(pwhite, tev.nPairs, debug, ptex);
+			// The last batch's entry when the key repeats (the map's elements stay where they are until it
+			// is cleared), else a lookup.
+			if (s_lastTevEntry && tevKey == s_lastTevKey) {
+				hitEntry = s_lastTevEntry;
 			} else {
-				auto tevHit = s_tevCache.find(tevKey);
-				if (tevHit != s_tevCache.end()) {
-					hitEntry = &tevHit->second;
-					f = TevFront{tevKey, &tevHit->second, s_tevFrontGen};
+				TevFront& f = s_tevFront[(tevKey ^ tevKey >> 32) & 255];
+				if (f.gen == s_tevFrontGen && f.key == tevKey) {
+					hitEntry = f.e;
+				} else {
+					auto tevHit = s_tevCache.find(tevKey);
+					if (tevHit != s_tevCache.end()) {
+						hitEntry = &tevHit->second;
+						f = TevFront{tevKey, &tevHit->second, s_tevFrontGen};
+					}
 				}
 			}
 		}
@@ -8861,6 +8930,40 @@ static void drawTriangles() {
 			e.st = st;
 			e.translated = translated;
 			e.dumpId = 0;
+		}
+		if (mc && !matHit) {  // (compiled materials: kept, or in check mode compared)
+			const TevCacheEntry* now = s_lastTevEntry;
+			bool anyCopy = false;
+			for (int p = 0; p < s_fp.tp->nPairs; p++) anyCopy |= pcopy[p] != nullptr;
+			if (mcValid && GX3DS_MatCompMode == 2 && now) {
+				const TevCacheEntry* was = mc->e;
+				if (memcmp(&was->st, &now->st, sizeof was->st) != 0 || was->translated != now->translated ||
+				    memcmp(&was->tev, &now->tev, sizeof was->tev) != 0) {
+					static uint32_t logged;
+					if (logged++ < 20)
+						fprintf(stderr, "[matcomp] check: image %p, format %08lx: the compiled setup differs from the full path's "
+						        "(state %d, setup %d)\n", s_matImg, (unsigned long)r_fmt,
+						        memcmp(&was->st, &now->st, sizeof was->st) != 0, memcmp(&was->tev, &now->tev, sizeof was->tev) != 0);
+					GX3DS_MatCompStats[3]++;
+				}
+			} else if (now && !anyCopy && s_fp.tp->nPairs <= 8) {
+				mc->img = s_matImg;
+				mc->fmt = r_fmt;
+				mc->opaque = s_opaque;
+				mc->gen = s_tevFrontGen;
+				mc->rowBits = mcRow;
+				mc->scissor[0] = rs.bp[BP_SCISSOR_TL];
+				mc->scissor[1] = rs.bp[BP_SCISSOR_BR];
+				mc->stencil = rs.bp[BP_3DS_STENCIL];
+				mc->tevKey = s_lastTevKey;
+				mc->e = now;
+				mc->nPairs = s_fp.tp->nPairs;
+				for (int p = 0; p < mc->nPairs; p++) {
+					mc->pairMap[p] = uint8_t(s_fp.tp->pairMap[p]);
+					mc->ptex[p] = ptex[p];
+				}
+				GX3DS_MatCompStats[1]++;
+			}
 		}
 		const TevSetup* tu = s_fp.tp;
 		static const uint8_t kWrap[4] = {0, 2, 3, 2};  // clamp, repeat, mirror -> GPU_TEXTURE_WRAP_PARAM
@@ -9755,12 +9858,19 @@ static void renderState(const uint8_t* p) {
 	RZONE(RZ_STATE);
 	const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
 	const uint32_t flags = *w++;
-	if ((flags & 5) || w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) s_rsGen++;
+	// The state changed (s_rsGen) only when a value written differs from the one there (#301: a
+	// record re-sending values the render side already has left the compiled material, and the
+	// last draw's setup, out of use).
+	bool changed = (flags & 4) != 0;
 	uint32_t m[32];
 	memcpy(m, w, 32);
 	w += 8;
 	for (int k = 0; k < 8; k++)
-		for (uint32_t b = m[k]; b; b &= b - 1) rs.bp[k * 32 + __builtin_ctz(b)] = *w++;
+		for (uint32_t b = m[k]; b; b &= b - 1) {
+			uint32_t& r = rs.bp[k * 32 + __builtin_ctz(b)];
+			changed |= r != *w;
+			r = *w++;
+		}
 	if (flags & 2) {
 		memcpy(m, w, 16);
 		w += 4;
@@ -9790,15 +9900,18 @@ static void renderState(const uint8_t* p) {
 		for (int k = 0; k < 3; k++)
 			for (uint32_t b = m3[k]; b; b &= b - 1) {
 				const int r = k * 32 + __builtin_ctz(b);
+				changed |= rs.xfReg[r] != *w;
 				rs.xfReg[r] = s_xrSent[r] = *w++;
 			}
 		for (int k = 0; k < 3; k++)
 			for (uint32_t b = s_xrNative[k]; b; b &= b - 1) {
 				const int r = k * 32 + __builtin_ctz(b);
+				changed |= rs.xfReg[r] != s_xrSent[r];
 				rs.xfReg[r] = s_xrSent[r];
 			}
 		memset(s_xrNative, 0, sizeof s_xrNative);
 	}
+	if (changed) s_rsGen++;
 }
 
 static void enqueueDraw() {
@@ -9996,6 +10109,7 @@ static void renderXFWord(uint32_t a, uint32_t v) {
 		rs.xfReg[r] = v;
 		s_xrNative[r >> 5] |= 1u << (r & 31);
 		s_rsGen++;
+		s_matXf++;  // (a shape's XF words leave the compiled material in force)
 	}
 }
 static void renderJ3DMat(const uint8_t* body) {
@@ -10010,6 +10124,9 @@ static void renderJ3DMat(const uint8_t* body) {
 	for (const J3DImage::Xf& x : img->xf) renderXFWord(x.addr, x.v);
 	for (int m = 0; m < 8; m++)
 		if ((img->texMask >> m) & 1) rs.texImage[m] = img->texImage[m];
+	s_matImg = img;  // (compiled materials: the state is this image's until something else changes it)
+	s_matGen = s_rsGen;
+	s_matXf = 0;
 }
 void j3dEmitSig(const uint32_t* w, uint32_t n) {
 	rcInit();

@@ -1458,6 +1458,7 @@ extern "C" void GXPC_SetFastStateLists(int on);
 	"MapOpa,MapXlu,StaticMapObj_SunOpa,StaticMapObj_ShadowOpa,StaticMapObj_SunXlu,StaticMapObj_ShadowXlu," \
 	"Mirror_Opa,Mirror_Xlu,Sky_Opa,Sky_Xlu,AfterIndirect_Xlu,ChrOpa,ChrXlu"
 extern "C" void GXPC_SetNativeJ3D(int mode, const char* buffers);
+extern "C" int GX3DS_MatCompMode;  // #301: compiled materials (settings.txt material_compiled = on, off, check)
 extern "C" int GXPC_J3DPackages;  // patch 0037: native shapes from compiled blocks (settings.txt native_j3d_packages)
 extern "C" int GXPC_DlRefillOn;   // patch 0061: lists whose arrays alone change refilled (settings.txt list_refill)
 extern "C" int SMS3DS_WaveMode;    // decomp patch 3ds-0022: the sea precomputed (settings.txt sea_precomputed)
@@ -1603,7 +1604,7 @@ static const char* const k3dsSettings[] = {
 	"indirect_heat_haze_piece", "indirect_heat_haze_sharp", "indirect_heat_haze_vertices",
 	"indirect_shadow_mario", "indirect_water", "indirect_water_piece", "indirect_water_vertices",
 	"input_record", "list_refill", "long_frame_ms", "mipmaps", "movie_decode", "movie_overlap",
-	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages",
+	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages", "material_compiled",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
 	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped",
@@ -2156,6 +2157,8 @@ static void* game_thread(void*)
 		setting_value(kSettingsPath, "native_j3d_buffers", bufs, sizeof bufs);
 		GXPC_SetNativeJ3D(nativeJ3D, bufs);
 		if (setting_value(kSettingsPath, "native_j3d_packages", v, sizeof v)) GXPC_J3DPackages = strcmp(v, "off") != 0;
+		if (setting_value(SMS_DIR "/autorun.txt", "material_compiled", v, sizeof v) || setting_value(kSettingsPath, "material_compiled", v, sizeof v))
+			GX3DS_MatCompMode = strcmp(v, "off") == 0 ? 0 : strcmp(v, "check") == 0 ? 2 : 1;
 		if (setting_value(SMS_DIR "/autorun.txt", "list_refill", v, sizeof v) || setting_value(kSettingsPath, "list_refill", v, sizeof v))
 			GXPC_DlRefillOn = strcmp(v, "off") != 0;
 		if (setting_value(kSettingsPath, "sea_precomputed", v, sizeof v)) SMS3DS_WaveMode = strcmp(v, "off") != 0;
