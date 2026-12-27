@@ -43,6 +43,7 @@ cxx() { # src out [flags]
 for f in gx_api gx_vert; do cxx "$GX/src/$f.cpp" "$OBJ/$f.o" "$INSTR"; done
 for f in gx_fifo gx_trace gx_vertdec; do cxx "$GX/src/$f.cpp" "$OBJ/$f.o"; done
 cxx "$P3DS/gx/gx3ds_backend.cpp" "$OBJ/gx3ds_backend.o"
+cxx "$P3DS/gx/gx3ds_vertpak.cpp" "$OBJ/gx3ds_vertpak.o"
 cxx "$P3DS/gx/gx3ds_texdecode.cpp" "$OBJ/gx3ds_texdecode.o"
 cxx "$P3DS/gx/gx3ds_tevsym.cpp" "$OBJ/gx3ds_tevsym.o"
 for f in GDBase GDGeometry GDLight GDPixel GDTev GDTransform; do

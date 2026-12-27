@@ -1,6 +1,6 @@
 diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_fifo.cpp
 --- a/platform/gx/src/gx_fifo.cpp	2026-12-27 16:27:03.393550101 -0500
-+++ b/platform/gx/src/gx_fifo.cpp	2026-12-27 16:27:16.948718426 -0500
++++ b/platform/gx/src/gx_fifo.cpp	2026-12-27 18:14:13.427779249 -0500
 @@ -1,5 +1,6 @@
  // Register file, command-stream parser and vertex loader.
  #include "gx_internal.h"
@@ -496,6 +496,59 @@ diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_
          uint8_t* out = r.verts.data();
          if (all && !L.pos.mode) memset(out, 0, r.verts.size());
          for (int k = 0; k < S.nops; k++) {
+@@ -3064,6 +2685,27 @@
+     e.bytes += e.ops.size() * sizeof(StateOp) + e.words.size() * 4;
+ #if defined(__3DS__)
+     e.bytes += e.fast.size() * sizeof(FastOp);
++    // Vertex pack byte-identity check (SMS_GX_VERTPAK_CHECK): the key the game derives from this
++    // recorded list (its bytes-hash folded with its array-range hashes) is what the offline tool keyed
++    // the list by, so the pack's runs should equal the ones just decoded. Compared in the port.
++    {
++        if (GXPC_VertPakCheckOn && !e.stateOnly && !e.runs.empty()) {
++            ArrHash ah[16];
++            int na = 0;
++            for (const DlArray& a : e.arrays) {
++                ah[na].slot = a.slot;
++                ah[na].hash = a.hash;
++                na++;
++            }
++            const uint64_t key = hashDLKey(e.hash, ah, na);
++            std::vector<GXPC_PakRun> cr;
++            cr.reserve(e.runs.size());
++            for (const DlRun& r : e.runs)
++                cr.push_back(GXPC_PakRun{uint8_t(r.cls), uint8_t(r.hasBox ? 1 : 0), r.fmt, r.stride, r.nverts,
++                                        uint32_t(r.idx.size()), r.verts.data(), r.idx.data(), r.box});
++            GXPC_VertPakCheck(key, cr.data(), int(cr.size()));
++        }
++    }
+ #endif
+     s_dlCacheBytes += e.bytes;
+     e.valid = true;
+diff -ruN pcport-orig/platform/gx/src/gx_internal.h pcport-3ds/platform/gx/src/gx_internal.h
+--- a/platform/gx/src/gx_internal.h	2026-12-27 16:27:03.394210472 -0500
++++ b/platform/gx/src/gx_internal.h	2026-12-27 17:18:10.797341763 -0500
+@@ -455,4 +455,21 @@
+ 
+ }  // namespace gx
+ 
++#if defined(__3DS__)
++// Vertex pack byte-identity check (platform/3ds/vertpak_3ds.cpp), behind SMS_GX_VERTPAK_CHECK: one run
++// of a just-recorded display list, handed to the port to compare against the offline pack's runs for
++// the same key. cls 0 tris / 1 lines / 2 points (PrimClass order); fmt/stride the packed host-vertex
++// format; verts is nverts*stride bytes; idx is nidx indices; box the model-space bounds when hasBox.
++struct GXPC_PakRun {
++	uint8_t cls, hasBox;
++	uint32_t fmt, stride, nverts, nidx;
++	const uint8_t* verts;
++	const uint32_t* idx;
++	const float* box;
++};
++extern "C" void GXPC_VertPakCheck(uint64_t key, const GXPC_PakRun* runs, int nruns);
++extern "C" int GXPC_VertPakCheckOn;      // gx3ds_vertpak.cpp: whether the check runs (gates the call)
++extern "C" void GXPC_SetVertPakCheck(int on);  // set from autorun.txt vertpak_check
++#endif
++
+ #endif
 diff -ruN pcport-orig/platform/gx/src/gx_vertdec.cpp pcport-3ds/platform/gx/src/gx_vertdec.cpp
 --- a/platform/gx/src/gx_vertdec.cpp	1969-12-31 19:00:00.000000000 -0500
 +++ b/platform/gx/src/gx_vertdec.cpp	2026-12-27 16:27:16.949511709 -0500
@@ -883,7 +936,7 @@ diff -ruN pcport-orig/platform/gx/src/gx_vertdec.cpp pcport-3ds/platform/gx/src/
 +}  // namespace gx
 diff -ruN pcport-orig/platform/gx/src/gx_vertdec.h pcport-3ds/platform/gx/src/gx_vertdec.h
 --- a/platform/gx/src/gx_vertdec.h	1969-12-31 19:00:00.000000000 -0500
-+++ b/platform/gx/src/gx_vertdec.h	2026-12-27 17:00:07.125823622 -0500
++++ b/platform/gx/src/gx_vertdec.h	2026-12-27 17:15:48.525408892 -0500
 @@ -0,0 +1,149 @@
 +// Shared GX vertex decode: a GameCube display list's vertices (indexed into the attribute arrays, in
 +// various component formats and fixed-point fractions) unpacked into the packed host/PICA vertex
@@ -903,16 +956,16 @@ diff -ruN pcport-orig/platform/gx/src/gx_vertdec.h pcport-3ds/platform/gx/src/gx
 +// variant the ARM11 build uses, seed 0): the same bytes hash the same here and on the console, and
 +// off-console tools must not pick up the other hashBytes variant. Reads the raw bytes as little-endian
 +// 32-bit words (the 3DS and the PC/Linux tools are both little-endian).
-+inline uint32_t hashRotl(uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
-+inline uint32_t hashMix(uint32_t h) {
-+	h ^= h >> 15;
-+	h *= 0x85EBCA77u;
-+	h ^= h >> 13;
-+	h *= 0xC2B2AE3Du;
-+	h ^= h >> 16;
-+	return h;
-+}
 +inline uint64_t hashDL(const void* data, size_t n) {
++	auto rotl = [](uint32_t x, int r) { return (x << r) | (x >> (32 - r)); };
++	auto mix = [](uint32_t h) {
++		h ^= h >> 15;
++		h *= 0x85EBCA77u;
++		h ^= h >> 13;
++		h *= 0xC2B2AE3Du;
++		h ^= h >> 16;
++		return h;
++	};
 +	const uint32_t P1 = 0x9E3779B1u, P2 = 0x85EBCA77u, P3 = 0xC2B2AE3Du, P4 = 0x27D4EB2Fu;
 +	const uint8_t* p = static_cast<const uint8_t*>(data);
 +	const uint32_t s0 = uint32_t(n), s1 = 0x165667B1u;  // seed 0
@@ -921,26 +974,26 @@ diff -ruN pcport-orig/platform/gx/src/gx_vertdec.h pcport-3ds/platform/gx/src/gx
 +	while (left >= 16) {
 +		uint32_t w[4];
 +		memcpy(w, p, 16);
-+		a = hashRotl(a + w[0] * P2, 13) * P1;
-+		b = hashRotl(b + w[1] * P2, 13) * P1;
-+		c = hashRotl(c + w[2] * P2, 13) * P1;
-+		d = hashRotl(d + w[3] * P2, 13) * P1;
++		a = rotl(a + w[0] * P2, 13) * P1;
++		b = rotl(b + w[1] * P2, 13) * P1;
++		c = rotl(c + w[2] * P2, 13) * P1;
++		d = rotl(d + w[3] * P2, 13) * P1;
 +		p += 16;
 +		left -= 16;
 +	}
 +	while (left >= 4) {
 +		uint32_t w;
 +		memcpy(&w, p, 4);
-+		a = hashRotl(a + w * P3, 17) * P4;
++		a = rotl(a + w * P3, 17) * P4;
 +		b ^= a;
 +		p += 4;
 +		left -= 4;
 +	}
 +	uint32_t w = 0;
 +	memcpy(&w, p, left);
-+	a = hashRotl(a + (w + uint32_t(left)) * P3, 17) * P4;
-+	const uint32_t hi = hashMix(hashRotl(a, 1) + hashRotl(b, 7) + hashRotl(c, 12) + hashRotl(d, 18) + uint32_t(n));
-+	const uint32_t lo = hashMix((a ^ hashRotl(c, 16)) * P2 + (b ^ hashRotl(d, 16)) * P3 + s1);
++	a = rotl(a + (w + uint32_t(left)) * P3, 17) * P4;
++	const uint32_t hi = mix(rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18) + uint32_t(n));
++	const uint32_t lo = mix((a ^ rotl(c, 16)) * P2 + (b ^ rotl(d, 16)) * P3 + s1);
 +	return (uint64_t(hi) << 32) | lo;
 +}
 +

@@ -141,6 +141,7 @@ static float s_coloursAt[2] = {-1.0f, -1.0f};  // autorun.txt colours_at = <seco
 static int s_coloursMode[2];
 static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-screen display lists drawn from then on
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
+extern "C" void GXPC_SetVertPakCheck(int on);     // gx3ds_vertpak.cpp: check recorded lists vs verts.pak
 static float s_traceAt = -1.0f;  // autorun.txt trace_at = <seconds>: that frame's GX commands traced (sdmc:/sms/trace-N.txt)
 // autorun.txt teleport = <seconds>:<x>,<y>,<z>[,<degrees>];...: Mario put at that point (and turned to
 // face that way, in degrees as the bottom screen shows them) in the first frame of play from that many
@@ -3392,6 +3393,15 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "vertex_vram_check", v, sizeof v) && !strcmp(v, "on")) {
 			pica_set_vertex_vram_check(1);
 			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
+		}
+	}
+	// autorun.txt vertpak_check = on: each recorded display list compared against the offline vertex
+	// pack (verts.pak), to prove the offline decode equals the game's ([vertpak] lines).
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "vertpak_check", v, sizeof v) && !strcmp(v, "on")) {
+			GXPC_SetVertPakCheck(1);
+			fprintf(stderr, "[3ds] recorded display lists checked against verts.pak (vertpak_check)\n");
 		}
 	}
 	// Holding ZR at launch (or autorun.txt vram_check = on) checks VRAM texture copies against their
