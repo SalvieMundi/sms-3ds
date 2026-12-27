@@ -36,6 +36,7 @@
 #include <sys/stat.h>  // mkdir (etc1_textures' SD card cache)
 #include "../texprep/texconv.h"
 #include "../texprep/texprep.h"  // etc1_textures: the encodes' names, and the encoder
+#include "../pack/pak.h"         // pack::headerOk
 
 namespace gx {
 
@@ -1469,7 +1470,7 @@ static void etcPackOpenLocked() {
 	// themselves the same; about 4-6 ms a read and 2.5-2.8 MB/s either way).
 	setvbuf(f, nullptr, _IONBF, 0);
 	TexprepPackHeader hd;
-	if (fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION &&
+	if (fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "ETCP", TEXPREP_PACK_VERSION) &&
 	    hd.count < 65536 && fseek(f, long(hd.indexOffset), SEEK_SET) == 0) {
 		s_etcPackIndex.resize(hd.count);
 		s_slots.assign(size_t(hd.count) + 1, SlotRef{});  // (#291)

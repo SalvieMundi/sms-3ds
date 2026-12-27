@@ -6,6 +6,7 @@
 #include <3ds.h>
 #include "pad_3ds.h"
 #include "../platform/3ds/texprep/texprep.h"
+#include "../platform/3ds/pack/pak.h"  // pack::headerOk
 #include "../platform/3ds/mapprep/mapprep.h"
 #include "../platform/3ds/mapprep/mapgpu_3ds.h"
 #include <malloc.h>
@@ -2858,8 +2859,8 @@ static void startup_parallel(void (*fn)(void*), void* arg, int n) {
 static void startup_markers() {
 	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_MARK_NAME, "rb")) {
 		TexprepMarkHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MRKS", 4) == 0 &&
-		                hd.version == TEXPREP_MARK_VERSION && hd.count == TEXPREP_MARK_COUNT;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "MRKS", TEXPREP_MARK_VERSION) &&
+		                hd.count == TEXPREP_MARK_COUNT;
 		fclose(f);
 		if (ok) return;
 	}
@@ -2871,8 +2872,8 @@ static void startup_markers() {
 static void startup_water() {
 	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_WATER_NAME, "rb")) {
 		TexprepWaterHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 &&
-		                hd.version == TEXPREP_WATER_VERSION && hd.count == TEXPREP_WATER_COUNT;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "WTRS", TEXPREP_WATER_VERSION) &&
+		                hd.count == TEXPREP_WATER_COUNT;
 		fclose(f);
 		if (ok) return;
 	}
@@ -2891,7 +2892,7 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 	const bool force = setting_value(SMS_DIR "/autorun.txt", "texprep_force", v, sizeof v) && strcmp(v, "on") == 0;
 	if (FILE* f = force ? nullptr : fopen("sdmc:/sms/etc1/" TEXPREP_PACK_NAME, "rb")) {
 		TexprepPackHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "ETCP", TEXPREP_PACK_VERSION);
 		fclose(f);
 		if (ok) return;
 		fprintf(stderr, "[3ds] ETC1 pack from another version: made again\n");
@@ -3047,7 +3048,7 @@ static void map_reader_join(void* p) { LightEvent_Wait(&static_cast<MapWorker*>(
 static void startup_map_pass(char* logBuf, size_t logBufSize) {
 	if (FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb")) {
 		MapprepPackHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MAPP", 4) == 0 && hd.version == MAPPREP_PACK_VERSION;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "MAPP", MAPPREP_PACK_VERSION);
 		fclose(f);
 		if (ok) return;
 		fprintf(stderr, "[3ds] mapprep: map pack from another version: made again\n");

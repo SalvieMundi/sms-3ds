@@ -2,6 +2,7 @@
 #include "texprep.h"
 #include "texconv.h"
 #include "../pack/disc.h"
+#include "../pack/pak.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,12 +17,6 @@
 #include <string.h>
 #include <string>
 #include <thread>
-#include <sys/stat.h>
-#ifdef _WIN32  // the PC tool built for Windows (tools/texprep)
-#include <direct.h>
-#define mkdir(dir, mode) _mkdir(dir)
-#define fseek _fseeki64  // long is 32 bits there
-#endif
 #include <vector>
 
 // gx3ds_texdecode.cpp's decoder (the game's own), and pica/etc1_enc.c's encoder.
@@ -419,7 +414,7 @@ struct OutBlob {
 
 struct Run {
 	FILE* iso;
-	FILE* pack;
+	pack::Writer pack;
 	std::vector<DiscFile> files;
 	std::mutex lock;          // everything below but the pack's
 	std::set<uint64_t> seen;  // textures handled (hash, size)
@@ -438,11 +433,9 @@ struct Run {
 	const char* fail = nullptr;
 	std::string current;  // the disc file last read
 	TexprepStats st{};
-	std::mutex packLock;  // the pack file, its index and offset
+	std::mutex packLock;  // the pack writer (its offset is pack.tell()), the index and the groups
 	std::vector<TexprepPackEntry> index;
 	std::map<uint64_t, std::set<uint64_t>> groups;  // disc file (texprepNameHash): its textures' hashes (r.lock)
-	uint32_t at = sizeof(TexprepPackHeader);
-	bool writeFailed = false;
 	// The pack is written in discovery order (Found::seq), not encode-completion order, so its bytes
 	// are the same every run and on every machine. nextSeq numbers entries as they are found; writeSeq
 	// is the next to write; pending holds encoded blobs that finished before their turn (bounded by the
@@ -510,11 +503,10 @@ void submit(Run& r, uint64_t seq, std::vector<OutBlob>& blobs) {
 		const auto t0 = std::chrono::steady_clock::now();
 		uint32_t wrote = 0, count = 0;
 		for (OutBlob& ob : it->second) {
-			if (fwrite(ob.data.data(), 1, ob.data.size(), r.pack) != ob.data.size()) r.writeFailed = true;
-			ob.e.offset = r.at;
+			ob.e.offset = r.pack.tell();
+			r.pack.write(ob.data.data(), ob.data.size());
 			r.index.push_back(ob.e);
 			if (ob.levelEntry) r.levelEntries.emplace_back(r.index.size() - 1, ob.levelsHash);
-			r.at += ob.e.bytes;
 			wrote += ob.e.bytes, count++;
 		}
 		const uint32_t msW = msSince(t0);
@@ -731,16 +723,12 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		fclose(r.iso);
 		return "the disc image's file table could not be read";
 	}
-	mkdir(dir, 0777);
-	std::string path = std::string(dir) + "/" TEXPREP_PACK_NAME, tmp = path + ".tmp";
-	r.pack = fopen(tmp.c_str(), "wb");
-	if (!r.pack) {
+	if (!r.pack.open(dir, TEXPREP_PACK_NAME, 1u << 20)) {  // (the SD card: few large writes, not one per texture)
 		fclose(r.iso);
 		return "the pack could not be made on the output folder";
 	}
-	setvbuf(r.pack, nullptr, _IOFBF, 1u << 20);  // (the SD card: few large writes, not one per texture)
 	TexprepPackHeader hd{{'E', 'T', 'C', 'P'}, TEXPREP_PACK_VERSION, 0, 0};
-	fwrite(&hd, sizeof hd, 1, r.pack);  // (filled in at the end)
+	r.pack.write(&hd, sizeof hd);  // (filled in at the end; tell() now sits past it, where the first blob goes)
 	r.st.files = uint32_t(r.files.size());
 	{
 		std::lock_guard<std::mutex> g(s_liveLock);
@@ -775,7 +763,7 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		r.st.ambiguous = uint32_t(r.ambiguous.size());
 		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
 		hd.count = uint32_t(r.index.size());
-		hd.indexOffset = r.at;
+		hd.indexOffset = r.pack.tell();
 		std::vector<TexprepPackGroup> groups;
 		std::vector<uint64_t> hashes;
 		for (const auto& g : r.groups) {
@@ -786,21 +774,18 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		const uint32_t ng = uint32_t(groups.size());
 		const std::vector<uint64_t> amb(r.ambiguous.begin(), r.ambiguous.end());
 		const uint32_t na = uint32_t(amb.size());
-		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() ||
-		    fwrite(&ng, sizeof ng, 1, r.pack) != 1 || fwrite(groups.data(), sizeof(TexprepPackGroup), ng, r.pack) != ng ||
-		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() ||
-		    fwrite(&na, sizeof na, 1, r.pack) != 1 || fwrite(amb.data(), sizeof(uint64_t), na, r.pack) != na || fseek(r.pack, 0, SEEK_SET) != 0 ||
-		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
-			r.writeFailed = true;
+		r.pack.write(r.index.data(), r.index.size() * sizeof(TexprepPackEntry));
+		r.pack.write(&ng, sizeof ng);
+		r.pack.write(groups.data(), ng * sizeof(TexprepPackGroup));
+		r.pack.write(hashes.data(), hashes.size() * sizeof(uint64_t));
+		r.pack.write(&na, sizeof na);
+		r.pack.write(amb.data(), na * sizeof(uint64_t));
+		if (r.pack.seekStart()) r.pack.write(&hd, sizeof hd);  // the header, now filled in
 	}
-	if (fclose(r.pack) != 0) r.writeFailed = true;
-	if (!fail && r.writeFailed) fail = "the pack could not be written (is the card or disk full?)";
-	// (FAT's rename does not replace a file: the old pack goes first, after the new one is whole.)
-	if (!fail && !stopped) remove(path.c_str());
-	if (fail || stopped || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		if (!fail && !stopped) fail = "the pack could not be put in place";
-	}
+	// finish keeps the pack only on a clean, complete run; otherwise the half-written .tmp is discarded.
+	const bool keep = !fail && !stopped;
+	if (!r.pack.finish(keep) && keep) fail = r.pack.failed() ? "the pack could not be written (is the card or disk full?)"
+	                                                         : "the pack could not be put in place";
 	if (stats) *stats = r.st;
 	return fail ? fail : stopped ? "stopped" : nullptr;
 }
@@ -1015,17 +1000,11 @@ const char* texprepMarkers(const char* iso, const char* dir) {
 		hd.rect[m][0] = uint8_t(dx), hd.rect[m][1] = uint8_t(dy), hd.rect[m][2] = uint8_t(tw), hd.rect[m][3] = uint8_t(th);
 	}
 	fclose(f);
-	mkdir(dir, 0777);
-	const std::string path = std::string(dir) + "/" TEXPREP_MARK_NAME, tmp = path + ".tmp";
-	FILE* o = fopen(tmp.c_str(), "wb");
-	if (!o) return "the markers could not be made on the output folder";
-	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(sheet.data(), 1, sheet.size(), o) == sheet.size();
-	ok = fclose(o) == 0 && ok;
-	remove(path.c_str());  // (FAT's rename does not replace a file)
-	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		return "the markers could not be written";
-	}
+	pack::Writer o;
+	if (!o.open(dir, TEXPREP_MARK_NAME)) return "the markers could not be made on the output folder";
+	o.write(&hd, sizeof hd);
+	o.write(sheet.data(), sheet.size());
+	if (!o.finish(true)) return "the markers could not be written";
 	return nullptr;
 }
 
@@ -1138,16 +1117,10 @@ const char* texprepWater(const char* iso, const char* dir) {
 	std::vector<uint8_t> out(size_t(S) * S * 4 * TEXPREP_WATER_COUNT, 255);
 	for (int m = 0; m < TEXPREP_WATER_COUNT; m++)
 		for (size_t i = 0; i < size_t(S) * S; i++) out[(size_t(m) * S * S + i) * 4 + 3] = pat[m][i];
-	mkdir(dir, 0777);
-	const std::string path = std::string(dir) + "/" TEXPREP_WATER_NAME, tmp = path + ".tmp";
-	FILE* o = fopen(tmp.c_str(), "wb");
-	if (!o) return "the water patterns could not be made on the output folder";
-	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(out.data(), 1, out.size(), o) == out.size();
-	ok = fclose(o) == 0 && ok;
-	remove(path.c_str());  // (FAT's rename does not replace a file)
-	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		return "the water patterns could not be written";
-	}
+	pack::Writer o;
+	if (!o.open(dir, TEXPREP_WATER_NAME)) return "the water patterns could not be made on the output folder";
+	o.write(&hd, sizeof hd);
+	o.write(out.data(), out.size());
+	if (!o.finish(true)) return "the water patterns could not be written";
 	return nullptr;
 }

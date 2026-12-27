@@ -16,6 +16,7 @@
 #include "mapprep.h"
 #include "../texprep/texprep.h"
 #include "../texprep/texconv.h"
+#include "../pack/pak.h"  // pack::headerOk
 #include "mapgpu_3ds.h"
 #include "mapdraw_shbin.h"
 
@@ -81,7 +82,7 @@ void packOpen() {
 	s_pack = fopen("sdmc:/sms/etc1/" TEXPREP_PACK_NAME, "rb");
 	if (!s_pack) return;
 	TexprepPackHeader h{};
-	if (fread(&h, sizeof h, 1, s_pack) != 1 || memcmp(h.magic, "ETCP", 4) != 0 || h.version != TEXPREP_PACK_VERSION ||
+	if (fread(&h, sizeof h, 1, s_pack) != 1 || !pack::headerOk(h.magic, h.version, "ETCP", TEXPREP_PACK_VERSION) ||
 	    fseek(s_pack, long(h.indexOffset), SEEK_SET) != 0) {
 		fclose(s_pack), s_pack = nullptr;
 		return;
