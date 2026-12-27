@@ -1,6 +1,7 @@
 // texprep (texprep.h): the disc image's CMPR textures as ETC1 encodes, ahead of the game.
 #include "texprep.h"
 #include "texconv.h"
+#include "../pack/disc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -164,70 +165,14 @@ bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, u
 
 // ---- The disc image: its file system, Yaz0, RARC, J3D models' TEX1 and BTI files ----
 
-static inline uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-static inline uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
-
-struct DiscFile {
-	std::string path;
-	uint32_t off, size;
-};
-
-static bool readAt(FILE* f, uint64_t off, void* out, size_t n) {
-	return fseek(f, off, SEEK_SET) == 0 && fread(out, 1, n, f) == n;
-}
-
-static bool discFiles(FILE* f, std::vector<DiscFile>& out) {
-	uint8_t head[0x440];
-	if (!readAt(f, 0, head, sizeof head)) return false;
-	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
-	if (!fstSize || fstSize > (64u << 20)) return false;
-	std::vector<uint8_t> fst(fstSize);
-	if (!readAt(f, fstOff, fst.data(), fstSize)) return false;
-	const uint32_t n = be32(&fst[8]);
-	if (size_t(n) * 12 > fstSize) return false;
-	const size_t strtab = size_t(n) * 12;
-	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
-	for (uint32_t i = 1; i < n; i++) {
-		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
-		const size_t no = strtab + (be32(&fst[i * 12]) & 0xFFFFFF);
-		if (no >= fstSize) return false;
-		const std::string path = stack.back().second + "/" + reinterpret_cast<const char*>(&fst[no]);
-		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
-		if (fst[i * 12]) stack.push_back({b, path});
-		else out.push_back(DiscFile{path, a, b});
-	}
-	return true;
-}
-
-static bool yaz0(const uint8_t* d, size_t n, std::vector<uint8_t>& out) {
-	if (n < 16 || memcmp(d, "Yaz0", 4) != 0) return false;
-	const uint32_t size = be32(d + 4);
-	out.assign(size, 0);
-	size_t src = 16, dst = 0;
-	while (dst < size && src < n) {
-		const uint8_t code = d[src++];
-		for (int bit = 7; bit >= 0 && dst < size && src < n; bit--) {
-			if (code & (1 << bit)) {
-				out[dst++] = d[src++];
-			} else {
-				if (src + 1 >= n) return false;
-				const uint8_t b1 = d[src], b2 = d[src + 1];
-				src += 2;
-				const size_t back = ((b1 & 0xF) << 8 | b2) + 1;
-				uint32_t len = b1 >> 4;
-				if (len == 0) {
-					if (src >= n) return false;
-					len = d[src++] + 0x12;
-				} else {
-					len += 2;
-				}
-				if (back > dst) return false;
-				for (uint32_t k = 0; k < len && dst < size; k++, dst++) out[dst] = out[dst - back];
-			}
-		}
-	}
-	return dst == size;
-}
+// The disc's file table, big-endian reads and Yaz0 now live in platform/3ds/pack/disc.{h,cpp},
+// shared with mapprep and the data types to come.
+using pack::be16;
+using pack::be32;
+using pack::DiscFile;
+using pack::discFiles;
+using pack::readAt;
+using pack::yaz0;
 
 struct Found {
 	const uint8_t* data;  // level 0

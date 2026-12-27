@@ -39,6 +39,7 @@ uint32_t vramSpaceFree(void);
 }
 #endif
 #include "../pica/etc1_enc.h"
+#include "../pack/disc.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -48,8 +49,15 @@ void decodeTexture(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, con
                    uint8_t* out);
 }
 
-static inline uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-static inline uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+// The disc's file table, big-endian reads and Yaz0 now live in platform/3ds/pack/disc.{h,cpp},
+// shared with texprep and the data types to come.
+using pack::be16;
+using pack::be32;
+using pack::discLocate;
+using pack::discRead;
+using pack::yaz0OrCopy;
+using pack::Yaz0Pos;
+using pack::yaz0Run;
 static inline float bef(const uint8_t* p) {
 	const uint32_t u = be32(p);
 	float f;
@@ -233,146 +241,24 @@ struct HeightBuf {
 };
 
 // ---------------------------------------------------------------- disc, Yaz0, RARC
-// Where a file lies in the disc image
-static bool discLocate(const char* iso, const std::string& want, uint32_t& off, uint32_t& size) {
-	FILE* f = fopen(iso, "rb");
-	if (!f) return false;
-	uint8_t head[0x440];
-	bool ok = fread(head, 1, sizeof head, f) == sizeof head;
-	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
-	std::vector<uint8_t> fst(fstSize);
-	ok = ok && fseek(f, fstOff, SEEK_SET) == 0 && fread(fst.data(), 1, fstSize, f) == fstSize;
-	fclose(f);
-	if (!ok) return false;
-	const uint32_t n = be32(&fst[8]);
-	const size_t strtab = size_t(n) * 12;
-	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
-	for (uint32_t i = 1; i < n; i++) {
-		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
-		const std::string path = stack.back().second + "/" + (const char*)&fst[strtab + (be32(&fst[i * 12]) & 0xFFFFFF)];
-		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
-		if (fst[i * 12]) stack.push_back({b, path});
-		else if (path == want) return off = a, size = b, true;
-	}
-	return false;
-}
-static bool discRead(const char* iso, const std::string& want, std::vector<uint8_t>& out) {
-	FILE* f = fopen(iso, "rb");
-	if (!f) return false;
-	uint8_t head[0x440];
-	bool ok = fread(head, 1, sizeof head, f) == sizeof head;
-	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
-	std::vector<uint8_t> fst(fstSize);
-	ok = ok && fseek(f, fstOff, SEEK_SET) == 0 && fread(fst.data(), 1, fstSize, f) == fstSize;
-	if (!ok) return fclose(f), false;
-	const uint32_t n = be32(&fst[8]);
-	const size_t strtab = size_t(n) * 12;
-	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
-	for (uint32_t i = 1; i < n; i++) {
-		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
-		const std::string path = stack.back().second + "/" + (const char*)&fst[strtab + (be32(&fst[i * 12]) & 0xFFFFFF)];
-		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
-		if (fst[i * 12]) stack.push_back({b, path});
-		else if (path == want) {
-			out.resize(b);
-			ok = fseek(f, a, SEEK_SET) == 0 && fread(out.data(), 1, b, f) == b;
-			fclose(f);
-			return ok;
-		}
-	}
-	fclose(f);
-	return false;
-}
-
 // Every scene archive's size on the disc and unpacked (its Yaz0 header): the archive slots are made that
 // large once, before the first map, so reading one never takes new memory between a map's buffers.
 static bool sceneSizes(const char* iso, size_t& maxSzs, size_t& maxArc) {
 	maxSzs = maxArc = 0;
 	FILE* f = fopen(iso, "rb");
 	if (!f) return false;
-	uint8_t head[0x440];
-	bool ok = fread(head, 1, sizeof head, f) == sizeof head;
-	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
-	std::vector<uint8_t> fst(fstSize);
-	ok = ok && fseek(f, fstOff, SEEK_SET) == 0 && fread(fst.data(), 1, fstSize, f) == fstSize;
-	if (!ok) return fclose(f), false;
-	const uint32_t n = be32(&fst[8]);
-	const size_t strtab = size_t(n) * 12;
-	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
-	for (uint32_t i = 1; i < n; i++) {
-		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
-		const std::string path = stack.back().second + "/" + (const char*)&fst[strtab + (be32(&fst[i * 12]) & 0xFFFFFF)];
-		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
-		if (fst[i * 12]) { stack.push_back({b, path}); continue; }
+	std::vector<pack::DiscFile> files;
+	if (!pack::discFiles(f, files)) { fclose(f); return false; }
+	for (const pack::DiscFile& df : files) {
+		const std::string& path = df.path;
 		if (path.compare(0, 12, "/data/scene/") != 0 || path.size() < 4 || path.compare(path.size() - 4, 4, ".szs") != 0) continue;
 		uint8_t y[8];
-		size_t unpacked = b;
-		if (fseek(f, a, SEEK_SET) == 0 && fread(y, 1, 8, f) == 8 && memcmp(y, "Yaz0", 4) == 0) unpacked = be32(y + 4);
-		maxSzs = std::max(maxSzs, size_t(b)), maxArc = std::max(maxArc, unpacked);
+		size_t unpacked = df.size;
+		if (fseek(f, df.off, SEEK_SET) == 0 && fread(y, 1, 8, f) == 8 && memcmp(y, "Yaz0", 4) == 0) unpacked = be32(y + 4);
+		maxSzs = std::max(maxSzs, size_t(df.size)), maxArc = std::max(maxArc, unpacked);
 	}
 	fclose(f);
 	return maxArc > 0;
-}
-
-static bool yaz0(const std::vector<uint8_t>& d, std::vector<uint8_t>& out) {
-	if (d.size() < 16 || memcmp(d.data(), "Yaz0", 4) != 0) return out = d, true;
-	const uint32_t size = be32(&d[4]);
-	out.clear();
-	out.reserve(size);
-	size_t i = 16;
-	while (out.size() < size && i < d.size()) {
-		const uint8_t code = d[i++];
-		for (int bit = 0; bit < 8 && out.size() < size && i < d.size(); bit++) {
-			if (code & (0x80 >> bit)) {
-				out.push_back(d[i++]);
-				continue;
-			}
-			const uint8_t b1 = d[i], b2 = d[i + 1];
-			i += 2;
-			const size_t dist = (size_t(b1 & 0xF) << 8 | b2) + 1;
-			size_t len = b1 >> 4;
-			len = len ? len + 2 : size_t(d[i++]) + 0x12;
-			if (dist > out.size()) return false;
-			const size_t s = out.size() - dist;
-			for (size_t k = 0; k < len; k++) out.push_back(out[s + k]);
-		}
-	}
-	return out.size() == size;
-}
-
-// Yaz0 that stops and goes on: where the packed stream was left (a stage file unpacked only as far as a
-// movers-only episode needs it, finished when it needs more)
-struct Yaz0Pos {
-	size_t in = 16, out = 0, size = 0;
-	uint8_t code = 0;
-	int bit = 8;
-};
-// Unpacks from d (avail bytes of it read so far, all of it: last) into out until `until` bytes are out
-static bool yaz0Run(const uint8_t* d, size_t avail, bool last, uint8_t* out, Yaz0Pos& z, size_t until) {
-	until = std::min(until, z.size);
-	while (z.out < until) {
-		if (z.bit == 8) {
-			if (z.in >= avail) break;
-			z.code = d[z.in++], z.bit = 0;
-		}
-		if (z.code & (0x80 >> z.bit)) {
-			if (z.in >= avail) break;
-			out[z.out++] = d[z.in++];
-		} else {
-			if (z.in + 2 > avail) break;
-			const uint8_t b1 = d[z.in], b2 = d[z.in + 1];
-			if (!(b1 >> 4) && z.in + 3 > avail) break;
-			z.in += 2;
-			const size_t dist = (size_t(b1 & 0xF) << 8 | b2) + 1;
-			size_t len = b1 >> 4;
-			len = len ? len + 2 : size_t(d[z.in++]) + 0x12;
-			if (dist > z.out) return false;
-			len = std::min(len, z.size - z.out);
-			for (size_t k = 0; k < len; k++, z.out++) out[z.out] = out[z.out - dist];
-		}
-		z.bit++;
-	}
-	return !last || z.out >= until || z.in < avail;
 }
 
 // A file inside the stage's archive, read where it lies (the archive stays for the whole map: copies of
@@ -2634,7 +2520,7 @@ static void readArchive(void* a) {
 	}
 	r.partial = false;
 	r.ok = discRead(r.iso, "/data/scene/" + r.scene + ".szs", *r.szs);
-	r.ok = r.ok && yaz0(*r.szs, r.arc);
+	r.ok = r.ok && yaz0OrCopy(*r.szs, r.arc);
 }
 size_t mapprepSharedBytes(const char* iso) {
 	size_t szs, arc;
@@ -2865,7 +2751,7 @@ static int makeMap(int argc, char** argv) {
 	std::vector<uint8_t> szs, arc;
 	const std::vector<uint8_t>* arcp = &arc;  // (read ahead, mapprepRun: the reader's, not a copy)
 	if (g_ready && g_ready->ok && g_ready->scene == argv[2]) arcp = &g_ready->arc;
-	else if (!discRead(argv[1], std::string("/data/scene/") + argv[2] + ".szs", szs) || !yaz0(szs, arc)) {
+	else if (!discRead(argv[1], std::string("/data/scene/") + argv[2] + ".szs", szs) || !yaz0OrCopy(szs, arc)) {
 		fprintf(stderr, "can't read the stage's archive\n");
 		return 1;
 	}

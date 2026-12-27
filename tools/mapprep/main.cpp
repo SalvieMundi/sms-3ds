@@ -6,7 +6,7 @@
 // built in). Build (from the repository's root):
 //   g++ -O2 -std=c++17 -pthread -I ext/sms-pc-port/platform/gx/src -o build/mapprep/mapprep \
 //       tools/mapprep/main.cpp platform/3ds/mapprep/mapprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp \
-//       platform/3ds/pica/etc1_enc.c
+//       platform/3ds/pack/disc.cpp platform/3ds/pica/etc1_enc.c
 #include <stdlib.h>  // (first: it says whether this is glibc)
 #ifdef __GLIBC__
 #include <malloc.h>
