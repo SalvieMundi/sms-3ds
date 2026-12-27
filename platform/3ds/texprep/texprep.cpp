@@ -186,6 +186,7 @@ struct Found {
 	bool flat = false;        // a model drawn in 2D (texprepModelIn2D): its flat form too
 	bool indirect = false;    // read by an indirect stage: its disc bytes too (TEXPREP_RAW) ...
 	bool rawOnly = false;     // ... made by an entry of its own, this
+	uint64_t seq = 0;         // discovery order (set in produce): the pack is written in it, so its bytes are reproducible
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -407,6 +408,15 @@ struct Batch {  // one disc file's textures, and the data they point into
 	uint32_t next = 0, done = 0;
 };
 
+// One blob for the pack: its index entry (offset filled when the blob is written in discovery
+// order), the bytes to write, and whether plainOne wants it noted as a levelled entry.
+struct OutBlob {
+	TexprepPackEntry e;
+	std::vector<uint8_t> data;
+	bool levelEntry = false;
+	uint64_t levelsHash = 0;
+};
+
 struct Run {
 	FILE* iso;
 	FILE* pack;
@@ -433,6 +443,12 @@ struct Run {
 	std::map<uint64_t, std::set<uint64_t>> groups;  // disc file (texprepNameHash): its textures' hashes (r.lock)
 	uint32_t at = sizeof(TexprepPackHeader);
 	bool writeFailed = false;
+	// The pack is written in discovery order (Found::seq), not encode-completion order, so its bytes
+	// are the same every run and on every machine. nextSeq numbers entries as they are found; writeSeq
+	// is the next to write; pending holds encoded blobs that finished before their turn (bounded by the
+	// kLive files in flight). All three under packLock.
+	uint64_t nextSeq = 0, writeSeq = 0;
+	std::map<uint64_t, std::vector<OutBlob>> pending;
 };
 
 std::mutex s_liveLock;  // s_run while it runs (texprepLive)
@@ -446,21 +462,16 @@ bool wanted(const std::string& p) {
 }
 
 // A picture on kShrinkList: decoded as the game decodes it, shrunk, into the pack.
-void shrinkOne(Run& r, const Found& t) {
-	std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4), out(size_t(t.tw) * t.th * 4);
+void shrinkOne(Run& r, const Found& t, std::vector<OutBlob>& out) {
+	std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4), pic(size_t(t.tw) * t.th * 4);
 	decodeTexture(t.data, t.fmt, t.w, t.h, nullptr, 0, rgba.data());
-	texprepShrink(rgba.data(), t.w, t.h, out.data(), t.tw, t.th);
-	std::lock_guard<std::mutex> g(r.packLock);
-	const uint32_t bytes = uint32_t(out.size());
-	if (fwrite(out.data(), 1, bytes, r.pack) != bytes) r.writeFailed = true;
-	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.tw), uint16_t(t.th), TEXPREP_PICTURE, 1, 65535, r.at, bytes});
-	r.at += bytes;
-	std::lock_guard<std::mutex> g2(r.lock);
-	r.st.written++, r.st.bytesWritten += bytes;
+	texprepShrink(rgba.data(), t.w, t.h, pic.data(), t.tw, t.th);
+	const uint32_t bytes = uint32_t(pic.size());
+	out.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(t.tw), uint16_t(t.th), TEXPREP_PICTURE, 1, 65535, 0, bytes}, std::move(pic)});
 }
 
 // A texture in its final PICA form (TEXPREP_PLAIN or _2D), as textureForMap makes it for that use.
-void plainOne(Run& r, const Found& t, TexconvUse use) {
+void plainOne(Run& r, const Found& t, TexconvUse use, std::vector<OutBlob>& out) {
 	const auto t0 = std::chrono::steady_clock::now();
 	TexconvResult res;
 	const TexconvOptions o;
@@ -468,66 +479,90 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 	const uint32_t msEnc = msSince(t0);
 	const TexprepPlainHead hd{res.avg, res.minA, {0, 0, 0}};
 	const uint32_t bytes = uint32_t(sizeof hd + res.data.size());
-	{
-		std::lock_guard<std::mutex> g(r.packLock);
-		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(res.data.data(), 1, res.data.size(), r.pack) != res.data.size())
-			r.writeFailed = true;
-		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
-		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
-		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
-		if (res.levels > 1 && !res.extra && t.levelsHash) r.levelEntries.emplace_back(r.index.size() - 1, t.levelsHash);
-		r.at += bytes;
-	}
+	std::vector<uint8_t> blob(bytes);
+	memcpy(blob.data(), &hd, sizeof hd);
+	memcpy(blob.data() + sizeof hd, res.data.data(), res.data.size());
+	OutBlob ob{TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
+	                            uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
+	                            uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), 0, bytes},
+	           std::move(blob)};
+	ob.levelEntry = res.levels > 1 && !res.extra && t.levelsHash;
+	ob.levelsHash = t.levelsHash;
+	out.push_back(std::move(ob));
 	std::lock_guard<std::mutex> g(r.lock);
 	r.st.msEncode += msEnc;
-	r.st.written++, r.st.bytesWritten += bytes;
 }
 
 // An indirect texture's level 0 as on the disc (TEXPREP_RAW).
-void rawOne(Run& r, const Found& t) {
+void rawOne(Run& r, const Found& t, std::vector<OutBlob>& out) {
 	const uint32_t bytes = texLevelBytes(t.fmt, t.w, t.h);
+	out.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(t.w), uint16_t(t.h), uint8_t(TEXPREP_RAW), 1, uint16_t(t.fmt), 0, bytes},
+	                      std::vector<uint8_t>(t.data, t.data + bytes)});
+}
+
+// A found texture's blobs handed to the pack in discovery order (seq), so the thread that finishes
+// first does not decide the file's byte layout. seq's blobs go out once every earlier seq has; those
+// that finish early wait in r.pending (bounded by the kLive files whose textures are in flight).
+void submit(Run& r, uint64_t seq, std::vector<OutBlob>& blobs) {
 	std::lock_guard<std::mutex> g(r.packLock);
-	if (fwrite(t.data, 1, bytes, r.pack) != bytes) r.writeFailed = true;
-	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.w), uint16_t(t.h), uint8_t(TEXPREP_RAW), 1, uint16_t(t.fmt), r.at, bytes});
-	r.at += bytes;
-	std::lock_guard<std::mutex> g2(r.lock);
-	r.st.written++, r.st.bytesWritten += bytes;
+	r.pending.emplace(seq, std::move(blobs));
+	for (auto it = r.pending.find(r.writeSeq); it != r.pending.end(); it = r.pending.find(r.writeSeq)) {
+		const auto t0 = std::chrono::steady_clock::now();
+		uint32_t wrote = 0, count = 0;
+		for (OutBlob& ob : it->second) {
+			if (fwrite(ob.data.data(), 1, ob.data.size(), r.pack) != ob.data.size()) r.writeFailed = true;
+			ob.e.offset = r.at;
+			r.index.push_back(ob.e);
+			if (ob.levelEntry) r.levelEntries.emplace_back(r.index.size() - 1, ob.levelsHash);
+			r.at += ob.e.bytes;
+			wrote += ob.e.bytes, count++;
+		}
+		const uint32_t msW = msSince(t0);
+		r.pending.erase(it);
+		r.writeSeq++;
+		std::lock_guard<std::mutex> g2(r.lock);
+		r.st.written += count, r.st.bytesWritten += wrote, r.st.msWrite += msW;
+	}
 }
 
 void encodeOne(Run& r, const Found& t) {
-	if (t.rawOnly) return rawOne(r, t);
-	if (t.tw) return shrinkOne(r, t);
-	if (t.bti) plainOne(r, t, TEXCONV_2D);  // (a BTI file may be drawn either way: both)
-	if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT);
-	if (t.fmt != 14) return plainOne(r, t, TEXCONV_3D);
-	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
-	uint8_t* out = nullptr;
-	uint32_t bytes = 0, w2, h2;
-	bool alpha = false;
-	uint64_t err = 0;
-	TexprepPlainHead hd{0, 255, {0, 0, 0}};
-	const auto t0 = std::chrono::steady_clock::now();
-	const bool thorough = onThoroughList(t.hash);
-	const bool ok = texprepEncode(t.data, t.w, t.h, &out, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast,
-	                              &hd.avg, &hd.minA);
-	const uint32_t msEnc = msSince(t0);
-	if (ok) {
-		std::lock_guard<std::mutex> g(r.packLock);
-		const auto t1 = std::chrono::steady_clock::now();
-		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(out, 1, bytes, r.pack) != bytes) r.writeFailed = true;
-		bytes += uint32_t(sizeof hd);
-		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
-		                                   texprepQuality(err, w2, h2), r.at, bytes});
-		r.at += bytes;
-		const uint32_t msW = msSince(t1);
-		std::lock_guard<std::mutex> g2(r.lock);
-		r.st.msWrite += msW;
-		r.st.written++, r.st.bytesWritten += bytes;
-		r.st.thorough += thorough;
+	std::vector<OutBlob> blobs;
+	if (t.rawOnly) {
+		rawOne(r, t, blobs);
+	} else if (t.tw) {
+		shrinkOne(r, t, blobs);
+	} else if (t.fmt != 14) {
+		if (t.bti) plainOne(r, t, TEXCONV_2D, blobs);  // (a BTI file may be drawn either way: both)
+		if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT, blobs);
+		plainOne(r, t, TEXCONV_3D, blobs);
+	} else {
+		if (t.bti) plainOne(r, t, TEXCONV_2D, blobs);
+		if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT, blobs);
+		static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
+		uint8_t* enc = nullptr;
+		uint32_t bytes = 0, w2, h2;
+		bool alpha = false;
+		uint64_t err = 0;
+		TexprepPlainHead hd{0, 255, {0, 0, 0}};
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool thorough = onThoroughList(t.hash);
+		const bool ok = texprepEncode(t.data, t.w, t.h, &enc, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast,
+		                              &hd.avg, &hd.minA);
+		const uint32_t msEnc = msSince(t0);
+		if (ok) {
+			std::vector<uint8_t> blob(sizeof hd + bytes);
+			memcpy(blob.data(), &hd, sizeof hd);
+			memcpy(blob.data() + sizeof hd, enc, bytes);
+			blobs.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
+			                                         texprepQuality(err, w2, h2), 0, uint32_t(sizeof hd + bytes)},
+			                        std::move(blob)});
+		}
+		free(enc);
+		std::lock_guard<std::mutex> g(r.lock);
+		r.st.msEncode += msEnc;
+		r.st.thorough += thorough && ok;
 	}
-	free(out);
-	std::lock_guard<std::mutex> g(r.lock);
-	r.st.msEncode += msEnc;
+	submit(r, t.seq, blobs);
 }
 
 // The next disc file read and unpacked into a batch (the caller holds the producing turn).
@@ -564,11 +599,13 @@ void produce(Run& r, uint32_t f) {
 				if (r.seen.insert(k ^ (mh * 0xC2B2AE3D27D4EB4Full)).second) {
 					b->found.push_back(t);
 					b->found.back().levelsHash = mh, b->found.back().indirect = false;
+					b->found.back().seq = r.nextSeq++;
 				}
 				// (an indirect texture's disc bytes: once per texture, whichever file made its other forms)
 				if (t.indirect && r.rawSeen.insert(t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36) ^ (uint64_t(t.fmt) << 30)).second) {
 					b->found.push_back(t);
 					b->found.back().rawOnly = true;
+					b->found.back().seq = r.nextSeq++;
 				}
 			}
 		}
