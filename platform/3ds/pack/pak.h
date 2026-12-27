@@ -17,6 +17,74 @@ inline bool headerOk(const char magic[4], uint32_t version, const char* wantMagi
 	return memcmp(magic, wantMagic, 4) == 0 && version == wantVersion;
 }
 
+// The display-list key hash: a portable copy of the game's list-bytes hash (gx_fifo.cpp hashBytes, the
+// 32-bit-lane xxHash32 variant the ARM11 build uses, seed 0) so the offline vertex pack and the game
+// agree on a list's key. The game side reuses the DlEntry hash it already computes (e.hash == this on
+// the ARM build); the tool calls this. It reads the raw list bytes as little-endian 32-bit words (both
+// the 3DS and the PC/Linux tools are little-endian), so it hashes the same bytes the game sees.
+inline uint32_t hashRotl(uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
+inline uint32_t hashMix(uint32_t h) {
+	h ^= h >> 15;
+	h *= 0x85EBCA77u;
+	h ^= h >> 13;
+	h *= 0xC2B2AE3Du;
+	h ^= h >> 16;
+	return h;
+}
+inline uint64_t hashDL(const void* data, size_t n) {
+	const uint32_t P1 = 0x9E3779B1u, P2 = 0x85EBCA77u, P3 = 0xC2B2AE3Du, P4 = 0x27D4EB2Fu;
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	const uint32_t s0 = uint32_t(n), s1 = 0x165667B1u;  // seed 0
+	uint32_t a = s0 + P1 + P2, b = s0 + P2, c = s1, d = s1 - P1;
+	size_t left = n;
+	while (left >= 16) {
+		uint32_t w[4];
+		memcpy(w, p, 16);
+		a = hashRotl(a + w[0] * P2, 13) * P1;
+		b = hashRotl(b + w[1] * P2, 13) * P1;
+		c = hashRotl(c + w[2] * P2, 13) * P1;
+		d = hashRotl(d + w[3] * P2, 13) * P1;
+		p += 16;
+		left -= 16;
+	}
+	while (left >= 4) {
+		uint32_t w;
+		memcpy(&w, p, 4);
+		a = hashRotl(a + w * P3, 17) * P4;
+		b ^= a;
+		p += 4;
+		left -= 4;
+	}
+	uint32_t w = 0;
+	memcpy(&w, p, left);
+	a = hashRotl(a + (w + uint32_t(left)) * P3, 17) * P4;
+	const uint32_t hi = hashMix(hashRotl(a, 1) + hashRotl(b, 7) + hashRotl(c, 12) + hashRotl(d, 18) + uint32_t(n));
+	const uint32_t lo = hashMix((a ^ hashRotl(c, 16)) * P2 + (b ^ hashRotl(d, 16)) * P3 + s1);
+	return (uint64_t(hi) << 32) | lo;
+}
+
+// A display-list's key for the vertex pack: the hash of its bytes folded with the hashes of the
+// attribute-array ranges it reads (each paired with its CP array slot, in ascending slot order). Two
+// lists with the same byte stream but different arrays -- common, since many models share an index
+// topology -- get different keys, so one never serves the other's geometry. `n` is at most 16 (the CP
+// array count). The game computes the same from a recorded list's e.hash and its DlArray hashes.
+struct ArrHash {
+	uint8_t slot;
+	uint64_t hash;
+};
+inline uint64_t hashDLKey(uint64_t dlHash, const ArrHash* arr, int n) {
+	uint8_t buf[8 + 16 * 9];
+	size_t o = 0;
+	memcpy(buf + o, &dlHash, 8);
+	o += 8;
+	for (int i = 0; i < n && i < 16; i++) {
+		buf[o++] = arr[i].slot;
+		memcpy(buf + o, &arr[i].hash, 8);
+		o += 8;
+	}
+	return hashDL(buf, o);
+}
+
 // The first entry equal to key under less in a sorted index [idx, idx+n), or null. Entries that
 // compare equal keep the disc's order (lower_bound), so the caller may walk on while they stay equal.
 template <class E, class Less>

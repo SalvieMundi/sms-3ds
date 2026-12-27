@@ -1,0 +1,61 @@
+// Offline vertex pack (verts.pak): the GameCube display lists of the disc's J3D models decoded, once,
+// into the packed host/PICA vertex layout the game draws from (gx::vtxFmtLayout) -- the same work the
+// game's display-list cache does at run time (gx_fifo.cpp dlRecordPrimitive), lifted off the console's
+// per-session path. A model's shape is a list of GX primitives indexed into its attribute arrays; this
+// replays each list through the shared decode (gx_vertdec) and stores the resulting runs keyed by the
+// list's bytes-hash, so the game finds a pre-built entry for a list it is about to record.
+//
+// Portable C++ (no 3DS calls, integer arithmetic), so the console's first-run pass and the PC/Linux
+// tools make an identical pack from the player's disc.
+#pragma once
+#include <stdint.h>
+
+#include <string>
+#include <vector>
+
+#include "../pack/pak.h"  // pack::hashDL, pack::Writer
+
+namespace vertprep {
+
+// verts.pak: header, then an index sorted by key (binary-searched at run time), then the blobs.
+//   char   magic[4] = "VTXP"
+//   uint32 version
+//   uint32 count          // number of lists
+//   uint32 indexOff       // byte offset of the index
+//   ... blobs ...
+//   Index[count], sorted by key: { uint64 key; uint32 blobOff; uint32 blobLen; }
+// A blob is one list's runs:
+//   uint32 nruns
+//   per run: { uint8 cls; uint8 hasBox; uint16 _pad; uint32 fmt; uint32 stride; uint32 nverts;
+//              uint32 nidx; float box[6]; } then nverts*stride vertex bytes then nidx*uint32 indices.
+inline const char* kMagic = "VTXP";
+constexpr uint32_t kVersion = 1;
+
+struct Index {  // one per list, written sorted by key
+	uint64_t key;
+	uint32_t blobOff, blobLen;
+};
+
+// A decoded run (mirrors gx_fifo.cpp DlRun's serialisable fields): one class and packed format, its
+// vertices already in host layout and its triangle/line indices relative to the run's first vertex.
+struct Run {
+	uint8_t cls;  // PrimClass: 0 tris, 1 lines, 2 points
+	bool hasBox;
+	uint32_t fmt, stride, nverts;
+	float box[6];
+	std::vector<uint8_t> verts;   // nverts * stride
+	std::vector<uint32_t> idx;    // relative to the run's first vertex
+};
+
+// One display list's decoded result, keyed by the hash of its bytes.
+struct List {
+	uint64_t key;
+	std::vector<Run> runs;
+};
+
+// Reads the disc image `iso`, decodes every J3D model's lists, and writes verts.pak into `outDir`.
+// Returns false (and leaves no pack) on a read/parse/write failure. `log` (optional) receives one-line
+// progress. Deterministic: the pack's bytes depend only on the disc.
+bool generate(const char* iso, const char* outDir, FILE* log);
+
+}  // namespace vertprep
