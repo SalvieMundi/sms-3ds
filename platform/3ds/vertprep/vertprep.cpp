@@ -125,6 +125,10 @@ void runBox(Run& r) {
 struct Arrays {
 	gx::VtxDecState base;  // vat* and array* filled; vcd* set per shape
 	bool present[21] = {false};
+	// Per CP array slot (attr-9), the byte width each component is swapped by when the J3D loader converts
+	// VTX1 to little-endian in memory (platform/endian/endian_j3d.cpp comp_width): the game hashes that
+	// swapped memory, so the key's array hashes must be taken over the same swapped bytes, not the disc's.
+	uint8_t swapW[12] = {0};
 };
 
 // GX attribute → VTX1 offset-table slot (as mapprep reads it): pos 0, nrm 1, clr0 3, clr1 4, tex t 5+t.
@@ -204,6 +208,8 @@ void readVtx1(const uint8_t* vtx, Arrays& A) {
 		A.base.arrayBase[arr] = vtx + off;
 		A.base.arrayStride[arr] = elem;
 		A.base.arrayBigEndian[arr] = true;
+		const uint32_t rtype = be32(f + 8);  // endian_j3d comp_width: colour by RGB565/RGBA4, else component
+		A.swapW[arr] = uint8_t((attr == 11 || attr == 12) ? ((rtype == 0 || rtype == 3) ? 2 : 1) : compSize(rtype));
 		A.present[attr] = true;
 	}
 	for (int v = 1; v < 8; v++) {  // one format, every VAT slot
@@ -234,7 +240,7 @@ void buildVcd(const uint8_t* desc, gx::VtxDecState& st) {
 // Decodes one display list (dl, len bytes) of a shape with state `st` into `list`, setting list.key to
 // the folded pack key (its bytes-hash plus the hashes of the array ranges it reads, as the game would).
 // Returns false if the list is malformed (truncated primitive); a false list is dropped, not packed.
-bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List& list) {
+bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List& list, const uint8_t* swapW) {
 	const uint8_t* q = dl;
 	const uint8_t* const end = dl + len;
 	gx::VtxLayout L;
@@ -307,9 +313,21 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 	for (int i = 0; i < 16; i++) {
 		if (!aElem[i]) continue;
 		const uint32_t stride = st.arrayStride[i];
-		const uint32_t lo = aLo[i] * stride, hi = aHi[i] * stride + aElem[i];
+		const uint32_t lo = aLo[i] * stride, hi = aHi[i] * stride + aElem[i], rlen = hi - lo;
+		// Hash the array range as the game sees it in memory: the J3D loader byte-swaps each multi-byte
+		// component to little-endian (endian_j3d comp_width), so swap the disc's big-endian bytes to match.
+		const uint32_t w = (i < 12) ? swapW[i] : 0;
+		uint64_t h;
+		if (w > 1) {
+			std::vector<uint8_t> tmp(st.arrayBase[i] + lo, st.arrayBase[i] + lo + rlen);
+			for (uint32_t o = 0; o + w <= rlen; o += w)
+				for (uint32_t a = 0; a < w / 2; a++) std::swap(tmp[o + a], tmp[o + w - 1 - a]);
+			h = gx::hashDL(tmp.data(), rlen);
+		} else {
+			h = gx::hashDL(st.arrayBase[i] + lo, rlen);
+		}
 		arr[na].slot = uint8_t(i);
-		arr[na].hash = gx::hashDL(st.arrayBase[i] + lo, hi - lo);
+		arr[na].hash = h;
 		na++;
 	}
 	list.key = gx::hashDLKey(gx::hashDL(dl, len), arr, na);
@@ -347,7 +365,7 @@ void decodeModel(const uint8_t* vtx, const uint8_t* shp, std::map<uint64_t, List
 			list.key = 0;
 			bool ok = true;
 			try {
-				ok = decodeList(st, dl, dlLen, list);
+				ok = decodeList(st, dl, dlLen, list, A.swapW);
 			} catch (const std::exception& ex) {
 				if (log) fprintf(log, "  shape %u packet %u: %s\n", s, p, ex.what());
 				ok = false;
