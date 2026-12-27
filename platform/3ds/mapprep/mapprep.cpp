@@ -40,6 +40,7 @@ uint32_t vramSpaceFree(void);
 #endif
 #include "../pica/etc1_enc.h"
 #include "../pack/disc.h"
+#include "../pack/budget.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -2277,26 +2278,9 @@ static void mark(const char* what) {
 }
 // The memory the maps being made at once may take together (--all with threads, MAPPREP_BUDGET_MB): a map
 // takes its estimate before its image is made and gives it back when done, waiting while the others hold
-// too much. One bigger than the whole budget waits to run alone. (No budget: no waiting.)
-struct MemBudget {
-	static inline size_t total = 0, held = 0, peak = 0;
-	static inline std::mutex m;
-	static inline std::condition_variable cv;
-	struct Hold {
-		size_t n = 0;
-		explicit Hold(size_t want) {
-			if (!total) return;
-			std::unique_lock<std::mutex> g(m);
-			cv.wait(g, [&] { return held == 0 || held + want <= total; });
-			n = want, held += n, peak = std::max(peak, held);
-		}
-		~Hold() {
-			if (!n) return;
-			{ std::lock_guard<std::mutex> g(m); held -= n; }
-			cv.notify_all();
-		}
-	};
-};
+// too much. The budget is pack::Budget (pack/budget.h), shared with the other preppers so a joint first-run
+// walk holds against one ceiling; MAPPREP_BUDGET_MB / mapprepRun set its total.
+using MemBudget = pack::Budget;
 // The pack being written (mapprepRun): blocks, grids and movers' sheets appended as each map's thread
 // makes them, the index kept here and written at the end.
 struct MapPack {
