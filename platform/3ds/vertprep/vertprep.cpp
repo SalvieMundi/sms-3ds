@@ -302,17 +302,17 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 	for (Run& r : list.runs) runBox(r);
 
 	// Fold the array-range hashes (slot order) into the list's bytes-hash for the key.
-	pack::ArrHash arr[16];
+	gx::ArrHash arr[16];
 	int na = 0;
 	for (int i = 0; i < 16; i++) {
 		if (!aElem[i]) continue;
 		const uint32_t stride = st.arrayStride[i];
 		const uint32_t lo = aLo[i] * stride, hi = aHi[i] * stride + aElem[i];
 		arr[na].slot = uint8_t(i);
-		arr[na].hash = pack::hashDL(st.arrayBase[i] + lo, hi - lo);
+		arr[na].hash = gx::hashDL(st.arrayBase[i] + lo, hi - lo);
 		na++;
 	}
-	list.key = pack::hashDLKey(pack::hashDL(dl, len), arr, na);
+	list.key = gx::hashDLKey(gx::hashDL(dl, len), arr, na);
 	return true;
 }
 

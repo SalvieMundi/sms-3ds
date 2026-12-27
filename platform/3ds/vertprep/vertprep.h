@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "../pack/pak.h"  // pack::hashDL, pack::Writer
+#include "../pack/pak.h"  // pack::Writer (the list key hash is gx::hashDL/hashDLKey, in gx_vertdec.h)
 
 namespace vertprep {
 
