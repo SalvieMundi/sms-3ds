@@ -278,26 +278,21 @@ struct View {
 	const uint8_t* end() const { return p + n; }
 };
 static void rarc(const std::vector<uint8_t>& d, std::map<std::string, View>& out) {
-	const uint8_t* b = d.data();
-	const uint32_t dataOff = be32(b + 0x0C) + 0x20, nodeOff = be32(b + 0x24) + 0x20, entOff = be32(b + 0x2C) + 0x20,
-	               strOff = be32(b + 0x34) + 0x20;
-	auto name = [&](uint32_t o) { return std::string((const char*)b + strOff + o); };
+	pack::Rarc ar;
+	if (!ar.open(d.data(), d.size())) return;
 	std::vector<std::pair<uint32_t, std::string>> todo{{0, ""}};
 	while (!todo.empty()) {
 		auto [ni, path] = todo.back();
 		todo.pop_back();
-		const uint8_t* no = b + nodeOff + ni * 16;
-		const uint32_t cnt = be16(no + 10), first = be32(no + 12);
-		for (uint32_t e = first; e < first + cnt; e++) {
-			const uint8_t* eo = b + entOff + e * 20;
-			const uint16_t typ = be16(eo + 4);
-			const std::string en = name(be16(eo + 6));
-			if (en == "." || en == "..") continue;
-			if (typ & 0x0200) todo.push_back({be32(eo + 8), path + "/" + en});
-			else {
-				const uint32_t a = be32(eo + 8), s = be32(eo + 12);
-				out[path + "/" + en] = View(b + dataOff + a, s);
-			}
+		pack::Rarc::Node nd;
+		if (!ar.node(ni, nd)) continue;
+		for (uint32_t e = nd.firstEntry; e < nd.firstEntry + nd.count; e++) {
+			pack::Rarc::Entry en;
+			if (!ar.entry(e, en)) continue;
+			const std::string nm = en.name;
+			if (nm == "." || nm == "..") continue;
+			if (en.isDir()) todo.push_back({en.start, path + "/" + nm});
+			else out[path + "/" + nm] = View(ar.fileData(en), en.size);
 		}
 	}
 }
@@ -453,11 +448,10 @@ static std::map<std::string, const uint8_t*> j3dSections(const View& file) {
 	std::map<std::string, const uint8_t*> sec;
 	const uint8_t* b = file.data();
 	if (file.size() < 0x20 || memcmp(b, "J3D2", 4) != 0) return sec;
-	size_t at = 0x20;
-	for (uint32_t s = 0, n = be32(b + 0x0C); s < n && at + 8 <= file.size(); s++) {
-		sec[std::string((const char*)b + at, 4)] = b + at;
-		at += be32(b + at + 4);
-	}
+	pack::j3dSections(b, file.size(), [&](const char* tag, const uint8_t* s, uint32_t) {
+		sec[std::string(tag, 4)] = s;
+		return true;
+	});
 	return sec;
 }
 // A JUTNameTab's i-th name.

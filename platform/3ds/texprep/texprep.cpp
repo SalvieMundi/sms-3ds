@@ -260,13 +260,11 @@ void texprepIndirectTextures(const uint8_t* sec, uint32_t len, std::vector<bool>
 static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const std::string& name) {
 	const size_t first = found.size();
 	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return;
-	const uint32_t sections = be32(buf + 0x0C);
-	size_t at = 0x20;
 	std::vector<bool> ind;  // (MAT3 comes before TEX1)
-	for (uint32_t s = 0; s < sections && at + 8 <= n; s++) {
-		const uint32_t size = be32(buf + at + 4);
-		if (memcmp(buf + at, "MAT3", 4) == 0 && at + size <= n) texprepIndirectTextures(buf + at, size, ind);
-		if (memcmp(buf + at, "TEX1", 4) == 0 && at + 0x14 <= n) {
+	pack::j3dSections(buf, n, [&](const char* tag, const uint8_t* sec, uint32_t size) {
+		const size_t at = size_t(sec - buf);
+		if (memcmp(tag, "MAT3", 4) == 0 && at + size <= n) texprepIndirectTextures(sec, size, ind);
+		if (memcmp(tag, "TEX1", 4) == 0 && at + 0x14 <= n) {
 			const uint32_t count = be16(buf + at + 8), hdrs = be32(buf + at + 0x0C);
 			for (uint32_t i = 0; i < count; i++) {
 				const size_t h = at + hdrs + size_t(i) * 0x20;
@@ -276,9 +274,8 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 					for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
 			}
 		}
-		if (size < 8) break;
-		at += size;
-	}
+		return true;
+	});
 	if (texprepModelIn2D(name.c_str()))
 		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
 	if (texprepGoopCpu(name.c_str()))
@@ -326,21 +323,16 @@ static void bfn(const uint8_t* buf, size_t n, std::vector<Found>& found) {
 static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vector<Found>& found,
                  std::vector<std::vector<uint8_t>>& keep, int depth);
 
-// A RARC archive's files, each scanned.
+// A RARC archive's files, each scanned, over its flat entry list (pack::Rarc parses the format).
 static void rarc(const uint8_t* d, size_t n, std::vector<Found>& found, std::vector<std::vector<uint8_t>>& keep, int depth) {
-	if (n < 0x40 || memcmp(d, "RARC", 4) != 0) return;
-	const size_t dataOff = size_t(be32(d + 0x0C)) + 0x20, info = 0x20;
-	const uint32_t numEnt = be32(d + info + 8);
-	const size_t entOff = be32(d + info + 0x0C) + info, strOff = be32(d + info + 0x14) + info;
-	for (uint32_t e = 0; e < numEnt; e++) {
-		const size_t q = entOff + size_t(e) * 0x14;
-		if (q + 0x10 > n) break;
-		const uint16_t flags = be16(d + q + 4), noff = be16(d + q + 6);
-		const uint32_t a = be32(d + q + 8), b = be32(d + q + 12);
-		if ((flags >> 8) & 0x02) continue;  // (a folder: its files are entries too)
-		const char* nm = strOff + noff < n ? reinterpret_cast<const char*>(d + strOff + noff) : "";
-		if (dataOff + a + b > n) continue;
-		scan(d + dataOff + a, b, nm, found, keep, depth + 1);
+	pack::Rarc ar;
+	if (!ar.open(d, n)) return;
+	pack::Rarc::Entry e;
+	for (uint32_t i = 0; i < ar.numEnt; i++) {
+		if (!ar.entry(i, e)) break;  // (a record cut off by the archive's end)
+		if (e.isDir()) continue;     // (a folder: its files are entries too)
+		if (ar.dataOff + e.start + e.size > n) continue;
+		scan(ar.fileData(e), e.size, e.name, found, keep, depth + 1);
 	}
 }
 
