@@ -17,23 +17,35 @@
 
 namespace vertprep {
 
-// verts.pak: header, then an index sorted by key (binary-searched at run time), then the blobs.
+// verts.pak: header, then the blobs (in disc-file discovery order, so one disc file's lists sit in one
+// contiguous range read in a single pass at archive load), then an index sorted by key (binary-searched
+// at run time), then the disc files' groups.
 //   char   magic[4] = "VTXP"
 //   uint32 version
 //   uint32 count          // number of lists
 //   uint32 indexOff       // byte offset of the index
+//   uint32 groupsOff      // byte offset of the groups section
 //   ... blobs ...
-//   Index[count], sorted by key: { uint64 key; uint32 blobOff; uint32 blobLen; }
+//   Index[count], sorted by key: { uint64 key; uint32 blobOff; uint32 blobLen; }     @ indexOff
+//   uint32 groupCount; Group[groupCount]; uint64 groupKeys[...]                       @ groupsOff
 // A blob is one list's runs:
 //   uint32 nruns
 //   per run: { uint8 cls; uint8 hasBox; uint16 _pad; uint32 fmt; uint32 stride; uint32 nverts;
 //              uint32 nidx; float box[6]; } then nverts*stride vertex bytes then nidx*uint32 indices.
 inline const char* kMagic = "VTXP";
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 
 struct Index {  // one per list, written sorted by key
 	uint64_t key;
 	uint32_t blobOff, blobLen;
+};
+
+// The lists one disc file's models produced (#169's model, for vertices): so the game reads a stage's
+// vertex blobs while it loads that disc file, in one coalesced pass, instead of one list at a time as
+// they record. `name` is pack::fileNameHash of the disc file; first/count index into groupKeys.
+struct Group {
+	uint64_t name;
+	uint32_t first, count;
 };
 
 // A decoded run (mirrors gx_fifo.cpp DlRun's serialisable fields): one class and packed format, its

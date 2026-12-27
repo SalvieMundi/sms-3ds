@@ -337,7 +337,8 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 // Decodes every shape of one J3D model (its sections already found) into `out`, keyed by each packet's
 // display-list bytes-hash. Skips a shape whose vertex format gx_vertdec rejects.
 void decodeModel(const uint8_t* vtx, const uint8_t* shp, std::map<uint64_t, List>& out,
-                 std::set<uint64_t>& poisoned, FILE* log) {
+                 std::set<uint64_t>& poisoned, std::vector<uint64_t>& order, std::set<uint64_t>& fileKeys,
+                 FILE* log) {
 	Arrays A;
 	readVtx1(vtx, A);
 	if (!A.present[9]) return;  // no positions: nothing to draw
@@ -372,9 +373,11 @@ void decodeModel(const uint8_t* vtx, const uint8_t* shp, std::map<uint64_t, List
 			}
 			if (!ok || list.runs.empty()) continue;
 			const uint64_t key = list.key;
+			fileKeys.insert(key);  // this disc file reads this list (shared lists land in several groups)
 
 			auto it = out.find(key);
 			if (it == out.end()) {
+				order.push_back(key);  // blobs are written in first-seen order so a disc file's are contiguous
 				out.emplace(key, std::move(list));
 			} else {
 				// Same key already packed. Usually identical geometry (the same model reused across
@@ -407,12 +410,12 @@ void j3dVtxShp(const uint8_t* buf, size_t n, const uint8_t*& vtx, const uint8_t*
 }
 
 void tryModel(const uint8_t* buf, size_t n, std::map<uint64_t, List>& out, std::set<uint64_t>& poisoned,
-              FILE* log, uint64_t& models) {
+              std::vector<uint64_t>& order, std::set<uint64_t>& fileKeys, FILE* log, uint64_t& models) {
 	const uint8_t *vtx = nullptr, *shp = nullptr;
 	j3dVtxShp(buf, n, vtx, shp);
 	if (!vtx || !shp) return;
 	models++;
-	decodeModel(vtx, shp, out, poisoned, log);
+	decodeModel(vtx, shp, out, poisoned, order, fileKeys, log);
 }
 
 }  // namespace
@@ -432,6 +435,8 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 
 	std::map<uint64_t, List> lists;  // ordered by key: the pack's index is sorted, deterministically
 	std::set<uint64_t> poisoned;     // keys that saw conflicting geometry: dropped, decoded at run time
+	std::vector<uint64_t> order;     // keys in first-seen order: blobs are written so a disc file's are contiguous
+	std::vector<std::pair<uint64_t, std::set<uint64_t>>> groups;  // (fileNameHash, keys) one per disc file with lists
 	uint64_t models = 0;
 	std::vector<uint8_t> raw, dec;
 	for (const pack::DiscFile& df : files) {
@@ -439,23 +444,25 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 		if (!pack::readAt(f, df.off, raw.data(), df.size)) continue;
 		if (!pack::yaz0OrCopy(raw, dec)) continue;
 
+		std::set<uint64_t> fileKeys;
 		pack::Rarc ar;
 		if (ar.open(dec.data(), dec.size())) {  // an archive: every J3D file inside it
 			for (uint32_t i = 0; i < ar.numEnt; i++) {
 				pack::Rarc::Entry en;
 				if (!ar.entry(i, en) || en.isDir() || en.size < 0x20) continue;
 				if (size_t(en.start) + en.size > dec.size() - ar.dataOff) continue;
-				tryModel(ar.fileData(en), en.size, lists, poisoned, log, models);
+				tryModel(ar.fileData(en), en.size, lists, poisoned, order, fileKeys, log, models);
 			}
 		} else {  // a bare model file
-			tryModel(dec.data(), dec.size(), lists, poisoned, log, models);
+			tryModel(dec.data(), dec.size(), lists, poisoned, order, fileKeys, log, models);
 		}
+		if (!fileKeys.empty()) groups.push_back({pack::fileNameHash(df.path.c_str()), std::move(fileKeys)});
 	}
 	fclose(f);
 
 	for (uint64_t k : poisoned) lists.erase(k);  // conflicting geometry: leave these to run-time decode
 
-	// Write verts.pak: header, blobs in key order, then the sorted index.
+	// Write verts.pak: header, blobs (disc-file discovery order), the key-sorted index, then the groups.
 	pack::Writer w;
 	if (!w.open(outDir, "verts.pak", 1 << 20)) {
 		if (log) fprintf(log, "vertprep: cannot write verts.pak in %s\n", outDir);
@@ -467,14 +474,18 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 	w.write(kMagic, 4);
 	put32(kVersion);
 	put32(uint32_t(lists.size()));
-	const uint32_t indexOffField = w.tell();
+	const uint32_t offFields = w.tell();
 	put32(0);  // indexOff, filled at the end
+	put32(0);  // groupsOff, filled at the end
 
-	std::vector<Index> index;
-	index.reserve(lists.size());
-	for (const auto& kv : lists) {
-		const List& L = kv.second;
-		Index ix{kv.first, w.tell(), 0};
+	// Blobs in first-seen order, so each disc file's lists sit in one contiguous range (shared lists,
+	// seen earlier, read through the small gaps). Record each key's offset for the sorted index.
+	std::map<uint64_t, Index> where;
+	for (uint64_t key : order) {
+		auto it = lists.find(key);
+		if (it == lists.end()) continue;  // poisoned: dropped
+		const List& L = it->second;
+		Index ix{key, w.tell(), 0};
 		put32(uint32_t(L.runs.size()));
 		for (const Run& r : L.runs) {
 			const uint8_t hdr8[4] = {r.cls, uint8_t(r.hasBox ? 1 : 0), 0, 0};
@@ -488,20 +499,42 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 			w.write(r.idx.data(), r.idx.size() * sizeof(uint32_t));
 		}
 		ix.blobLen = w.tell() - ix.blobOff;
-		index.push_back(ix);
+		where.emplace(key, ix);
 	}
+
 	const uint32_t indexOff = w.tell();
-	for (const Index& ix : index) {
-		put64(ix.key);
-		put32(ix.blobOff);
-		put32(ix.blobLen);
+	for (const auto& kv : where) {  // where is key-ordered (std::map), so the index is sorted
+		put64(kv.second.key);
+		put32(kv.second.blobOff);
+		put32(kv.second.blobLen);
 	}
+
+	// Groups: per disc file, the surviving (non-poisoned) keys it reads. groupKeys is one flat array the
+	// Group entries index into. A key sits in every group whose disc file read it (shared models).
+	const uint32_t groupsOff = w.tell();
+	std::vector<Group> gs;
+	std::vector<uint64_t> groupKeys;
+	for (const auto& g : groups) {
+		Group out{g.first, uint32_t(groupKeys.size()), 0};
+		for (uint64_t k : g.second)  // g.second is a std::set: sorted, deterministic
+			if (where.count(k)) groupKeys.push_back(k), out.count++;
+		if (out.count) gs.push_back(out);
+	}
+	put32(uint32_t(gs.size()));
+	for (const Group& g : gs) {
+		put64(g.name);
+		put32(g.first);
+		put32(g.count);
+	}
+	for (uint64_t k : groupKeys) put64(k);
+
 	w.seekStart();
 	w.write(kMagic, 4);
 	put32(kVersion);
 	put32(uint32_t(lists.size()));
-	(void)indexOffField;
+	(void)offFields;
 	put32(indexOff);
+	put32(groupsOff);
 
 	const bool ok = !w.failed();
 	if (!w.finish(ok)) {
@@ -509,8 +542,8 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 		return false;
 	}
 	if (log)
-		fprintf(log, "vertprep: %llu models, %zu lists, %zu poisoned (decoded at run time) -> verts.pak\n",
-		        (unsigned long long)models, lists.size(), poisoned.size());
+		fprintf(log, "vertprep: %llu models, %zu lists, %zu poisoned, %zu disc-file groups -> verts.pak\n",
+		        (unsigned long long)models, lists.size(), poisoned.size(), gs.size());
 	return true;
 }
 

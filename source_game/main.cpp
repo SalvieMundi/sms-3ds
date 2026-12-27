@@ -141,6 +141,7 @@ static float s_coloursAt[2] = {-1.0f, -1.0f};  // autorun.txt colours_at = <seco
 static int s_coloursMode[2];
 static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-screen display lists drawn from then on
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
+extern "C" void GXPC_SetVertPak(int on);          // gx3ds_vertpak.cpp: serve recorded lists from verts.pak
 extern "C" void GXPC_SetVertPakCheck(int on);     // gx3ds_vertpak.cpp: check recorded lists vs verts.pak
 static float s_traceAt = -1.0f;  // autorun.txt trace_at = <seconds>: that frame's GX commands traced (sdmc:/sms/trace-N.txt)
 // autorun.txt teleport = <seconds>:<x>,<y>,<z>[,<degrees>];...: Mario put at that point (and turned to
@@ -1407,14 +1408,17 @@ extern "C" void GX3DS_SetHudScreen(int bottom);
 // #169: the disc files the game opens, so the texture pack can read their textures ahead
 // (gx3ds_backend.cpp's GX3DS_PackPrefetch). Linked with --wrap (Makefile).
 extern "C" void GX3DS_PackPrefetch(const char* path);
+extern "C" void GX3DS_VertPrefetch(const char* path);  // gx3ds_vertpak.cpp: read this file's vertex group
 extern "C" int __real_DVDConvertPathToEntrynum(char* path);
 extern "C" int __wrap_DVDConvertPathToEntrynum(char* path) {
 	GX3DS_PackPrefetch(path);
+	GX3DS_VertPrefetch(path);
 	return __real_DVDConvertPathToEntrynum(path);
 }
 extern "C" int __real_DVDOpen(char* name, void* fi);
 extern "C" int __wrap_DVDOpen(char* name, void* fi) {
 	GX3DS_PackPrefetch(name);
+	GX3DS_VertPrefetch(name);
 	return __real_DVDOpen(name, fi);
 }  // gx3ds_backend.cpp: settings.txt hud_screen
 extern "C" void GX3DS_SetStereo(int on);          // gx3ds_backend.cpp: settings.txt stereo
@@ -3395,10 +3399,14 @@ int main()
 			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
 		}
 	}
-	// autorun.txt vertpak_check = on: each recorded display list compared against the offline vertex
-	// pack (verts.pak), to prove the offline decode equals the game's ([vertpak] lines).
+	// autorun.txt vertpak = on: serve a recorded list's runs from the offline vertex pack (verts.pak),
+	// skipping its decode; vertpak_check = on: decode as usual AND compare against the pack ([vertpak]).
 	{
 		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "vertpak", v, sizeof v) && !strcmp(v, "on")) {
+			GXPC_SetVertPak(1);
+			fprintf(stderr, "[3ds] recorded display lists served from verts.pak (vertpak)\n");
+		}
 		if (setting_value(SMS_DIR "/autorun.txt", "vertpak_check", v, sizeof v) && !strcmp(v, "on")) {
 			GXPC_SetVertPakCheck(1);
 			fprintf(stderr, "[3ds] recorded display lists checked against verts.pak (vertpak_check)\n");

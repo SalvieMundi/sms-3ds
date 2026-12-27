@@ -24,6 +24,22 @@ struct DiscFile {
 	uint32_t off, size;
 };
 
+// FNV-1a over a path's last component, lower-cased: a disc file's identity, how the packs name the
+// disc file their groups belong to. Matches texprep's texprepNameHash (ASCII paths), so a pack built
+// here and the game name the same file the same way; the game hashes the archive path it opens.
+inline uint64_t fileNameHash(const char* path) {
+	const char* b = path;
+	for (const char* p = path; *p; p++)
+		if (*p == '/' || *p == '\\') b = p + 1;
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (; *b; b++) {
+		uint8_t c = uint8_t(*b);
+		if (c >= 'A' && c <= 'Z') c = uint8_t(c + 32);
+		h = (h ^ c) * 0x100000001b3ull;
+	}
+	return h;
+}
+
 // Reads n bytes at off of f into out (one seek, one read).
 bool readAt(FILE* f, uint64_t off, void* out, size_t n);
 

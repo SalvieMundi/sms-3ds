@@ -1,32 +1,53 @@
-// Vertex pack (verts.pak) on the 3DS: for now only the byte-identity check (SMS_GX_VERTPAK_CHECK).
-// The game, as it records a display list into its cache, derives the same key the offline tool keyed
-// the list by (its bytes-hash folded with its attribute-array range hashes, GXPC_VertPakCheck in
-// gx_fifo) and hands this code the runs it just decoded; here they are compared against the pack's
-// runs for that key, to prove the offline decode equals the game's before anything relies on it.
-// Reads the pack straight from the SD card (dev-only; the production path, loading per archive, comes
-// later). See platform/3ds/vertprep for how the pack is made.
+// Vertex pack (verts.pak) on the 3DS: the offline-decoded display-list runs (platform/3ds/vertprep),
+// read a disc file's worth at a time while the game loads it, so the game can skip decoding a list it
+// is about to record. Two switches, both from autorun.txt (off by default):
+//   vertpak       = on  -> serve runs from the pack (skip the decode), GXPC_VertPakServe
+//   vertpak_check = on  -> decode as usual AND compare against the pack, to prove they are equal
+// The pack is grouped by disc file (fileNameHash); GX3DS_VertPrefetch(path), called as the game opens
+// an archive, reads that file's group in one coalesced pass into a RAM cache keyed by list key. A list
+// not in the cache (never prefetched, or evicted) just decodes as before: the pack only ever removes
+// work, never changes what is drawn.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
+#include <map>
 #include <vector>
 
 #include "gx_internal.h"            // GXPC_PakRun, GXPC_VertPakCheck
-#include "../vertprep/vertprep.h"   // the pack's format (magic, version, Index, blob layout)
+#include "../pack/disc.h"           // pack::fileNameHash (matches vertprep's grouping)
+#include "../vertprep/vertprep.h"   // the pack's format (magic, version, Index, Group, blob layout)
 
 namespace {
 
 const char* kVertPak = "sdmc:/sms/verts.pak";
 
+// The prefetched blobs are capped: a list whose blob was evicted (or never prefetched) decodes as
+// before, so this only bounds memory, never correctness. A stage's group is a few MB; the cap leaves
+// room for several loaded archives at once.
+const size_t kCacheBudget = 20u << 20;
+const uint32_t kGap = 16u << 10;    // blobs this close read through in one go (cheaper than a seek)
+const uint32_t kRange = 1u << 20;   // the most read into one buffer at once
+
 struct VertPak {
 	FILE* f = nullptr;
-	std::vector<vertprep::Index> index;  // sorted by key (the pack writes it so)
+	std::vector<vertprep::Index> index;      // sorted by key (the pack writes it so)
+	std::vector<vertprep::Group> groups;     // one per disc file, by fileNameHash
+	std::vector<uint64_t> groupKeys;         // the keys each group lists (Group::first/count index this)
 	bool tried = false, ok = false;
-	uint32_t checks = 0, hits = 0, misses = 0, mismatches = 0;
+	uint32_t checks = 0, hits = 0, misses = 0, mismatches = 0, fromCache = 0, fromRead = 0;
 };
 VertPak s_vp;
+
+struct Cache {
+	std::map<uint64_t, std::vector<uint8_t>> blob;  // key -> its pack blob bytes
+	std::vector<uint64_t> order;                    // insertion order, for FIFO eviction
+	size_t bytes = 0, peak = 0;
+	uint32_t prefetched = 0, reads = 0, readKB = 0, evicted = 0;
+};
+Cache s_cache;
 
 uint32_t rd32(const uint8_t* p) {
 	uint32_t v;
@@ -34,18 +55,26 @@ uint32_t rd32(const uint8_t* p) {
 	return v;
 }
 
+const vertprep::Index* findIndex(uint64_t key) {
+	const vertprep::Index* begin = s_vp.index.data();
+	const vertprep::Index* end = begin + s_vp.index.size();
+	const vertprep::Index* it =
+	    std::lower_bound(begin, end, key, [](const vertprep::Index& e, uint64_t k) { return e.key < k; });
+	return (it != end && it->key == key) ? it : nullptr;
+}
+
 void loadOnce() {
 	if (s_vp.tried) return;
 	s_vp.tried = true;
 	FILE* f = fopen(kVertPak, "rb");
 	if (!f) {
-		fprintf(stderr, "[vertpak] %s not found: check off\n", kVertPak);
+		fprintf(stderr, "[vertpak] %s not found: off\n", kVertPak);
 		return;
 	}
 	char magic[4];
-	uint32_t version = 0, count = 0, indexOff = 0;
+	uint32_t version = 0, count = 0, indexOff = 0, groupsOff = 0;
 	if (fread(magic, 1, 4, f) != 4 || fread(&version, 4, 1, f) != 1 || fread(&count, 4, 1, f) != 1 ||
-	    fread(&indexOff, 4, 1, f) != 1 ||
+	    fread(&indexOff, 4, 1, f) != 1 || fread(&groupsOff, 4, 1, f) != 1 ||
 	    !pack::headerOk(magic, version, vertprep::kMagic, vertprep::kVersion)) {
 		fprintf(stderr, "[vertpak] %s: bad header\n", kVertPak);
 		fclose(f);
@@ -59,19 +88,116 @@ void loadOnce() {
 		s_vp.index.clear();
 		return;
 	}
+	uint32_t ng = 0;  // groups: count, Group[ng], then the keys they index into
+	if (fseek(f, long(groupsOff), SEEK_SET) == 0 && fread(&ng, 4, 1, f) == 1 && ng) {
+		s_vp.groups.resize(ng);
+		if (fread(s_vp.groups.data(), sizeof(vertprep::Group), ng, f) == ng) {
+			uint32_t nk = 0;
+			for (const vertprep::Group& g : s_vp.groups) nk = std::max(nk, g.first + g.count);
+			s_vp.groupKeys.resize(nk);
+			if (nk && fread(s_vp.groupKeys.data(), sizeof(uint64_t), nk, f) != nk)
+				s_vp.groups.clear(), s_vp.groupKeys.clear();
+		} else {
+			s_vp.groups.clear();
+		}
+	}
 	s_vp.f = f;
 	s_vp.ok = true;
-	fprintf(stderr, "[vertpak] %s: %u lists, check on\n", kVertPak, count);
+	fprintf(stderr, "[vertpak] %s: %u lists, %zu disc-file groups\n", kVertPak, count, s_vp.groups.size());
 }
 
-// The pack's blob for `ix` read into buf and compared, run for run, with the recorded runs. True when
-// every run's format, counts, vertices, indices and box match.
-bool blobMatches(const vertprep::Index& ix, const GXPC_PakRun* runs, int nruns, std::vector<uint8_t>& buf) {
-	buf.resize(ix.blobLen);
-	if (fseek(s_vp.f, long(ix.blobOff), SEEK_SET) != 0 || fread(buf.data(), 1, ix.blobLen, s_vp.f) != ix.blobLen)
-		return false;
-	const uint8_t* p = buf.data();
-	const uint8_t* const end = p + buf.size();
+void evictTo(size_t keep) {
+	size_t i = 0;
+	while (s_cache.bytes > keep && i < s_cache.order.size()) {
+		auto it = s_cache.blob.find(s_cache.order[i++]);
+		if (it != s_cache.blob.end()) {
+			s_cache.bytes -= it->second.size();
+			s_cache.blob.erase(it);
+			s_cache.evicted++;
+		}
+	}
+	s_cache.order.erase(s_cache.order.begin(), s_cache.order.begin() + i);
+}
+
+}  // namespace
+
+// The two switches, set from autorun.txt (main.cpp). gx_fifo reads VertPakOn to serve from the pack and
+// VertPakCheckOn to compare; both gate the per-list key work, so they cost nothing when off.
+extern "C" int GXPC_VertPakOn = 0;
+extern "C" int GXPC_VertPakCheckOn = 0;
+extern "C" void GXPC_SetVertPak(int on) { GXPC_VertPakOn = on; }
+extern "C" void GXPC_SetVertPakCheck(int on) { GXPC_VertPakCheckOn = on; }
+
+// Called as the game opens a disc archive: read that file's group of list blobs in one coalesced pass
+// into the cache, so they are resident before the lists record. Nothing if neither switch is on.
+extern "C" void GX3DS_VertPrefetch(const char* path) {
+	if (!GXPC_VertPakOn && !GXPC_VertPakCheckOn) return;
+	loadOnce();
+	if (!s_vp.ok || s_vp.groups.empty()) return;
+	const uint64_t name = pack::fileNameHash(path);
+	const vertprep::Group* g = nullptr;
+	for (const vertprep::Group& x : s_vp.groups)
+		if (x.name == name) { g = &x; break; }
+	if (!g) return;
+
+	std::vector<const vertprep::Index*> want;  // the group's blobs not already cached, by file offset
+	want.reserve(g->count);
+	for (uint32_t i = 0; i < g->count; i++) {
+		const uint64_t key = s_vp.groupKeys[g->first + i];
+		if (s_cache.blob.count(key)) continue;
+		if (const vertprep::Index* ix = findIndex(key)) want.push_back(ix);
+	}
+	if (want.empty()) return;
+	std::sort(want.begin(), want.end(),
+	          [](const vertprep::Index* a, const vertprep::Index* b) { return a->blobOff < b->blobOff; });
+
+	std::vector<uint8_t> buf;
+	size_t j = 0;
+	while (j < want.size()) {
+		const uint32_t from = want[j]->blobOff;
+		uint32_t to = from + want[j]->blobLen;
+		size_t k = j + 1;
+		while (k < want.size() && want[k]->blobOff <= to + kGap &&
+		       want[k]->blobOff + want[k]->blobLen - from <= kRange) {
+			to = std::max(to, want[k]->blobOff + want[k]->blobLen);
+			k++;
+		}
+		buf.resize(to - from);
+		if (fseek(s_vp.f, long(from), SEEK_SET) == 0 && fread(buf.data(), 1, to - from, s_vp.f) == to - from) {
+			s_cache.reads++;
+			s_cache.readKB += (to - from) >> 10;
+			for (size_t m = j; m < k; m++) {
+				const vertprep::Index* ix = want[m];
+				std::vector<uint8_t>& dst = s_cache.blob[ix->key];
+				dst.assign(buf.begin() + (ix->blobOff - from), buf.begin() + (ix->blobOff - from) + ix->blobLen);
+				s_cache.bytes += dst.size();
+				s_cache.order.push_back(ix->key);
+				s_cache.prefetched++;
+			}
+		}
+		j = k;
+	}
+	if (s_cache.bytes > kCacheBudget) evictTo(kCacheBudget);
+	s_cache.peak = std::max(s_cache.peak, s_cache.bytes);
+}
+
+// The cached blob for `key`, or null if it was not prefetched (then the caller decodes as before).
+extern "C" const uint8_t* GXPC_VertPakServe(uint64_t key, uint32_t* len) {
+	if (!GXPC_VertPakOn) return nullptr;
+	auto it = s_cache.blob.find(key);
+	if (it == s_cache.blob.end()) return nullptr;
+	*len = uint32_t(it->second.size());
+	return it->second.data();
+}
+
+namespace {
+
+// The pack blob `blob` (len bytes) compared, run for run, with the recorded runs. True when every run's
+// format, counts, indices, box and disc-derived vertex bytes match (the texmtx-index defaults are
+// skipped: runtime register state the game overlays, not disc geometry).
+bool blobMatches(const uint8_t* blob, uint32_t len, const GXPC_PakRun* runs, int nruns) {
+	const uint8_t* p = blob;
+	const uint8_t* const end = p + len;
 	if (p + 4 > end) return false;
 	const uint32_t pakRuns = rd32(p);
 	p += 4;
@@ -103,9 +229,6 @@ bool blobMatches(const vertprep::Index& ix, const GXPC_PakRun* runs, int nruns, 
 			if (s_vp.mismatches < 8) fprintf(stderr, "[vertpak]   run %d box differs\n", i);
 			return false;
 		}
-		// The texmtx-index defaults (mtx[1..8]) are runtime register state, not disc geometry: the pack
-		// stores a zero placeholder there and the game overlays them from its matrix-index registers on a
-		// pack hit, so the check skips that range and validates the disc-derived bytes (geometry + pnmtx).
 		uint32_t skipLo = 0, skipHi = 0;
 		if (fmt & gx::VF_MTX) {
 			const gx::VtxFmtLayout& lay = gx::vtxFmtLayout(fmt);
@@ -119,8 +242,8 @@ bool blobMatches(const vertprep::Index& ix, const GXPC_PakRun* runs, int nruns, 
 				if (skipHi > skipLo && o >= skipLo && o < skipHi) continue;  // runtime texmtx: game overlays
 				if (a[o] != b[o]) {
 					if (s_vp.mismatches < 8)
-						fprintf(stderr, "[vertpak]   run %d vtx %u byte %u/%u (stride %u): %02x vs %02x\n", i, vtx, o,
-						        stride, stride, a[o], b[o]);
+						fprintf(stderr, "[vertpak]   run %d vtx %u byte %u (stride %u): %02x vs %02x\n", i, vtx, o,
+						        stride, a[o], b[o]);
 					return false;
 				}
 			}
@@ -135,30 +258,33 @@ bool blobMatches(const vertprep::Index& ix, const GXPC_PakRun* runs, int nruns, 
 
 }  // namespace
 
-// Whether the check runs, set from autorun.txt vertpak_check (main.cpp). gx_fifo reads it to skip
-// building the key and run list when off.
-extern "C" int GXPC_VertPakCheckOn = 0;
-extern "C" void GXPC_SetVertPakCheck(int on) { GXPC_VertPakCheckOn = on; }
-
+// Compare the just-decoded runs against the pack's for this list's key (vertpak_check). Validates both
+// the offline decode and that the prefetch cache holds the lists that record (fromCache vs fromRead).
 extern "C" void GXPC_VertPakCheck(uint64_t key, const GXPC_PakRun* runs, int nruns) {
 	if (!GXPC_VertPakCheckOn) return;
 	loadOnce();
 	if (!s_vp.ok) return;
 	s_vp.checks++;
 
-	const vertprep::Index* begin = s_vp.index.data();
-	const vertprep::Index* endI = begin + s_vp.index.size();
-	const vertprep::Index* it =
-	    std::lower_bound(begin, endI, key, [](const vertprep::Index& e, uint64_t k) { return e.key < k; });
-	if (it == endI || it->key != key) {
+	const vertprep::Index* it = findIndex(key);
+	if (!it) {
 		s_vp.misses++;
-		if (s_vp.misses <= 8)
-			fprintf(stderr, "[vertpak] MISS key %016llx  nearest %016llx  range[%016llx..%016llx]\n",
-			        (unsigned long long)key, (unsigned long long)(it == endI ? (endI - 1)->key : it->key),
-			        (unsigned long long)begin->key, (unsigned long long)(endI - 1)->key);
 	} else {
-		static std::vector<uint8_t> buf;
-		if (blobMatches(*it, runs, nruns, buf))
+		const uint8_t* blob = nullptr;
+		uint32_t len = 0;
+		static std::vector<uint8_t> scratch;
+		auto c = s_cache.blob.find(key);
+		if (c != s_cache.blob.end()) {
+			blob = c->second.data();
+			len = uint32_t(c->second.size());
+			s_vp.fromCache++;
+		} else if (fseek(s_vp.f, long(it->blobOff), SEEK_SET) == 0 &&
+		           (scratch.resize(it->blobLen), fread(scratch.data(), 1, it->blobLen, s_vp.f) == it->blobLen)) {
+			blob = scratch.data();
+			len = it->blobLen;
+			s_vp.fromRead++;  // not prefetched: the grouped read missed this list
+		}
+		if (blob && blobMatches(blob, len, runs, nruns))
 			s_vp.hits++;
 		else {
 			s_vp.mismatches++;
@@ -167,6 +293,9 @@ extern "C" void GXPC_VertPakCheck(uint64_t key, const GXPC_PakRun* runs, int nru
 		}
 	}
 	if (s_vp.checks <= 4 || s_vp.checks % 100 == 0)
-		fprintf(stderr, "[vertpak] checks=%u hits=%u misses=%u mismatches=%u\n", s_vp.checks, s_vp.hits,
-		        s_vp.misses, s_vp.mismatches);
+		fprintf(stderr,
+		        "[vertpak] checks=%u hits=%u misses=%u mismatches=%u | cache %u lists %zu KB peak %zu KB in %u "
+		        "reads (%u KB), served %u, read-fallback %u, evicted %u\n",
+		        s_vp.checks, s_vp.hits, s_vp.misses, s_vp.mismatches, s_cache.prefetched, s_cache.bytes >> 10,
+		        s_cache.peak >> 10, s_cache.reads, s_cache.readKB, s_vp.fromCache, s_vp.fromRead, s_cache.evicted);
 }
