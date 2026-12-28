@@ -38,6 +38,7 @@ struct VertPak {
 	std::vector<uint64_t> groupKeys;         // the keys each group lists (Group::first/count index this)
 	bool tried = false, ok = false;
 	uint32_t checks = 0, hits = 0, misses = 0, mismatches = 0, fromCache = 0, fromRead = 0;
+	uint32_t served = 0, fellBack = 0;  // vertpak=on: lists drawn from the pack vs decoded as before
 };
 VertPak s_vp;
 
@@ -188,6 +189,55 @@ extern "C" const uint8_t* GXPC_VertPakServe(uint64_t key, uint32_t* len) {
 	if (it == s_cache.blob.end()) return nullptr;
 	*len = uint32_t(it->second.size());
 	return it->second.data();
+}
+
+// Lists actually served from the pack (decode skipped) and lists that fell back to a full decode (not
+// cached, or the blob could not be used). The GX thread reports each outcome; logged now and then so the
+// share of records the pack removed is visible without the byte check running.
+extern "C" void GXPC_VertPakServed(int served) {
+	if (served)
+		s_vp.served++;
+	else
+		s_vp.fellBack++;
+	const uint32_t n = s_vp.served + s_vp.fellBack;
+	if (n <= 4 || n % 200 == 0)
+		fprintf(stderr, "[vertpak] served=%u fell-back=%u | cache %u lists %zu KB peak %zu KB in %u reads\n",
+		        s_vp.served, s_vp.fellBack, s_cache.prefetched, s_cache.bytes >> 10, s_cache.peak >> 10,
+		        s_cache.reads);
+}
+
+// Parse a pack blob into run descriptors that point into `blob` (no copy), the same layout blobMatches
+// reads. Returns the run count, or -1 if the blob is malformed or holds more than `maxRuns` runs (then the
+// caller decodes the list as before). Used by the GX thread to build a list's runs when serving it from the
+// pack (vertpak=on); the texmtx-index defaults the blob left zero are overlaid by the caller.
+extern "C" int GXPC_VertPakParse(const uint8_t* blob, uint32_t len, GXPC_PakRun* out, int maxRuns) {
+	const uint8_t* p = blob;
+	const uint8_t* const end = p + len;
+	if (p + 4 > end) return -1;
+	const uint32_t nruns = rd32(p);
+	p += 4;
+	if (int(nruns) > maxRuns) return -1;
+	for (uint32_t i = 0; i < nruns; i++) {
+		if (p + 4 + 16 + 24 > end) return -1;
+		GXPC_PakRun& r = out[i];
+		r.cls = p[0];
+		r.hasBox = p[1];
+		p += 4;
+		r.fmt = rd32(p);
+		r.stride = rd32(p + 4);
+		r.nverts = rd32(p + 8);
+		r.nidx = rd32(p + 12);
+		p += 16;
+		r.box = reinterpret_cast<const float*>(p);  // read only via memcpy by the caller (may be unaligned)
+		p += 24;
+		const size_t vbytes = size_t(r.nverts) * r.stride, ibytes = size_t(r.nidx) * 4;
+		if (p + vbytes + ibytes > end) return -1;
+		r.verts = p;
+		p += vbytes;
+		r.idx = reinterpret_cast<const uint32_t*>(p);  // 4-aligned: blob base is, run headers and verts are
+		p += ibytes;
+	}
+	return int(nruns);
 }
 
 namespace {
