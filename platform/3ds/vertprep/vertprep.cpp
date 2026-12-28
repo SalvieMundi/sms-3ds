@@ -245,7 +245,11 @@ void buildVcd(const uint8_t* desc, gx::VtxDecState& st) {
 // Decodes one display list (dl, len bytes) of a shape with state `st` into `list`, setting list.key to
 // the folded pack key (its bytes-hash plus the hashes of the array ranges it reads, as the game would).
 // Returns false if the list is malformed (truncated primitive); a false list is dropped, not packed.
-bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List& list, const uint8_t* swapW) {
+// keyOnly: compute only list.key (walk the primitives for the array ranges), skipping the per-vertex
+// dequant and run assembly -- the cheap scan used to tell whether a list's key is already packed before
+// paying the full decode (most models repeat a key already seen).
+bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List& list, const uint8_t* swapW,
+                bool keyOnly) {
 	const uint8_t* q = dl;
 	const uint8_t* const end = dl + len;
 	gx::VtxLayout L;
@@ -258,6 +262,7 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 	// recorder tracks s_dlLo/s_dlHi/s_dlElem), for the array-hash half of the key.
 	uint32_t aLo[16], aHi[16], aElem[16];
 	for (int i = 0; i < 16; i++) aLo[i] = ~0u, aHi[i] = 0, aElem[i] = 0;
+	int nprims = 0;
 
 	while (q + 3 <= end) {
 		const uint8_t op = *q;
@@ -273,8 +278,11 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 		}
 		const uint32_t vs = L.size;
 		if (vs == 0 || size_t(end - q) < size_t(count) * vs) return false;
-		out.resize(size_t(count) * S.stride);
-		gx::runOps(S, q, count, vs, out.data());
+		nprims++;
+		if (!keyOnly) {
+			out.resize(size_t(count) * S.stride);
+			gx::runOps(S, q, count, vs, out.data());
+		}
 
 		// index range per indexed array over this primitive (q is the primitive's first vertex)
 		for (int k = 0; k < S.nops; k++) {
@@ -293,25 +301,28 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 		}
 		q += size_t(count) * vs;
 
-		const uint8_t cls = primClass(op);
-		if (list.runs.empty() || list.runs.back().cls != cls || list.runs.back().fmt != S.fmt) {
-			Run r;
-			r.cls = cls;
-			r.hasBox = false;
-			r.fmt = S.fmt;
-			r.stride = S.stride;
-			r.nverts = 0;
-			memset(r.box, 0, sizeof r.box);
-			list.runs.push_back(std::move(r));
+		if (!keyOnly) {
+			const uint8_t cls = primClass(op);
+			if (list.runs.empty() || list.runs.back().cls != cls || list.runs.back().fmt != S.fmt) {
+				Run r;
+				r.cls = cls;
+				r.hasBox = false;
+				r.fmt = S.fmt;
+				r.stride = S.stride;
+				r.nverts = 0;
+				memset(r.box, 0, sizeof r.box);
+				list.runs.push_back(std::move(r));
+			}
+			Run& r = list.runs.back();
+			const uint32_t base = r.nverts;
+			r.verts.insert(r.verts.end(), out.begin(), out.end());
+			if (tmp.size() < size_t(count) * 3) tmp.resize(size_t(count) * 3);  // at most 3 indices per vertex
+			const uint32_t k = primitiveIndices(op, count, base, tmp.data());
+			r.idx.insert(r.idx.end(), tmp.data(), tmp.data() + k);
+			r.nverts += count;
 		}
-		Run& r = list.runs.back();
-		const uint32_t base = r.nverts;
-		r.verts.insert(r.verts.end(), out.begin(), out.end());
-		if (tmp.size() < size_t(count) * 3) tmp.resize(size_t(count) * 3);  // at most 3 indices per vertex
-		const uint32_t k = primitiveIndices(op, count, base, tmp.data());
-		r.idx.insert(r.idx.end(), tmp.data(), tmp.data() + k);
-		r.nverts += count;
 	}
+	if (nprims == 0) return false;  // no primitives: nothing to pack (matches the old runs-empty skip)
 	for (Run& r : list.runs) runBox(r);
 
 	// Fold the array-range hashes (slot order) into the list's bytes-hash for the key.
@@ -347,7 +358,8 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 // different geometry (a residual collision) are told apart by it without holding both blobs in memory.
 struct Sig {
 	uint64_t a, b;
-	bool operator!=(const Sig& o) const { return a != o.a || b != o.b; }
+	bool operator==(const Sig& o) const { return a == o.a && b == o.b; }
+	bool operator!=(const Sig& o) const { return !(*this == o); }
 };
 void hashBlob(const uint8_t* p, size_t n, Sig& s) {
 	uint64_t a = 1469598103934665603ULL, b = 14695981039346656037ULL;  // two FNV-1a lanes, one rotated
@@ -385,40 +397,73 @@ void serializeBlob(const List& L, std::vector<uint8_t>& out) {
 
 // The disc walk streams each decoded list straight into the pack, holding only this bookkeeping -- the
 // whole pack need not fit in RAM (the console's first-run heap cannot hold it). `where` is the per-key
-// offset/length and signature (key-sorted, so it is the pack's sorted index); `poisoned` the keys that
-// saw conflicting geometry; `fileKeys` the current disc file's keys (for its group).
+// offset/length and descriptor fingerprint (key-sorted, so it is the pack's sorted index); `poisoned` the
+// keys that saw conflicting geometry; `fileKeys` the current disc file's keys (for its group).
 struct StreamCtx {
 	pack::Writer* w = nullptr;
 	struct Rec {
 		uint32_t off, len;
-		Sig sig;
+		Sig desc;     // the first sighting's descriptor: a later sighting with the same desc is a true duplicate
+		Sig content;  // the first sighting's blob hash: the authority when descriptors differ (poison check)
 	};
 	std::map<uint64_t, Rec> where;
 	std::set<uint64_t> poisoned;
 	std::set<uint64_t>* fileKeys = nullptr;
 	uint64_t models = 0;
-	std::vector<uint8_t> blob;  // reused: one list serialised, hashed, then written
+	std::vector<uint8_t> blob;  // reused: one list serialised, then written
 	FILE* log = nullptr;
 };
 
-// Stream one decoded list: on the first sighting of its key, write the blob and record its offset; on a
-// later sighting, compare signatures -- a mismatch poisons the key. The first blob is already written by
-// then, so a poisoned key leaves an unreferenced orphan in the pack (the index omits it, the game decodes
-// that one list itself). Blobs stay in first-seen order, so one disc file's lists are contiguous.
-void emit(StreamCtx& c, const List& list) {
-	const uint64_t key = list.key;
-	serializeBlob(list, c.blob);
-	Sig sig;
-	hashBlob(c.blob.data(), c.blob.size(), sig);
+// A packet's descriptor fingerprint: the layout inputs (VCD + the three VAT words) that, with the key's
+// DL-bytes and array-range hashes, fully determine the decode. Two packets with the same key but a
+// different descriptor decode to different geometry (the residual collision the old build caught by
+// comparing decoded content) -- the key is poisoned. matrix-index state is always zero here, excluded.
+Sig descFP(const gx::VtxDecState& st) {
+	uint32_t f[2 + 24];
+	f[0] = st.vcdLo;
+	f[1] = st.vcdHi;
+	for (int i = 0; i < 8; i++) { f[2 + i] = st.vatA[i]; f[10 + i] = st.vatB[i]; f[18 + i] = st.vatC[i]; }
+	Sig s;
+	hashBlob(reinterpret_cast<const uint8_t*>(f), sizeof f, s);
+	return s;
+}
+
+// Full-decode one packet and serialise its blob into c.blob; returns false if malformed. Fills `content`
+// with the blob's hash.
+bool decodeBlob(StreamCtx& c, const gx::VtxDecState& st, const uint8_t* dl, uint32_t dlLen, const uint8_t* swapW,
+                Sig& content) {
+	List full;
+	if (!decodeList(st, dl, dlLen, full, swapW, /*keyOnly=*/false)) return false;
+	serializeBlob(full, c.blob);
+	hashBlob(c.blob.data(), c.blob.size(), content);
+	return true;
+}
+
+// Scan one packet for its key; on the first sighting, full-decode and stream the blob. On a later
+// sighting: if the descriptor matches the first's, it is a true duplicate and the expensive decode is
+// skipped (the common case -- most models repeat a key already packed); if the descriptor differs, decode
+// and compare the blob hash -- a mismatch poisons the key (the old content-compare, which a differing but
+// decode-irrelevant descriptor must not pre-empt). A poisoned key's first blob is already written, left
+// as an unreferenced orphan the index omits (the game decodes that one list). Blobs stay in first-seen
+// order, so one disc file's lists are contiguous.
+void streamPacket(StreamCtx& c, const gx::VtxDecState& st, const uint8_t* dl, uint32_t dlLen, const uint8_t* swapW) {
+	List probe;
+	if (!decodeList(st, dl, dlLen, probe, swapW, /*keyOnly=*/true)) return;
+	const uint64_t key = probe.key;
 	if (c.fileKeys) c.fileKeys->insert(key);  // every file that reads this list (shared lists span groups)
+	const Sig desc = descFP(st);
 	auto it = c.where.find(key);
-	if (it == c.where.end()) {
-		const uint32_t off = c.w->tell();
-		c.w->write(c.blob.data(), c.blob.size());
-		c.where.emplace(key, StreamCtx::Rec{off, uint32_t(c.blob.size()), sig});
-	} else if (it->second.sig != sig) {
-		c.poisoned.insert(key);
+	if (it != c.where.end()) {
+		if (it->second.desc == desc) return;  // same descriptor: a true duplicate, skip the full decode
+		Sig content;
+		if (decodeBlob(c, st, dl, dlLen, swapW, content) && content != it->second.content) c.poisoned.insert(key);
+		return;
 	}
+	Sig content;
+	if (!decodeBlob(c, st, dl, dlLen, swapW, content)) return;
+	const uint32_t off = c.w->tell();
+	c.w->write(c.blob.data(), c.blob.size());
+	c.where.emplace(key, StreamCtx::Rec{off, uint32_t(c.blob.size()), desc, content});
 }
 
 void decodeModel(const uint8_t* vtx, const uint8_t* shp, StreamCtx& c) {
@@ -444,22 +489,15 @@ void decodeModel(const uint8_t* vtx, const uint8_t* shp, StreamCtx& c) {
 			const uint32_t dlLen = be32(pk), dlOff = be32(pk + 4);
 			const uint8_t* dl = sDl + dlOff;
 			if (dlLen == 0) continue;
-
-			List list;
-			list.key = 0;
-			bool ok = true;
 #ifdef __3DS__
-			ok = decodeList(st, dl, dlLen, list, A.swapW);  // gx::fatal aborts; the player's disc is known-good
+			streamPacket(c, st, dl, dlLen, A.swapW);  // gx::fatal aborts; the player's disc is known-good
 #else
 			try {
-				ok = decodeList(st, dl, dlLen, list, A.swapW);
+				streamPacket(c, st, dl, dlLen, A.swapW);
 			} catch (const std::exception& ex) {
 				if (c.log) fprintf(c.log, "  shape %u packet %u: %s\n", s, p, ex.what());
-				ok = false;
 			}
 #endif
-			if (!ok || list.runs.empty()) continue;
-			emit(c, list);
 		}
 	}
 }

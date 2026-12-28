@@ -3130,8 +3130,8 @@ static void startup_map_pass(char* logBuf, size_t logBufSize) {
 // The disc's vertex geometry (platform/3ds/vertprep): the GameCube display lists decoded once into the
 // packed PICA layout the game draws from, saved as sms/verts.pak, so the game loads a stage's geometry
 // at the stage change instead of decoding it every session (gx3ds_vertpak.cpp serves it when autorun
-// vertpak = on). Made the first time the game starts with vertpak on and no pack (or one of another
-// version). A third pass, after the maps, so the map step's big buffers are already freed.
+// vertpak = on). Made the first time the game starts without the pack, or with one of another version,
+// like the texture and map packs. A third pass, after the maps, so the map step's big buffers are freed.
 static PrintConsole* s_vertScreen;
 static void vertprep_progress(void* arg, uint32_t done, uint32_t total) {
 	(void)arg;
@@ -3143,11 +3143,9 @@ static void vertprep_progress(void* arg, uint32_t done, uint32_t total) {
 }
 static void startup_vertex_pass(char* logBuf, size_t logBufSize) {
 	char v[8];
-	// Only when the pack is actually used (serving on) or forced for testing: a 64 MB pack is not worth
-	// a normal first run's minutes while vertpak is off by default. (Same key/file the serving reads.)
-	const bool serve = setting_value(SMS_DIR "/autorun.txt", "vertpak", v, sizeof v) && strcmp(v, "on") == 0;
+	// Made whenever it is missing or a version mismatch (or forced for testing), like the texture and map
+	// packs -- not gated on a setting. (vertprep_force = on remakes it even when present and current.)
 	const bool force = setting_value(SMS_DIR "/autorun.txt", "vertprep_force", v, sizeof v) && strcmp(v, "on") == 0;
-	if (!serve && !force) return;
 	if (FILE* f = force ? nullptr : fopen(SMS_DIR "/verts.pak", "rb")) {
 		char magic[4] = {0};
 		uint32_t version = 0;
