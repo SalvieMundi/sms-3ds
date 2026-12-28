@@ -33,8 +33,8 @@ makerom_copy() {
 }
 BT_DEFS="-DVERSION_MAJOR=1 -DVERSION_MINOR=2 -DVERSION_MICRO=0"
 BT_SRCS="$B/source/*.cpp $B/source/3ds/*.cpp $B/source/pc/wav.cpp"
-TP="tools/texprep/main.cpp platform/3ds/texprep/texprep.cpp platform/3ds/texprep/texconv.cpp platform/3ds/gx/gx3ds_texdecode.cpp"
-MP="tools/mapprep/main.cpp platform/3ds/mapprep/mapprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp"
+TP="tools/texprep/main.cpp platform/3ds/texprep/texprep.cpp platform/3ds/texprep/texconv.cpp platform/3ds/gx/gx3ds_texdecode.cpp platform/3ds/pack/disc.cpp platform/3ds/pack/pak.cpp"
+MP="tools/mapprep/main.cpp platform/3ds/mapprep/mapprep.cpp platform/3ds/gx/gx3ds_texdecode.cpp platform/3ds/pack/disc.cpp"
 GXI="-I ext/sms-pc-port/platform/gx/src"
 # mapprep's table of map objects, made from the decompilation as the game's build makes it.
 c++ -O1 -std=c++17 -o "$O/objtable_gen" tools/mapprep/objtable_gen.cpp

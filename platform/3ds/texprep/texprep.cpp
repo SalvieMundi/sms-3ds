@@ -1,6 +1,8 @@
 // texprep (texprep.h): the disc image's CMPR textures as ETC1 encodes, ahead of the game.
 #include "texprep.h"
 #include "texconv.h"
+#include "../pack/disc.h"
+#include "../pack/pak.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,12 +17,6 @@
 #include <string.h>
 #include <string>
 #include <thread>
-#include <sys/stat.h>
-#ifdef _WIN32  // the PC tool built for Windows (tools/texprep)
-#include <direct.h>
-#define mkdir(dir, mode) _mkdir(dir)
-#define fseek _fseeki64  // long is 32 bits there
-#endif
 #include <vector>
 
 // gx3ds_texdecode.cpp's decoder (the game's own), and pica/etc1_enc.c's encoder.
@@ -164,70 +160,14 @@ bool texprepEncode(const uint8_t* data, uint32_t w, uint32_t h, uint8_t** out, u
 
 // ---- The disc image: its file system, Yaz0, RARC, J3D models' TEX1 and BTI files ----
 
-static inline uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-static inline uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
-
-struct DiscFile {
-	std::string path;
-	uint32_t off, size;
-};
-
-static bool readAt(FILE* f, uint64_t off, void* out, size_t n) {
-	return fseek(f, off, SEEK_SET) == 0 && fread(out, 1, n, f) == n;
-}
-
-static bool discFiles(FILE* f, std::vector<DiscFile>& out) {
-	uint8_t head[0x440];
-	if (!readAt(f, 0, head, sizeof head)) return false;
-	const uint32_t fstOff = be32(head + 0x424), fstSize = be32(head + 0x428);
-	if (!fstSize || fstSize > (64u << 20)) return false;
-	std::vector<uint8_t> fst(fstSize);
-	if (!readAt(f, fstOff, fst.data(), fstSize)) return false;
-	const uint32_t n = be32(&fst[8]);
-	if (size_t(n) * 12 > fstSize) return false;
-	const size_t strtab = size_t(n) * 12;
-	std::vector<std::pair<uint32_t, std::string>> stack{{n, ""}};
-	for (uint32_t i = 1; i < n; i++) {
-		while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
-		const size_t no = strtab + (be32(&fst[i * 12]) & 0xFFFFFF);
-		if (no >= fstSize) return false;
-		const std::string path = stack.back().second + "/" + reinterpret_cast<const char*>(&fst[no]);
-		const uint32_t a = be32(&fst[i * 12 + 4]), b = be32(&fst[i * 12 + 8]);
-		if (fst[i * 12]) stack.push_back({b, path});
-		else out.push_back(DiscFile{path, a, b});
-	}
-	return true;
-}
-
-static bool yaz0(const uint8_t* d, size_t n, std::vector<uint8_t>& out) {
-	if (n < 16 || memcmp(d, "Yaz0", 4) != 0) return false;
-	const uint32_t size = be32(d + 4);
-	out.assign(size, 0);
-	size_t src = 16, dst = 0;
-	while (dst < size && src < n) {
-		const uint8_t code = d[src++];
-		for (int bit = 7; bit >= 0 && dst < size && src < n; bit--) {
-			if (code & (1 << bit)) {
-				out[dst++] = d[src++];
-			} else {
-				if (src + 1 >= n) return false;
-				const uint8_t b1 = d[src], b2 = d[src + 1];
-				src += 2;
-				const size_t back = ((b1 & 0xF) << 8 | b2) + 1;
-				uint32_t len = b1 >> 4;
-				if (len == 0) {
-					if (src >= n) return false;
-					len = d[src++] + 0x12;
-				} else {
-					len += 2;
-				}
-				if (back > dst) return false;
-				for (uint32_t k = 0; k < len && dst < size; k++, dst++) out[dst] = out[dst - back];
-			}
-		}
-	}
-	return dst == size;
-}
+// The disc's file table, big-endian reads and Yaz0 now live in platform/3ds/pack/disc.{h,cpp},
+// shared with mapprep and the data types to come.
+using pack::be16;
+using pack::be32;
+using pack::DiscFile;
+using pack::discFiles;
+using pack::readAt;
+using pack::yaz0;
 
 struct Found {
 	const uint8_t* data;  // level 0
@@ -241,6 +181,7 @@ struct Found {
 	bool flat = false;        // a model drawn in 2D (texprepModelIn2D): its flat form too
 	bool indirect = false;    // read by an indirect stage: its disc bytes too (TEXPREP_RAW) ...
 	bool rawOnly = false;     // ... made by an entry of its own, this
+	uint64_t seq = 0;         // discovery order (set in produce): the pack is written in it, so its bytes are reproducible
 };
 
 // 2D pictures made ahead at the size they are drawn at (TEXPREP_PICTURE), the game's own being
@@ -319,13 +260,11 @@ void texprepIndirectTextures(const uint8_t* sec, uint32_t len, std::vector<bool>
 static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const std::string& name) {
 	const size_t first = found.size();
 	if (n < 0x20 || memcmp(buf, "J3D", 3) != 0) return;
-	const uint32_t sections = be32(buf + 0x0C);
-	size_t at = 0x20;
 	std::vector<bool> ind;  // (MAT3 comes before TEX1)
-	for (uint32_t s = 0; s < sections && at + 8 <= n; s++) {
-		const uint32_t size = be32(buf + at + 4);
-		if (memcmp(buf + at, "MAT3", 4) == 0 && at + size <= n) texprepIndirectTextures(buf + at, size, ind);
-		if (memcmp(buf + at, "TEX1", 4) == 0 && at + 0x14 <= n) {
+	pack::j3dSections(buf, n, [&](const char* tag, const uint8_t* sec, uint32_t size) {
+		const size_t at = size_t(sec - buf);
+		if (memcmp(tag, "MAT3", 4) == 0 && at + size <= n) texprepIndirectTextures(sec, size, ind);
+		if (memcmp(tag, "TEX1", 4) == 0 && at + 0x14 <= n) {
 			const uint32_t count = be16(buf + at + 8), hdrs = be32(buf + at + 0x0C);
 			for (uint32_t i = 0; i < count; i++) {
 				const size_t h = at + hdrs + size_t(i) * 0x20;
@@ -335,9 +274,8 @@ static void j3d(const uint8_t* buf, size_t n, std::vector<Found>& found, const s
 					for (size_t k = before; k < found.size(); k++) found[k].indirect = true;
 			}
 		}
-		if (size < 8) break;
-		at += size;
-	}
+		return true;
+	});
 	if (texprepModelIn2D(name.c_str()))
 		for (size_t i = first; i < found.size(); i++) found[i].bti = found[i].flat = true;  // (the 2D forms too)
 	if (texprepGoopCpu(name.c_str()))
@@ -385,21 +323,16 @@ static void bfn(const uint8_t* buf, size_t n, std::vector<Found>& found) {
 static void scan(const uint8_t* buf, size_t n, const std::string& name, std::vector<Found>& found,
                  std::vector<std::vector<uint8_t>>& keep, int depth);
 
-// A RARC archive's files, each scanned.
+// A RARC archive's files, each scanned, over its flat entry list (pack::Rarc parses the format).
 static void rarc(const uint8_t* d, size_t n, std::vector<Found>& found, std::vector<std::vector<uint8_t>>& keep, int depth) {
-	if (n < 0x40 || memcmp(d, "RARC", 4) != 0) return;
-	const size_t dataOff = size_t(be32(d + 0x0C)) + 0x20, info = 0x20;
-	const uint32_t numEnt = be32(d + info + 8);
-	const size_t entOff = be32(d + info + 0x0C) + info, strOff = be32(d + info + 0x14) + info;
-	for (uint32_t e = 0; e < numEnt; e++) {
-		const size_t q = entOff + size_t(e) * 0x14;
-		if (q + 0x10 > n) break;
-		const uint16_t flags = be16(d + q + 4), noff = be16(d + q + 6);
-		const uint32_t a = be32(d + q + 8), b = be32(d + q + 12);
-		if ((flags >> 8) & 0x02) continue;  // (a folder: its files are entries too)
-		const char* nm = strOff + noff < n ? reinterpret_cast<const char*>(d + strOff + noff) : "";
-		if (dataOff + a + b > n) continue;
-		scan(d + dataOff + a, b, nm, found, keep, depth + 1);
+	pack::Rarc ar;
+	if (!ar.open(d, n)) return;
+	pack::Rarc::Entry e;
+	for (uint32_t i = 0; i < ar.numEnt; i++) {
+		if (!ar.entry(i, e)) break;  // (a record cut off by the archive's end)
+		if (e.isDir()) continue;     // (a folder: its files are entries too)
+		if (ar.dataOff + e.start + e.size > n) continue;
+		scan(ar.fileData(e), e.size, e.name, found, keep, depth + 1);
 	}
 }
 
@@ -462,9 +395,18 @@ struct Batch {  // one disc file's textures, and the data they point into
 	uint32_t next = 0, done = 0;
 };
 
+// One blob for the pack: its index entry (offset filled when the blob is written in discovery
+// order), the bytes to write, and whether plainOne wants it noted as a levelled entry.
+struct OutBlob {
+	TexprepPackEntry e;
+	std::vector<uint8_t> data;
+	bool levelEntry = false;
+	uint64_t levelsHash = 0;
+};
+
 struct Run {
 	FILE* iso;
-	FILE* pack;
+	pack::Writer pack;
 	std::vector<DiscFile> files;
 	std::mutex lock;          // everything below but the pack's
 	std::set<uint64_t> seen;  // textures handled (hash, size)
@@ -483,11 +425,15 @@ struct Run {
 	const char* fail = nullptr;
 	std::string current;  // the disc file last read
 	TexprepStats st{};
-	std::mutex packLock;  // the pack file, its index and offset
+	std::mutex packLock;  // the pack writer (its offset is pack.tell()), the index and the groups
 	std::vector<TexprepPackEntry> index;
 	std::map<uint64_t, std::set<uint64_t>> groups;  // disc file (texprepNameHash): its textures' hashes (r.lock)
-	uint32_t at = sizeof(TexprepPackHeader);
-	bool writeFailed = false;
+	// The pack is written in discovery order (Found::seq), not encode-completion order, so its bytes
+	// are the same every run and on every machine. nextSeq numbers entries as they are found; writeSeq
+	// is the next to write; pending holds encoded blobs that finished before their turn (bounded by the
+	// kLive files in flight). All three under packLock.
+	uint64_t nextSeq = 0, writeSeq = 0;
+	std::map<uint64_t, std::vector<OutBlob>> pending;
 };
 
 std::mutex s_liveLock;  // s_run while it runs (texprepLive)
@@ -501,21 +447,16 @@ bool wanted(const std::string& p) {
 }
 
 // A picture on kShrinkList: decoded as the game decodes it, shrunk, into the pack.
-void shrinkOne(Run& r, const Found& t) {
-	std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4), out(size_t(t.tw) * t.th * 4);
+void shrinkOne(Run& r, const Found& t, std::vector<OutBlob>& out) {
+	std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4), pic(size_t(t.tw) * t.th * 4);
 	decodeTexture(t.data, t.fmt, t.w, t.h, nullptr, 0, rgba.data());
-	texprepShrink(rgba.data(), t.w, t.h, out.data(), t.tw, t.th);
-	std::lock_guard<std::mutex> g(r.packLock);
-	const uint32_t bytes = uint32_t(out.size());
-	if (fwrite(out.data(), 1, bytes, r.pack) != bytes) r.writeFailed = true;
-	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.tw), uint16_t(t.th), TEXPREP_PICTURE, 1, 65535, r.at, bytes});
-	r.at += bytes;
-	std::lock_guard<std::mutex> g2(r.lock);
-	r.st.written++, r.st.bytesWritten += bytes;
+	texprepShrink(rgba.data(), t.w, t.h, pic.data(), t.tw, t.th);
+	const uint32_t bytes = uint32_t(pic.size());
+	out.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(t.tw), uint16_t(t.th), TEXPREP_PICTURE, 1, 65535, 0, bytes}, std::move(pic)});
 }
 
 // A texture in its final PICA form (TEXPREP_PLAIN or _2D), as textureForMap makes it for that use.
-void plainOne(Run& r, const Found& t, TexconvUse use) {
+void plainOne(Run& r, const Found& t, TexconvUse use, std::vector<OutBlob>& out) {
 	const auto t0 = std::chrono::steady_clock::now();
 	TexconvResult res;
 	const TexconvOptions o;
@@ -523,66 +464,89 @@ void plainOne(Run& r, const Found& t, TexconvUse use) {
 	const uint32_t msEnc = msSince(t0);
 	const TexprepPlainHead hd{res.avg, res.minA, {0, 0, 0}};
 	const uint32_t bytes = uint32_t(sizeof hd + res.data.size());
-	{
-		std::lock_guard<std::mutex> g(r.packLock);
-		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(res.data.data(), 1, res.data.size(), r.pack) != res.data.size())
-			r.writeFailed = true;
-		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
-		                                   uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
-		                                   uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), r.at, bytes});
-		if (res.levels > 1 && !res.extra && t.levelsHash) r.levelEntries.emplace_back(r.index.size() - 1, t.levelsHash);
-		r.at += bytes;
-	}
+	std::vector<uint8_t> blob(bytes);
+	memcpy(blob.data(), &hd, sizeof hd);
+	memcpy(blob.data() + sizeof hd, res.data.data(), res.data.size());
+	OutBlob ob{TexprepPackEntry{t.hash, uint16_t(res.pw), uint16_t(res.ph),
+	                            uint8_t(use == TEXCONV_2D ? TEXPREP_PLAIN_2D : use == TEXCONV_2D_FLAT ? TEXPREP_PLAIN_FLAT : TEXPREP_PLAIN), uint8_t(res.levels),
+	                            uint16_t(res.tf | res.extra << 8 | (res.half ? 1 << 12 : 0)), 0, bytes},
+	           std::move(blob)};
+	ob.levelEntry = res.levels > 1 && !res.extra && t.levelsHash;
+	ob.levelsHash = t.levelsHash;
+	out.push_back(std::move(ob));
 	std::lock_guard<std::mutex> g(r.lock);
 	r.st.msEncode += msEnc;
-	r.st.written++, r.st.bytesWritten += bytes;
 }
 
 // An indirect texture's level 0 as on the disc (TEXPREP_RAW).
-void rawOne(Run& r, const Found& t) {
+void rawOne(Run& r, const Found& t, std::vector<OutBlob>& out) {
 	const uint32_t bytes = texLevelBytes(t.fmt, t.w, t.h);
+	out.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(t.w), uint16_t(t.h), uint8_t(TEXPREP_RAW), 1, uint16_t(t.fmt), 0, bytes},
+	                      std::vector<uint8_t>(t.data, t.data + bytes)});
+}
+
+// A found texture's blobs handed to the pack in discovery order (seq), so the thread that finishes
+// first does not decide the file's byte layout. seq's blobs go out once every earlier seq has; those
+// that finish early wait in r.pending (bounded by the kLive files whose textures are in flight).
+void submit(Run& r, uint64_t seq, std::vector<OutBlob>& blobs) {
 	std::lock_guard<std::mutex> g(r.packLock);
-	if (fwrite(t.data, 1, bytes, r.pack) != bytes) r.writeFailed = true;
-	r.index.push_back(TexprepPackEntry{t.hash, uint16_t(t.w), uint16_t(t.h), uint8_t(TEXPREP_RAW), 1, uint16_t(t.fmt), r.at, bytes});
-	r.at += bytes;
-	std::lock_guard<std::mutex> g2(r.lock);
-	r.st.written++, r.st.bytesWritten += bytes;
+	r.pending.emplace(seq, std::move(blobs));
+	for (auto it = r.pending.find(r.writeSeq); it != r.pending.end(); it = r.pending.find(r.writeSeq)) {
+		const auto t0 = std::chrono::steady_clock::now();
+		uint32_t wrote = 0, count = 0;
+		for (OutBlob& ob : it->second) {
+			ob.e.offset = r.pack.tell();
+			r.pack.write(ob.data.data(), ob.data.size());
+			r.index.push_back(ob.e);
+			if (ob.levelEntry) r.levelEntries.emplace_back(r.index.size() - 1, ob.levelsHash);
+			wrote += ob.e.bytes, count++;
+		}
+		const uint32_t msW = msSince(t0);
+		r.pending.erase(it);
+		r.writeSeq++;
+		std::lock_guard<std::mutex> g2(r.lock);
+		r.st.written += count, r.st.bytesWritten += wrote, r.st.msWrite += msW;
+	}
 }
 
 void encodeOne(Run& r, const Found& t) {
-	if (t.rawOnly) return rawOne(r, t);
-	if (t.tw) return shrinkOne(r, t);
-	if (t.bti) plainOne(r, t, TEXCONV_2D);  // (a BTI file may be drawn either way: both)
-	if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT);
-	if (t.fmt != 14) return plainOne(r, t, TEXCONV_3D);
-	static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
-	uint8_t* out = nullptr;
-	uint32_t bytes = 0, w2, h2;
-	bool alpha = false;
-	uint64_t err = 0;
-	TexprepPlainHead hd{0, 255, {0, 0, 0}};
-	const auto t0 = std::chrono::steady_clock::now();
-	const bool thorough = onThoroughList(t.hash);
-	const bool ok = texprepEncode(t.data, t.w, t.h, &out, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast,
-	                              &hd.avg, &hd.minA);
-	const uint32_t msEnc = msSince(t0);
-	if (ok) {
-		std::lock_guard<std::mutex> g(r.packLock);
-		const auto t1 = std::chrono::steady_clock::now();
-		if (fwrite(&hd, sizeof hd, 1, r.pack) != 1 || fwrite(out, 1, bytes, r.pack) != bytes) r.writeFailed = true;
-		bytes += uint32_t(sizeof hd);
-		r.index.push_back(TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
-		                                   texprepQuality(err, w2, h2), r.at, bytes});
-		r.at += bytes;
-		const uint32_t msW = msSince(t1);
-		std::lock_guard<std::mutex> g2(r.lock);
-		r.st.msWrite += msW;
-		r.st.written++, r.st.bytesWritten += bytes;
-		r.st.thorough += thorough;
+	std::vector<OutBlob> blobs;
+	if (t.rawOnly) {
+		rawOne(r, t, blobs);
+	} else if (t.tw) {
+		shrinkOne(r, t, blobs);
+	} else if (t.fmt != 14) {
+		if (t.bti) plainOne(r, t, TEXCONV_2D, blobs);  // (a BTI file may be drawn either way: both)
+		if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT, blobs);
+		plainOne(r, t, TEXCONV_3D, blobs);
+	} else {
+		if (t.bti) plainOne(r, t, TEXCONV_2D, blobs);
+		if (t.flat) plainOne(r, t, TEXCONV_2D_FLAT, blobs);
+		static const Etc1Effort kFast = ETC1_EFFORT_FAST, kThorough = ETC1_EFFORT_THOROUGH;
+		uint8_t* enc = nullptr;
+		uint32_t bytes = 0, w2, h2;
+		bool alpha = false;
+		uint64_t err = 0;
+		TexprepPlainHead hd{0, 255, {0, 0, 0}};
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool thorough = onThoroughList(t.hash);
+		const bool ok = texprepEncode(t.data, t.w, t.h, &enc, &bytes, &alpha, &w2, &h2, &err, thorough ? &kThorough : &kFast,
+		                              &hd.avg, &hd.minA);
+		const uint32_t msEnc = msSince(t0);
+		if (ok) {
+			std::vector<uint8_t> blob(sizeof hd + bytes);
+			memcpy(blob.data(), &hd, sizeof hd);
+			memcpy(blob.data() + sizeof hd, enc, bytes);
+			blobs.push_back(OutBlob{TexprepPackEntry{t.hash, uint16_t(w2), uint16_t(h2), uint8_t(alpha), uint8_t(texprepLevels(w2, h2)),
+			                                         texprepQuality(err, w2, h2), 0, uint32_t(sizeof hd + bytes)},
+			                        std::move(blob)});
+		}
+		free(enc);
+		std::lock_guard<std::mutex> g(r.lock);
+		r.st.msEncode += msEnc;
+		r.st.thorough += thorough && ok;
 	}
-	free(out);
-	std::lock_guard<std::mutex> g(r.lock);
-	r.st.msEncode += msEnc;
+	submit(r, t.seq, blobs);
 }
 
 // The next disc file read and unpacked into a batch (the caller holds the producing turn).
@@ -619,11 +583,13 @@ void produce(Run& r, uint32_t f) {
 				if (r.seen.insert(k ^ (mh * 0xC2B2AE3D27D4EB4Full)).second) {
 					b->found.push_back(t);
 					b->found.back().levelsHash = mh, b->found.back().indirect = false;
+					b->found.back().seq = r.nextSeq++;
 				}
 				// (an indirect texture's disc bytes: once per texture, whichever file made its other forms)
 				if (t.indirect && r.rawSeen.insert(t.hash ^ (uint64_t(t.w) << 48) ^ (uint64_t(t.h) << 36) ^ (uint64_t(t.fmt) << 30)).second) {
 					b->found.push_back(t);
 					b->found.back().rawOnly = true;
+					b->found.back().seq = r.nextSeq++;
 				}
 			}
 		}
@@ -749,16 +715,12 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		fclose(r.iso);
 		return "the disc image's file table could not be read";
 	}
-	mkdir(dir, 0777);
-	std::string path = std::string(dir) + "/" TEXPREP_PACK_NAME, tmp = path + ".tmp";
-	r.pack = fopen(tmp.c_str(), "wb");
-	if (!r.pack) {
+	if (!r.pack.open(dir, TEXPREP_PACK_NAME, 1u << 20)) {  // (the SD card: few large writes, not one per texture)
 		fclose(r.iso);
 		return "the pack could not be made on the output folder";
 	}
-	setvbuf(r.pack, nullptr, _IOFBF, 1u << 20);  // (the SD card: few large writes, not one per texture)
 	TexprepPackHeader hd{{'E', 'T', 'C', 'P'}, TEXPREP_PACK_VERSION, 0, 0};
-	fwrite(&hd, sizeof hd, 1, r.pack);  // (filled in at the end)
+	r.pack.write(&hd, sizeof hd);  // (filled in at the end; tell() now sits past it, where the first blob goes)
 	r.st.files = uint32_t(r.files.size());
 	{
 		std::lock_guard<std::mutex> g(s_liveLock);
@@ -793,7 +755,7 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		r.st.ambiguous = uint32_t(r.ambiguous.size());
 		std::sort(r.index.begin(), r.index.end(), texprepEntryLess);
 		hd.count = uint32_t(r.index.size());
-		hd.indexOffset = r.at;
+		hd.indexOffset = r.pack.tell();
 		std::vector<TexprepPackGroup> groups;
 		std::vector<uint64_t> hashes;
 		for (const auto& g : r.groups) {
@@ -804,21 +766,18 @@ const char* texprepRun(const char* iso, const char* dir, int threads, TexprepPar
 		const uint32_t ng = uint32_t(groups.size());
 		const std::vector<uint64_t> amb(r.ambiguous.begin(), r.ambiguous.end());
 		const uint32_t na = uint32_t(amb.size());
-		if (fwrite(r.index.data(), sizeof(TexprepPackEntry), r.index.size(), r.pack) != r.index.size() ||
-		    fwrite(&ng, sizeof ng, 1, r.pack) != 1 || fwrite(groups.data(), sizeof(TexprepPackGroup), ng, r.pack) != ng ||
-		    fwrite(hashes.data(), sizeof(uint64_t), hashes.size(), r.pack) != hashes.size() ||
-		    fwrite(&na, sizeof na, 1, r.pack) != 1 || fwrite(amb.data(), sizeof(uint64_t), na, r.pack) != na || fseek(r.pack, 0, SEEK_SET) != 0 ||
-		    fwrite(&hd, sizeof hd, 1, r.pack) != 1)
-			r.writeFailed = true;
+		r.pack.write(r.index.data(), r.index.size() * sizeof(TexprepPackEntry));
+		r.pack.write(&ng, sizeof ng);
+		r.pack.write(groups.data(), ng * sizeof(TexprepPackGroup));
+		r.pack.write(hashes.data(), hashes.size() * sizeof(uint64_t));
+		r.pack.write(&na, sizeof na);
+		r.pack.write(amb.data(), na * sizeof(uint64_t));
+		if (r.pack.seekStart()) r.pack.write(&hd, sizeof hd);  // the header, now filled in
 	}
-	if (fclose(r.pack) != 0) r.writeFailed = true;
-	if (!fail && r.writeFailed) fail = "the pack could not be written (is the card or disk full?)";
-	// (FAT's rename does not replace a file: the old pack goes first, after the new one is whole.)
-	if (!fail && !stopped) remove(path.c_str());
-	if (fail || stopped || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		if (!fail && !stopped) fail = "the pack could not be put in place";
-	}
+	// finish keeps the pack only on a clean, complete run; otherwise the half-written .tmp is discarded.
+	const bool keep = !fail && !stopped;
+	if (!r.pack.finish(keep) && keep) fail = r.pack.failed() ? "the pack could not be written (is the card or disk full?)"
+	                                                         : "the pack could not be put in place";
 	if (stats) *stats = r.st;
 	return fail ? fail : stopped ? "stopped" : nullptr;
 }
@@ -1033,17 +992,11 @@ const char* texprepMarkers(const char* iso, const char* dir) {
 		hd.rect[m][0] = uint8_t(dx), hd.rect[m][1] = uint8_t(dy), hd.rect[m][2] = uint8_t(tw), hd.rect[m][3] = uint8_t(th);
 	}
 	fclose(f);
-	mkdir(dir, 0777);
-	const std::string path = std::string(dir) + "/" TEXPREP_MARK_NAME, tmp = path + ".tmp";
-	FILE* o = fopen(tmp.c_str(), "wb");
-	if (!o) return "the markers could not be made on the output folder";
-	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(sheet.data(), 1, sheet.size(), o) == sheet.size();
-	ok = fclose(o) == 0 && ok;
-	remove(path.c_str());  // (FAT's rename does not replace a file)
-	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		return "the markers could not be written";
-	}
+	pack::Writer o;
+	if (!o.open(dir, TEXPREP_MARK_NAME)) return "the markers could not be made on the output folder";
+	o.write(&hd, sizeof hd);
+	o.write(sheet.data(), sheet.size());
+	if (!o.finish(true)) return "the markers could not be written";
 	return nullptr;
 }
 
@@ -1156,16 +1109,10 @@ const char* texprepWater(const char* iso, const char* dir) {
 	std::vector<uint8_t> out(size_t(S) * S * 4 * TEXPREP_WATER_COUNT, 255);
 	for (int m = 0; m < TEXPREP_WATER_COUNT; m++)
 		for (size_t i = 0; i < size_t(S) * S; i++) out[(size_t(m) * S * S + i) * 4 + 3] = pat[m][i];
-	mkdir(dir, 0777);
-	const std::string path = std::string(dir) + "/" TEXPREP_WATER_NAME, tmp = path + ".tmp";
-	FILE* o = fopen(tmp.c_str(), "wb");
-	if (!o) return "the water patterns could not be made on the output folder";
-	bool ok = fwrite(&hd, sizeof hd, 1, o) == 1 && fwrite(out.data(), 1, out.size(), o) == out.size();
-	ok = fclose(o) == 0 && ok;
-	remove(path.c_str());  // (FAT's rename does not replace a file)
-	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
-		remove(tmp.c_str());
-		return "the water patterns could not be written";
-	}
+	pack::Writer o;
+	if (!o.open(dir, TEXPREP_WATER_NAME)) return "the water patterns could not be made on the output folder";
+	o.write(&hd, sizeof hd);
+	o.write(out.data(), out.size());
+	if (!o.finish(true)) return "the water patterns could not be written";
 	return nullptr;
 }

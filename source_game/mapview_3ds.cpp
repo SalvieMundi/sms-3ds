@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "../platform/3ds/mapprep/mapprep.h"
+#include "../platform/3ds/pack/pak.h"  // pack::headerOk
 #include "../platform/3ds/pica/pica_draw.h"
 
 #include "../platform/3ds/texprep/texprep.h"
@@ -91,7 +92,7 @@ bool packOpen() {
 	}
 	setvbuf(s_pack, nullptr, _IOFBF, 32 << 10);
 	MapprepPackHeader hd;
-	bool ok = fread(&hd, sizeof hd, 1, s_pack) == 1 && memcmp(hd.magic, "MAPP", 4) == 0 && hd.version == MAPPREP_PACK_VERSION;
+	bool ok = fread(&hd, sizeof hd, 1, s_pack) == 1 && pack::headerOk(hd.magic, hd.version, "MAPP", MAPPREP_PACK_VERSION);
 	if (ok) {
 		s_maps.resize(hd.maps), s_blocks.resize(hd.blocks);
 		ok = fseek(s_pack, long(hd.mapsOffset), SEEK_SET) == 0 && fread(s_maps.data(), sizeof(MapprepMap), hd.maps, s_pack) == hd.maps &&
@@ -489,7 +490,7 @@ bool markersLoad() {
 	TexprepMarkHeader hd;
 	constexpr int W = TEXPREP_MARK_SHEET_W, H = TEXPREP_MARK_SHEET_H;
 	std::vector<uint8_t> px(size_t(W) * H * 4);
-	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MRKS", 4) == 0 && hd.version == TEXPREP_MARK_VERSION &&
+	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "MRKS", TEXPREP_MARK_VERSION) &&
 	                hd.count == TEXPREP_MARK_COUNT && fread(px.data(), 1, px.size(), f) == px.size();
 	fclose(f);
 	if (!ok) return false;
@@ -563,7 +564,7 @@ bool waterLoad() {
 	TexprepWaterHeader hd;
 	constexpr int S = TEXPREP_WATER_SIDE;
 	std::vector<uint8_t> px(size_t(S) * S * 4 * kWaterPats);
-	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 && hd.version == TEXPREP_WATER_VERSION &&
+	const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "WTRS", TEXPREP_WATER_VERSION) &&
 	                hd.count == kWaterPats && fread(px.data(), 1, px.size(), f) == px.size();
 	fclose(f);
 	if (!ok) return false;

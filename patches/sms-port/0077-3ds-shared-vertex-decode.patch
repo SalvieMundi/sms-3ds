@@ -1,0 +1,1314 @@
+diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_fifo.cpp
+--- a/platform/gx/src/gx_fifo.cpp	2026-12-27 16:27:03.393550101 -0500
++++ b/platform/gx/src/gx_fifo.cpp	2026-12-27 19:48:16.881168212 -0500
+@@ -1,5 +1,6 @@
+ // Register file, command-stream parser and vertex loader.
+ #include "gx_internal.h"
++#include "gx_vertdec.h"
+ #include <time.h>
+ #ifdef __APPLE__
+ #include <mach/mach_time.h>
+@@ -585,62 +586,22 @@
+ }
+ 
+ // ------------------------------------------------------------------ vertex loader
+-struct AttrFmt {
+-    uint8_t mode;   // 0 none, 1 direct, 2 idx8, 3 idx16
+-    uint8_t cnt, type, frac;
+-};
+-
+-struct VtxLayout {
+-    AttrFmt pnmtx;          // direct u8 only
+-    AttrFmt texmtx[8];
+-    AttrFmt pos, nrm, clr[2], tex[8];
+-    bool nbt, nbt3;
+-    uint32_t size;
+-    uint32_t gen;  // unique per built layout (layoutFor)
+-};
+ 
+-static const uint8_t kCompSize[5] = {1, 1, 2, 2, 4};
+-static const uint8_t kColorSize[6] = {2, 3, 4, 2, 3, 4};
+-
+-static void buildLayout(int vat, VtxLayout& L) {
+-    uint32_t lo = g.cpVcdLo, hi = g.cpVcdHi;
+-    uint32_t A = g.cpVatA[vat], B = g.cpVatB[vat], C = g.cpVatC[vat];
+-    memset(&L, 0, sizeof(L));
+-    L.pnmtx.mode = lo & 1;
+-    for (int i = 0; i < 8; i++) L.texmtx[i].mode = (lo >> (1 + i)) & 1;
+-    L.pos = {uint8_t((lo >> 9) & 3), uint8_t(A & 1), uint8_t((A >> 1) & 7), uint8_t((A >> 4) & 31)};
+-    L.nrm = {uint8_t((lo >> 11) & 3), uint8_t((A >> 9) & 1), uint8_t((A >> 10) & 7), 0};
+-    L.clr[0] = {uint8_t((lo >> 13) & 3), uint8_t((A >> 13) & 1), uint8_t((A >> 14) & 7), 0};
+-    L.clr[1] = {uint8_t((lo >> 15) & 3), uint8_t((A >> 17) & 1), uint8_t((A >> 18) & 7), 0};
+-    L.tex[0] = {uint8_t(hi & 3), uint8_t((A >> 21) & 1), uint8_t((A >> 22) & 7), uint8_t((A >> 25) & 31)};
+-    L.tex[1] = {uint8_t((hi >> 2) & 3), uint8_t(B & 1), uint8_t((B >> 1) & 7), uint8_t((B >> 4) & 31)};
+-    L.tex[2] = {uint8_t((hi >> 4) & 3), uint8_t((B >> 9) & 1), uint8_t((B >> 10) & 7), uint8_t((B >> 13) & 31)};
+-    L.tex[3] = {uint8_t((hi >> 6) & 3), uint8_t((B >> 18) & 1), uint8_t((B >> 19) & 7), uint8_t((B >> 22) & 31)};
+-    L.tex[4] = {uint8_t((hi >> 8) & 3), uint8_t((B >> 27) & 1), uint8_t((B >> 28) & 7), uint8_t(C & 31)};
+-    L.tex[5] = {uint8_t((hi >> 10) & 3), uint8_t((C >> 5) & 1), uint8_t((C >> 6) & 7), uint8_t((C >> 9) & 31)};
+-    L.tex[6] = {uint8_t((hi >> 12) & 3), uint8_t((C >> 14) & 1), uint8_t((C >> 15) & 7), uint8_t((C >> 18) & 31)};
+-    L.tex[7] = {uint8_t((hi >> 14) & 3), uint8_t((C >> 23) & 1), uint8_t((C >> 24) & 7), uint8_t((C >> 27) & 31)};
+-    L.nbt = L.nrm.cnt == 1;
+-    L.nbt3 = L.nbt && (A >> 31) != 0;
+-
+-    uint32_t s = 0;
+-    s += L.pnmtx.mode;
+-    for (int i = 0; i < 8; i++) s += L.texmtx[i].mode;
+-    auto idxSize = [](uint8_t mode) -> uint32_t { return mode == 2 ? 1 : mode == 3 ? 2 : 0; };
+-    auto comp = [](uint8_t type) -> uint32_t { return type < 5 ? kCompSize[type] : 4; };
+-    if (L.pos.mode == 1) s += comp(L.pos.type) * (L.pos.cnt ? 3 : 2);
+-    else s += idxSize(L.pos.mode);
+-    if (L.nrm.mode == 1) s += comp(L.nrm.type) * (L.nbt ? 9 : 3);
+-    else s += idxSize(L.nrm.mode) * (L.nbt3 ? 3 : 1);
+-    for (int c = 0; c < 2; c++) {
+-        if (L.clr[c].mode == 1) s += L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4;
+-        else s += idxSize(L.clr[c].mode);
+-    }
+-    for (int t = 0; t < 8; t++) {
+-        if (L.tex[t].mode == 1) s += comp(L.tex[t].type) * (L.tex[t].cnt ? 2 : 1);
+-        else s += idxSize(L.tex[t].mode);
+-    }
+-    L.size = s;
++// The subset of the GX state the shared vertex decode (gx_vertdec) reads, taken from the live
++// registers. The offline vertex-pack tool fills the same struct from a disc model instead.
++static VtxDecState vtxStateFromG() {
++    VtxDecState s;
++    s.vcdLo = g.cpVcdLo;
++    s.vcdHi = g.cpVcdHi;
++    memcpy(s.vatA, g.cpVatA, sizeof s.vatA);
++    memcpy(s.vatB, g.cpVatB, sizeof s.vatB);
++    memcpy(s.vatC, g.cpVatC, sizeof s.vatC);
++    s.matIdxA = g.xfReg[XFR_MATIDX_A];
++    s.matIdxB = g.xfReg[XFR_MATIDX_B];
++    memcpy(s.arrayBase, g.arrayBase, sizeof s.arrayBase);
++    memcpy(s.arrayStride, g.arrayStride, sizeof s.arrayStride);
++    memcpy(s.arrayBigEndian, g.arrayBigEndian, sizeof s.arrayBigEndian);
++    return s;
+ }
+ 
+ // buildLayout for the current registers, rebuilt only when they change
+@@ -661,7 +622,7 @@
+         c.B = g.cpVatB[vat];
+         c.C = g.cpVatC[vat];
+         c.valid = true;
+-        buildLayout(vat, c.L);
++        buildLayout(vtxStateFromG(), vat, c.L);
+         c.L.gen = ++s_gen;
+     }
+     return c.L;
+@@ -726,8 +687,6 @@
+     }
+ }
+ 
+-// attribute array slot for CP array registers
+-enum { ARR_POS = 0, ARR_NRM = 1, ARR_CLR0 = 2, ARR_TEX0 = 4 };
+ 
+ static const uint8_t* arrayElem(int slot, uint32_t idx) {
+     const uint8_t* base = g.arrayBase[slot];
+@@ -744,52 +703,8 @@
+ // enables (position always); the renderer feeds the others as constant
+ // vertex attributes. Layout: pos f32x3 | nrm f32x3 | bin, tan f32x3 (NBT) |
+ // clr0 u8x4 | clr1 u8x4 | tex0..7 f32x2 | matrix indices u8x12.
+-const VtxFmtLayout& vtxFmtLayout(uint32_t fmt) {
+-    static std::unordered_map<uint32_t, VtxFmtLayout> cache;
+-#if defined(__3DS__)
+-    // 3DS port: the last layouts found, by a hash of the format, each thread its own (both the GX
+-    // and the render thread ask): the map's lookup divides by its bucket count, a library call on the
+-    // ARM11, and every draw record asked. Its elements stay where they are, so the pointers hold.
+-    struct Seen {
+-        uint32_t fmt;
+-        const VtxFmtLayout* l;
+-    };
+-    static thread_local Seen t_seen[64];
+-    Seen& sn = t_seen[(fmt * 0x9E3779B1u) >> 26];
+-    if (sn.l && sn.fmt == fmt) return *sn.l;
+-    auto it = cache.find(fmt);
+-    if (it != cache.end()) {
+-        sn = Seen{fmt, &it->second};
+-        return it->second;
+-    }
+-#else
+-    auto it = cache.find(fmt);
+-    if (it != cache.end()) return it->second;
+-#endif
+-    VtxFmtLayout l;
+-    memset(&l, 0, sizeof(l));
+-    uint16_t o = 12;
+-    if (fmt & VF_NRM) {
+-        l.nrm = o;
+-        o += (fmt & VF_NBT) ? 36 : 12;
+-    }
+-    for (int c = 0; c < 2; c++)
+-        if (fmt & (VF_CLR0 << c)) {
+-            l.clr[c] = o;
+-            o += 4;
+-        }
+-    for (int t = 0; t < 8; t++)
+-        if (fmt & (VF_TEX0 << t)) {
+-            l.tex[t] = o;
+-            o += 8;
+-        }
+-    if (fmt & VF_MTX) {
+-        l.mtx = o;
+-        o += 12;
+-    }
+-    l.stride = o;
+-    return cache.emplace(fmt, l).first->second;
+-}
++// vtxFmtLayout moved to gx_vertdec.cpp (the packed-format layout belongs with the decode that writes
++// it, single-sourced with the offline vertex-pack tool); still declared in gx_internal.h.
+ 
+ void unpackVertex(uint32_t fmt, const uint8_t* src, const uint8_t defMtx[9], HostVertex& hv) {
+     const VtxFmtLayout& l = vtxFmtLayout(fmt);
+@@ -810,305 +725,25 @@
+     if (fmt & VF_MTX) memcpy(hv.mtx, src + l.mtx, 12);
+ }
+ 
+-// ------------------------------------------------------------------ attribute readers
+-// One reader per attribute, chosen once per setup: MODE is 1 (inline),
+-// 2 (8-bit index) or 3 (16-bit index), T the component type, N the components
+-// in the data, NOUT the floats written (extra ones get the op's defaults), BE
+-// whether the data is big-endian (inline data always is). Every vertex of a
+-// primitive has the same size in the stream and each attribute the same place
+-// in it, so a reader loads its attribute for all of a primitive's vertices.
+-struct DecOp;
+-typedef void (*DecFn)(const DecOp& o, const uint8_t* in, uint32_t inStride, uint8_t* out, uint32_t outStride,
+-                      uint32_t count);
+-struct DecOp {
+-    DecFn fn;
+-    const uint8_t* base;  // array base (indexed modes)
+-    uint32_t stride;      // array stride
+-    float scale;          // 1 / 2^frac for integer components
+-    uint16_t src;         // byte offset in the stream's vertex
+-    uint16_t dst;         // byte offset in the packed vertex
+-    float def[9];         // written when an indexed element has no array
+-    uint8_t idxBytes;     // indexed modes: 1 or 2 (0 for inline data and matrix indices)
+-    uint8_t slot;         // indexed modes: the array
+-    uint16_t elemBytes;   // indexed modes: bytes one element takes in the array
+-};
+-
+-template <typename T, bool BE> static inline float loadComp(const uint8_t* p, float scale);
+-template <> inline float loadComp<uint8_t, true>(const uint8_t* p, float s) { return float(p[0]) * s; }
+-template <> inline float loadComp<uint8_t, false>(const uint8_t* p, float s) { return float(p[0]) * s; }
+-template <> inline float loadComp<int8_t, true>(const uint8_t* p, float s) { return float(int8_t(p[0])) * s; }
+-template <> inline float loadComp<int8_t, false>(const uint8_t* p, float s) { return float(int8_t(p[0])) * s; }
+-template <> inline float loadComp<uint16_t, true>(const uint8_t* p, float s) { return float(uint16_t(p[0] << 8 | p[1])) * s; }
+-template <> inline float loadComp<uint16_t, false>(const uint8_t* p, float s) { return float(uint16_t(p[1] << 8 | p[0])) * s; }
+-template <> inline float loadComp<int16_t, true>(const uint8_t* p, float s) { return float(int16_t(p[0] << 8 | p[1])) * s; }
+-template <> inline float loadComp<int16_t, false>(const uint8_t* p, float s) { return float(int16_t(p[1] << 8 | p[0])) * s; }
+-template <> inline float loadComp<float, true>(const uint8_t* p, float) {
+-    uint32_t v = be32(p);
+-    float f;
+-    memcpy(&f, &v, 4);
+-    return f;
+-}
+-template <> inline float loadComp<float, false>(const uint8_t* p, float) {
+-    float f;
+-    memcpy(&f, p, 4);
+-    return f;
+-}
+-
+-// The attribute's data for the vertex at `in` (its place in the stream).
+-template <int MODE> static inline const uint8_t* fetch(const DecOp& o, const uint8_t* in) {
+-    if (MODE == 1) return in;
+-    uint32_t idx = MODE == 2 ? in[0] : uint32_t(in[0]) << 8 | in[1];
+-    return o.base + size_t(idx) * o.stride;
+-}
+-
+-template <int MODE, typename T, int N, int NOUT, bool BE>
+-static void readVec(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
+-    in += o.src;
+-    out += o.dst;
+-    if (MODE != 1 && !o.base) {  // indexed, no array: the defaults
+-        for (uint32_t v = 0; v < count; v++, out += os) memcpy(out, o.def, NOUT * 4);
+-        return;
+-    }
+-    for (uint32_t v = 0; v < count; v++, in += is, out += os) {
+-        float* d = reinterpret_cast<float*>(out);
+-        const uint8_t* src = fetch<MODE>(o, in);
+-        for (int i = 0; i < N; i++) d[i] = loadComp<T, BE>(src + i * sizeof(T), o.scale);
+-        for (int i = N; i < NOUT; i++) d[i] = o.def[i];
+-    }
+-}
+-
+-template <int MODE, int TYPE, bool BE> static inline void readClr1(const uint8_t* src, uint8_t* c) {
+-    switch (TYPE) {
+-    case 0: {  // RGB565
+-        uint16_t v = BE ? uint16_t(src[0] << 8 | src[1]) : uint16_t(src[1] << 8 | src[0]);
+-        c[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
+-        c[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
+-        c[2] = uint8_t((v & 31) * 255 / 31);
+-        c[3] = 255;
+-        break;
+-    }
+-    case 1:  // RGB8
+-    case 2:  // RGBX8
+-        c[0] = src[0];
+-        c[1] = src[1];
+-        c[2] = src[2];
+-        c[3] = 255;
+-        break;
+-    case 3: {  // RGBA4
+-        uint16_t v = BE ? uint16_t(src[0] << 8 | src[1]) : uint16_t(src[1] << 8 | src[0]);
+-        c[0] = uint8_t(((v >> 12) & 15) * 17);
+-        c[1] = uint8_t(((v >> 8) & 15) * 17);
+-        c[2] = uint8_t(((v >> 4) & 15) * 17);
+-        c[3] = uint8_t((v & 15) * 17);
+-        break;
+-    }
+-    case 4: {  // RGBA6
+-        uint32_t v = BE ? uint32_t(src[0]) << 16 | uint32_t(src[1]) << 8 | src[2]
+-                        : uint32_t(src[2]) << 16 | uint32_t(src[1]) << 8 | src[0];
+-        c[0] = uint8_t(((v >> 18) & 63) * 255 / 63);
+-        c[1] = uint8_t(((v >> 12) & 63) * 255 / 63);
+-        c[2] = uint8_t(((v >> 6) & 63) * 255 / 63);
+-        c[3] = uint8_t((v & 63) * 255 / 63);
+-        break;
+-    }
+-    default:  // RGBA8: bytes are R,G,B,A in memory order either way
+-        memcpy(c, src, 4);
+-        break;
+-    }
+-}
+-
+-template <int MODE, int TYPE, bool BE>
+-static void readClr(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
+-    in += o.src;
+-    out += o.dst;
+-    if (MODE != 1 && !o.base) {
+-        for (uint32_t v = 0; v < count; v++, out += os) memset(out, 255, 4);
+-        return;
+-    }
+-    for (uint32_t v = 0; v < count; v++, in += is, out += os) readClr1<MODE, TYPE, BE>(fetch<MODE>(o, in), out);
+-}
+-
+-// Picks readVec<MODE, T, N, NOUT, BE> for the runtime values.
+-template <int N, int NOUT> static DecFn pickVecN(uint8_t mode, uint8_t type, bool be) {
+-#define SMS_GX_VEC_T(M, B)                                                                         \
+-    switch (type) {                                                                                \
+-    case 0: return &readVec<M, uint8_t, N, NOUT, B>;                                               \
+-    case 1: return &readVec<M, int8_t, N, NOUT, B>;                                                \
+-    case 2: return &readVec<M, uint16_t, N, NOUT, B>;                                              \
+-    case 3: return &readVec<M, int16_t, N, NOUT, B>;                                               \
+-    default: return &readVec<M, float, N, NOUT, B>;                                                \
+-    }
+-    if (mode == 1) { SMS_GX_VEC_T(1, true) }
+-    if (mode == 2) {
+-        if (be) { SMS_GX_VEC_T(2, true) }
+-        SMS_GX_VEC_T(2, false)
+-    }
+-    if (be) { SMS_GX_VEC_T(3, true) }
+-    SMS_GX_VEC_T(3, false)
+-#undef SMS_GX_VEC_T
+-}
+-
+-static DecFn pickClr(uint8_t mode, uint8_t type, bool be) {
+-#define SMS_GX_CLR_T(M, B)                                                                         \
+-    switch (type) {                                                                                \
+-    case 0: return &readClr<M, 0, B>;                                                              \
+-    case 1: return &readClr<M, 1, B>;                                                              \
+-    case 2: return &readClr<M, 2, B>;                                                              \
+-    case 3: return &readClr<M, 3, B>;                                                              \
+-    case 4: return &readClr<M, 4, B>;                                                              \
+-    default: return &readClr<M, 5, B>;                                                             \
+-    }
+-    if (mode == 1) { SMS_GX_CLR_T(1, true) }
+-    if (mode == 2) {
+-        if (be) { SMS_GX_CLR_T(2, true) }
+-        SMS_GX_CLR_T(2, false)
+-    }
+-    if (be) { SMS_GX_CLR_T(3, true) }
+-    SMS_GX_CLR_T(3, false)
+-#undef SMS_GX_CLR_T
+-}
+-
+-// Per-vertex matrix indices (position/normal and texture matrices, inline
+-// u8 each): the defaults from the XF registers, overwritten by the present ones.
+-static uint8_t s_mtxDefault[12];
+-static uint16_t s_mtxPresent;  // bit k: slot k is in the stream
+-static void readMtx(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
+-    in += o.src;
+-    out += o.dst;
+-    for (uint32_t v = 0; v < count; v++, in += is, out += os) {
+-        memcpy(out, s_mtxDefault, 12);
+-        const uint8_t* q = in;
+-        for (int k = 0; k < 9; k++)
+-            if (s_mtxPresent & (1u << k)) out[k] = *q++ & 63;
+-    }
+-}
+-
+-static void attrOp(DecOp& op, int slot, uint8_t mode, float scale, uint16_t src, uint16_t dst, uint16_t elemBytes) {
+-    op.base = mode >= 2 ? g.arrayBase[slot] : nullptr;
+-    op.stride = g.arrayStride[slot];
+-    op.scale = scale;
+-    op.src = src;
+-    op.dst = dst;
+-    memset(op.def, 0, sizeof(op.def));
+-    op.idxBytes = mode == 2 ? 1 : mode == 3 ? 2 : 0;
+-    op.slot = uint8_t(slot);
+-    op.elemBytes = elemBytes;
+-}
+-
+-// A VAT's readers, packed format and matrix-index defaults, rebuilt only when
+-// its layout, the vertex arrays or the matrix-index registers change (a frame
+-// loads thousands of primitives through a handful of setups).
+-struct DecSetup {
+-    uint32_t layoutGen = 0, arrayGen = 0, matA = 0, matB = 0;
+-    uint32_t fmt, stride;
+-    uint16_t mtxPresent;
+-    uint8_t mtxDefault[12];
+-    int nops;
+-    DecOp ops[16];
+-};
+-
+-static void buildSetup(DecSetup& S, const VtxLayout& L) {
+-    uint32_t matA = g.xfReg[XFR_MATIDX_A], matB = g.xfReg[XFR_MATIDX_B];
+-    S.layoutGen = L.gen;
+-    S.arrayGen = g_arrayGen;
+-    S.matA = matA;
+-    S.matB = matB;
+-    const uint8_t defMtx[12] = {
+-        uint8_t(matA & 63), uint8_t((matA >> 6) & 63), uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
+-        uint8_t((matA >> 24) & 63), uint8_t(matB & 63), uint8_t((matB >> 6) & 63), uint8_t((matB >> 12) & 63),
+-        uint8_t((matB >> 18) & 63), 0, 0, 0,
+-    };
+-    memcpy(S.mtxDefault, defMtx, 12);
+-
+-    uint32_t fmt = 0;
+-    S.mtxPresent = L.pnmtx.mode ? 1 : 0;
+-    for (int i = 0; i < 8; i++)
+-        if (L.texmtx[i].mode) S.mtxPresent |= uint16_t(2u << i);
+-    if (S.mtxPresent) fmt |= VF_MTX;
+-    if (L.nrm.mode) fmt |= VF_NRM | (L.nbt ? VF_NBT : 0);
+-    for (int c = 0; c < 2; c++)
+-        if (L.clr[c].mode) fmt |= VF_CLR0 << c;
+-    for (int t = 0; t < 8; t++)
+-        if (L.tex[t].mode) fmt |= VF_TEX0 << t;
+-    const VtxFmtLayout& lay = vtxFmtLayout(fmt);
+-    S.fmt = fmt;
+-    S.stride = lay.stride;
+-
+-    // ops in stream order: matrix indices, position, normal/NBT, colours,
+-    // texcoords; `at` is where each one's data starts in the stream's vertex
+-    auto idxSize = [](uint8_t mode) -> uint16_t { return mode == 2 ? 1 : mode == 3 ? 2 : 0; };
+-    auto comp = [](uint8_t type) -> uint16_t { return type < 5 ? kCompSize[type] : 4; };
+-    DecOp* ops = S.ops;
+-    int nops = 0;
+-    uint16_t at = 0;
+-    if (fmt & VF_MTX) {
+-        ops[nops].fn = &readMtx;
+-        ops[nops].src = 0;
+-        ops[nops].dst = lay.mtx;
+-        ops[nops].idxBytes = 0;
+-        nops++;
+-        for (int k = 0; k < 9; k++) at += (S.mtxPresent >> k) & 1;
+-    }
+-    if (L.pos.mode) {
+-        DecOp& op = ops[nops++];
+-        attrOp(op, ARR_POS, L.pos.mode, 1.0f / float(1u << L.pos.frac), at, 0,
+-               uint16_t(comp(L.pos.type) * (L.pos.cnt ? 3 : 2)));
+-        at += L.pos.mode == 1 ? uint16_t(comp(L.pos.type) * (L.pos.cnt ? 3 : 2)) : idxSize(L.pos.mode);
+-        bool be = L.pos.mode == 1 || g.arrayBigEndian[ARR_POS];
+-        op.fn = L.pos.cnt ? pickVecN<3, 3>(L.pos.mode, L.pos.type, be) : pickVecN<2, 3>(L.pos.mode, L.pos.type, be);
+-    }
+-    if (L.nrm.mode) {
+-        uint8_t t = L.nrm.type;
+-        float sc = t == 1 ? 1.0f / 64 : t == 3 ? 1.0f / 16384 : t == 0 ? 1.0f / 128 : t == 2 ? 1.0f / 32768 : 1.0f;
+-        bool be = L.nrm.mode == 1 || g.arrayBigEndian[ARR_NRM];
+-        if (L.nbt3 && L.nrm.mode != 1) {  // three indices, one per vector
+-            for (int k = 0; k < 3; k++) {
+-                DecOp& op = ops[nops++];
+-                attrOp(op, ARR_NRM, L.nrm.mode, sc, at, uint16_t(lay.nrm + 12 * k), uint16_t(comp(t) * 3));
+-                at += idxSize(L.nrm.mode);
+-                if (k == 0) op.def[2] = 1.0f;
+-                op.fn = pickVecN<3, 3>(L.nrm.mode, t, be);
+-            }
+-        } else {
+-            DecOp& op = ops[nops++];
+-            attrOp(op, ARR_NRM, L.nrm.mode, sc, at, lay.nrm, uint16_t(comp(t) * (L.nbt ? 9 : 3)));
+-            at += L.nrm.mode == 1 ? uint16_t(comp(t) * (L.nbt ? 9 : 3)) : idxSize(L.nrm.mode);
+-            op.def[2] = 1.0f;
+-            op.fn = L.nbt ? pickVecN<9, 9>(L.nrm.mode, t, be) : pickVecN<3, 3>(L.nrm.mode, t, be);
+-        }
+-    }
+-    for (int c = 0; c < 2; c++)
+-        if (L.clr[c].mode) {
+-            DecOp& op = ops[nops++];
+-            attrOp(op, ARR_CLR0 + c, L.clr[c].mode, 1.0f, at, lay.clr[c],
+-                   uint16_t(L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4));
+-            at += L.clr[c].mode == 1 ? uint16_t(L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4)
+-                                     : idxSize(L.clr[c].mode);
+-            op.fn = pickClr(L.clr[c].mode, L.clr[c].type, L.clr[c].mode == 1 || g.arrayBigEndian[ARR_CLR0 + c]);
+-        }
+-    for (int t = 0; t < 8; t++)
+-        if (L.tex[t].mode) {
+-            const AttrFmt& a = L.tex[t];
+-            DecOp& op = ops[nops++];
+-            attrOp(op, ARR_TEX0 + t, a.mode, 1.0f / float(1u << a.frac), at, lay.tex[t],
+-                   uint16_t(comp(a.type) * (a.cnt ? 2 : 1)));
+-            at += a.mode == 1 ? uint16_t(comp(a.type) * (a.cnt ? 2 : 1)) : idxSize(a.mode);
+-            bool be = a.mode == 1 || g.arrayBigEndian[ARR_TEX0 + t];
+-            op.fn = a.cnt ? pickVecN<2, 2>(a.mode, a.type, be) : pickVecN<1, 2>(a.mode, a.type, be);
+-        }
+-    S.nops = nops;
+-    if (at != L.size) fatal("vertex loader: attributes take %u of the vertex's %u bytes", at, L.size);
+-}
+ 
+ static void dlRecordPrimitive(uint8_t opcode, const uint8_t* p, uint32_t count, int vat, const DecSetup& S,
+                               const uint8_t* out);
+ static struct DlEntry* s_dlRec = nullptr;  // the display list being recorded into the cache
++#if defined(__3DS__)
++// 3DS vertex pack: while set, a recorded list is being scanned for its pack key (array ranges, vat state,
++// matrix layout) without decoding or drawing — dlServeFromPack, before it looks the key up in the pack.
++static bool s_dlScan = false;
++static void dlScanPrimitive(uint8_t opcode, const uint8_t* p, uint32_t count, int vat, const DecSetup& S);
++#endif
+ 
+ static const uint8_t* decodeVertices(uint8_t opcode, const uint8_t* p, uint32_t count, const VtxLayout& L, int vat) {
+ #if defined(__3DS__)
+     GX_ZONE(GZ_PRIM);
+ #endif
+-    s_vertsLoaded += count;
++#if defined(__3DS__)
++    if (!s_dlScan)
++#endif
++        s_vertsLoaded += count;
+     static DecSetup s_setup[8];
+     DecSetup& S = s_setup[vat];
+     if (S.layoutGen != L.gen || S.arrayGen != g_arrayGen || S.matA != g.xfReg[XFR_MATIDX_A] ||
+@@ -1116,19 +751,23 @@
+ #if defined(__3DS__)
+         GX_ZONE(GZ_PRIM_SETUP);
+ #endif
+-        buildSetup(S, L);
+-    }
+-    if (S.fmt & VF_MTX) {
+-        memcpy(s_mtxDefault, S.mtxDefault, 12);
+-        s_mtxPresent = S.mtxPresent;
++        buildSetup(vtxStateFromG(), S, L);
++        S.layoutGen = L.gen;
++        S.arrayGen = g_arrayGen;
++        S.matA = g.xfReg[XFR_MATIDX_A];
++        S.matB = g.xfReg[XFR_MATIDX_B];
+     }
+ 
++#if defined(__3DS__)
++    if (s_dlScan) {  // vertex-pack key scan: array ranges + vat state only, no decode or draw
++        dlScanPrimitive(opcode, p, count, vat, S);
++        return p + size_t(count) * L.size;
++    }
++#endif
+     const uint32_t stride = S.stride;
+-    const int nops = S.nops;
+-    const DecOp* ops = S.ops;
+     uint8_t* out = primitiveBegin(opcode, count, S.fmt, stride);
+     if (!L.pos.mode) memset(out, 0, size_t(count) * stride);  // no position: keep the slot defined
+-    for (int k = 0; k < nops; k++) ops[k].fn(ops[k], p, L.size, out, stride, count);
++    runOps(S, p, count, L.size, out);
+     primitiveEnd(opcode, count);
+     if (s_dlRec) dlRecordPrimitive(opcode, p, count, vat, S, out);
+     return p + size_t(count) * L.size;
+@@ -2235,6 +1874,52 @@
+ }
+ 
+ #if defined(__3DS__)
++// The matrix layout seen while scanning a list for the vertex pack (dlScanPrimitive): the present-slot
++// mask and the default matrix indices every VF_MTX primitive agrees on. A list whose primitives disagree
++// (s_scanMtxConflict) falls back to a full decode, so the overlay never guesses.
++static uint16_t s_scanMtxPresent;
++static uint8_t s_scanMtxDefault[12];
++static bool s_scanSawMtx, s_scanMtxConflict;
++// Like dlRecordPrimitive, but builds no vertices: it only tracks what the pack key needs (array index
++// ranges and vat state) and the matrix layout the hit-time overlay needs. Driven by parse() with s_dlScan
++// set, over a list about to be looked up in the pack.
++static void dlScanPrimitive(uint8_t opcode, const uint8_t* p, uint32_t count, int vat, const DecSetup& S) {
++    DlEntry& e = *s_dlRec;
++    e.vatMask |= uint8_t(1u << vat);
++    e.vat[vat][0] = g.cpVatA[vat];
++    e.vat[vat][1] = g.cpVatB[vat];
++    e.vat[vat][2] = g.cpVatC[vat];
++    e.lastVat = uint8_t(vat);
++    if (S.fmt & VF_MTX) {
++        e.usesMtx = true;
++        if (!s_scanSawMtx) {
++            s_scanSawMtx = true;
++            s_scanMtxPresent = S.mtxPresent;
++            memcpy(s_scanMtxDefault, S.mtxDefault, 12);
++        } else if (s_scanMtxPresent != S.mtxPresent || memcmp(s_scanMtxDefault, S.mtxDefault, 12) != 0) {
++            s_scanMtxConflict = true;
++        }
++    }
++    e.verts += count;
++    const uint32_t vsize = layoutFor(vat).size;
++    for (int k = 0; k < S.nops; k++) {
++        const DecOp& o = S.ops[k];
++        if (!o.idxBytes || !o.base) continue;
++        uint32_t lo = s_dlLo[o.slot], hi = s_dlHi[o.slot];
++        const uint8_t* q = p + o.src;
++        for (uint32_t v = 0; v < count; v++, q += vsize) {
++            uint32_t idx = o.idxBytes == 1 ? q[0] : uint32_t(q[0]) << 8 | q[1];
++            if (idx < lo) lo = idx;
++            if (idx > hi) hi = idx;
++        }
++        s_dlLo[o.slot] = lo;
++        s_dlHi[o.slot] = hi;
++        if (o.elemBytes > s_dlElem[o.slot]) s_dlElem[o.slot] = o.elemBytes;
++    }
++}
++#endif
++
++#if defined(__3DS__)
+ }  // namespace gx
+ extern "C" size_t GXPC_DlCacheBytes(void) { return gx::s_dlCacheBytes; }
+ #if defined(__3DS__)
+@@ -2453,12 +2138,9 @@
+     for (DlRun& r : e.runs) {
+         const VtxLayout& L = layoutFor(r.srcVat);
+         DecSetup S;
+-        buildSetup(S, L);
++        buildSetup(vtxStateFromG(), S, L);
+         if (S.fmt != r.fmt || S.stride != r.stride || L.size != r.srcSize) return false;
+-        if (S.fmt & VF_MTX) {
+-            memcpy(s_mtxDefault, S.mtxDefault, 12);
+-            s_mtxPresent = S.mtxPresent;
+-        }
++        setMtxDefaults(S);
+         uint8_t* out = r.verts.data();
+         if (all && !L.pos.mode) memset(out, 0, r.verts.size());
+         for (int k = 0; k < S.nops; k++) {
+@@ -2829,6 +2511,127 @@
+ }
+ 
+ #if defined(__3DS__)
++// Undo the entry fields dlServeFromPack's scan filled, so a fall-through to the normal record starts clean.
++static void dlResetAfterScan(DlEntry& e) {
++    e.verts = 0;
++    e.vatMask = 0;
++    e.usesMtx = false;
++    e.arrays.clear();
++    e.runs.clear();
++    for (int i = 0; i < 16; i++) {
++        s_dlLo[i] = ~0u;
++        s_dlHi[i] = 0;
++        s_dlElem[i] = 0;
++    }
++}
++
++// 3DS vertex pack (vertpak=on): serve this list from the offline pack instead of decoding it. The list is
++// scanned once for its key (array ranges + vat state, no decode); if that key's blob is in the prefetch
++// cache, the runs are built from the pack bytes, the runtime texmtx indices overlaid, drawn this frame and
++// cached — so runOps (the per-vertex decode, the stage-load cost this removes) never runs. Returns false to
++// fall back to a normal record: a list that does more than draw, a key not cached, a malformed or
++// surprising blob, or primitives that disagree on their matrix layout. e.matA/e.matB/e.vcd*/e.size and the
++// reset index ranges are already set by the caller, as for a normal record.
++static bool dlServeFromPack(DlEntry& e, const uint8_t* data, uint32_t size) {
++    s_scanSawMtx = false;
++    s_scanMtxConflict = false;
++    s_scanMtxPresent = 0;
++    s_dlRecFail = false;
++    s_dlRec = &e;
++    s_dlRecEnd = data + size;
++    s_dlScan = true;
++    uint32_t need = 0;
++    const uint32_t used = parse(data, size, &need);
++    s_dlScan = false;
++    s_dlRec = nullptr;
++    s_dlRecEnd = nullptr;
++    if (s_dlRecFail || used < size || e.verts == 0) return dlResetAfterScan(e), false;  // not a pure draw list
++    if (s_scanSawMtx && s_scanMtxConflict) return dlResetAfterScan(e), false;            // mixed matrix layouts
++
++    // the list's pack key: its bytes-hash folded with its array-range hashes, as the record path (and the
++    // offline tool) compute it
++    e.hash = GXPC_HASH(data, size);
++    for (int i = 0; i < 16; i++) {
++        if (!s_dlElem[i]) continue;
++        DlArray a;
++        a.base = g.arrayBase[i];
++        a.stride = g.arrayStride[i];
++        a.lo = s_dlLo[i] * a.stride;
++        a.hi = s_dlHi[i] * a.stride + s_dlElem[i];
++        a.hash = GXPC_HASH(a.base + a.lo, a.hi - a.lo);
++        a.slot = uint8_t(i);
++        a.be = g.arrayBigEndian[i];
++        e.arrays.push_back(a);
++    }
++    ArrHash ah[16];
++    int na = 0;
++    for (const DlArray& a : e.arrays) {
++        ah[na].slot = a.slot;
++        ah[na].hash = a.hash;
++        na++;
++    }
++    const uint64_t key = hashDLKey(e.hash, ah, na);
++
++    uint32_t blen = 0;
++    const uint8_t* blob = GXPC_VertPakServe(key, &blen);
++    if (!blob) return dlResetAfterScan(e), false;  // never prefetched or evicted: decode as before (not counted)
++    GXPC_PakRun pr[64];
++    const int nr = GXPC_VertPakParse(blob, blen, pr, 64);
++    if (nr <= 0) return GXPC_VertPakServed(0), dlResetAfterScan(e), false;
++
++    uint32_t vsum = 0;
++    for (int i = 0; i < nr; i++) {
++        DlRun r;
++        r.cls = PrimClass(pr[i].cls);
++        r.fmt = pr[i].fmt;
++        r.stride = pr[i].stride;
++        r.nverts = pr[i].nverts;
++        r.verts.assign(pr[i].verts, pr[i].verts + size_t(pr[i].nverts) * pr[i].stride);
++        r.idx.assign(pr[i].idx, pr[i].idx + pr[i].nidx);
++        r.hasBox = pr[i].hasBox != 0;
++        memcpy(r.box, pr[i].box, sizeof r.box);
++        e.runs.push_back(std::move(r));
++        vsum += pr[i].nverts;
++    }
++    if (vsum != e.verts) return GXPC_VertPakServed(0), dlResetAfterScan(e), false;  // scan and blob disagree
++
++    // the pack stores disc geometry with the texmtx-index slots zeroed; fill the non-present ones with the
++    // runtime defaults (exactly what readMtx would, from the matrix-index registers live at the scan)
++    if (s_scanSawMtx) {
++        for (DlRun& r : e.runs) {
++            if (!(r.fmt & VF_MTX)) continue;
++            const VtxFmtLayout& lay = vtxFmtLayout(r.fmt);
++            for (uint32_t v = 0; v < r.nverts; v++) {
++                uint8_t* m = r.verts.data() + size_t(v) * r.stride + lay.mtx;
++                for (int k = 0; k < 9; k++)
++                    if (!(s_scanMtxPresent & (1u << k))) m[k] = s_scanMtxDefault[k];
++            }
++        }
++    }
++
++    for (const DlRun& r : e.runs) e.bytes += r.verts.size() + r.idx.size() * 4;  // boxes come from the pack
++    s_dlCacheBytes += e.bytes;
++    e.valid = true;
++
++    // draw the served runs this frame, as a cache replay would (pack lists are never refilled)
++    const bool arena = arenaEnabled() && !traceFile();
++    for (DlRun& r : e.runs) {
++        if (dlRunOffscreen(r)) continue;
++        const uint32_t nidx = uint32_t(r.idx.size());
++        if (arena && nidx && r.cls == PRIM_TRIS &&
++            (r.arena.gen == arenaGeneration() ||
++             arenaUpload(r.verts.data(), r.nverts, r.stride, r.idx.data(), nidx, r.arena)))
++            appendArena(r.cls, r.fmt, r.stride, r.arena, r.nverts, nidx, r.verts.data());
++        else
++            appendDecoded(r.cls, r.fmt, r.stride, r.verts.data(), r.nverts, r.idx.data(), nidx);
++    }
++    s_vertsLoaded += e.verts;
++    g_traceLastVat = e.lastVat;
++    GXPC_VertPakConsume(key);  // the runs are copied into e.runs now; the blob is dead
++    GXPC_VertPakServed(1);
++    return true;
++}
++
+ // 3DS port: the cache names a list by key, its address in game memory; data holds its bytes (the
+ // list itself, or a copy carried by the stream).
+ void callDisplayList(const uint8_t* data, uint32_t size) { callDisplayListAt(data, data, size, false); }
+@@ -3006,6 +2809,8 @@
+         e.checkedClock = 0;
+         e.checkedFrame = g_displayFrames - kDlRecheckFrames;
+     }
++    // 3DS vertex pack: serve this list from the offline pack if its runs are cached, skipping the decode.
++    if (GXPC_VertPakOn && dlServeFromPack(e, data, size)) return;
+ #endif
+     s_dlRec = &e;
+ #if defined(__3DS__)
+@@ -3064,6 +2869,27 @@
+     e.bytes += e.ops.size() * sizeof(StateOp) + e.words.size() * 4;
+ #if defined(__3DS__)
+     e.bytes += e.fast.size() * sizeof(FastOp);
++    // Vertex pack byte-identity check (SMS_GX_VERTPAK_CHECK): the key the game derives from this
++    // recorded list (its bytes-hash folded with its array-range hashes) is what the offline tool keyed
++    // the list by, so the pack's runs should equal the ones just decoded. Compared in the port.
++    {
++        if (GXPC_VertPakCheckOn && !e.stateOnly && !e.runs.empty()) {
++            ArrHash ah[16];
++            int na = 0;
++            for (const DlArray& a : e.arrays) {
++                ah[na].slot = a.slot;
++                ah[na].hash = a.hash;
++                na++;
++            }
++            const uint64_t key = hashDLKey(e.hash, ah, na);
++            std::vector<GXPC_PakRun> cr;
++            cr.reserve(e.runs.size());
++            for (const DlRun& r : e.runs)
++                cr.push_back(GXPC_PakRun{uint8_t(r.cls), uint8_t(r.hasBox ? 1 : 0), r.fmt, r.stride, r.nverts,
++                                        uint32_t(r.idx.size()), r.verts.data(), r.idx.data(), r.box});
++            GXPC_VertPakCheck(key, cr.data(), int(cr.size()));
++        }
++    }
+ #endif
+     s_dlCacheBytes += e.bytes;
+     e.valid = true;
+diff -ruN pcport-orig/platform/gx/src/gx_internal.h pcport-3ds/platform/gx/src/gx_internal.h
+--- a/platform/gx/src/gx_internal.h	2026-12-27 16:27:03.394210472 -0500
++++ b/platform/gx/src/gx_internal.h	2026-12-27 19:48:11.629163627 -0500
+@@ -455,4 +455,30 @@
+ 
+ }  // namespace gx
+ 
++#if defined(__3DS__)
++// Vertex pack byte-identity check (platform/3ds/vertpak_3ds.cpp), behind SMS_GX_VERTPAK_CHECK: one run
++// of a just-recorded display list, handed to the port to compare against the offline pack's runs for
++// the same key. cls 0 tris / 1 lines / 2 points (PrimClass order); fmt/stride the packed host-vertex
++// format; verts is nverts*stride bytes; idx is nidx indices; box the model-space bounds when hasBox.
++struct GXPC_PakRun {
++	uint8_t cls, hasBox;
++	uint32_t fmt, stride, nverts, nidx;
++	const uint8_t* verts;
++	const uint32_t* idx;
++	const float* box;
++};
++extern "C" void GXPC_VertPakCheck(uint64_t key, const GXPC_PakRun* runs, int nruns);
++extern "C" int GXPC_VertPakCheckOn;      // gx3ds_vertpak.cpp: whether the check runs (gates the call)
++extern "C" void GXPC_SetVertPakCheck(int on);  // set from autorun.txt vertpak_check
++// Serving a recorded list from the pack (vertpak=on): the cached blob for a list key, and a parse of that
++// blob into run descriptors (pointers into it). gx_fifo.cpp uses these to build the list's runs without
++// decoding it. nruns, or -1 if the blob is malformed or has more than maxRuns runs.
++extern "C" const uint8_t* GXPC_VertPakServe(uint64_t key, uint32_t* len);
++extern "C" void GXPC_VertPakConsume(uint64_t key);  // free a blob once its runs are copied into the DL cache
++extern "C" int GXPC_VertPakParse(const uint8_t* blob, uint32_t len, GXPC_PakRun* out, int maxRuns);
++extern "C" int GXPC_VertPakOn;           // serve from the pack (skip the decode)
++extern "C" void GXPC_SetVertPak(int on);  // set from autorun.txt vertpak
++extern "C" void GXPC_VertPakServed(int served);  // report a record served from the pack (1) or decoded (0)
++#endif
++
+ #endif
+diff -ruN pcport-orig/platform/gx/src/gx_vertdec.cpp pcport-3ds/platform/gx/src/gx_vertdec.cpp
+--- a/platform/gx/src/gx_vertdec.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/platform/gx/src/gx_vertdec.cpp	2026-12-27 19:02:29.292091029 -0500
+@@ -0,0 +1,381 @@
++// Shared GX vertex decode (gx_vertdec.h). Moved verbatim out of gx_fifo.cpp; the only change is that
++// the setup reads its GX state from a VtxDecState parameter instead of the live global `g`, so the
++// offline vertex-pack tool can run the same decode on a disc model.
++#include "gx_vertdec.h"
++
++#include <string.h>
++
++#include <unordered_map>
++
++#include "gx_internal.h"  // VtxFmtLayout, VF_* (VtxFmtBits), vtxFmtLayout, fatal
++
++namespace gx {
++
++static inline uint32_t be32(const uint8_t* p) {
++	return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
++}
++
++static const uint8_t kCompSize[5] = {1, 1, 2, 2, 4};
++static const uint8_t kColorSize[6] = {2, 3, 4, 2, 3, 4};
++
++// The packed (host/PICA) vertex's byte layout for a format mask: where each attribute sits and the
++// stride. Pure (only the format bits), so it lives here with the decode that writes that layout and is
++// single-sourced between the game and the offline vertex-pack tool. Declared in gx_internal.h; called
++// by gx_fifo's batch/unpack path too.
++const VtxFmtLayout& vtxFmtLayout(uint32_t fmt) {
++	static std::unordered_map<uint32_t, VtxFmtLayout> cache;
++#if defined(__3DS__)
++	// 3DS port: the last layouts found, by a hash of the format, each thread its own (both the GX
++	// and the render thread ask): the map's lookup divides by its bucket count, a library call on the
++	// ARM11, and every draw record asked. Its elements stay where they are, so the pointers hold.
++	struct Seen {
++		uint32_t fmt;
++		const VtxFmtLayout* l;
++	};
++	static thread_local Seen t_seen[64];
++	Seen& sn = t_seen[(fmt * 0x9E3779B1u) >> 26];
++	if (sn.l && sn.fmt == fmt) return *sn.l;
++	auto it = cache.find(fmt);
++	if (it != cache.end()) {
++		sn = Seen{fmt, &it->second};
++		return it->second;
++	}
++#else
++	auto it = cache.find(fmt);
++	if (it != cache.end()) return it->second;
++#endif
++	VtxFmtLayout l;
++	memset(&l, 0, sizeof(l));
++	uint16_t o = 12;
++	if (fmt & VF_NRM) {
++		l.nrm = o;
++		o += (fmt & VF_NBT) ? 36 : 12;
++	}
++	for (int c = 0; c < 2; c++)
++		if (fmt & (VF_CLR0 << c)) {
++			l.clr[c] = o;
++			o += 4;
++		}
++	for (int t = 0; t < 8; t++)
++		if (fmt & (VF_TEX0 << t)) {
++			l.tex[t] = o;
++			o += 8;
++		}
++	if (fmt & VF_MTX) {
++		l.mtx = o;
++		o += 12;
++	}
++	l.stride = o;
++	return cache.emplace(fmt, l).first->second;
++}
++
++void buildLayout(const VtxDecState& st, int vat, VtxLayout& L) {
++	uint32_t lo = st.vcdLo, hi = st.vcdHi;
++	uint32_t A = st.vatA[vat], B = st.vatB[vat], C = st.vatC[vat];
++	memset(&L, 0, sizeof(L));
++	L.pnmtx.mode = lo & 1;
++	for (int i = 0; i < 8; i++) L.texmtx[i].mode = (lo >> (1 + i)) & 1;
++	L.pos = {uint8_t((lo >> 9) & 3), uint8_t(A & 1), uint8_t((A >> 1) & 7), uint8_t((A >> 4) & 31)};
++	L.nrm = {uint8_t((lo >> 11) & 3), uint8_t((A >> 9) & 1), uint8_t((A >> 10) & 7), 0};
++	L.clr[0] = {uint8_t((lo >> 13) & 3), uint8_t((A >> 13) & 1), uint8_t((A >> 14) & 7), 0};
++	L.clr[1] = {uint8_t((lo >> 15) & 3), uint8_t((A >> 17) & 1), uint8_t((A >> 18) & 7), 0};
++	L.tex[0] = {uint8_t(hi & 3), uint8_t((A >> 21) & 1), uint8_t((A >> 22) & 7), uint8_t((A >> 25) & 31)};
++	L.tex[1] = {uint8_t((hi >> 2) & 3), uint8_t(B & 1), uint8_t((B >> 1) & 7), uint8_t((B >> 4) & 31)};
++	L.tex[2] = {uint8_t((hi >> 4) & 3), uint8_t((B >> 9) & 1), uint8_t((B >> 10) & 7), uint8_t((B >> 13) & 31)};
++	L.tex[3] = {uint8_t((hi >> 6) & 3), uint8_t((B >> 18) & 1), uint8_t((B >> 19) & 7), uint8_t((B >> 22) & 31)};
++	L.tex[4] = {uint8_t((hi >> 8) & 3), uint8_t((B >> 27) & 1), uint8_t((B >> 28) & 7), uint8_t(C & 31)};
++	L.tex[5] = {uint8_t((hi >> 10) & 3), uint8_t((C >> 5) & 1), uint8_t((C >> 6) & 7), uint8_t((C >> 9) & 31)};
++	L.tex[6] = {uint8_t((hi >> 12) & 3), uint8_t((C >> 14) & 1), uint8_t((C >> 15) & 7), uint8_t((C >> 18) & 31)};
++	L.tex[7] = {uint8_t((hi >> 14) & 3), uint8_t((C >> 23) & 1), uint8_t((C >> 24) & 7), uint8_t((C >> 27) & 31)};
++	L.nbt = L.nrm.cnt == 1;
++	L.nbt3 = L.nbt && (A >> 31) != 0;
++
++	uint32_t s = 0;
++	s += L.pnmtx.mode;
++	for (int i = 0; i < 8; i++) s += L.texmtx[i].mode;
++	auto idxSize = [](uint8_t mode) -> uint32_t { return mode == 2 ? 1 : mode == 3 ? 2 : 0; };
++	auto comp = [](uint8_t type) -> uint32_t { return type < 5 ? kCompSize[type] : 4; };
++	if (L.pos.mode == 1) s += comp(L.pos.type) * (L.pos.cnt ? 3 : 2);
++	else s += idxSize(L.pos.mode);
++	if (L.nrm.mode == 1) s += comp(L.nrm.type) * (L.nbt ? 9 : 3);
++	else s += idxSize(L.nrm.mode) * (L.nbt3 ? 3 : 1);
++	for (int c = 0; c < 2; c++) {
++		if (L.clr[c].mode == 1) s += L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4;
++		else s += idxSize(L.clr[c].mode);
++	}
++	for (int t = 0; t < 8; t++) {
++		if (L.tex[t].mode == 1) s += comp(L.tex[t].type) * (L.tex[t].cnt ? 2 : 1);
++		else s += idxSize(L.tex[t].mode);
++	}
++	L.size = s;
++}
++
++// ---- component and colour readers (pure: they read the stream and the baked-in array pointer) ----
++template <typename T, bool BE> static inline float loadComp(const uint8_t* p, float scale);
++template <> inline float loadComp<uint8_t, true>(const uint8_t* p, float s) { return float(p[0]) * s; }
++template <> inline float loadComp<uint8_t, false>(const uint8_t* p, float s) { return float(p[0]) * s; }
++template <> inline float loadComp<int8_t, true>(const uint8_t* p, float s) { return float(int8_t(p[0])) * s; }
++template <> inline float loadComp<int8_t, false>(const uint8_t* p, float s) { return float(int8_t(p[0])) * s; }
++template <> inline float loadComp<uint16_t, true>(const uint8_t* p, float s) { return float(uint16_t(p[0] << 8 | p[1])) * s; }
++template <> inline float loadComp<uint16_t, false>(const uint8_t* p, float s) { return float(uint16_t(p[1] << 8 | p[0])) * s; }
++template <> inline float loadComp<int16_t, true>(const uint8_t* p, float s) { return float(int16_t(p[0] << 8 | p[1])) * s; }
++template <> inline float loadComp<int16_t, false>(const uint8_t* p, float s) { return float(int16_t(p[1] << 8 | p[0])) * s; }
++template <> inline float loadComp<float, true>(const uint8_t* p, float) {
++	uint32_t v = be32(p);
++	float f;
++	memcpy(&f, &v, 4);
++	return f;
++}
++template <> inline float loadComp<float, false>(const uint8_t* p, float) {
++	float f;
++	memcpy(&f, p, 4);
++	return f;
++}
++
++// The attribute's data for the vertex at `in` (its place in the stream).
++template <int MODE> static inline const uint8_t* fetch(const DecOp& o, const uint8_t* in) {
++	if (MODE == 1) return in;
++	uint32_t idx = MODE == 2 ? in[0] : uint32_t(in[0]) << 8 | in[1];
++	return o.base + size_t(idx) * o.stride;
++}
++
++template <int MODE, typename T, int N, int NOUT, bool BE>
++static void readVec(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
++	in += o.src;
++	out += o.dst;
++	if (MODE != 1 && !o.base) {  // indexed, no array: the defaults
++		for (uint32_t v = 0; v < count; v++, out += os) memcpy(out, o.def, NOUT * 4);
++		return;
++	}
++	for (uint32_t v = 0; v < count; v++, in += is, out += os) {
++		float* d = reinterpret_cast<float*>(out);
++		const uint8_t* src = fetch<MODE>(o, in);
++		for (int i = 0; i < N; i++) d[i] = loadComp<T, BE>(src + i * sizeof(T), o.scale);
++		for (int i = N; i < NOUT; i++) d[i] = o.def[i];
++	}
++}
++
++template <int MODE, int TYPE, bool BE> static inline void readClr1(const uint8_t* src, uint8_t* c) {
++	switch (TYPE) {
++	case 0: {  // RGB565
++		uint16_t v = BE ? uint16_t(src[0] << 8 | src[1]) : uint16_t(src[1] << 8 | src[0]);
++		c[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
++		c[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
++		c[2] = uint8_t((v & 31) * 255 / 31);
++		c[3] = 255;
++		break;
++	}
++	case 1:  // RGB8
++	case 2:  // RGBX8
++		c[0] = src[0];
++		c[1] = src[1];
++		c[2] = src[2];
++		c[3] = 255;
++		break;
++	case 3: {  // RGBA4
++		uint16_t v = BE ? uint16_t(src[0] << 8 | src[1]) : uint16_t(src[1] << 8 | src[0]);
++		c[0] = uint8_t(((v >> 12) & 15) * 17);
++		c[1] = uint8_t(((v >> 8) & 15) * 17);
++		c[2] = uint8_t(((v >> 4) & 15) * 17);
++		c[3] = uint8_t((v & 15) * 17);
++		break;
++	}
++	case 4: {  // RGBA6
++		uint32_t v = BE ? uint32_t(src[0]) << 16 | uint32_t(src[1]) << 8 | src[2]
++		                : uint32_t(src[2]) << 16 | uint32_t(src[1]) << 8 | src[0];
++		c[0] = uint8_t(((v >> 18) & 63) * 255 / 63);
++		c[1] = uint8_t(((v >> 12) & 63) * 255 / 63);
++		c[2] = uint8_t(((v >> 6) & 63) * 255 / 63);
++		c[3] = uint8_t((v & 63) * 255 / 63);
++		break;
++	}
++	default:  // RGBA8: bytes are R,G,B,A in memory order either way
++		memcpy(c, src, 4);
++		break;
++	}
++}
++
++template <int MODE, int TYPE, bool BE>
++static void readClr(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
++	in += o.src;
++	out += o.dst;
++	if (MODE != 1 && !o.base) {
++		for (uint32_t v = 0; v < count; v++, out += os) memset(out, 255, 4);
++		return;
++	}
++	for (uint32_t v = 0; v < count; v++, in += is, out += os) readClr1<MODE, TYPE, BE>(fetch<MODE>(o, in), out);
++}
++
++// Picks readVec<MODE, T, N, NOUT, BE> for the runtime values.
++template <int N, int NOUT> static DecFn pickVecN(uint8_t mode, uint8_t type, bool be) {
++#define SMS_GX_VEC_T(M, B)                                                                         \
++	switch (type) {                                                                                \
++	case 0: return &readVec<M, uint8_t, N, NOUT, B>;                                               \
++	case 1: return &readVec<M, int8_t, N, NOUT, B>;                                                \
++	case 2: return &readVec<M, uint16_t, N, NOUT, B>;                                              \
++	case 3: return &readVec<M, int16_t, N, NOUT, B>;                                               \
++	default: return &readVec<M, float, N, NOUT, B>;                                                \
++	}
++	if (mode == 1) { SMS_GX_VEC_T(1, true) }
++	if (mode == 2) {
++		if (be) { SMS_GX_VEC_T(2, true) }
++		SMS_GX_VEC_T(2, false)
++	}
++	if (be) { SMS_GX_VEC_T(3, true) }
++	SMS_GX_VEC_T(3, false)
++#undef SMS_GX_VEC_T
++}
++
++static DecFn pickClr(uint8_t mode, uint8_t type, bool be) {
++#define SMS_GX_CLR_T(M, B)                                                                         \
++	switch (type) {                                                                                \
++	case 0: return &readClr<M, 0, B>;                                                              \
++	case 1: return &readClr<M, 1, B>;                                                              \
++	case 2: return &readClr<M, 2, B>;                                                              \
++	case 3: return &readClr<M, 3, B>;                                                              \
++	case 4: return &readClr<M, 4, B>;                                                              \
++	default: return &readClr<M, 5, B>;                                                             \
++	}
++	if (mode == 1) { SMS_GX_CLR_T(1, true) }
++	if (mode == 2) {
++		if (be) { SMS_GX_CLR_T(2, true) }
++		SMS_GX_CLR_T(2, false)
++	}
++	if (be) { SMS_GX_CLR_T(3, true) }
++	SMS_GX_CLR_T(3, false)
++#undef SMS_GX_CLR_T
++}
++
++// Per-vertex matrix indices (position/normal and texture matrices, inline u8 each): the defaults from
++// the XF registers, overwritten by the present ones.
++static uint8_t s_mtxDefault[12];
++static uint16_t s_mtxPresent;  // bit k: slot k is in the stream
++static void readMtx(const DecOp& o, const uint8_t* in, uint32_t is, uint8_t* out, uint32_t os, uint32_t count) {
++	in += o.src;
++	out += o.dst;
++	for (uint32_t v = 0; v < count; v++, in += is, out += os) {
++		memcpy(out, s_mtxDefault, 12);
++		const uint8_t* q = in;
++		for (int k = 0; k < 9; k++)
++			if (s_mtxPresent & (1u << k)) out[k] = *q++ & 63;
++	}
++}
++
++static void attrOp(const VtxDecState& st, DecOp& op, int slot, uint8_t mode, float scale, uint16_t src, uint16_t dst,
++                   uint16_t elemBytes) {
++	op.base = mode >= 2 ? st.arrayBase[slot] : nullptr;
++	op.stride = st.arrayStride[slot];
++	op.scale = scale;
++	op.src = src;
++	op.dst = dst;
++	memset(op.def, 0, sizeof(op.def));
++	op.idxBytes = mode == 2 ? 1 : mode == 3 ? 2 : 0;
++	op.slot = uint8_t(slot);
++	op.elemBytes = elemBytes;
++}
++
++void buildSetup(const VtxDecState& st, DecSetup& S, const VtxLayout& L) {
++	uint32_t matA = st.matIdxA, matB = st.matIdxB;
++	const uint8_t defMtx[12] = {
++	    uint8_t(matA & 63), uint8_t((matA >> 6) & 63), uint8_t((matA >> 12) & 63), uint8_t((matA >> 18) & 63),
++	    uint8_t((matA >> 24) & 63), uint8_t(matB & 63), uint8_t((matB >> 6) & 63), uint8_t((matB >> 12) & 63),
++	    uint8_t((matB >> 18) & 63), 0, 0, 0,
++	};
++	memcpy(S.mtxDefault, defMtx, 12);
++
++	uint32_t fmt = 0;
++	S.mtxPresent = L.pnmtx.mode ? 1 : 0;
++	for (int i = 0; i < 8; i++)
++		if (L.texmtx[i].mode) S.mtxPresent |= uint16_t(2u << i);
++	if (S.mtxPresent) fmt |= VF_MTX;
++	if (L.nrm.mode) fmt |= VF_NRM | (L.nbt ? VF_NBT : 0);
++	for (int c = 0; c < 2; c++)
++		if (L.clr[c].mode) fmt |= VF_CLR0 << c;
++	for (int t = 0; t < 8; t++)
++		if (L.tex[t].mode) fmt |= VF_TEX0 << t;
++	const VtxFmtLayout& lay = vtxFmtLayout(fmt);
++	S.fmt = fmt;
++	S.stride = lay.stride;
++
++	// ops in stream order: matrix indices, position, normal/NBT, colours, texcoords; `at` is where
++	// each one's data starts in the stream's vertex
++	auto idxSize = [](uint8_t mode) -> uint16_t { return mode == 2 ? 1 : mode == 3 ? 2 : 0; };
++	auto comp = [](uint8_t type) -> uint16_t { return type < 5 ? kCompSize[type] : 4; };
++	DecOp* ops = S.ops;
++	int nops = 0;
++	uint16_t at = 0;
++	if (fmt & VF_MTX) {
++		ops[nops].fn = &readMtx;
++		ops[nops].src = 0;
++		ops[nops].dst = lay.mtx;
++		ops[nops].idxBytes = 0;
++		nops++;
++		for (int k = 0; k < 9; k++) at += (S.mtxPresent >> k) & 1;
++	}
++	if (L.pos.mode) {
++		DecOp& op = ops[nops++];
++		attrOp(st, op, ARR_POS, L.pos.mode, 1.0f / float(1u << L.pos.frac), at, 0,
++		       uint16_t(comp(L.pos.type) * (L.pos.cnt ? 3 : 2)));
++		at += L.pos.mode == 1 ? uint16_t(comp(L.pos.type) * (L.pos.cnt ? 3 : 2)) : idxSize(L.pos.mode);
++		bool be = L.pos.mode == 1 || st.arrayBigEndian[ARR_POS];
++		op.fn = L.pos.cnt ? pickVecN<3, 3>(L.pos.mode, L.pos.type, be) : pickVecN<2, 3>(L.pos.mode, L.pos.type, be);
++	}
++	if (L.nrm.mode) {
++		uint8_t t = L.nrm.type;
++		float sc = t == 1 ? 1.0f / 64 : t == 3 ? 1.0f / 16384 : t == 0 ? 1.0f / 128 : t == 2 ? 1.0f / 32768 : 1.0f;
++		bool be = L.nrm.mode == 1 || st.arrayBigEndian[ARR_NRM];
++		if (L.nbt3 && L.nrm.mode != 1) {  // three indices, one per vector
++			for (int k = 0; k < 3; k++) {
++				DecOp& op = ops[nops++];
++				attrOp(st, op, ARR_NRM, L.nrm.mode, sc, at, uint16_t(lay.nrm + 12 * k), uint16_t(comp(t) * 3));
++				at += idxSize(L.nrm.mode);
++				if (k == 0) op.def[2] = 1.0f;
++				op.fn = pickVecN<3, 3>(L.nrm.mode, t, be);
++			}
++		} else {
++			DecOp& op = ops[nops++];
++			attrOp(st, op, ARR_NRM, L.nrm.mode, sc, at, lay.nrm, uint16_t(comp(t) * (L.nbt ? 9 : 3)));
++			at += L.nrm.mode == 1 ? uint16_t(comp(t) * (L.nbt ? 9 : 3)) : idxSize(L.nrm.mode);
++			op.def[2] = 1.0f;
++			op.fn = L.nbt ? pickVecN<9, 9>(L.nrm.mode, t, be) : pickVecN<3, 3>(L.nrm.mode, t, be);
++		}
++	}
++	for (int c = 0; c < 2; c++)
++		if (L.clr[c].mode) {
++			DecOp& op = ops[nops++];
++			attrOp(st, op, ARR_CLR0 + c, L.clr[c].mode, 1.0f, at, lay.clr[c],
++			       uint16_t(L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4));
++			at += L.clr[c].mode == 1 ? uint16_t(L.clr[c].type < 6 ? kColorSize[L.clr[c].type] : 4)
++			                         : idxSize(L.clr[c].mode);
++			op.fn = pickClr(L.clr[c].mode, L.clr[c].type, L.clr[c].mode == 1 || st.arrayBigEndian[ARR_CLR0 + c]);
++		}
++	for (int t = 0; t < 8; t++)
++		if (L.tex[t].mode) {
++			const AttrFmt& a = L.tex[t];
++			DecOp& op = ops[nops++];
++			attrOp(st, op, ARR_TEX0 + t, a.mode, 1.0f / float(1u << a.frac), at, lay.tex[t],
++			       uint16_t(comp(a.type) * (a.cnt ? 2 : 1)));
++			at += a.mode == 1 ? uint16_t(comp(a.type) * (a.cnt ? 2 : 1)) : idxSize(a.mode);
++			bool be = a.mode == 1 || st.arrayBigEndian[ARR_TEX0 + t];
++			op.fn = a.cnt ? pickVecN<2, 2>(a.mode, a.type, be) : pickVecN<1, 2>(a.mode, a.type, be);
++		}
++	S.nops = nops;
++	if (at != L.size) fatal("vertex loader: attributes take %u of the vertex's %u bytes", at, L.size);
++}
++
++void setMtxDefaults(const DecSetup& S) {
++	if (S.fmt & VF_MTX) {
++		memcpy(s_mtxDefault, S.mtxDefault, 12);
++		s_mtxPresent = S.mtxPresent;
++	}
++}
++
++const uint8_t* runOps(const DecSetup& S, const uint8_t* p, uint32_t count, uint32_t srcSize, uint8_t* out) {
++	setMtxDefaults(S);
++	const int nops = S.nops;
++	const DecOp* ops = S.ops;
++	for (int k = 0; k < nops; k++) ops[k].fn(ops[k], p, srcSize, out, S.stride, count);
++	return p + size_t(count) * srcSize;
++}
++
++}  // namespace gx
+diff -ruN pcport-orig/platform/gx/src/gx_vertdec.h pcport-3ds/platform/gx/src/gx_vertdec.h
+--- a/platform/gx/src/gx_vertdec.h	1969-12-31 19:00:00.000000000 -0500
++++ b/platform/gx/src/gx_vertdec.h	2026-12-27 19:02:29.292212169 -0500
+@@ -0,0 +1,149 @@
++// Shared GX vertex decode: a GameCube display list's vertices (indexed into the attribute arrays, in
++// various component formats and fixed-point fractions) unpacked into the packed host/PICA vertex
++// layout (see vtxFmtLayout in gx_internal.h). Split out of gx_fifo.cpp so the same decode runs in the
++// game (its inputs taken from the live GX registers, `g`) and in the offline vertex-pack tool (its
++// inputs taken from a disc model), and the two cannot drift. Portable C++: no 3DS calls and no
++// dependence on the live `g` — every input arrives through VtxDecState.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace gx {
++
++// ---- the vertex pack's list key (shared by the game's lookup and the offline tool) ----
++// A portable copy of the game's list-bytes hash (gx_fifo.cpp hashBytes, the 32-bit-lane xxHash32
++// variant the ARM11 build uses, seed 0): the same bytes hash the same here and on the console, and
++// off-console tools must not pick up the other hashBytes variant. Reads the raw bytes as little-endian
++// 32-bit words (the 3DS and the PC/Linux tools are both little-endian).
++inline uint64_t hashDL(const void* data, size_t n) {
++	auto rotl = [](uint32_t x, int r) { return (x << r) | (x >> (32 - r)); };
++	auto mix = [](uint32_t h) {
++		h ^= h >> 15;
++		h *= 0x85EBCA77u;
++		h ^= h >> 13;
++		h *= 0xC2B2AE3Du;
++		h ^= h >> 16;
++		return h;
++	};
++	const uint32_t P1 = 0x9E3779B1u, P2 = 0x85EBCA77u, P3 = 0xC2B2AE3Du, P4 = 0x27D4EB2Fu;
++	const uint8_t* p = static_cast<const uint8_t*>(data);
++	const uint32_t s0 = uint32_t(n), s1 = 0x165667B1u;  // seed 0
++	uint32_t a = s0 + P1 + P2, b = s0 + P2, c = s1, d = s1 - P1;
++	size_t left = n;
++	while (left >= 16) {
++		uint32_t w[4];
++		memcpy(w, p, 16);
++		a = rotl(a + w[0] * P2, 13) * P1;
++		b = rotl(b + w[1] * P2, 13) * P1;
++		c = rotl(c + w[2] * P2, 13) * P1;
++		d = rotl(d + w[3] * P2, 13) * P1;
++		p += 16;
++		left -= 16;
++	}
++	while (left >= 4) {
++		uint32_t w;
++		memcpy(&w, p, 4);
++		a = rotl(a + w * P3, 17) * P4;
++		b ^= a;
++		p += 4;
++		left -= 4;
++	}
++	uint32_t w = 0;
++	memcpy(&w, p, left);
++	a = rotl(a + (w + uint32_t(left)) * P3, 17) * P4;
++	const uint32_t hi = mix(rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18) + uint32_t(n));
++	const uint32_t lo = mix((a ^ rotl(c, 16)) * P2 + (b ^ rotl(d, 16)) * P3 + s1);
++	return (uint64_t(hi) << 32) | lo;
++}
++
++// A display list's pack key: its bytes-hash folded with the hashes of the attribute-array ranges it
++// reads (each paired with its CP array slot, in ascending slot order), so two lists that share an
++// index topology but read different arrays get different keys. The game folds a recorded list's e.hash
++// with its DlArray hashes the same way; the tool folds hashDL(list) with hashDL(array range) hashes.
++// `n` is at most 16 (the CP array count).
++struct ArrHash {
++	uint8_t slot;
++	uint64_t hash;
++};
++inline uint64_t hashDLKey(uint64_t dlHash, const ArrHash* arr, int n) {
++	uint8_t buf[8 + 16 * 9];
++	size_t o = 0;
++	memcpy(buf + o, &dlHash, 8);
++	o += 8;
++	for (int i = 0; i < n && i < 16; i++) {
++		buf[o++] = arr[i].slot;
++		memcpy(buf + o, &arr[i].hash, 8);
++		o += 8;
++	}
++	return hashDL(buf, o);
++}
++
++// Attribute array slots (the CP array registers): position, normal, the two colours, the eight
++// texcoords (texcoord t is ARR_TEX0 + t).
++enum { ARR_POS = 0, ARR_NRM = 1, ARR_CLR0 = 2, ARR_TEX0 = 4 };
++
++struct AttrFmt {
++	uint8_t mode;  // 0 none, 1 direct, 2 idx8, 3 idx16
++	uint8_t cnt, type, frac;
++};
++
++struct VtxLayout {
++	AttrFmt pnmtx;  // direct u8 only
++	AttrFmt texmtx[8];
++	AttrFmt pos, nrm, clr[2], tex[8];
++	bool nbt, nbt3;
++	uint32_t size;
++	uint32_t gen;  // unique per built layout (the caller's layout cache sets it)
++};
++
++// The GX state the decode reads: the vertex descriptor and format registers, the default matrix-index
++// registers, and the attribute arrays. The game fills it from the live registers; the vertex-pack tool
++// fills it from a model. Slots index as ARR_* (GC has sixteen).
++struct VtxDecState {
++	uint32_t vcdLo, vcdHi;
++	uint32_t vatA[8], vatB[8], vatC[8];
++	uint32_t matIdxA, matIdxB;
++	const uint8_t* arrayBase[16];
++	uint32_t arrayStride[16];
++	bool arrayBigEndian[16];
++};
++
++struct DecOp;
++typedef void (*DecFn)(const DecOp& o, const uint8_t* in, uint32_t inStride, uint8_t* out, uint32_t outStride,
++                      uint32_t count);
++struct DecOp {
++	DecFn fn;
++	const uint8_t* base;  // array base (indexed modes)
++	uint32_t stride;      // array stride
++	float scale;          // 1 / 2^frac for integer components
++	uint16_t src;         // byte offset in the stream's vertex
++	uint16_t dst;         // byte offset in the packed vertex
++	float def[9];         // written when an indexed element has no array
++	uint8_t idxBytes;     // indexed modes: 1 or 2 (0 for inline data and matrix indices)
++	uint8_t slot;         // indexed modes: the array
++	uint16_t elemBytes;   // indexed modes: bytes one element takes in the array
++};
++
++struct DecSetup {
++	uint32_t layoutGen = 0, arrayGen = 0, matA = 0, matB = 0;  // the caller's cache tokens (not read here)
++	uint32_t fmt, stride;
++	uint16_t mtxPresent;
++	uint8_t mtxDefault[12];
++	int nops;
++	DecOp ops[16];
++};
++
++// VAT `vat`'s attribute layout, from the descriptor and format registers in s.
++void buildLayout(const VtxDecState& s, int vat, VtxLayout& L);
++// The per-attribute decode ops, packed format (fmt, stride) and matrix-index defaults for layout L and
++// state s. The DecSetup cache tokens (layoutGen/arrayGen/matA/matB) are left for the caller to set.
++void buildSetup(const VtxDecState& s, DecSetup& S, const VtxLayout& L);
++// Sets the matrix-index defaults the matrix-index reader uses (only when the format carries them). The
++// callers that run the ops one at a time (the display-list refill) call this before the ops.
++void setMtxDefaults(const DecSetup& S);
++// Decodes count vertices (the stream at p, each srcSize bytes) into out (count*S.stride bytes, packed
++// S.fmt), after setting the matrix defaults. Returns p advanced past the primitive.
++const uint8_t* runOps(const DecSetup& S, const uint8_t* p, uint32_t count, uint32_t srcSize, uint8_t* out);
++
++}  // namespace gx

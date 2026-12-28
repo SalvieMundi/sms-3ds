@@ -6,8 +6,10 @@
 #include <3ds.h>
 #include "pad_3ds.h"
 #include "../platform/3ds/texprep/texprep.h"
+#include "../platform/3ds/pack/pak.h"  // pack::headerOk
 #include "../platform/3ds/mapprep/mapprep.h"
 #include "../platform/3ds/mapprep/mapgpu_3ds.h"
+#include "../platform/3ds/vertprep/vertprep.h"
 #include <malloc.h>
 #include <new>
 #include <pthread.h>
@@ -140,6 +142,8 @@ static float s_coloursAt[2] = {-1.0f, -1.0f};  // autorun.txt colours_at = <seco
 static int s_coloursMode[2];
 static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-screen display lists drawn from then on
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
+extern "C" void GXPC_SetVertPak(int on);          // gx3ds_vertpak.cpp: serve recorded lists from verts.pak
+extern "C" void GXPC_SetVertPakCheck(int on);     // gx3ds_vertpak.cpp: check recorded lists vs verts.pak
 static float s_traceAt = -1.0f;  // autorun.txt trace_at = <seconds>: that frame's GX commands traced (sdmc:/sms/trace-N.txt)
 // autorun.txt teleport = <seconds>:<x>,<y>,<z>[,<degrees>];...: Mario put at that point (and turned to
 // face that way, in degrees as the bottom screen shows them) in the first frame of play from that many
@@ -1405,14 +1409,17 @@ extern "C" void GX3DS_SetHudScreen(int bottom);
 // #169: the disc files the game opens, so the texture pack can read their textures ahead
 // (gx3ds_backend.cpp's GX3DS_PackPrefetch). Linked with --wrap (Makefile).
 extern "C" void GX3DS_PackPrefetch(const char* path);
+extern "C" void GX3DS_VertPrefetch(const char* path);  // gx3ds_vertpak.cpp: read this file's vertex group
 extern "C" int __real_DVDConvertPathToEntrynum(char* path);
 extern "C" int __wrap_DVDConvertPathToEntrynum(char* path) {
 	GX3DS_PackPrefetch(path);
+	GX3DS_VertPrefetch(path);
 	return __real_DVDConvertPathToEntrynum(path);
 }
 extern "C" int __real_DVDOpen(char* name, void* fi);
 extern "C" int __wrap_DVDOpen(char* name, void* fi) {
 	GX3DS_PackPrefetch(name);
+	GX3DS_VertPrefetch(name);
 	return __real_DVDOpen(name, fi);
 }  // gx3ds_backend.cpp: settings.txt hud_screen
 extern "C" void GX3DS_SetStereo(int on);          // gx3ds_backend.cpp: settings.txt stereo
@@ -2858,8 +2865,8 @@ static void startup_parallel(void (*fn)(void*), void* arg, int n) {
 static void startup_markers() {
 	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_MARK_NAME, "rb")) {
 		TexprepMarkHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MRKS", 4) == 0 &&
-		                hd.version == TEXPREP_MARK_VERSION && hd.count == TEXPREP_MARK_COUNT;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "MRKS", TEXPREP_MARK_VERSION) &&
+		                hd.count == TEXPREP_MARK_COUNT;
 		fclose(f);
 		if (ok) return;
 	}
@@ -2871,8 +2878,8 @@ static void startup_markers() {
 static void startup_water() {
 	if (FILE* f = fopen("sdmc:/sms/etc1/" TEXPREP_WATER_NAME, "rb")) {
 		TexprepWaterHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "WTRS", 4) == 0 &&
-		                hd.version == TEXPREP_WATER_VERSION && hd.count == TEXPREP_WATER_COUNT;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "WTRS", TEXPREP_WATER_VERSION) &&
+		                hd.count == TEXPREP_WATER_COUNT;
 		fclose(f);
 		if (ok) return;
 	}
@@ -2891,7 +2898,7 @@ static void startup_texture_pass(char* logBuf, size_t logBufSize) {
 	const bool force = setting_value(SMS_DIR "/autorun.txt", "texprep_force", v, sizeof v) && strcmp(v, "on") == 0;
 	if (FILE* f = force ? nullptr : fopen("sdmc:/sms/etc1/" TEXPREP_PACK_NAME, "rb")) {
 		TexprepPackHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "ETCP", TEXPREP_PACK_VERSION);
 		fclose(f);
 		if (ok) return;
 		fprintf(stderr, "[3ds] ETC1 pack from another version: made again\n");
@@ -3047,7 +3054,7 @@ static void map_reader_join(void* p) { LightEvent_Wait(&static_cast<MapWorker*>(
 static void startup_map_pass(char* logBuf, size_t logBufSize) {
 	if (FILE* f = fopen("sdmc:/sms/maps/" MAPPREP_PACK_NAME, "rb")) {
 		MapprepPackHeader hd;
-		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "MAPP", 4) == 0 && hd.version == MAPPREP_PACK_VERSION;
+		const bool ok = fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "MAPP", MAPPREP_PACK_VERSION);
 		fclose(f);
 		if (ok) return;
 		fprintf(stderr, "[3ds] mapprep: map pack from another version: made again\n");
@@ -3120,6 +3127,73 @@ static void startup_map_pass(char* logBuf, size_t logBufSize) {
 	flush_log();
 }
 
+// The disc's vertex geometry (platform/3ds/vertprep): the GameCube display lists decoded once into the
+// packed PICA layout the game draws from, saved as sms/verts.pak, so the game loads a stage's geometry
+// at the stage change instead of decoding it every session (gx3ds_vertpak.cpp serves it when autorun
+// vertpak = on). Made the first time the game starts without the pack, or with one of another version,
+// like the texture and map packs. A third pass, after the maps, so the map step's big buffers are freed.
+static PrintConsole* s_vertScreen;
+static void vertprep_progress(void* arg, uint32_t done, uint32_t total) {
+	(void)arg;
+	if (s_vertScreen) {
+		consoleSelect(s_vertScreen);
+		if (done % 8 == 0 || done == total) printf(".");  // a growing line: the pass is alive (single core)
+	}
+	startup_present();
+}
+static void startup_vertex_pass(char* logBuf, size_t logBufSize) {
+	char v[8];
+	// Made whenever it is missing or a version mismatch (or forced for testing), like the texture and map
+	// packs -- not gated on a setting. (vertprep_force = on remakes it even when present and current.)
+	const bool force = setting_value(SMS_DIR "/autorun.txt", "vertprep_force", v, sizeof v) && strcmp(v, "on") == 0;
+	if (FILE* f = force ? nullptr : fopen(SMS_DIR "/verts.pak", "rb")) {
+		char magic[4] = {0};
+		uint32_t version = 0;
+		const bool ok = fread(magic, 1, 4, f) == 4 && fread(&version, 4, 1, f) == 1 &&
+		                pack::headerOk(magic, version, vertprep::kMagic, vertprep::kVersion);
+		fclose(f);
+		if (ok) return;
+		fprintf(stderr, "[3ds] vertprep: vertex pack from another version: made again\n");
+	}
+	StartupScreens& sc = startup_screens(logBuf, logBufSize);
+	printf("\n  SMS-3DS: one-time vertex preparation\n\n"
+	       "  The stages' geometry is being decoded from\n"
+	       "  your disc image into the form the 3DS draws\n"
+	       "  and saved on the SD card (sms/verts.pak).\n\n"
+	       "  This only happens once: you won't see this\n"
+	       "  screen again. The game starts by itself\n"
+	       "  when it's done.\n\n"
+	       "  Please don't turn off the console, press\n"
+	       "  HOME or take out the SD card until then.\n");
+	consoleSelect(&sc.bottom);
+	printf("\n\n  Reading the disc image");
+	startup_present();
+	s_vertScreen = &sc.bottom;
+	s_startupT0 = osGetTime();
+	fprintf(stderr, "[3ds] first run: making the vertex pack from " DISC_PATH "\n");
+	flush_log();
+	vertprep::VertprepStats st{};
+	const char* fail = vertprep::run(DISC_PATH, SMS_DIR, &st, vertprep_progress, nullptr);
+	s_vertScreen = nullptr;
+	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
+	fprintf(stderr, "[3ds] first run: %s: %llu models, %u lists, %u poisoned, %u groups, %u KB, in %u s\n",
+	        fail ? fail : "vertex pack made", (unsigned long long)st.models, st.lists, st.poisoned, st.groups,
+	        unsigned(st.bytesWritten >> 10), secs);
+	flush_log();
+	if (fail) {
+		consoleSelect(&sc.bottom);
+		consoleClear();
+		printf("\n  The vertex geometry could not be prepared:\n  %s.\n\n"
+		       "  The game starts anyway; it decodes its\n  geometry as before.\n"
+		       "  It tries again next time.\n\n  Press A to continue.\n", fail);
+		while (aptMainLoop()) {
+			hidScanInput();
+			if (hidKeysDown() & KEY_A) break;
+			startup_present();
+		}
+	}
+}
+
 // The disc image: there, and this game (its first 6 bytes, the game ID).
 static void startup_check_disc() {
 	FILE* f = fopen(DISC_PATH, "rb");
@@ -3159,6 +3233,7 @@ int main()
 	startup_markers();
 	startup_water();
 	startup_map_pass(logBuf, sizeof logBuf);
+	startup_vertex_pass(logBuf, sizeof logBuf);
 	startup_screens_done(logBuf, sizeof logBuf);
 	{  // the stage's map under the bottom screen's HUD (mapview_3ds.cpp); autorun map_view = off: none, the
 	   // HUD redrawn only where it changes, for timing what the map's full redraw costs
@@ -3391,6 +3466,19 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "vertex_vram_check", v, sizeof v) && !strcmp(v, "on")) {
 			pica_set_vertex_vram_check(1);
 			fprintf(stderr, "[3ds] VRAM copies of resident vertices checked against their pages (vertex_vram_check)\n");
+		}
+	}
+	// autorun.txt vertpak = on: serve a recorded list's runs from the offline vertex pack (verts.pak),
+	// skipping its decode; vertpak_check = on: decode as usual AND compare against the pack ([vertpak]).
+	{
+		char v[8];
+		if (setting_value(SMS_DIR "/autorun.txt", "vertpak", v, sizeof v) && !strcmp(v, "on")) {
+			GXPC_SetVertPak(1);
+			fprintf(stderr, "[3ds] recorded display lists served from verts.pak (vertpak)\n");
+		}
+		if (setting_value(SMS_DIR "/autorun.txt", "vertpak_check", v, sizeof v) && !strcmp(v, "on")) {
+			GXPC_SetVertPakCheck(1);
+			fprintf(stderr, "[3ds] recorded display lists checked against verts.pak (vertpak_check)\n");
 		}
 	}
 	// Holding ZR at launch (or autorun.txt vram_check = on) checks VRAM texture copies against their

@@ -36,6 +36,7 @@
 #include <sys/stat.h>  // mkdir (etc1_textures' SD card cache)
 #include "../texprep/texconv.h"
 #include "../texprep/texprep.h"  // etc1_textures: the encodes' names, and the encoder
+#include "../pack/pak.h"         // pack::headerOk
 
 namespace gx {
 
@@ -429,6 +430,7 @@ extern "C" __attribute__((weak)) int SMS3DS_MemReserveSpent(void);  // main.cpp:
 extern "C" __attribute__((weak)) void SMS3DS_MemReserveRestore(void);
 extern "C" uint32_t GXPC_DlEntryCount(void);
 extern "C" int GXPC_DlCacheClearNow(void);  // gx_fifo.cpp (sms-port patch 0052)
+extern "C" void GXPC_VertPakDropCache(void);  // gx3ds_vertpak.cpp: free the prefetched vertex-pack blobs
 extern "C" uint32_t GXPC_DlFail[7];  // patch 0009: why cached lists could not be reused
 static uint32_t s_perfDlFail0[7];
 extern "C" uint32_t GXPC_CmdCount[7];  // patch 0010: commands parsed, by kind
@@ -1469,7 +1471,7 @@ static void etcPackOpenLocked() {
 	// themselves the same; about 4-6 ms a read and 2.5-2.8 MB/s either way).
 	setvbuf(f, nullptr, _IONBF, 0);
 	TexprepPackHeader hd;
-	if (fread(&hd, sizeof hd, 1, f) == 1 && memcmp(hd.magic, "ETCP", 4) == 0 && hd.version == TEXPREP_PACK_VERSION &&
+	if (fread(&hd, sizeof hd, 1, f) == 1 && pack::headerOk(hd.magic, hd.version, "ETCP", TEXPREP_PACK_VERSION) &&
 	    hd.count < 65536 && fseek(f, long(hd.indexOffset), SEEK_SET) == 0) {
 		s_etcPackIndex.resize(hd.count);
 		s_slots.assign(size_t(hd.count) + 1, SlotRef{});  // (#291)
@@ -11937,6 +11939,7 @@ void executeCopy(uint32_t ctrl) {
 				s_newStage.store(false);
 				if (newStage) s_stageFrame.store(s_gFrames, std::memory_order_release);
 				s_aresetDue = fresh = true;
+				GXPC_VertPakDropCache();  // free the prefetched pack blobs too (not reclaimed otherwise)
 				// The batch's own buffers too, when a big batch grew them (#222); small ones are kept.
 				size_t batchKb = s_vdata.releaseHeap();
 				if (!batchHasVertices() && s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
@@ -12046,6 +12049,7 @@ void stageClear() {
 	flushBatch();
 	const uint32_t n = GXPC_DlEntryCount(), kb = uint32_t(GXPC_DlCacheBytes() >> 10);
 	const bool dl = GXPC_DlCacheClearNow();
+	GXPC_VertPakDropCache();  // the stage left behind's prefetched pack blobs are done with
 	size_t batchKb = s_vdata.releaseHeap();
 	if (s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
 		batchKb += s_idx.capacity() * sizeof(uint32_t);
