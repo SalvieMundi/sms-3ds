@@ -1435,6 +1435,7 @@ static bool s_arenaStrip = true;  // settings.txt arena_strip (#278, not in sett
 extern "C" int SMS3DS_ArenaStripOn(void) { return s_arenaStrip; }
 extern "C" int GX3DS_PackSettingsMatch(void);
 extern "C" void GX3DS_SetTevCompiler(int on);  // gx3ds_backend.cpp: settings.txt tev_compiler
+extern "C" void GX3DS_SetMatDump(int on);      // gx3ds_backend.cpp: autorun matdump (material-pack P0 measurement)
 // gx3ds_backend.cpp: settings.txt indirect_shadow_mario, indirect_heat_haze, indirect_water,
 // indirect_water_piece, indirect_water_vertices
 extern "C" void GX3DS_SetIndirect(int shadowMario, int heatHaze, int water);
@@ -1618,7 +1619,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages", "material_compiled", "direct_j3d_buffers",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped", "matdump",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "touch_screen", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -2254,6 +2255,13 @@ static void* game_thread(void*)
 			GX3DS_SetTevCompiler(tevc);
 			fprintf(stderr, "[3ds] materials the translation gets wrong: %s (tev_compiler)\n",
 			        tevc ? "compiled through their algebra" : "drawn as translated");
+		}
+		// matdump = on (material-pack P0): measure the distinct-material count and what drives the TEV
+		// cache key's multiplicity (combiner / colour animation / scissor). A measurement build only.
+		{
+			const bool md = setting_value(kAutoPath, "matdump", v, sizeof v) && strcmp(v, "on") == 0;
+			GX3DS_SetMatDump(md);
+			if (md) fprintf(stderr, "[3ds] TEV material dump on (matdump)\n");
 		}
 		// Indirect texturing by kind (on by default), and the water's split.
 		{

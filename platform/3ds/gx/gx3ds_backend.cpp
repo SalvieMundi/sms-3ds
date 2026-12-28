@@ -28,6 +28,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <memory>
 #include <condition_variable>
@@ -100,6 +101,21 @@ static size_t pfHeldLocked();
 static uint64_t s_plainTicks;
 static bool s_tevSymOn = true;  // settings.txt tev_compiler (tevSymImprove)
 extern "C" void GX3DS_SetTevCompiler(int on) { s_tevSymOn = on != 0; }
+// matdump (P0 of the material pack): on a TEV cache miss, measure how many distinct materials there
+// are and what drives the key's multiplicity -- the combiner alone, or draw-dynamic bits (scissor).
+// Off by default; a measurement build only (see tevCacheKey's withScissor and the miss path).
+static bool s_matDump;
+extern "C" void GX3DS_SetMatDump(int on) { s_matDump = on != 0; }
+// matdump (P0) accumulation: distinct keys seen on TEV cache misses, by how much of the key they use.
+// full = the real tevKey; noScissor = the key with the scissor words zeroed; struct = the combiner
+// structure alone (stage envs + konst/order selection + the structural PICA bits), with the colour
+// registers, konst colours and scissor all left out. Their sizes decompose the multiplicity:
+//   struct               = distinct combiner programs (what a structure-keyed pack would hold)
+//   noScissor - struct   = colour-animation multiplicity (BRK/konst animation)
+//   full - noScissor     = scissor (draw-position) multiplicity
+static std::unordered_set<uint64_t> s_mdFull, s_mdNoScissor, s_mdStruct;
+static uint64_t s_mdMisses, s_mdScissorOnly;
+static uint32_t s_mdRawDumped;
 static uint64_t s_arenaDrawVerts, s_arenaUploadBytes; // resident vertices drawn, stored (display-list arena)
 // [perf]: the TEV cache's hits, misses and clears, and drawTriangles' TEV time by part: the
 // registers read (readTev), the state, key and lookup, the translation (misses), the rest.
@@ -664,6 +680,16 @@ static void perfFrameEnd() {
 		h0 = s_tevHits;
 		m0 = s_tevMisses;
 		c0 = s_tevClears;
+		if (s_matDump) {
+			static uint64_t md0;
+			fprintf(stderr,
+			        "[matdump]   %llu combiner programs, %llu with colour variants, %llu with +scissor variants | "
+			        "%.0f misses/frame | %llu scissor-only misses (per %.0f frames: %llu misses)\n",
+			        (unsigned long long)s_mdStruct.size(), (unsigned long long)s_mdNoScissor.size(),
+			        (unsigned long long)s_mdFull.size(), double(s_mdMisses - md0) / frames,
+			        (unsigned long long)s_mdScissorOnly, frames, (unsigned long long)(s_mdMisses - md0));
+			md0 = s_mdMisses;
+		}
 	}
 	char fb[512];
 	int at = 0;
@@ -6258,7 +6284,8 @@ static void perfHostMemory() {
 static const size_t kTevCacheMax = 1024;
 
 
-static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug, PicaTex* const ptex[kMaxPairs]) {
+static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug, PicaTex* const ptex[kMaxPairs],
+                            bool withScissor = true) {
 	// The TEV registers (BP 0xC0-0xE7: colour and alpha stages, then the TEV registers), konst
 	// selections, orders and konst colours, hashed as blocks with the 32-bit hash; then the few
 	// registers the draw's PICA state is worked out from (currentPicaState, alphaTest), raw, so a hit
@@ -6274,7 +6301,8 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	uint32_t rowBits;
 	memcpy(&rowBits, &rows, 4);
 	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
-	                      rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
+	                      withScissor ? rs.bp[BP_SCISSOR_TL] : 0, withScissor ? rs.bp[BP_SCISSOR_BR] : 0,
+	                      rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
 	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
 	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
 	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24,
@@ -6283,6 +6311,43 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
 		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
 	return h;
+}
+
+// The combiner structure alone: stage envs (the 32 colour/alpha env words, NOT the 8 TEV register
+// colours that follow), konst selection and order, and the structural PICA bits -- no colour
+// registers, no konst colours (rs.kreg), no scissor. Distinct values count true combiner programs.
+static uint64_t tevStructKey() {
+	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 32 * sizeof rs.bp[0]);
+	h = hashBytes(&rs.bp[BP_TEV_KSEL], 8 * sizeof rs.bp[0], h);
+	h = hashBytes(&rs.bp[BP_TREF], 8 * sizeof rs.bp[0], h);
+	const uint32_t sm[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
+	                       rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1],
+	                       rs.xfReg[XFR_ALPHA0CTRL], rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0],
+	                       rs.xfReg[XFR_MAT0 + 1], r_fmt, rs.bp[BP_3DS_STENCIL]};
+	return hashBytes(sm, sizeof sm, h);
+}
+
+// matdump: record one TEV cache miss and, capped, a line of ground truth for matprep to reproduce.
+static void matDumpMiss(uint64_t full, const bool pwhite[kMaxPairs], int nPairs, bool debug,
+                        PicaTex* const ptex[kMaxPairs], const TevSetup& tev, const PicaState& st, bool translated) {
+	s_mdMisses++;
+	const uint64_t noScissor = tevCacheKey(pwhite, nPairs, debug, ptex, /*withScissor=*/false);
+	const uint64_t structKey = tevStructKey();
+	const bool newFull = s_mdFull.insert(full).second;
+	const bool newNoScissor = s_mdNoScissor.insert(noScissor).second;
+	const bool newStruct = s_mdStruct.insert(structKey).second;
+	if (newFull && !newNoScissor) s_mdScissorOnly++;  // same combiner+colours, only the scissor differs
+	if (newStruct && s_mdRawDumped < 400) {  // ground truth for matprep (P1): one line per combiner program
+		s_mdRawDumped++;
+		fprintf(stderr,
+		        "[matdump] struct %016llx full %016llx nostiss %016llx | stages %u pairs %d units %d xlat %d | "
+		        "env0 %06x/%06x ksel0 %08x tref0 %08x scis %08x/%08x gen %08x alpha %06x\n",
+		        (unsigned long long)structKey, (unsigned long long)full, (unsigned long long)noScissor, tev.numStages,
+		        nPairs, tev.nUnits, translated ? 1 : 0, tev.colorEnv[0], tev.alphaEnv[0],
+		        rs.bp[BP_TEV_KSEL], rs.bp[BP_TREF], rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_GENMODE],
+		        rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF);
+	}
+	(void)st;
 }
 
 // ---- GPU vertex transform ---------------------------------------------------------------------
@@ -8938,6 +9003,7 @@ static void drawTriangles() {
 			e.st = st;
 			e.translated = translated;
 			e.dumpId = 0;
+			if (s_matDump) matDumpMiss(tevKey, pwhite, tev.nPairs, debug, ptex, tev, st, translated);
 		}
 		if (mc && !matHit) {  // (compiled materials: kept, or in check mode compared)
 			const TevCacheEntry* now = s_lastTevEntry;
