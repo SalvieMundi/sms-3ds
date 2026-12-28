@@ -191,6 +191,20 @@ extern "C" const uint8_t* GXPC_VertPakServe(uint64_t key, uint32_t* len) {
 	return it->second.data();
 }
 
+// Drop every prefetched blob (called at each stage change, and by the out-of-heap handler freeing room).
+// A blob is only needed from its archive's load until its lists record; the next stage prefetches its own
+// group, so without this the blobs accumulate across stages (a 9-stage tour reached 17 MB and ran the game
+// arena out of memory at Pianta) and survive memory pressure (the OOM recovery empties the other caches but
+// not this one). The running served/fell-back totals and peak are kept.
+extern "C" void GXPC_VertPakDropCache(void) {
+	if (s_cache.blob.empty()) return;
+	const size_t kb = s_cache.bytes >> 10;
+	s_cache.blob.clear();
+	std::vector<uint64_t>().swap(s_cache.order);
+	s_cache.bytes = 0;
+	fprintf(stderr, "[vertpak] cache dropped (%zu KB freed)\n", kb);
+}
+
 // Lists actually served from the pack (decode skipped) and lists that fell back to a full decode (not
 // cached, or the blob could not be used). The GX thread reports each outcome; logged now and then so the
 // share of records the pack removed is visible without the byte check running.

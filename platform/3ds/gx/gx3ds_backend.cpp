@@ -430,6 +430,7 @@ extern "C" __attribute__((weak)) int SMS3DS_MemReserveSpent(void);  // main.cpp:
 extern "C" __attribute__((weak)) void SMS3DS_MemReserveRestore(void);
 extern "C" uint32_t GXPC_DlEntryCount(void);
 extern "C" int GXPC_DlCacheClearNow(void);  // gx_fifo.cpp (sms-port patch 0052)
+extern "C" void GXPC_VertPakDropCache(void);  // gx3ds_vertpak.cpp: free the prefetched vertex-pack blobs
 extern "C" uint32_t GXPC_DlFail[7];  // patch 0009: why cached lists could not be reused
 static uint32_t s_perfDlFail0[7];
 extern "C" uint32_t GXPC_CmdCount[7];  // patch 0010: commands parsed, by kind
@@ -11938,6 +11939,7 @@ void executeCopy(uint32_t ctrl) {
 				s_newStage.store(false);
 				if (newStage) s_stageFrame.store(s_gFrames, std::memory_order_release);
 				s_aresetDue = fresh = true;
+				GXPC_VertPakDropCache();  // free the prefetched pack blobs too (not reclaimed otherwise)
 				// The batch's own buffers too, when a big batch grew them (#222); small ones are kept.
 				size_t batchKb = s_vdata.releaseHeap();
 				if (!batchHasVertices() && s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
@@ -12047,6 +12049,7 @@ void stageClear() {
 	flushBatch();
 	const uint32_t n = GXPC_DlEntryCount(), kb = uint32_t(GXPC_DlCacheBytes() >> 10);
 	const bool dl = GXPC_DlCacheClearNow();
+	GXPC_VertPakDropCache();  // the stage left behind's prefetched pack blobs are done with
 	size_t batchKb = s_vdata.releaseHeap();
 	if (s_idx.capacity() * sizeof(uint32_t) > (256u << 10)) {
 		batchKb += s_idx.capacity() * sizeof(uint32_t);
