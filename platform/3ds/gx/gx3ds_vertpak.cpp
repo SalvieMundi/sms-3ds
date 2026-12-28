@@ -191,6 +191,19 @@ extern "C" const uint8_t* GXPC_VertPakServe(uint64_t key, uint32_t* len) {
 	return it->second.data();
 }
 
+// Free a blob once it has been served (its runs copied into the display-list cache). The texture read-ahead
+// instead keeps a taken texture -- the same one is often uploaded again -- and frees it only under memory
+// pressure; a display list is different: it records once per stage visit, and a re-record whose arrays
+// changed gets a new key, so a served blob is dead. Erasing it here holds the cache to the not-yet-recorded
+// working set (rather than a whole stage's geometry duplicated beside the decoded copy in the DL cache).
+// The stale key left in the FIFO order list is harmless (eviction skips keys no longer present).
+extern "C" void GXPC_VertPakConsume(uint64_t key) {
+	auto it = s_cache.blob.find(key);
+	if (it == s_cache.blob.end()) return;
+	s_cache.bytes -= it->second.size();
+	s_cache.blob.erase(it);
+}
+
 // Drop every prefetched blob (called at each stage change, and by the out-of-heap handler freeing room).
 // A blob is only needed from its archive's load until its lists record; the next stage prefetches its own
 // group, so without this the blobs accumulate across stages (a 9-stage tour reached 17 MB and ran the game
