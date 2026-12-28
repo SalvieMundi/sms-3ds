@@ -67,7 +67,24 @@ struct List {
 
 // Reads the disc image `iso`, decodes every J3D model's lists, and writes verts.pak into `outDir`.
 // Returns false (and leaves no pack) on a read/parse/write failure. `log` (optional) receives one-line
-// progress. Deterministic: the pack's bytes depend only on the disc.
+// progress. Deterministic: the pack's bytes depend only on the disc. (Thin wrapper over run().)
 bool generate(const char* iso, const char* outDir, FILE* log);
+
+// What the make produced, for the first-run pass's log line.
+struct VertprepStats {
+	uint64_t models = 0;        // J3D models seen
+	uint32_t lists = 0;         // lists indexed (the game serves these)
+	uint32_t poisoned = 0;      // keys dropped for conflicting geometry (left as orphans; the game decodes them)
+	uint32_t groups = 0;        // disc-file groups
+	uint32_t bytesWritten = 0;  // verts.pak size
+};
+// Progress: called once per disc file as the walk advances (done of total).
+typedef void (*VertprepProgress)(void* arg, uint32_t done, uint32_t total);
+
+// The console's first-run entry (and the tools'): makes verts.pak in `outDir`, streaming each list's
+// blob as it is decoded, so the whole pack need not fit in RAM. Returns nullptr on success, else a short
+// error string (no pack is left). `st`/`progress` are optional. Memory is flat and small: only the index
+// (a key, offset, length and 16-byte signature each) and the per-file key sets are held.
+const char* run(const char* iso, const char* outDir, VertprepStats* st, VertprepProgress progress, void* progressArg);
 
 }  // namespace vertprep

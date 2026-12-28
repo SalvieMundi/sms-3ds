@@ -18,8 +18,12 @@
 #include "../pack/disc.h"
 #include "gx_vertdec.h"  // gx::VtxDecState, buildLayout/buildSetup/runOps, vtxFmtLayout
 
-// gx_vertdec calls gx::fatal when a vertex format is inconsistent. In the game that aborts; here it
-// throws so one unreadable shape is skipped instead of failing the whole pack.
+// gx_vertdec calls gx::fatal when a vertex format is inconsistent. In the game (the console's first-run
+// pass, __3DS__) that is gx_fifo.cpp's fatal, which aborts; the player's own working disc never trips it.
+// In the PC/Linux tools this throws instead, so one unreadable shape is skipped rather than failing the
+// whole pack. The try/catch in decodeModel below is paired with it and likewise PC-only -- the game is
+// built -fno-exceptions.
+#ifndef __3DS__
 namespace gx {
 [[noreturn]] void fatal(const char* fmt, ...) {
 	char buf[256];
@@ -30,6 +34,7 @@ namespace gx {
 	throw std::runtime_error(buf);
 }
 }  // namespace gx
+#endif
 
 namespace vertprep {
 namespace {
@@ -247,6 +252,8 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 	gx::DecSetup S;
 	int builtVat = -1;
 	std::vector<uint8_t> out;
+	std::vector<uint32_t> tmp;  // a primitive's indices; on the heap (a count is a uint16, so up to 3*0x10000
+	                            // entries -- 768 KB, far past the console first-run's main-thread stack)
 	// The index range each CP array slot is read over, accumulated across the list's primitives (as the
 	// recorder tracks s_dlLo/s_dlHi/s_dlElem), for the array-hash half of the key.
 	uint32_t aLo[16], aHi[16], aElem[16];
@@ -300,9 +307,9 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 		Run& r = list.runs.back();
 		const uint32_t base = r.nverts;
 		r.verts.insert(r.verts.end(), out.begin(), out.end());
-		uint32_t tmp[3 * 0x10000];  // a primitive's count is a uint16; at most 3 indices per vertex
-		const uint32_t k = primitiveIndices(op, count, base, tmp);
-		r.idx.insert(r.idx.end(), tmp, tmp + k);
+		if (tmp.size() < size_t(count) * 3) tmp.resize(size_t(count) * 3);  // at most 3 indices per vertex
+		const uint32_t k = primitiveIndices(op, count, base, tmp.data());
+		r.idx.insert(r.idx.end(), tmp.data(), tmp.data() + k);
 		r.nverts += count;
 	}
 	for (Run& r : list.runs) runBox(r);
@@ -336,9 +343,85 @@ bool decodeList(const gx::VtxDecState& st, const uint8_t* dl, uint32_t len, List
 
 // Decodes every shape of one J3D model (its sections already found) into `out`, keyed by each packet's
 // display-list bytes-hash. Skips a shape whose vertex format gx_vertdec rejects.
-void decodeModel(const uint8_t* vtx, const uint8_t* shp, std::map<uint64_t, List>& out,
-                 std::set<uint64_t>& poisoned, std::vector<uint64_t>& order, std::set<uint64_t>& fileKeys,
-                 FILE* log) {
+// A list's 128-bit content signature, over its serialised blob: two lists with the same hash-key but
+// different geometry (a residual collision) are told apart by it without holding both blobs in memory.
+struct Sig {
+	uint64_t a, b;
+	bool operator!=(const Sig& o) const { return a != o.a || b != o.b; }
+};
+void hashBlob(const uint8_t* p, size_t n, Sig& s) {
+	uint64_t a = 1469598103934665603ULL, b = 14695981039346656037ULL;  // two FNV-1a lanes, one rotated
+	for (size_t i = 0; i < n; i++) {
+		a = (a ^ p[i]) * 1099511628211ULL;
+		b = ((b ^ p[i]) * 1099511628211ULL);
+		b = (b << 13) | (b >> 51);
+	}
+	s.a = a;
+	s.b = b;
+}
+
+void putU32(std::vector<uint8_t>& v, uint32_t x) {
+	v.insert(v.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 4);
+}
+
+// Serialise one list's runs into `out`, byte for byte as the pack stores a blob (see vertprep.h).
+void serializeBlob(const List& L, std::vector<uint8_t>& out) {
+	out.clear();
+	putU32(out, uint32_t(L.runs.size()));
+	for (const Run& r : L.runs) {
+		const uint8_t hdr8[4] = {r.cls, uint8_t(r.hasBox ? 1 : 0), 0, 0};
+		out.insert(out.end(), hdr8, hdr8 + 4);
+		putU32(out, r.fmt);
+		putU32(out, r.stride);
+		putU32(out, r.nverts);
+		putU32(out, uint32_t(r.idx.size()));
+		const uint8_t* bx = reinterpret_cast<const uint8_t*>(r.box);
+		out.insert(out.end(), bx, bx + sizeof r.box);
+		out.insert(out.end(), r.verts.begin(), r.verts.end());
+		const uint8_t* ix = reinterpret_cast<const uint8_t*>(r.idx.data());
+		out.insert(out.end(), ix, ix + r.idx.size() * sizeof(uint32_t));
+	}
+}
+
+// The disc walk streams each decoded list straight into the pack, holding only this bookkeeping -- the
+// whole pack need not fit in RAM (the console's first-run heap cannot hold it). `where` is the per-key
+// offset/length and signature (key-sorted, so it is the pack's sorted index); `poisoned` the keys that
+// saw conflicting geometry; `fileKeys` the current disc file's keys (for its group).
+struct StreamCtx {
+	pack::Writer* w = nullptr;
+	struct Rec {
+		uint32_t off, len;
+		Sig sig;
+	};
+	std::map<uint64_t, Rec> where;
+	std::set<uint64_t> poisoned;
+	std::set<uint64_t>* fileKeys = nullptr;
+	uint64_t models = 0;
+	std::vector<uint8_t> blob;  // reused: one list serialised, hashed, then written
+	FILE* log = nullptr;
+};
+
+// Stream one decoded list: on the first sighting of its key, write the blob and record its offset; on a
+// later sighting, compare signatures -- a mismatch poisons the key. The first blob is already written by
+// then, so a poisoned key leaves an unreferenced orphan in the pack (the index omits it, the game decodes
+// that one list itself). Blobs stay in first-seen order, so one disc file's lists are contiguous.
+void emit(StreamCtx& c, const List& list) {
+	const uint64_t key = list.key;
+	serializeBlob(list, c.blob);
+	Sig sig;
+	hashBlob(c.blob.data(), c.blob.size(), sig);
+	if (c.fileKeys) c.fileKeys->insert(key);  // every file that reads this list (shared lists span groups)
+	auto it = c.where.find(key);
+	if (it == c.where.end()) {
+		const uint32_t off = c.w->tell();
+		c.w->write(c.blob.data(), c.blob.size());
+		c.where.emplace(key, StreamCtx::Rec{off, uint32_t(c.blob.size()), sig});
+	} else if (it->second.sig != sig) {
+		c.poisoned.insert(key);
+	}
+}
+
+void decodeModel(const uint8_t* vtx, const uint8_t* shp, StreamCtx& c) {
 	Arrays A;
 	readVtx1(vtx, A);
 	if (!A.present[9]) return;  // no positions: nothing to draw
@@ -365,31 +448,18 @@ void decodeModel(const uint8_t* vtx, const uint8_t* shp, std::map<uint64_t, List
 			List list;
 			list.key = 0;
 			bool ok = true;
+#ifdef __3DS__
+			ok = decodeList(st, dl, dlLen, list, A.swapW);  // gx::fatal aborts; the player's disc is known-good
+#else
 			try {
 				ok = decodeList(st, dl, dlLen, list, A.swapW);
 			} catch (const std::exception& ex) {
-				if (log) fprintf(log, "  shape %u packet %u: %s\n", s, p, ex.what());
+				if (c.log) fprintf(c.log, "  shape %u packet %u: %s\n", s, p, ex.what());
 				ok = false;
 			}
+#endif
 			if (!ok || list.runs.empty()) continue;
-			const uint64_t key = list.key;
-			fileKeys.insert(key);  // this disc file reads this list (shared lists land in several groups)
-
-			auto it = out.find(key);
-			if (it == out.end()) {
-				order.push_back(key);  // blobs are written in first-seen order so a disc file's are contiguous
-				out.emplace(key, std::move(list));
-			} else {
-				// Same key already packed. Usually identical geometry (the same model reused across
-				// archives); a residual collision (same bytes-hash and array ranges but a different decode,
-				// e.g. a differing vertex descriptor) would serve the wrong geometry, so the key is poisoned
-				// and dropped -- the game decodes those few lists itself.
-				const List& had = it->second;
-				bool same = had.runs.size() == list.runs.size();
-				for (size_t i = 0; same && i < had.runs.size(); i++)
-					same = had.runs[i].verts == list.runs[i].verts && had.runs[i].idx == list.runs[i].idx;
-				if (!same) poisoned.insert(key);
-			}
+			emit(c, list);
 		}
 	}
 }
@@ -409,115 +479,115 @@ void j3dVtxShp(const uint8_t* buf, size_t n, const uint8_t*& vtx, const uint8_t*
 	shp = s;
 }
 
-void tryModel(const uint8_t* buf, size_t n, std::map<uint64_t, List>& out, std::set<uint64_t>& poisoned,
-              std::vector<uint64_t>& order, std::set<uint64_t>& fileKeys, FILE* log, uint64_t& models) {
+void tryModel(const uint8_t* buf, size_t n, StreamCtx& c) {
 	const uint8_t *vtx = nullptr, *shp = nullptr;
 	j3dVtxShp(buf, n, vtx, shp);
 	if (!vtx || !shp) return;
-	models++;
-	decodeModel(vtx, shp, out, poisoned, order, fileKeys, log);
+	c.models++;
+	decodeModel(vtx, shp, c);
 }
 
 }  // namespace
 
-bool generate(const char* iso, const char* outDir, FILE* log) {
+// Makes verts.pak in `outDir`, streaming each list's blob as it is decoded. Returns nullptr on success,
+// else a short error string (and leaves no pack). generate() and run() are thin wrappers; `log` (PC
+// tools) receives verbose per-shape notes, `st`/`progress` (console first-run) the tallies and the
+// disc-file progress.
+const char* runCore(const char* iso, const char* outDir, FILE* log, VertprepStats* st,
+                    VertprepProgress progress, void* progressArg) {
 	FILE* f = fopen(iso, "rb");
-	if (!f) {
-		if (log) fprintf(log, "vertprep: cannot open %s\n", iso);
-		return false;
-	}
+	if (!f) return "cannot open the disc image";
 	std::vector<pack::DiscFile> files;
 	if (!pack::discFiles(f, files)) {
-		if (log) fprintf(log, "vertprep: %s is not a readable disc image\n", iso);
 		fclose(f);
-		return false;
+		return "the disc image is not readable";
 	}
 
-	std::map<uint64_t, List> lists;  // ordered by key: the pack's index is sorted, deterministically
-	std::set<uint64_t> poisoned;     // keys that saw conflicting geometry: dropped, decoded at run time
-	std::vector<uint64_t> order;     // keys in first-seen order: blobs are written so a disc file's are contiguous
-	std::vector<std::pair<uint64_t, std::set<uint64_t>>> groups;  // (fileNameHash, keys) one per disc file with lists
-	uint64_t models = 0;
-	std::vector<uint8_t> raw, dec;
-	for (const pack::DiscFile& df : files) {
-		raw.resize(df.size);
-		if (!pack::readAt(f, df.off, raw.data(), df.size)) continue;
-		if (!pack::yaz0OrCopy(raw, dec)) continue;
-
-		std::set<uint64_t> fileKeys;
-		pack::Rarc ar;
-		if (ar.open(dec.data(), dec.size())) {  // an archive: every J3D file inside it
-			for (uint32_t i = 0; i < ar.numEnt; i++) {
-				pack::Rarc::Entry en;
-				if (!ar.entry(i, en) || en.isDir() || en.size < 0x20) continue;
-				if (size_t(en.start) + en.size > dec.size() - ar.dataOff) continue;
-				tryModel(ar.fileData(en), en.size, lists, poisoned, order, fileKeys, log, models);
-			}
-		} else {  // a bare model file
-			tryModel(dec.data(), dec.size(), lists, poisoned, order, fileKeys, log, models);
-		}
-		if (!fileKeys.empty()) groups.push_back({pack::fileNameHash(df.path.c_str()), std::move(fileKeys)});
-	}
-	fclose(f);
-
-	for (uint64_t k : poisoned) lists.erase(k);  // conflicting geometry: leave these to run-time decode
-
-	// Write verts.pak: header, blobs (disc-file discovery order), the key-sorted index, then the groups.
 	pack::Writer w;
 	if (!w.open(outDir, "verts.pak", 1 << 20)) {
-		if (log) fprintf(log, "vertprep: cannot write verts.pak in %s\n", outDir);
-		return false;
+		fclose(f);
+		return "cannot write verts.pak";
 	}
 	auto put32 = [&](uint32_t v) { w.write(&v, 4); };
 	auto put64 = [&](uint64_t v) { w.write(&v, 8); };
 
+	// Header: count and the two offsets are filled in at the end (seekStart).
 	w.write(kMagic, 4);
 	put32(kVersion);
-	put32(uint32_t(lists.size()));
-	const uint32_t offFields = w.tell();
-	put32(0);  // indexOff, filled at the end
-	put32(0);  // groupsOff, filled at the end
+	put32(0);  // count
+	put32(0);  // indexOff
+	put32(0);  // groupsOff
 
-	// Blobs in first-seen order, so each disc file's lists sit in one contiguous range (shared lists,
-	// seen earlier, read through the small gaps). Record each key's offset for the sorted index.
-	std::map<uint64_t, Index> where;
-	for (uint64_t key : order) {
-		auto it = lists.find(key);
-		if (it == lists.end()) continue;  // poisoned: dropped
-		const List& L = it->second;
-		Index ix{key, w.tell(), 0};
-		put32(uint32_t(L.runs.size()));
-		for (const Run& r : L.runs) {
-			const uint8_t hdr8[4] = {r.cls, uint8_t(r.hasBox ? 1 : 0), 0, 0};
-			w.write(hdr8, 4);
-			put32(r.fmt);
-			put32(r.stride);
-			put32(r.nverts);
-			put32(uint32_t(r.idx.size()));
-			w.write(r.box, sizeof r.box);
-			w.write(r.verts.data(), r.verts.size());
-			w.write(r.idx.data(), r.idx.size() * sizeof(uint32_t));
+	StreamCtx c;
+	c.w = &w;
+	c.log = log;
+	std::vector<std::pair<uint64_t, std::set<uint64_t>>> groups;  // (fileNameHash, keys) one per disc file
+	std::vector<uint8_t> raw, dec;
+	const uint32_t total = uint32_t(files.size());
+	uint32_t done = 0;
+	// No model archive is anywhere near this big (the disc's largest is a few MB); the files that are --
+	// the .thp movies, 30-125 MB -- hold no models, and reading one would need far more than the console's
+	// first-run heap. Skipping them cannot change the pack. The cap sits well above every model file and
+	// below every movie.
+	constexpr uint32_t kMaxModelFile = 16u << 20;
+	for (const pack::DiscFile& df : files) {
+		if (df.size <= kMaxModelFile) {
+			raw.resize(df.size);
+			if (pack::readAt(f, df.off, raw.data(), df.size)) {
+				// A Yaz0 file is decompressed into `dec`; an uncompressed one is read straight from `raw`
+				// (no needless copy, which would double the memory the biggest files take).
+				const uint8_t* data = raw.data();
+				size_t dlen = raw.size();
+				bool ok = true;
+				if (raw.size() >= 16 && memcmp(raw.data(), "Yaz0", 4) == 0) {
+					ok = pack::yaz0(raw.data(), raw.size(), dec);
+					data = dec.data();
+					dlen = dec.size();
+				}
+				if (ok) {
+					std::set<uint64_t> fileKeys;
+					c.fileKeys = &fileKeys;
+					pack::Rarc ar;
+					if (ar.open(data, dlen)) {  // an archive: every J3D file inside it
+						for (uint32_t i = 0; i < ar.numEnt; i++) {
+							pack::Rarc::Entry en;
+							if (!ar.entry(i, en) || en.isDir() || en.size < 0x20) continue;
+							if (size_t(en.start) + en.size > dlen - ar.dataOff) continue;
+							tryModel(ar.fileData(en), en.size, c);
+						}
+					} else {  // a bare model file
+						tryModel(data, dlen, c);
+					}
+					c.fileKeys = nullptr;
+					if (!fileKeys.empty()) groups.push_back({pack::fileNameHash(df.path.c_str()), std::move(fileKeys)});
+				}
+			}
 		}
-		ix.blobLen = w.tell() - ix.blobOff;
-		where.emplace(key, ix);
+		if (progress) progress(progressArg, ++done, total);
 	}
+	fclose(f);
 
+	// Index: the surviving (non-poisoned) keys, key-sorted (c.where is a std::map). A poisoned key's blob
+	// is left in the pack as an orphan the index omits.
 	const uint32_t indexOff = w.tell();
-	for (const auto& kv : where) {  // where is key-ordered (std::map), so the index is sorted
-		put64(kv.second.key);
-		put32(kv.second.blobOff);
-		put32(kv.second.blobLen);
+	uint32_t survivors = 0;
+	for (const auto& kv : c.where) {
+		if (c.poisoned.count(kv.first)) continue;
+		put64(kv.first);
+		put32(kv.second.off);
+		put32(kv.second.len);
+		survivors++;
 	}
 
-	// Groups: per disc file, the surviving (non-poisoned) keys it reads. groupKeys is one flat array the
-	// Group entries index into. A key sits in every group whose disc file read it (shared models).
+	// Groups: per disc file, the surviving keys it reads. groupKeys is one flat array the Group entries
+	// index into. A key sits in every group whose disc file read it (shared models).
 	const uint32_t groupsOff = w.tell();
 	std::vector<Group> gs;
 	std::vector<uint64_t> groupKeys;
 	for (const auto& g : groups) {
 		Group out{g.first, uint32_t(groupKeys.size()), 0};
 		for (uint64_t k : g.second)  // g.second is a std::set: sorted, deterministic
-			if (where.count(k)) groupKeys.push_back(k), out.count++;
+			if (c.where.count(k) && !c.poisoned.count(k)) groupKeys.push_back(k), out.count++;
 		if (out.count) gs.push_back(out);
 	}
 	put32(uint32_t(gs.size()));
@@ -528,23 +598,38 @@ bool generate(const char* iso, const char* outDir, FILE* log) {
 	}
 	for (uint64_t k : groupKeys) put64(k);
 
+	const uint32_t packBytes = w.tell();
+
 	w.seekStart();
 	w.write(kMagic, 4);
 	put32(kVersion);
-	put32(uint32_t(lists.size()));
-	(void)offFields;
+	put32(survivors);
 	put32(indexOff);
 	put32(groupsOff);
 
 	const bool ok = !w.failed();
-	if (!w.finish(ok)) {
-		if (log) fprintf(log, "vertprep: writing verts.pak failed\n");
-		return false;
-	}
+	if (!w.finish(ok)) return "writing verts.pak failed";
+
 	if (log)
-		fprintf(log, "vertprep: %llu models, %zu lists, %zu poisoned, %zu disc-file groups -> verts.pak\n",
-		        (unsigned long long)models, lists.size(), poisoned.size(), gs.size());
-	return true;
+		fprintf(log, "vertprep: %llu models, %u lists, %u poisoned, %u disc-file groups -> verts.pak\n",
+		        (unsigned long long)c.models, survivors, uint32_t(c.poisoned.size()), uint32_t(gs.size()));
+	if (st) {
+		st->models = c.models;
+		st->lists = survivors;
+		st->poisoned = uint32_t(c.poisoned.size());
+		st->groups = uint32_t(gs.size());
+		st->bytesWritten = packBytes;
+	}
+	return nullptr;
+}
+
+bool generate(const char* iso, const char* outDir, FILE* log) {
+	return runCore(iso, outDir, log, nullptr, nullptr, nullptr) == nullptr;
+}
+
+const char* run(const char* iso, const char* outDir, VertprepStats* st, VertprepProgress progress,
+                void* progressArg) {
+	return runCore(iso, outDir, nullptr, st, progress, progressArg);
 }
 
 }  // namespace vertprep

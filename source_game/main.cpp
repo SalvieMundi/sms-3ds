@@ -9,6 +9,7 @@
 #include "../platform/3ds/pack/pak.h"  // pack::headerOk
 #include "../platform/3ds/mapprep/mapprep.h"
 #include "../platform/3ds/mapprep/mapgpu_3ds.h"
+#include "../platform/3ds/vertprep/vertprep.h"
 #include <malloc.h>
 #include <new>
 #include <pthread.h>
@@ -3126,6 +3127,75 @@ static void startup_map_pass(char* logBuf, size_t logBufSize) {
 	flush_log();
 }
 
+// The disc's vertex geometry (platform/3ds/vertprep): the GameCube display lists decoded once into the
+// packed PICA layout the game draws from, saved as sms/verts.pak, so the game loads a stage's geometry
+// at the stage change instead of decoding it every session (gx3ds_vertpak.cpp serves it when autorun
+// vertpak = on). Made the first time the game starts with vertpak on and no pack (or one of another
+// version). A third pass, after the maps, so the map step's big buffers are already freed.
+static PrintConsole* s_vertScreen;
+static void vertprep_progress(void* arg, uint32_t done, uint32_t total) {
+	(void)arg;
+	if (s_vertScreen) {
+		consoleSelect(s_vertScreen);
+		if (done % 8 == 0 || done == total) printf(".");  // a growing line: the pass is alive (single core)
+	}
+	startup_present();
+}
+static void startup_vertex_pass(char* logBuf, size_t logBufSize) {
+	char v[8];
+	// Only when the pack is actually used (serving on) or forced for testing: a 64 MB pack is not worth
+	// a normal first run's minutes while vertpak is off by default. (Same key/file the serving reads.)
+	const bool serve = setting_value(SMS_DIR "/autorun.txt", "vertpak", v, sizeof v) && strcmp(v, "on") == 0;
+	const bool force = setting_value(SMS_DIR "/autorun.txt", "vertprep_force", v, sizeof v) && strcmp(v, "on") == 0;
+	if (!serve && !force) return;
+	if (FILE* f = force ? nullptr : fopen(SMS_DIR "/verts.pak", "rb")) {
+		char magic[4] = {0};
+		uint32_t version = 0;
+		const bool ok = fread(magic, 1, 4, f) == 4 && fread(&version, 4, 1, f) == 1 &&
+		                pack::headerOk(magic, version, vertprep::kMagic, vertprep::kVersion);
+		fclose(f);
+		if (ok) return;
+		fprintf(stderr, "[3ds] vertprep: vertex pack from another version: made again\n");
+	}
+	StartupScreens& sc = startup_screens(logBuf, logBufSize);
+	printf("\n  SMS-3DS: one-time vertex preparation\n\n"
+	       "  The stages' geometry is being decoded from\n"
+	       "  your disc image into the form the 3DS draws\n"
+	       "  and saved on the SD card (sms/verts.pak).\n\n"
+	       "  This only happens once: you won't see this\n"
+	       "  screen again. The game starts by itself\n"
+	       "  when it's done.\n\n"
+	       "  Please don't turn off the console, press\n"
+	       "  HOME or take out the SD card until then.\n");
+	consoleSelect(&sc.bottom);
+	printf("\n\n  Reading the disc image");
+	startup_present();
+	s_vertScreen = &sc.bottom;
+	s_startupT0 = osGetTime();
+	fprintf(stderr, "[3ds] first run: making the vertex pack from " DISC_PATH "\n");
+	flush_log();
+	vertprep::VertprepStats st{};
+	const char* fail = vertprep::run(DISC_PATH, SMS_DIR, &st, vertprep_progress, nullptr);
+	s_vertScreen = nullptr;
+	const unsigned secs = unsigned((osGetTime() - s_startupT0) / 1000);
+	fprintf(stderr, "[3ds] first run: %s: %llu models, %u lists, %u poisoned, %u groups, %u KB, in %u s\n",
+	        fail ? fail : "vertex pack made", (unsigned long long)st.models, st.lists, st.poisoned, st.groups,
+	        unsigned(st.bytesWritten >> 10), secs);
+	flush_log();
+	if (fail) {
+		consoleSelect(&sc.bottom);
+		consoleClear();
+		printf("\n  The vertex geometry could not be prepared:\n  %s.\n\n"
+		       "  The game starts anyway; it decodes its\n  geometry as before.\n"
+		       "  It tries again next time.\n\n  Press A to continue.\n", fail);
+		while (aptMainLoop()) {
+			hidScanInput();
+			if (hidKeysDown() & KEY_A) break;
+			startup_present();
+		}
+	}
+}
+
 // The disc image: there, and this game (its first 6 bytes, the game ID).
 static void startup_check_disc() {
 	FILE* f = fopen(DISC_PATH, "rb");
@@ -3165,6 +3235,7 @@ int main()
 	startup_markers();
 	startup_water();
 	startup_map_pass(logBuf, sizeof logBuf);
+	startup_vertex_pass(logBuf, sizeof logBuf);
 	startup_screens_done(logBuf, sizeof logBuf);
 	{  // the stage's map under the bottom screen's HUD (mapview_3ds.cpp); autorun map_view = off: none, the
 	   // HUD redrawn only where it changes, for timing what the map's full redraw costs
