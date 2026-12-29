@@ -7393,7 +7393,6 @@ static void drawTriangles() {
 			const_cast<TevCacheEntry*>(hitEntry)->usedFrame = s_rFrames;
 			// (Its setup is read where it is, s_fp.tp: copying it was ~4 us a hit on a console, its
 			// cache lines missed.)
-			st = hitEntry->st;
 			translated = hitEntry->translated;
 			dumpId = hitEntry->dumpId;
 			s_lastTevKey = tevKey;
@@ -7403,12 +7402,41 @@ static void drawTriangles() {
 		s_tevPartTicks[1] += tevT1 - perfTev0;
 		if (cached) s_tevHits++;
 		else s_tevMisses++;
-		if (!cached) {  // the state the setup is translated with (a hit's is the entry's)
-			memset(&st, 0, sizeof st);  // the PICA side compares states bytewise
-			currentPicaState(st);
-			alphaTest(st);
+		// The PICA pipeline + alpha state (depth/blend/write-mask/scissor/stencil/cull/alpha-test) is
+		// applied per-draw from the registers, cached or not: the cache entry holds only the translated
+		// combiner (stages + buffer colour), overlaid below. It depends solely on the registers
+		// currentPicaState/alphaTest read (the nine below + the EFB row scale), which change far less
+		// often than draws -- most draws repeat the previous draw's pipeline state -- so it is rebuilt
+		// only when one of those registers changed since the last draw, and otherwise reused by a plain
+		// copy. The cached result carries zero combiner/texture fields (currentPicaState/alphaTest never
+		// write them), so copying it also zeroes those for the overlay/translate and per-draw texture
+		// binding below, exactly as the old unconditional memset did. (The combiner is what the TEV
+		// cache keys and what varies per draw.)
+		{
+			float rows = efbRowScale();
+			uint32_t efbBits;
+			memcpy(&efbBits, &rows, 4);
+			const uint32_t pipeRegs[] = {rs.bp[BP_ZMODE],      rs.bp[BP_CMODE0],     rs.bp[BP_CMODE1],
+			                             rs.bp[BP_3DS_STENCIL], rs.bp[BP_GENMODE],    rs.bp[BP_PE_CONTROL],
+			                             rs.bp[BP_SCISSOR_TL],  rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE], efbBits};
+			static uint32_t s_pipeRegs[sizeof pipeRegs / sizeof pipeRegs[0]];
+			static PicaState s_pipeState;
+			static bool s_pipeValid = false;
+			if (!s_pipeValid || memcmp(pipeRegs, s_pipeRegs, sizeof pipeRegs) != 0) {
+				memset(&s_pipeState, 0, sizeof s_pipeState);  // the PICA side compares states bytewise
+				currentPicaState(s_pipeState);
+				alphaTest(s_pipeState);
+				memcpy(s_pipeRegs, pipeRegs, sizeof pipeRegs);
+				s_pipeValid = true;
+			}
+			st = s_pipeState;
 		}
-		if (cached) {
+		if (cached) {  // overlay the entry's pre-translated combiner (the only part the cache holds)
+			st.nstages = hitEntry->st.nstages;
+			st.buf_rgb = hitEntry->st.buf_rgb;
+			st.buf_alpha = hitEntry->st.buf_alpha;
+			st.buf_color = hitEntry->st.buf_color;
+			memcpy(st.stage, hitEntry->st.stage, sizeof st.stage);
 		} else if (debug) {
 			tev.nUnits = 0;
 		} else if (isThpSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]]) {
