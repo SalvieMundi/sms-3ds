@@ -9840,6 +9840,26 @@ static void streamNoteRewrite(const void* p, uint32_t n) {
 	}
 	memset(s_dlRw + b0, rwStamp(s_sFramesSent), b1 - b0 + 1);
 }
+// Game thread, at each frame's end: clears stamps older than kDlCopyFrames, a slice of the
+// written pages a frame, all of them every 32 frames. A stamp is the frame modulo 255, so one
+// left alone would read as recent again 255 frames later: lists written once at load (a shape's
+// vertex format) went as copies 5 frames in every 255, and their shapes' records went unused.
+static void streamExpireRw() {
+	static uint32_t cursor;
+	if (!s_dlRw) return;
+	const uint32_t pages = (s_dlBlocks + (1u << kDlPageShift) - 1) >> kDlPageShift;
+	const int now = rwStamp(s_sFramesSent);
+	for (uint32_t k = 0, slice = pages / 32 + 1; k < slice; k++, cursor = cursor + 1 < pages ? cursor + 1 : 0) {
+		if (!s_dlPageRw[cursor]) continue;
+		const uint32_t e = std::min(s_dlBlocks, (cursor + 1) << kDlPageShift);
+		for (uint32_t b = cursor << kDlPageShift; b < e; b++) {
+			if (!s_dlRw[b]) continue;
+			int age = now - int(s_dlRw[b]);
+			if (age < 0) age += 255;
+			if (uint32_t(age) > kDlCopyFrames) s_dlRw[b] = 0;
+		}
+	}
+}
 // Game thread, GXCallDisplayList: true when the call should carry the list's bytes.
 static bool streamCopyList(const void* list, uint32_t n) {
 	uint32_t b0, b1;
@@ -10848,6 +10868,7 @@ int GXPC_InitAuto(int) {
 void GXPC_StreamFrameEnd(void) {
 	gx::GXPC_StreamFlush();
 	const uint32_t sent = ++gx::s_sFramesSent;
+	gx::streamExpireRw();
 	gx::SMS3DS_TimelineEvent(5, 0);
 	gx::streamWait(gx::s_sWait[1], [sent] { return int32_t(sent - gx::s_sFramesDone.load(std::memory_order_acquire)) <= 0; });
 	gx::SMS3DS_TimelineEvent(6, 0);
