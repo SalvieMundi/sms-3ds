@@ -1,0 +1,69 @@
+--- a/include/sms3ds_j3d.h
++++ b/include/sms3ds_j3d.h
+@@ -42,6 +42,10 @@
+ // shape's vertices come from while they are the model's own (the record is drawn only then).
+ void* SMS3DS_ModelShape(const void* model, uint32_t index, uint32_t pos, uint32_t nrm, uint32_t col);
+ int SMS3DS_ModelShapeFits(const void* rec, uint32_t pos, uint32_t nrm, uint32_t col);
++// models.pak (decomp patch 3ds-0106): a locked packet's material list as a native op outside the
++// native draw buffers, when every shape the packet draws comes from its record (returns as
++// SMS3DS_J3DMat, never 2).
++int SMS3DS_ModelMat(const void* list, uint32_t size);
+ }
+ #endif
+ #endif
+--- a/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DPacket.hpp
++++ b/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DPacket.hpp
+@@ -222,6 +222,11 @@
+ 	void hide() { mVisible = false; }
+ 	void show() { mVisible = true; }
+ 	bool isVisible() const { return mVisible; }
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0106): whether this packet's shape is drawn from its models.pak
++	// record (hidden or empty: nothing drawn, true).
++	bool sms3dsFromRecord() const;
++#endif
+ 
+ private:
+ 	J3DShape* mpShape;
+--- a/libs/JSystem/src/J3D/J3DGraphBase/J3DMaterial.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphBase/J3DMaterial.cpp
+@@ -870,6 +870,17 @@
+ 		if (SMS3DS_J3DNative && pkt->isLocked()) {
+ 			J3DDisplayListObj* dl = pkt->getDisplayListObj();
+ 			sms3dsNative = SMS3DS_J3DMat(dl->getDisplayList(0), dl->getDisplayListSize());
++		} else if (!SMS3DS_J3DNative && pkt->isLocked() && pkt->getShapePacket()) {
++			// 3DS port (decomp patch 3ds-0106): outside the native buffers, the material of a packet
++			// whose shapes all draw from their models.pak records goes native too, so those shapes
++			// no longer sit between translated materials (a hand-over before and after each).
++			bool fromRecords = true;
++			for (J3DShapePacket* sp = pkt->getShapePacket(); sp && fromRecords; sp = (J3DShapePacket*)sp->getNextPacket())
++				fromRecords = sp->sms3dsFromRecord();
++			if (fromRecords) {
++				J3DDisplayListObj* dl = pkt->getDisplayListObj();
++				sms3dsNative = SMS3DS_ModelMat(dl->getDisplayList(0), dl->getDisplayListSize());
++			}
+ 		}
+ 		if (sms3dsNative != 1)
+ 			j3dSys.getMatPacket()->getDisplayListObj()->callDL();
+--- a/libs/JSystem/src/J3D/J3DGraphBase/J3DPacket.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphBase/J3DPacket.cpp
+@@ -169,6 +169,19 @@
+ 
+ J3DShapePacket::~J3DShapePacket() { }
+ 
++#if defined(__3DS__)
++#include "sms3ds_j3d.h"
++// 3DS port (decomp patch 3ds-0106): J3DShape::draw's test for its record, with this packet's arrays.
++bool J3DShapePacket::sms3dsFromRecord() const
++{
++	if (mpShape == nullptr || !mVisible)
++		return true;
++	return mpShape->mSms3dsRec
++	    && SMS3DS_ModelShapeFits(mpShape->mSms3dsRec, OSCachedToPhysical(mpVertexPositions),
++	                             OSCachedToPhysical(mpVertexNormals), OSCachedToPhysical(mpVertexColors));
++}
++#endif
++
+ void J3DShapePacket::draw()
+ {
+ 	if (mpShape != nullptr && mVisible) {
