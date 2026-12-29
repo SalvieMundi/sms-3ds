@@ -1,0 +1,172 @@
+--- /dev/null
++++ b/include/sms3ds_n2d.h
+@@ -0,0 +1,61 @@
++// 3DS port (decomp patch 3ds-0108): native 2D draws, the first piece of the native draw layer. A
++// draw is handed to the renderer as what it is (a kind of combiner, its textures, its vertices) and
++// drawn from that alone (gx3ds_backend.cpp, renderN2D), with no GX state read or written on the
++// way: no TEV, vertex format, matrix or channel set-up for the GX translation to work through.
++// Only orthographic draws, between GX draws in stream order (sms-pc-port patch 0081).
++#ifndef SMS3DS_N2D_H
++#define SMS3DS_N2D_H
++#if defined(__3DS__)
++#include <stdint.h>
++
++// Kinds of draw, each a closed family of combiners the renderer builds itself.
++enum {
++	SMS3DS_N2D_PICTURE = 1,  // J2DPicture's: up to 3 textures blended, black/white, corner colours
++};
++// SMS3DS_N2D_PICTURE's flags.
++enum {
++	SMS3DS_N2DF_TEXALPHA = 0x01,    // << i: texture i's alpha is read (JUTTexture::getTransparency)
++	SMS3DS_N2DF_BLACKWHITE = 0x08,  // the colour mapped between black and white (J2DPicture::setBlackWhite)
++	SMS3DS_N2DF_COLOR = 0x10,       // times the vertex colours (corner colours, the picture's alpha)
++};
++
++// A vertex in the space of the draw's matrix (z = 0); rgba 0xRRGGBBAA, as GXColor1u32.
++struct SMS3DSN2DVert {
++	float x, y, s, t;
++	uint32_t rgba;
++};
++struct SMS3DSN2DDraw {
++	uint8_t kind, ntex, flags, nquads;
++	uint32_t konstC, konstA;  // J2DPicture: texture i's weights (byte i - 1, the lowest first), colour and alpha
++	uint32_t black, white;    // 0xRRGGBBAA
++	const void* tex[3];       // GXTexObj*
++};
++
++// What goes down the stream (kStreamOpN2D): the draw as the renderer needs it, nothing left to look
++// up. Positions in view space (the matrix applied); the projection and viewport as GX's XF words,
++// the scissor as its BP words, so the renderer maps them to the screen as it maps any draw.
++struct SMS3DSN2DTex {
++	uint32_t mode0, mode1, image0, image;  // GX's texture words; image: host pointer
++};
++struct SMS3DSN2DVtx {
++	float x, y, z, s, t;
++	uint32_t rgba;
++};
++struct SMS3DSN2DHead {
++	uint8_t kind, ntex, flags, nquads;
++	float proj[6], vp[6];
++	uint32_t scTL, scBR;
++	uint32_t konstC, konstA, black, white;
++	SMS3DSN2DTex tex[3];
++};
++
++extern "C" {
++// 1 unless autorun.txt says native_2d = off (draws made through GX, to compare).
++extern int SMS3DS_Native2D;
++// Draws d's quads (4 * nquads vertices, each quad's corners in order around it) with matrix mtx (3x4).
++// Returns 0 when it drew nothing (make the GX calls instead): a texture with a palette, a
++// perspective projection, a display list being recorded, or native 2D off.
++int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*mtx)[4], const SMS3DSN2DVert* v);
++}
++#endif
++#endif
+--- a/libs/JSystem/src/J2D/J2DPicture.cpp
++++ b/libs/JSystem/src/J2D/J2DPicture.cpp
+@@ -1,5 +1,49 @@
+ #include <JSystem/J2D/J2DPicture.hpp>
+ #include "sms3ds_zone.h"  // 3DS port: decomp patch 3ds-0023 (profile-run timers)
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"  // 3DS port: decomp patch 3ds-0108 (native 2D draws)
++#include <JSystem/JUtility/JUTTexture.hpp>
++
++// The picture's quad drawn natively (sms3ds_n2d.h): what setTevMode would set up, as a kind and its
++// flags, the corners' colours as the channel makes them (GXSetChanCtrl with lighting on and no
++// lights: the vertex colour times the ambient, white with the picture's alpha). 0: not drawn (the
++// GX calls draw it).
++static int sms3dsPicture(J2DPicture* p, const float (*mtx)[4], const float* xy, const float* st, const int* corner)
++{
++	if (p->mTextureNum < 1 || p->mTextureNum > 3)
++		return 0;
++	SMS3DSN2DDraw d;
++	d.kind   = SMS3DS_N2D_PICTURE;
++	d.ntex   = p->mTextureNum;
++	d.nquads = 1;
++	d.flags  = 0;
++	for (int i = 0; i < 3; i++)
++		d.tex[i] = i < d.ntex ? &p->mTextures[i]->mTexObj : nullptr;
++	for (int i = 0; i < d.ntex; i++)
++		if (p->mTextures[i]->getTransparency())
++			d.flags |= SMS3DS_N2DF_TEXALPHA << i;
++	d.konstC = p->mBlendKonstColor.toUInt32();
++	d.konstA = p->mBlendKonstAlpha.toUInt32();
++	d.black  = p->mBlack.toUInt32();
++	d.white  = p->mWhite.toUInt32();
++	if (d.black != 0 || d.white != 0xffffffff)
++		d.flags |= SMS3DS_N2DF_BLACKWHITE;
++	const u8 ca = p->mColorAlpha;
++	if (ca != 0xff || p->mCornerColor[0].toUInt32() != 0xffffffff || p->mCornerColor[1].toUInt32() != 0xffffffff
++	    || p->mCornerColor[2].toUInt32() != 0xffffffff || p->mCornerColor[3].toUInt32() != 0xffffffff)
++		d.flags |= SMS3DS_N2DF_COLOR;
++	SMS3DSN2DVert v[4];
++	for (int i = 0; i < 4; i++) {
++		const u32 c = p->mCornerColor[corner[i]].toUInt32();
++		v[i].x    = xy[2 * i];
++		v[i].y    = xy[2 * i + 1];
++		v[i].s    = st[2 * i];
++		v[i].t    = st[2 * i + 1];
++		v[i].rgba = (c & 0xffffff00) | ((c & 0xff) * ca + 127) / 255;
++	}
++	return SMS3DS_N2DDraw(&d, mtx, v);
++}
++#endif
+ #include <JSystem/JUtility/JUTPalette.hpp>
+ #include <JSystem/JUtility/JUTTexture.hpp>
+ #include <JSystem/JUtility/JUTResource.hpp>
+@@ -347,6 +391,35 @@
+ 	int x2 = x + param_3;
+ 	int y2 = y + param_4;
+ 
++#if defined(__3DS__)
++	{
++		makeMatrix(x, y);
++		mColorAlpha = mAlpha;
++		const float xy[8] = { 0.0f, 0.0f, (float)param_3, 0.0f, (float)param_3, (float)param_4, 0.0f, (float)param_4 };
++		float st[8];
++		// The coordinates below (GXTexCoord1s16's 0 and 0x8000, u16 with 15 fraction bits: 0 and 1): each
++		// corner's with param_5 and param_6 false, flipped by them; param_7 turns the picture.
++		static const bool kS[2][4] = { { false, true, true, false }, { false, false, true, true } };
++		static const bool kT[2][4] = { { false, false, true, true }, { true, false, false, true } };
++		for (int i = 0; i < 4; i++) {
++			st[2 * i]     = kS[param_7][i] != param_5 ? 1.0f : 0.0f;
++			st[2 * i + 1] = kT[param_7][i] != param_6 ? 1.0f : 0.0f;
++		}
++		static const int corner[4] = { 0, 1, 3, 2 };
++		if (sms3dsPicture(this, mPositionMtx, xy, st, corner)) {
++			Mtx id;  // the state the GX path leaves
++			MTXIdentity(id);
++			GXLoadPosMtxImm(id, GX_PNMTX0);
++			GXSetNumTexGens(0);
++			GXSetNumTevStages(1);
++			GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
++			GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
++			GXSetChanCtrl(GX_COLOR0A0, 0, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
++			GXSetVtxDesc(GX_VA_TEX0, GX_NONE);
++			return;
++		}
++	}
++#endif
+ 	for (u8 i = 0; i < mTextureNum; ++i) {
+ 		GXTexMapID idx = (GXTexMapID)i;
+ 		if (i < mTextureNum)
+@@ -430,6 +503,19 @@
+                               float u2, float v2, float u4, float v4, float u3,
+                               float v3, Mtx* mtx)
+ {
++#if defined(__3DS__)
++	{
++		Mtx transform;
++		MTXConcat(*mtx, mGlobalMtx, transform);
++		const float xy[8] = { (float)x, (float)y, (float)(x + w), (float)y, (float)(x + w), (float)(y + h), (float)x, (float)(y + h) };
++		const float st[8] = { u1, v1, u2, v2, u3, v3, u4, v4 };
++		static const int corner[4] = { 0, 1, 3, 2 };
++		if (sms3dsPicture(this, transform, xy, st, corner)) {
++			GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_CLR_RGBA, GX_RGBX8, 15);  // (as the GX path leaves it)
++			return;
++		}
++	}
++#endif
+ 	for (u8 i = 0; i < mTextureNum; ++i) {
+ 		GXTexMapID idx = (GXTexMapID)i;
+ 		if (i < mTextureNum)

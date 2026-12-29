@@ -1,0 +1,114 @@
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -1414,6 +1414,49 @@
+     GXPC_StreamOp(kStreamOpModelMat, a, len);
+     return 1;
+ }
++// Native 2D (sms3ds_n2d.h): the draw as the renderer needs it, down the stream in order with the GX
++// calls around it. The projection, viewport and scissor are the API's own copies (GA), turned into the
++// words their setters send, so the renderer maps the vertices to the screen as it maps any draw's.
++int SMS3DS_Native2D = 1;
++int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*m)[4], const SMS3DSN2DVert* v) {
++    if (!SMS3DS_Native2D || !j3dCanSend() || s_sbVirtual || !d->nquads || d->ntex > 3) return 0;
++    if (GA.projection[0] != float(GX_ORTHOGRAPHIC)) return 0;
++    static uint8_t a[1 + sizeof(SMS3DSN2DHead) + 255 * 4 * sizeof(SMS3DSN2DVtx)];
++    SMS3DSN2DHead h;
++    memset(&h, 0, sizeof h);
++    for (int i = 0; i < d->ntex; i++) {
++        const TexObjInt* t = static_cast<const TexObjInt*>(d->tex[i]);
++        if (t->isCI) return 0;
++        h.tex[i] = {t->mode0 & 0xFFFFFF, t->mode1 & 0xFFFFFF, t->image0 & 0xFFFFFF,
++                    uint32_t(reinterpret_cast<uintptr_t>(static_cast<const void*>(t->image)))};
++    }
++    h.kind = d->kind, h.ntex = d->ntex, h.flags = d->flags, h.nquads = d->nquads;
++    memcpy(h.proj, GA.projection + 1, sizeof h.proj);
++    const float* vp = GA.viewport;  // as GXSetViewportJitter's XF words
++    h.vp[0] = vp[2] * 0.5f;
++    h.vp[1] = -vp[3] * 0.5f;
++    h.vp[2] = (vp[5] - vp[4]) * 16777215.0f;
++    h.vp[3] = vp[0] + vp[2] * 0.5f + 342.0f;
++    h.vp[4] = vp[1] + vp[3] * 0.5f + 342.0f;
++    h.vp[5] = vp[5] * 16777215.0f;
++    const uint32_t* sc = GA.scissor;  // as GXSetScissor's BP words
++    h.scTL = ((sc[1] + 342) & 0x7FF) | ((sc[0] + 342) & 0x7FF) << 12;
++    h.scBR = ((sc[1] + sc[3] + 341) & 0x7FF) | ((sc[0] + sc[2] + 341) & 0x7FF) << 12;
++    h.konstC = d->konstC, h.konstA = d->konstA, h.black = d->black, h.white = d->white;
++    a[0] = d->nquads;
++    memcpy(a + 1, &h, sizeof h);
++    SMS3DSN2DVtx* o = reinterpret_cast<SMS3DSN2DVtx*>(a + 1 + sizeof h);
++    for (uint32_t i = 0, n = 4u * d->nquads; i < n; i++) {
++        SMS3DSN2DVtx w;
++        w.x = m[0][0] * v[i].x + m[0][1] * v[i].y + m[0][3];
++        w.y = m[1][0] * v[i].x + m[1][1] * v[i].y + m[1][3];
++        w.z = m[2][0] * v[i].x + m[2][1] * v[i].y + m[2][3];
++        w.s = v[i].s, w.t = v[i].t, w.rgba = v[i].rgba;
++        memcpy(o + i, &w, sizeof w);
++    }
++    GXPC_StreamOp(kStreamOpN2D, a, uint32_t(1 + sizeof h + 4u * d->nquads * sizeof(SMS3DSN2DVtx)));
++    return 1;
++}
+ }
+ #endif
+ void GXCallDisplayList(void* list, u32 nbytes) {
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -957,6 +957,7 @@
+         return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group) + p[3] * uint32_t(kJ3DShapeMtxBytes);
+     case kStreamOpBlockDef: return avail < 5 ? 5 : 5 + 3 * (uint32_t(p[3]) << 8 | p[4]);
+     case kStreamOpBlock: return avail < 5 ? 5 : 5 + 4 * (uint32_t(p[3]) << 8 | p[4]);
++    case kStreamOpN2D: return avail < 2 ? 2 : 2 + uint32_t(sizeof(SMS3DSN2DHead)) + 4u * p[1] * uint32_t(sizeof(SMS3DSN2DVtx));
+     default: return 1;  // kStreamOpFlush, kStreamOpTexInval, kStreamOpJ3DEnd, kStreamOpStageClear
+     }
+ }
+@@ -1265,6 +1266,7 @@
+     case kStreamOpModelMat:
+     case kStreamOpJ3DShape:
+     case kStreamOpJ3DEnd: natOp(p); break;
++    case kStreamOpN2D: n2dEmit(p + 2, uint32_t(sizeof(SMS3DSN2DHead)) + 4u * p[1] * uint32_t(sizeof(SMS3DSN2DVtx))); break;
+     default: logmsg("unknown stream command 0x%02X", p[0]); break;
+     }
+ }
+@@ -1418,11 +1420,12 @@
+         }
+         if (s_dlRec && !(op >= 0x80 && op < 0xC0)) s_dlRecFail = true;
+ #if defined(__3DS__)
+-        // native J3D: its registers into g before any command but its own ops
++        // native J3D: its registers into g before any command but its own ops (and native 2D draws,
++        // which read none)
+         if (s_np.any && streamTop && (op < kStreamOpOrigin || op > kStreamOpJ3DEnd) && op != kStreamOpProfObj &&
+-            op != kStreamOpModelMat)
++            op != kStreamOpModelMat && op != kStreamOpN2D)
+             natHandOver();
+-        if (s_j3dExit && streamTop && op != kStreamOpOrigin && op != kStreamOpProfObj) {
++        if (s_j3dExit && streamTop && op != kStreamOpOrigin && op != kStreamOpProfObj && op != kStreamOpN2D) {
+             GXPC_J3DExits++;
+             s_j3dExit = false;
+         }
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ #if defined(__3DS__)
+ #include "sms3ds_j3d.h"  // native J3D's op (decomp patch 3ds-0020)
++#include "sms3ds_n2d.h"  // native 2D draws (decomp patch 3ds-0108)
+ #if defined(__3DS__)
+ // 3DS port: native J3D's small long-lived objects (material images and their register lists, the
+ // tables of materials and shapes, the display-list cache's entries) in slabs of their own
+@@ -394,6 +395,9 @@
+                                  // check mode the list's bytes
+     kStreamOpStageClear = 0xD3,  // 3DS port: the stage left behind's caches emptied here, in order,
+                                  // before the next stage loads (stageClear; #222)
++    kStreamOpN2D = 0xD5,         // 3DS port (native 2D, decomp patch 3ds-0108): u8 quads, then an
++                                 // SMS3DSN2DHead and 4 SMS3DSN2DVtx a quad (host order); drawn by the
++                                 // render thread from those alone (n2dEmit), g left as it was
+ };
+ // The bytes of a kStreamOpJ3DShape before its groups, its op byte included (sms3ds_j3d.h).
+ enum { kJ3DShapeHead = 4 + offsetof(SMS3DSJ3DShapeOp, group) };
+@@ -445,6 +449,7 @@
+ ModelMatImg* modelpakMatImg(uint32_t entry);                         // GX thread: the entry's, made once
+ bool modelpakMatCheck(const ModelMatImg& mm, const J3DImage* listImg);  // check mode: cur against the list's
+ void j3dEmitModelMat(const ModelMatImg* mm, const uint32_t* vals, uint32_t n);  // the render thread applies
++void n2dEmit(const uint8_t* body, uint32_t bytes);  // a kStreamOpN2D's head and vertices, to the render thread
+                                                                      // base with vals, as a direct material
+ #endif
+ void j3dEmitMaterial(const J3DImage* img);         // the render thread applies it to its registers
