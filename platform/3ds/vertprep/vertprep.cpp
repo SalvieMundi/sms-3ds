@@ -578,7 +578,7 @@ void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts) {
 	std::sort(fmts.begin(), fmts.end());
 }
 
-uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg) {
+uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg, const uint32_t* mtxRegs) {
 	const uint8_t *vtx = nullptr, *shp = nullptr;
 	j3dVtxShp(buf, n, vtx, shp);
 	if (!vtx || !shp) return 0;
@@ -595,6 +595,7 @@ uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg)
 		const uint32_t npkt = be16(e + 2), descOff = be16(e + 4), firstPkt = be16(e + 8);
 		gx::VtxDecState st = A.base;
 		buildVcd(sDesc + descOff, st);
+		if (mtxRegs) st.matIdxA = mtxRegs[2 * s], st.matIdxB = mtxRegs[2 * s + 1];
 		for (uint32_t p = 0; p < npkt; p++) {
 			const uint8_t* pk = sPkt + size_t(firstPkt + p) * 8;
 			const uint32_t dlLen = be32(pk), dlOff = be32(pk + 4);

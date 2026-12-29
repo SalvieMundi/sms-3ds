@@ -9507,24 +9507,24 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	return true;
 }
 
-void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t n, uint32_t nidx,
-                 const uint8_t* verts) {
+// A stored run into the batch: its page (base: where its vertices are; vb, nstored: its own in the page),
+// its 16-bit indices (ix: nstore of them, nidx drawn; at: where they start in their block, whose chunk
+// boxes are box), its own box rb, bit 0 of flags when its triangles were reordered, its matrices (pn,
+// tex) when its vertices carry matrix indices, n the vertices it decoded to, and its reuse counts (st:
+// kRunStat words, or null). The arena's runs and the model pack's records both draw through here.
+static void appendStored(PrimClass cls, uint32_t fmt, uint32_t stride, const uint8_t* base, uint32_t vb, uint32_t nstored,
+                         const uint16_t* ix, uint32_t ns, uint32_t nidx, const float* box, uint32_t at, const float rb[6],
+                         uint32_t flags, uint8_t pn, const uint8_t tex[8], uint32_t n, const uint32_t* st) {
 	PerfScopeExcl ps(PERF_APPEND);
 	GX3DS_GameVerts += n;
 	if (SMS3DS_ProfOn) SMS3DS_ProfGxVerts(n);
-	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
-	const uint32_t vb = uint32_t(ref.baseVertex) & 0xFFFF;
 	cutCheck();
-	if (batchHasVertices() && (cls != s_bclass || fmt != s_bfmt || s_bArena != pg.base)) flushBatch();
+	if (batchHasVertices() && (cls != s_bclass || fmt != s_bfmt || s_bArena != base)) flushBatch();
 	s_bclass = cls;
 	s_bfmt = fmt;
 	s_bstride = stride;
 	if (!s_ready || n == 0 || nidx == 0) return;
 	if (fmt & VF_MTX) {
-		const uint32_t* info = arenaRunMtx(ref, verts, n, stride, vtxFmtLayout(fmt).mtx);
-		const uint8_t pn = uint8_t(info[0]);
-		uint8_t tex[8];
-		memcpy(tex, &info[1], 8);
 		if (!batchHasVertices()) {
 			s_bPnMax = pn;
 			memcpy(s_bTexMtx, tex, 8);
@@ -9534,35 +9534,73 @@ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& r
 				if (s_bTexMtx[c] != tex[c]) s_bTexMtx[c] = 0xFF;
 		}
 	}
-	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
-	const uint32_t nstored = info[5];
 	if (!batchHasVertices()) {
-		s_bArena = pg.base;
+		s_bArena = const_cast<uint8_t*>(base);
 		s_bmin = vb;
 		s_bmax = vb + nstored;
 	} else {
 		s_bmin = std::min(s_bmin, vb);
 		s_bmax = std::max(s_bmax, vb + nstored);
 	}
-	const uint16_t* ix = reinterpret_cast<const uint16_t*>(uintptr_t(info[3]));
-	const uint32_t ns = info[4];
 	s_reuse[0] += nidx;
 	s_reuse[1] += nstored;
-	for (int j = 0; j < kRunStat; j++) s_reuse[2 + j] += info[7 + j];
-	if (info[6] & 1) {
+	if (st)
+		for (int j = 0; j < kRunStat; j++) s_reuse[2 + j] += st[j];
+	if (flags & 1) {
 		s_reordDraws++;
 		if (!orderFree()) s_reordUnsafe++;
 	}
-	const float* box = reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat]));
-	float rb[6];
-	memcpy(rb, &info[9 + kRunStat], sizeof rb);
 	for (int k = 0; k < 3; k++) s_bBox[k] = std::min(s_bBox[k], rb[k]), s_bBox[3 + k] = std::max(s_bBox[3 + k], rb[3 + k]);
 	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix && s_bSpans.back().box == box)
 		s_bSpans.back().n += ns;
 	else
-		s_bSpans.push_back(IdxSpan{ix, ns, box, info[8 + kRunStat]});
+		s_bSpans.push_back(IdxSpan{ix, ns, box, at});
 	s_bSpanIdx += ns;
 }
+
+void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t n, uint32_t nidx,
+                 const uint8_t* verts) {
+	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
+	const uint32_t vb = uint32_t(ref.baseVertex) & 0xFFFF;
+	uint8_t pn = 0, tex[8] = {};
+	if ((fmt & VF_MTX) && n && nidx) {
+		const uint32_t* mi = arenaRunMtx(ref, verts, n, stride, vtxFmtLayout(fmt).mtx);
+		pn = uint8_t(mi[0]);
+		memcpy(tex, &mi[1], 8);
+	}
+	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
+	float rb[6];
+	memcpy(rb, &info[9 + kRunStat], sizeof rb);
+	appendStored(cls, fmt, stride, pg.base, vb, info[5], reinterpret_cast<const uint16_t*>(uintptr_t(info[3])), info[4],
+	             nidx, reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat])), info[8 + kRunStat], rb, info[6], pn,
+	             tex, n, &info[7]);
+}
+
+// models.pak (gx3ds_modelpak.cpp): a run of a model's record, stored offline as appendArena's are.
+void appendRecordRun(PrimClass cls, uint32_t fmt, uint32_t stride, const uint8_t* pageBase, uint32_t base, uint32_t nstored,
+                     const uint16_t* ix, uint32_t nstore, uint32_t nidx, const float* chunkBox, uint32_t at, const float rb[6],
+                     uint32_t flags, uint8_t pn, const uint8_t tex[8], uint32_t nverts) {
+	appendStored(cls, fmt, stride, pageBase, base, nstored, ix, nstore, nidx, chunkBox, at, rb, flags, pn, tex, nverts, nullptr);
+}
+
+// models.pak's check mode: a stored run as the arena keeps it (false when the reference is stale).
+bool arenaRunView(const ArenaRef& ref, uint32_t stride, const uint8_t** verts, uint32_t* nstored, const uint16_t** ix,
+                  uint32_t* nstore, uint32_t* vb, uint32_t* flags) {
+	if (ref.gen != s_agen || !ref.gen) return false;
+	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
+	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
+	*vb = uint32_t(ref.baseVertex) & 0xFFFF;
+	*verts = pg.base + size_t(*vb) * stride;
+	*nstored = info[5];
+	*ix = reinterpret_cast<const uint16_t*>(uintptr_t(info[3]));
+	*nstore = info[4];
+	*flags = info[6];
+	return true;
+}
+// How the arena stores runs now (modelpak::kMerged | kReordered | kSpatial) and its indices per culling
+// box: a pack stored otherwise is not drawn.
+uint32_t arenaStoreFlags() { return (s_mergeDup ? 1u : 0u) | (s_reorder ? 2u : 0u) | (s_spatialOrder ? 4u : 0u); }
+uint32_t arenaChunk() { return kChunk; }
 
 // The batch reads its indices from s_aidx's copy, never from the front half's runs.
 bool batchUsesArena() { return false; }

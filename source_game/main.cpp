@@ -3481,10 +3481,12 @@ int main()
 			GXPC_SetVertPakCheck(1);
 			fprintf(stderr, "[3ds] recorded display lists checked against verts.pak (vertpak_check)\n");
 		}
-		// models_pak = on: a J3D model's baked TEV combiners (models.pak) used in place of translating them.
-		if (setting_value(SMS_DIR "/autorun.txt", "models_pak", v, sizeof v) && !strcmp(v, "on")) {
-			GX3DS_SetModelPak(1);
-			fprintf(stderr, "[3ds] J3D models' combiners from models.pak (models_pak = %s)\n", v);
+		// models_pak = on: J3D models' shapes drawn from their records in models.pak, and their baked TEV
+		// combiners used in place of translating them; check: shapes drawn the old way, each compared
+		// once with its record.
+		if (setting_value(SMS_DIR "/autorun.txt", "models_pak", v, sizeof v) && (!strcmp(v, "on") || !strcmp(v, "check"))) {
+			GX3DS_SetModelPak(!strcmp(v, "on") ? 1 : 2);
+			fprintf(stderr, "[3ds] J3D models from models.pak (models_pak = %s)\n", v);
 		}
 	}
 	// Holding ZR at launch (or autorun.txt vram_check = on) checks VRAM texture copies against their

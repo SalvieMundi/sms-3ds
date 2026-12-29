@@ -53,3 +53,17 @@ extern "C" int modelprep_j3d_material_dl(const void* mat3, int idx, unsigned fla
 	*n = s_pkt->getDisplayListObj()->getDisplayListSize();
 	return 1;
 }
+
+// Material idx's texture coordinates' texgen matrices (J3DMaterial::setCurrentMtx's arguments: what
+// J3DShape::draw then sends as the matrix-index registers' texture fields). Returns 0 when the factory
+// makes none.
+extern "C" int modelprep_j3d_material_texmtx(const void* mat3, int idx, unsigned flags, unsigned char out[8]) {
+	if (!s_tex) modelprep_j3d_textures(nullptr);
+	modelprep_arena(1);
+	J3DMaterialFactory f(*(const J3DMaterialBlock*)mat3);
+	J3DMaterial* m = f.create(nullptr, idx, flags);
+	if (m)
+		for (u32 i = 0; i < 8; i++) out[i] = m->getTexCoord(i)->getTexGenMtx();
+	modelprep_arena(0);
+	return m ? 1 : 0;
+}

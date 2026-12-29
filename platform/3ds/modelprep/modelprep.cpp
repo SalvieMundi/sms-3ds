@@ -32,6 +32,7 @@ extern "C" int port_endian_j3d(void* data, uint32_t size);
 extern "C" void modelprep_j3d_textures(const void* tex1);
 extern "C" int modelprep_j3d_material_dl(const void* mat3, int idx, unsigned flags, const unsigned char** dl,
                                          unsigned* n);
+extern "C" int modelprep_j3d_material_texmtx(const void* mat3, int idx, unsigned flags, unsigned char out[8]);
 extern "C" uint64_t gxbake_hash(const void* p, size_t n, uint64_t seed);
 extern "C" uint32_t gxbake_layout();
 extern "C" uint32_t gxbake_stage_bytes();
@@ -136,7 +137,8 @@ template <class T> void put(std::vector<uint8_t>& b, size_t at, const T& x) { me
 size_t align(size_t x, size_t a) { return (x + a - 1) & ~(a - 1); }
 
 void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, const std::vector<uint8_t>& reorderOf,
-                 const std::vector<std::vector<uint8_t>>& combiners, std::vector<uint8_t>& rec, ModelprepStats& st) {
+                 const std::vector<uint32_t>& mtxRegs, const std::vector<std::vector<uint8_t>>& combiners,
+                 std::vector<uint8_t>& rec, ModelprepStats& st) {
 	using namespace modelpak;
 	std::vector<Shape> shapes;
 	std::vector<Group> groups;
@@ -154,6 +156,7 @@ void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, cons
 		sh.material = si < mats.size() ? mats[si] : 0xFFFF;
 		sh.ok = 1;
 		sh.reorder = sh.material < reorderOf.size() ? reorderOf[sh.material] : 0;
+		if (2 * si + 1 < mtxRegs.size()) sh.matA = mtxRegs[2 * si], sh.matB = mtxRegs[2 * si + 1];
 		for (const auto& pk : d.shapes[si]) {
 			Group g{};
 			g.firstRun = uint32_t(runs.size());
@@ -366,15 +369,28 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 				else if (!sameBake(it->second, c.entry)) c.st.conflicts++;  // same key, other result: first kept
 			}
 		}
-	DecodedShapes d;
-	vertprep::decodeShapes(disc, size, collectPacket, &d);
+	// Each shape's matrix-index registers as J3DShape::draw sends them: position matrix 0, and each
+	// texture coordinate's texgen matrix from the shape's material (J3DMaterial::setCurrentMtx, every
+	// frame). The lists are decoded with them, as the game's decode takes its defaults from them.
+	const uint8_t* shp = section(disc, size, "SHP1");
+	const uint32_t nshapes = shp ? be16(shp + 0x08) : 0;
 	const uint8_t* inf = section(disc, size, "INF1");
 	std::vector<uint16_t> mats;
-	shapeMaterials(inf, inf ? size - size_t(inf - disc) : 0, uint32_t(d.shapes.size()), mats);
+	shapeMaterials(inf, inf ? size - size_t(inf - disc) : 0, nshapes, mats);
+	std::vector<uint32_t> mtxRegs(size_t(nshapes) * 2);
+	for (uint32_t si = 0; si < nshapes; si++) {
+		unsigned char t[8] = {60, 60, 60, 60, 60, 60, 60, 60};  // GX_IDENTITY
+		const uint16_t mi = si < mats.size() ? mats[si] : 0xFFFF;
+		if (mi < count) modelprep_j3d_material_texmtx(hostMat, mi, c.opt.loadFlags.empty() ? 0 : c.opt.loadFlags[0], t);
+		mtxRegs[2 * si] = uint32_t(t[0]) << 6 | uint32_t(t[1]) << 12 | uint32_t(t[2]) << 18 | uint32_t(t[3]) << 24;
+		mtxRegs[2 * si + 1] = uint32_t(t[4]) | uint32_t(t[5]) << 6 | uint32_t(t[6]) << 12 | uint32_t(t[7]) << 18;
+	}
+	DecodedShapes d;
+	vertprep::decodeShapes(disc, size, collectPacket, &d, mtxRegs.data());
 	std::vector<std::vector<uint8_t>> combiners;
 	for (auto& e : ents) combiners.push_back(std::move(e.second));
 	std::vector<uint8_t> rec;
-	buildRecord(d, mats, reorderOf, combiners, rec, c.st);
+	buildRecord(d, mats, reorderOf, mtxRegs, combiners, rec, c.st);
 
 	static const uint8_t zero[16] = {};
 	const uint32_t pad = uint32_t(align(c.w->tell(), 16) - c.w->tell());

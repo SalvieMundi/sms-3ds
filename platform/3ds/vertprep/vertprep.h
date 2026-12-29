@@ -96,6 +96,8 @@ void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts);
 // fn(arg, shape, packet, list) in shape then packet order; list is null for a packet that does not decode.
 // Returns the shape count (0: not a model with geometry). (models.pak's per-shape vertex records.)
 typedef void (*ShapePacketFn)(void* arg, uint32_t shape, uint32_t packet, const List* list);
-uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg);
+// mtxRegs: per shape, the matrix-index registers (A, B) to decode its lists with (null: the arrays'
+// defaults).
+uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg, const uint32_t* mtxRegs = nullptr);
 
 }  // namespace vertprep

@@ -23,7 +23,7 @@
 namespace modelpak {
 
 inline const char* kMagic = "MDLP";
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 inline const char* kFileName = "models.pak";
 
 struct Header {
@@ -70,8 +70,12 @@ struct Shape {
 	uint8_t ok;         // every packet decoded (else the game draws the shape the old way)
 	uint8_t reorder;    // its material lets its triangles be reordered (runOrderWhy)
 	uint16_t pad;
+	// The matrix-index registers its lists were decoded with: J3DShape::draw's, from its material's
+	// texgen matrices (J3DMaterial::setCurrentMtx). A vertex whose list gives no matrix index takes
+	// its default from them; a draw sending others does not take the record.
+	uint32_t matA, matB;
 };
-static_assert(sizeof(Shape) == 12, "models.pak shape");
+static_assert(sizeof(Shape) == 20, "models.pak shape");
 
 // A packet: the runs its display list decodes to, in order.
 struct Group {
