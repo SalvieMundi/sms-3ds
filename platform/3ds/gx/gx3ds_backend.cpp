@@ -8070,7 +8070,8 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR,
+                          RC_MODELMAT };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -8666,6 +8667,22 @@ static void emitJ3DMat(const J3DImage* img, uint8_t direct) {
 	rcCommit(size);
 }
 void j3dEmitMaterial(const J3DImage* img) { emitJ3DMat(img, 0); }
+// A models.pak material (gx_fifo.cpp natModelMat): its entry's image and this draw's values, applied
+// by the render thread as a direct material (renderModelMat).
+void j3dEmitModelMat(const ModelMatImg* mm, const uint32_t* vals, uint32_t n) {
+	rcInit();
+	emitState();
+	const uint32_t size = (uint32_t(sizeof(RecHdr)) + 8 + n * 4 + 7) & ~7u;
+	uint8_t* p = rcReserve(size);
+	RecHdr* h = reinterpret_cast<RecHdr*>(p);
+	h->type = RC_MODELMAT;
+	h->size = size;
+	uint32_t* w = reinterpret_cast<uint32_t*>(p + sizeof(RecHdr));
+	w[0] = uint32_t(uintptr_t(mm));
+	w[1] = n;
+	memcpy(w + 2, vals, size_t(n) * 4);
+	rcCommit(size);
+}
 void j3dEmitMaterialDirect(const J3DImage* img) { emitJ3DMat(img, 1); }
 void j3dEmitXF(const uint32_t* pairs, uint32_t n) {
 	rcInit();
@@ -8756,6 +8773,58 @@ static void renderJ3DMat(const uint8_t* body) {
 	for (int m = 0; m < 8; m++)
 		if ((img->texMask >> m) & 1) rs.texImage[m] = img->texImage[m];
 	s_matImg = img;  // (compiled materials: the state is this image's until something else changes it)
+	s_matGen = s_rsGen;
+	s_matXf = 0;
+}
+// RC_MODELMAT: as renderJ3DMat with direct set, each value word taken from the record.
+static void renderModelMat(const uint8_t* body) {
+	RZONE(RZ_J3D);
+	const uint32_t* w = reinterpret_cast<const uint32_t*>(body);
+	const ModelMatImg* mm = reinterpret_cast<const ModelMatImg*>(uintptr_t(w[0]));
+	const uint32_t* v = w + 2;
+	const J3DImage& img = mm->base;
+	// The state's generation moves only when a register really changes: most draws of a material
+	// follow one that left its registers as they were, and a new generation makes the next draw
+	// read the registers and look its combiner up again.
+	bool changed = false;
+	for (size_t i = 0; i < img.bp.size(); i++) {
+		const J3DImage::Bp& b = img.bp[i];
+		const uint32_t val = mm->bpVal[i] != 0xFFFF ? v[mm->bpVal[i]] : b.v;
+		if (b.reg < 256) {
+			if (!(s_dirMark[b.reg >> 5] >> (b.reg & 31) & 1)) {
+				s_dirMark[b.reg >> 5] |= 1u << (b.reg & 31);
+				s_dirSaved[b.reg] = rs.bp[b.reg];
+			}
+			const uint32_t nv = (rs.bp[b.reg] & ~b.mask) | (val & b.mask);
+			changed |= nv != rs.bp[b.reg];
+			rs.bp[b.reg] = nv;
+		} else {
+			changed |= rs.kreg[b.reg - 256] != val;
+			rs.kreg[b.reg - 256] = val;
+		}
+	}
+	s_dirAny = true;
+	for (size_t i = 0; i < img.xf.size(); i++) {
+		const J3DImage::Xf& x = img.xf[i];
+		const uint32_t val = mm->xfVal[i] != 0xFFFF ? v[mm->xfVal[i]] : x.v;
+		if (x.addr < XF_MEM_WORDS) {
+			if (!(s_dirXfMark[x.addr >> 5] >> (x.addr & 31) & 1)) {
+				s_dirXfMark[x.addr >> 5] |= 1u << (x.addr & 31);
+				s_dirXfSaved[x.addr] = rs.xfMem[x.addr];
+			}
+			if (rs.xfMem[x.addr] == val) continue;
+			changed = true;
+		}
+		renderXFWord(x.addr, val);  // (an XF register moves the generation itself when it changes)
+	}
+	for (uint32_t i = 0; i < mm->nvals; i++)
+		if (mm->valMap[i] >= 0) {
+			const uint8_t* t = static_cast<const uint8_t*>(physToPtr(v[i] << 5));
+			changed |= rs.texImage[mm->valMap[i]] != t;
+			rs.texImage[mm->valMap[i]] = t;
+		}
+	if (changed) s_rsGen++;
+	s_matImg = nullptr;  // (its values change from draw to draw: no compiled material keyed by it)
 	s_matGen = s_rsGen;
 	s_matXf = 0;
 }
@@ -9011,6 +9080,7 @@ static void renderDrain() {
 			}
 			break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
+		case RC_MODELMAT: renderModelMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
 		default: break;

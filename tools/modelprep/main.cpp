@@ -62,6 +62,8 @@ int main(int argc, char** argv) {
 	        "%u with more than 3 textures, %u goop-mask folds; %u lists with an unknown command, %u key conflicts\n",
 	        (unsigned long long)st.models, st.distinctModels, st.materials, st.entries, st.bytesWritten >> 10,
 	        st.skippedTextures, st.skippedFold, st.badLists, st.conflicts);
+	fprintf(stderr, "modelprep: %u material entries, %u material lists the GX thread would refuse, %u KB of material blobs\n",
+	        st.matEntries, st.matRefused, st.matBytes >> 10);
 	fprintf(stderr, "modelprep: %llu shapes (%u drawn the old way), %llu runs in %llu pages, %llu vertices stored\n",
 	        (unsigned long long)st.shapes, st.shapesSkipped, (unsigned long long)st.runs, (unsigned long long)st.pages,
 	        (unsigned long long)st.storedVerts);

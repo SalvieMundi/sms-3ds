@@ -13,7 +13,7 @@ mkdir -p "$O"
 [ -d "$GX" ] || { echo "modelprep: run scripts/prepare_pcport.sh first"; exit 1; }
 
 INC="-I$P/port_include -I$P -I$D/include -I$D/libs/dolphin/include -I$D/libs/JSystem/include -I$D/libs/PowerPC_EABI_Support/include"
-DEFS="-DGEKKO -DTARGET_PC -DVERSION_GMSE01 -DBUILD_VERSION=2 -DNDEBUG=1"
+DEFS="-DGEKKO -DTARGET_PC -DVERSION_GMSE01 -DBUILD_VERSION=2 -DNDEBUG=1 -DSMS3DS_MODELPREP"
 COM="-w -fno-strict-aliasing -fwrapv -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -ffp-contract=off -include $P/port_compat.h"
 CXX03="-std=gnu++03 -fno-gnu-keywords -fpermissive -fno-threadsafe-statics"
 

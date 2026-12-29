@@ -31,6 +31,9 @@ struct ModelprepStats {
 	uint32_t skippedTextures = 0;  // bakes left out: more than three textures
 	uint32_t skippedFold = 0;      // bakes left out: a goop mask's step the texture decides
 	uint32_t conflicts = 0;        // same key, a different result (the first is kept)
+	uint32_t matEntries = 0;       // material entries written (distinct per record)
+	uint32_t matRefused = 0;       // material lists the GX thread would refuse (those draw the old way)
+	uint32_t matBytes = 0;         // material blobs written (one per record and flag set)
 	uint64_t shapes = 0;           // shapes in the records
 	uint32_t shapesSkipped = 0;    // shapes the game draws the old way (a packet that does not decode, a run too large)
 	uint64_t runs = 0, pages = 0;  // runs stored, pages they fill

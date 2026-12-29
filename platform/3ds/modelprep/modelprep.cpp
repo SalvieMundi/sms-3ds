@@ -139,7 +139,7 @@ size_t align(size_t x, size_t a) { return (x + a - 1) & ~(a - 1); }
 
 void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, const std::vector<uint8_t>& reorderOf,
                  const std::vector<uint32_t>& mtxRegs, const std::vector<std::vector<uint8_t>>& combiners,
-                 std::vector<uint8_t>& rec, ModelprepStats& st) {
+                 uint32_t nmatTables, std::vector<uint8_t>& rec, ModelprepStats& st) {
 	using namespace modelpak;
 	std::vector<Shape> shapes;
 	std::vector<Group> groups;
@@ -272,6 +272,9 @@ void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, cons
 	at = align(at, 8);
 	hd.combinersOff = uint32_t(at);
 	for (const auto& e : combiners) at += e.size();
+	at = align(at, 8);
+	hd.nmatTables = nmatTables;
+	hd.matTablesOff = uint32_t(at), at += nmatTables * sizeof(MatTable);
 	at = align(at, 16);
 	hd.gpuOff = uint32_t(at);
 	for (size_t pi = 0; pi < pages.size(); pi++) {
@@ -298,6 +301,106 @@ void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, cons
 	}
 	st.shapes += shapes.size();
 	st.pages += pages.size();
+}
+
+// A material's display list taken apart as the GX thread's natCompileMaterial (gx_fifo.cpp) takes it
+// (the same commands accepted and refused, the same image), with each word that changes at run time
+// marked as a slot: TEV and konst colours (BP 0xE0-0xE7), the texture registers (0x80-0x9B, 0xA0-0xBB:
+// a material's texture numbers decide them), texture-coordinate scales (0x30-0x3F, from the textures'
+// sizes), depth/blend/alpha-compare/fog (BP 0x40-0x43, 0xE8-0xF3), the channel registers (XF
+// 0x1009-0x1011: colours, counts, controls) and every matrix-memory word (texture matrices). Appends
+// a MatEntry to out; false where the GX thread would refuse the list (the material draws the old way).
+bool bakeMaterial(const uint8_t* p0, uint32_t size, std::vector<uint8_t>& out) {
+	using namespace modelpak;
+	std::vector<MatBp> bp;
+	std::vector<MatXf> xf;
+	std::vector<MatSlot> slots;
+	uint8_t texMask = 0;
+	const uint8_t* p = p0;
+	const uint8_t* end = p0 + size;
+	uint32_t mask = 0xFFFFFF;
+	bool ok = true;
+	while (ok && p < end) {
+		const uint8_t op = p[0];
+		const uint32_t avail = uint32_t(end - p);
+		if (op == 0x00 || op == 0x48 || op == 0x44) {
+			p++;
+			continue;
+		}
+		if (op == 0x61) {
+			if (avail < 5) break;
+			const uint32_t v = be32(p + 1), reg = v >> 24, data = v & 0xFFFFFF;
+			const uint16_t off = uint16_t(p + 1 - p0);
+			p += 5;
+			if (reg == 0xFE) {  // BP_MASK
+				mask = data;
+				continue;
+			}
+			const bool texImage = (reg >= 0x94 && reg < 0x98) || (reg >= 0xB4 && reg < 0xB8);
+			const bool tevReg = reg >= 0xE0 && reg < 0xE8;
+			// copy, tokens, draw done, TLUT load, texture invalidate, copy destination, 0x57
+			if (reg == 0x52 || reg == 0x48 || reg == 0x47 || reg == 0x45 || reg == 0x65 || reg == 0x66 || reg == 0x4B ||
+			    reg == 0x57) {
+				ok = false;
+				continue;
+			}
+			if (mask != 0xFFFFFF && (texImage || tevReg)) {
+				ok = false;
+				continue;
+			}
+			MatBp b{};
+			if (tevReg && (data & 0x800000)) b.reg = uint16_t(256 + (reg & 7)), b.v = data, b.mask = 0xFFFFFF;
+			else b.reg = uint16_t(reg), b.v = data, b.mask = mask;
+			bp.push_back(b);
+			const int map = int(reg & 3) + ((reg & 0x20) ? 4 : 0);
+			if (texImage) texMask |= uint8_t(1u << map);
+			// (also the pixel registers the game changes at run time: depth and blend modes, an object
+			// fading out; alpha compare; fog, from the camera)
+			if (tevReg || (reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB) || (reg >= 0x30 && reg <= 0x3F) ||
+			    (reg >= 0x40 && reg <= 0x43) || (reg >= 0xE8 && reg <= 0xF3)) {
+				MatSlot sl{};
+				sl.off = off, sl.kind = 0, sl.map = uint8_t(texImage ? map + 1 : 0), sl.index = uint16_t(bp.size() - 1);
+				slots.push_back(sl);
+				// (a value word: the game's own; stored as 0, a konst colour's flag bit kept, so the pack is
+				// reproducible: a texture's address here is the tool's host pointer)
+				bp.back().v = bp.back().reg >= 256 ? 0x800000 : 0;
+			}
+			mask = 0xFFFFFF;
+		} else if (op == 0x10) {
+			if (avail < 5) break;
+			const uint32_t hdr = be32(p + 1), cnt = (hdr >> 16) + 1;
+			if (avail < 5 + cnt * 4) break;
+			for (uint32_t i = 0; i < cnt; i++) {
+				const uint16_t a = uint16_t((hdr & 0xFFFF) + i);
+				if (a < 0x680 || (a >= 0x1000 && a < 0x1058)) {  // XF_MEM_WORDS, XF_REG_BASE + XF_REG_COUNT
+					MatXf x{};
+					x.addr = a, x.v = be32(p + 5 + i * 4);
+					xf.push_back(x);
+					if (a < 0x680 || (a >= 0x1009 && a <= 0x1011)) {  // (colours, channel counts and controls: lights)
+						MatSlot sl{};
+						sl.off = uint16_t(p + 5 + i * 4 - p0), sl.kind = 1, sl.index = uint16_t(xf.size() - 1);
+						slots.push_back(sl);
+						xf.back().v = 0;
+					}
+				}
+			}
+			p += 5 + cnt * 4;
+		} else {
+			ok = false;
+		}
+	}
+	if (!ok || p < end || mask != 0xFFFFFF || size > 0xFFFF) return false;
+	MatEntry e{};
+	e.listBytes = uint16_t(size), e.nbp = uint16_t(bp.size()), e.nxf = uint16_t(xf.size()), e.nslots = uint16_t(slots.size());
+	e.texMask = texMask;
+	const size_t at = out.size();
+	out.resize(at + sizeof e + bp.size() * sizeof(MatBp) + xf.size() * sizeof(MatXf) + slots.size() * sizeof(MatSlot));
+	uint8_t* w = out.data() + at;
+	memcpy(w, &e, sizeof e), w += sizeof e;
+	if (!bp.empty()) memcpy(w, bp.data(), bp.size() * sizeof(MatBp)), w += bp.size() * sizeof(MatBp);
+	if (!xf.empty()) memcpy(w, xf.data(), xf.size() * sizeof(MatXf)), w += xf.size() * sizeof(MatXf);
+	if (!slots.empty()) memcpy(w, slots.data(), slots.size() * sizeof(MatSlot));
+	return true;
 }
 
 void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
@@ -339,12 +442,39 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 	std::map<uint64_t, std::vector<uint8_t>> ents;  // TEV key -> entry (sorted, so the pack is deterministic)
 	std::vector<uint8_t> reorderOf(count, 0);       // per material: its depth and blend modes allow reordering
 	std::vector<uint8_t> peDone(count, 0);
-	for (uint32_t flags : c.opt.loadFlags)
+	// Materials per load-flag set (MatTable): entries made once each, shared by every material and flag
+	// set whose list takes apart the same way.
+	std::vector<std::vector<uint32_t>> matOffs;           // per flag set: entry offset by material (0: none)
+	std::vector<uint8_t> matEntries;                      // the entries (offsets from its start)
+	std::map<std::vector<uint8_t>, uint32_t> matSeen;     // entry bytes -> offset in matEntries
+	for (uint32_t flags : c.opt.loadFlags) {
+		matOffs.emplace_back(count, 0u);
 		for (int mi : firstIdx) {
 			const unsigned char* dl = nullptr;
 			unsigned dn = 0;
 			if (!modelprep_j3d_material_dl(hostMat, mi, flags, &dl, &dn)) continue;
 			c.st.materials++;
+			{
+				std::vector<uint8_t> one;
+				if (bakeMaterial(dl, dn, one)) {
+					auto it = matSeen.find(one);
+					uint32_t off;
+					if (it != matSeen.end()) {
+						off = it->second;
+					} else {
+						matEntries.resize(align(matEntries.size(), 4));
+						off = uint32_t(matEntries.size()) + 1;  // (+1: 0 means none; taken off at layout)
+						matEntries.insert(matEntries.end(), one.begin(), one.end());
+						matSeen.emplace(std::move(one), off);
+						c.st.matEntries++;
+					}
+					const uint16_t entry = be16(mat + idxTabOff + size_t(mi) * 2);
+					for (uint32_t mj = 0; mj < count; mj++)
+						if (be16(mat + idxTabOff + mj * 2) == entry) matOffs.back()[mj] = off;
+				} else {
+					c.st.matRefused++;
+				}
+			}
 			gxbake_reset_frame(c.opt.scissorTL, c.opt.scissorBR, c.opt.peControl);
 			if (gxbake_apply_dl(dl, dn) != 1) {
 				c.st.badLists++;
@@ -374,6 +504,41 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 				else if (!sameBake(it->second, c.entry)) c.st.conflicts++;  // same key, other result: first kept
 			}
 		}
+	}
+	// Each flag set's blob: its offsets by material, then the entries it names (MatTable).
+	std::vector<std::vector<uint8_t>> matBlobs;
+	for (size_t t = 0; t < matOffs.size(); t++) {
+		std::vector<uint8_t> blob(size_t(count) * 4, 0);
+		std::map<uint32_t, uint32_t> moved;  // offset in matEntries (+1) -> offset in the blob
+		for (uint32_t mi = 0; mi < count; mi++) {
+			const uint32_t src = matOffs[t][mi];
+			if (!src) continue;
+			auto it = moved.find(src);
+			uint32_t o;
+			if (it != moved.end()) {
+				o = it->second;
+			} else {
+				blob.resize(align(blob.size(), 4));
+				o = uint32_t(blob.size());
+				const modelpak::MatEntry* e = reinterpret_cast<const modelpak::MatEntry*>(matEntries.data() + src - 1);
+				const size_t eb = sizeof *e + e->nbp * sizeof(modelpak::MatBp) + e->nxf * sizeof(modelpak::MatXf) +
+				                  e->nslots * sizeof(modelpak::MatSlot);
+				blob.insert(blob.end(), matEntries.data() + src - 1, matEntries.data() + src - 1 + eb);
+				moved.emplace(src, o);
+			}
+			memcpy(blob.data() + mi * 4, &o, 4);
+		}
+		matBlobs.push_back(std::move(blob));
+	}
+	// Flag sets that bake the same materials share one blob (most models' sets differ in nothing).
+	std::vector<uint32_t> blobOf(matBlobs.size());
+	std::vector<std::vector<uint8_t>> uniqueBlobs;
+	for (size_t t = 0; t < matBlobs.size(); t++) {
+		size_t u = 0;
+		while (u < uniqueBlobs.size() && uniqueBlobs[u] != matBlobs[t]) u++;
+		if (u == uniqueBlobs.size()) uniqueBlobs.push_back(matBlobs[t]);
+		blobOf[t] = uint32_t(u);
+	}
 	// Each shape's matrix-index registers as J3DShape::draw sends them: position matrix 0, and each
 	// texture coordinate's texgen matrix from the shape's material (J3DMaterial::setCurrentMtx, every
 	// frame). The lists are decoded with them, as the game's decode takes its defaults from them.
@@ -396,7 +561,22 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 	std::vector<std::vector<uint8_t>> combiners;
 	for (auto& e : ents) combiners.push_back(std::move(e.second));
 	std::vector<uint8_t> rec;
-	buildRecord(d, mats, reorderOf, mtxRegs, combiners, rec, c.st);
+	buildRecord(d, mats, reorderOf, mtxRegs, combiners, uint32_t(matBlobs.size()), rec, c.st);
+	{  // the tables, then each blob after the record (16-aligned)
+		modelpak::Record hd;
+		memcpy(&hd, rec.data(), sizeof hd);
+		std::vector<uint32_t> uoff;
+		size_t at = align(rec.size(), 16);
+		for (const auto& b : uniqueBlobs) uoff.push_back(uint32_t(at)), at = align(at + b.size(), 16);
+		for (size_t t = 0; t < matBlobs.size(); t++) {
+			modelpak::MatTable mt{};
+			mt.flags = c.opt.loadFlags[t] & modelpak::kMatFlagsMask;
+			mt.nmats = count;
+			mt.blobOff = uoff[blobOf[t]];
+			mt.blobBytes = uint32_t(matBlobs[t].size());
+			memcpy(rec.data() + hd.matTablesOff + t * sizeof mt, &mt, sizeof mt);
+		}
+	}
 
 	static const uint8_t zero[16] = {};
 	const uint32_t pad = uint32_t(align(c.w->tell(), 16) - c.w->tell());
@@ -407,6 +587,12 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 	ix.off = c.w->tell();
 	ix.bytes = uint32_t(rec.size());
 	c.w->write(rec.data(), rec.size());
+	for (const auto& blob : uniqueBlobs) {  // (MatTable.blobOff: from the record's start, 16-aligned)
+		const uint32_t bpad = uint32_t(align(c.w->tell() - ix.off, 16) - (c.w->tell() - ix.off));
+		if (bpad) c.w->write(zero, bpad);
+		c.w->write(blob.data(), blob.size());
+		c.st.matBytes += uint32_t(blob.size());
+	}
 	c.index.push_back(ix);
 	c.recBytes[key] = ix.bytes;
 	c.st.entries += uint32_t(combiners.size());

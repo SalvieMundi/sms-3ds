@@ -9,7 +9,13 @@
 //    pages of one vertex size each with their 16-bit indices, so a shape draws from the record without
 //    decoding its display lists or checking them;
 //  - its baked TEV combiners (version 1's entries): a combiner is used only for a draw whose full TEV
-//    cache key it was made for, so it is exact by construction.
+//    cache key it was made for, so it is exact by construction;
+//  - its materials (version 5), per set of load flags: each material's display list as J3D's own
+//    makeDisplayList writes it, taken apart once: the register image its constant words make, and where
+//    in the list each word lies that changes at run time (colours, textures, texture matrices), so a
+//    draw sends those words and the renderer applies the image without reading the list. A model
+//    loads with one set of flags: each set's materials lie after the record (outside Index.bytes, not
+//    read with it), and the game reads only its own set's into its heap.
 //
 // Layout (little-endian, as both the console and the PC tool read and write it):
 //   Header
@@ -23,7 +29,7 @@
 namespace modelpak {
 
 inline const char* kMagic = "MDLP";
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;
 inline const char* kFileName = "models.pak";
 
 struct Header {
@@ -58,7 +64,7 @@ struct Record {
 	uint32_t ngroups, nruns, npages, ncombiners;
 	uint32_t shapesOff, groupsOff, runsOff, pagesOff, boxesOff, combinersOff;
 	uint32_t gpuOff, gpuBytes;  // the pages' vertices and indices
-	uint32_t pad1[2];
+	uint32_t nmatTables, matTablesOff;  // MatTable[nmatTables]
 };
 static_assert(sizeof(Record) == 64, "models.pak record");
 
@@ -119,6 +125,43 @@ struct Run {
 	float box[6];     // the decoded run's box, for culling it whole (valid with flags bit 1)
 };
 static_assert(sizeof(Run) == 96, "models.pak run");
+
+// One set of load flags' materials: blobBytes at blobOff (from the record's start, past its end): a
+// uint32_t[nmats], by MAT3 material index, each a MatEntry's offset in the blob (0: none, the material
+// draws the old way), then the entries.
+struct MatTable {
+	uint32_t flags;  // the load flags masked with kMatFlagsMask
+	uint32_t nmats, blobOff, blobBytes;
+};
+static_assert(sizeof(MatTable) == 16, "models.pak material table");
+constexpr uint32_t kMatFlagsMask = 0x5D1F0000;  // the material-deciding load flags (modelprep's list)
+
+// A material: its list's size, then MatBp[nbp], MatXf[nxf], MatSlot[nslots], 4-aligned. The image is
+// natCompileMaterial's (gx_fifo.cpp) for that list: BP writes with their masks (konst colours as
+// registers 256 + n), XF writes, in list order. A slot is a big-endian word of the list that the
+// game's values replace: the BP word's low 24 bits, or the XF word.
+struct MatEntry {
+	uint16_t listBytes;
+	uint16_t nbp, nxf, nslots;
+	uint8_t texMask;  // maps whose image pointer the list sets (TX_SETIMAGE3: always a slot)
+	uint8_t pad[7];
+};
+static_assert(sizeof(MatEntry) == 16, "models.pak material");
+struct MatBp {
+	uint16_t reg, pad;
+	uint32_t v, mask;
+};
+struct MatXf {
+	uint16_t addr, pad;
+	uint32_t v;
+};
+struct MatSlot {
+	uint16_t off;    // byte offset of the word in the list
+	uint8_t kind;    // 0: MatBp[index], 1: MatXf[index]
+	uint8_t map;     // TX_SETIMAGE3 of map - 1 (the image pointer), else 0
+	uint16_t index, pad;
+};
+static_assert(sizeof(MatBp) == 12 && sizeof(MatXf) == 8 && sizeof(MatSlot) == 8, "models.pak material parts");
 
 // The fixed part of an entry; the combiner stages and the translated TevSetup follow it.
 struct EntryHead {
