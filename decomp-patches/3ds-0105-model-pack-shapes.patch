@@ -8,7 +8,7 @@
  	uint32_t ngroups;
  	struct Group {
  		uint32_t list, size;  // the group's draw list (host pointer; 0: none)
-@@ -36,6 +37,10 @@
+@@ -36,6 +37,11 @@
  int SMS3DS_J3DMat(const void* list, uint32_t size);
  int SMS3DS_J3DShape(const SMS3DSJ3DShapeOp* op);
  void SMS3DS_J3DEnd(void);
@@ -16,6 +16,7 @@
 +// for shape index of the model data just made from that file (null: none), given the arrays the
 +// shape's vertices come from while they are the model's own (the record is drawn only then).
 +void* SMS3DS_ModelShape(const void* model, uint32_t index, uint32_t pos, uint32_t nrm, uint32_t col);
++int SMS3DS_ModelShapeFits(const void* rec, uint32_t pos, uint32_t nrm, uint32_t col);
  }
  #endif
  #endif
@@ -45,7 +46,27 @@
  	mHasNBT         = false;
  }
  
-@@ -257,6 +260,7 @@
+@@ -241,11 +244,15 @@
+ void J3DShape::draw() const
+ {
+ #if defined(__3DS__)
+-	// 3DS port: in a draw buffer drawn natively (SMS3DS_J3DNative), one op with the values the
+-	// calls below would send, when every matrix is loaded by index (pipeline 0) and no normal is
+-	// bump-mapped (NBT). The game-side state the calls set is set as they would.
++	// 3DS port: in a draw buffer drawn natively (SMS3DS_J3DNative), or in any other for a shape whose
++	// models.pak record fits this draw (decomp patch 3ds-0105: drawn from the record), one op with the
++	// values the calls below would send, when every matrix is loaded by index (pipeline 0) and no
++	// normal is bump-mapped (NBT). The game-side state the calls set is set as they would.
+ 	int sms3dsNative = 0;
+-	if (SMS3DS_J3DNative && (mFlags >> 2 & 3) == 0 && !mHasNBT && mMtxGroupNum <= 8) {
++	if ((SMS3DS_J3DNative ||
++	     (mSms3dsRec && SMS3DS_ModelShapeFits(mSms3dsRec, OSCachedToPhysical(j3dSys.getVtxPos()),
++	                                          OSCachedToPhysical(j3dSys.getVtxNrm()), OSCachedToPhysical(j3dSys.getVtxCol())))) &&
++	    (mFlags >> 2 & 3) == 0 && !mHasNBT && mMtxGroupNum <= 8) {
+ 		SMS3DSJ3DShapeOp op;
+ 		bool ok = true;
+ 		op.shape   = (uint32_t)(uintptr_t)this;
+@@ -257,6 +264,7 @@
  		op.nrmMtx  = (uint32_t)(uintptr_t)mNormMatrices[*mCurrentViewNo];
  		op.matA    = CP_MTX_REG_A(GX_PNMTX0, mCurrentTexMtx[0], mCurrentTexMtx[1], mCurrentTexMtx[2], mCurrentTexMtx[3]);
  		op.matB    = CP_MTX_REG_B(mCurrentTexMtx[4], mCurrentTexMtx[5], mCurrentTexMtx[6], mCurrentTexMtx[7]);

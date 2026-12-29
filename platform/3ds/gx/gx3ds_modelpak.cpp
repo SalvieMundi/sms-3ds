@@ -203,6 +203,15 @@ extern "C" void* SMS3DS_ModelShape(const void* model, uint32_t index, uint32_t p
 	return rs;
 }
 
+// Decomp patch 3ds-0105 (J3DShape::draw, game thread): whether a draw with these arrays can take the
+// shape's record. Outside the native draw buffers a shape sends its op only then: one that cannot
+// (skinned or deformed in software: its arrays are a per-frame copy) keeps its calls, as before.
+// The fields read never change after SMS3DS_ModelShape.
+extern "C" int SMS3DS_ModelShapeFits(const void* rec, uint32_t pos, uint32_t nrm, uint32_t col) {
+	const RecShape* r = static_cast<const RecShape*>(rec);
+	return GX3DS_ModelPakMode == 1 && r && r->pos == pos && r->nrm == nrm && r->col == col;
+}
+
 // Decomp patch 3ds-0077's caller (TApplication, after it freed the stage's heap and before the stage
 // clear): that heap's range, so the stage clear knows which models went with it.
 extern "C" void SMS3DS_StageHeap(const void* start, const void* end) {
