@@ -23,7 +23,7 @@
 namespace modelpak {
 
 inline const char* kMagic = "MDLP";
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 inline const char* kFileName = "models.pak";
 
 struct Header {
@@ -69,10 +69,13 @@ struct Shape {
 	uint16_t material;  // its material (INF1: the last one its joint was given), 0xFFFF: none
 	uint8_t ok;         // every packet decoded (else the game draws the shape the old way)
 	uint8_t reorder;    // its material lets its triangles be reordered (runOrderWhy)
-	uint16_t pad;
+	uint8_t texDefault;  // texture coordinates whose matrix index comes from the registers, not the lists (bit c)
+	uint8_t pnDefault;   // 1: the position matrix index comes from the registers
 	// The matrix-index registers its lists were decoded with: J3DShape::draw's, from its material's
 	// texgen matrices (J3DMaterial::setCurrentMtx). A vertex whose list gives no matrix index takes
-	// its default from them; a draw sending others does not take the record.
+	// its default from them. The game sends others for some draws (Mario's: identity in one pass, the
+	// texgen's in another): the renderer takes a resident run's texture matrices from the batch, so a
+	// draw passes its own for the coordinates in texDefault; a position default must match.
 	uint32_t matA, matB;
 };
 static_assert(sizeof(Shape) == 20, "models.pak shape");

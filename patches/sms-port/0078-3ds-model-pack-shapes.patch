@@ -1,6 +1,6 @@
 diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_fifo.cpp
 --- a/platform/gx/src/gx_fifo.cpp	2026-12-29 12:59:14.695890554 -0500
-+++ b/platform/gx/src/gx_fifo.cpp	2026-12-29 13:22:18.801689346 -0500
++++ b/platform/gx/src/gx_fifo.cpp	2026-12-29 13:58:37.424810323 -0500
 @@ -3772,11 +3772,22 @@
      for (uint32_t i = 0; i < k->ncp; i++) npCP(k->cp[i].first, k->cp[i].second);
      natShapeCP(op);
@@ -38,8 +38,8 @@ diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_
 +// 3DS port: models.pak (gx3ds_modelpak.cpp). A shape whose model has a record draws its runs from it,
 +// stored offline as the arena would store them: no display list decoded, recorded or checked. It
 +// takes the record only while what the record was decoded with holds: the op's arrays are the model's
-+// own (a shape skinned or deformed in software sends others), its matrix-index registers are those its
-+// material's texgen gives (the defaults of vertices whose lists give no index), its vertex-format list sets the vertex
++// own (a shape skinned or deformed in software sends others), its position matrix default is the one
++// it was decoded with (texture matrices from the registers go with the draw), its vertex-format list sets the vertex
 +// descriptor and format 0 itself (no register left by earlier commands decides how its lists decode),
 +// and nothing masks BP writes. Its vertex-format list's CP and XF writes and its matrices go out as
 +// natShape's do.
@@ -76,7 +76,7 @@ diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_
 +        if (GXPC_J3DVerify) natVerifySig();
 +        njAdd(5, t);
 +        GX_ZONE(GZ_J3D_RUNS);
-+        s_vertsLoaded += modelpakDrawGroup(op.rec, gi, natRecOffscreen);
++        s_vertsLoaded += modelpakDrawGroup(op.rec, gi, op.matA, op.matB, natRecOffscreen);
 +        njAdd(6, t);
 +    }
      return true;
@@ -128,21 +128,22 @@ diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_
  
 diff -ruN pcport-orig/platform/gx/src/gx_internal.h pcport-3ds/platform/gx/src/gx_internal.h
 --- a/platform/gx/src/gx_internal.h	2026-12-29 12:59:14.677002316 -0500
-+++ b/platform/gx/src/gx_internal.h	2026-12-29 13:22:18.796971800 -0500
-@@ -223,6 +223,22 @@
++++ b/platform/gx/src/gx_internal.h	2026-12-29 13:55:31.780438623 -0500
+@@ -223,6 +223,23 @@
  void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t count, uint32_t nidx,
                   const uint8_t* verts);
  bool batchUsesArena();
 +#if defined(__3DS__)
 +// models.pak (3DS port: gx3ds_modelpak.cpp, decomp patch 3ds-0105): a J3D shape drawn from its model's
-+// record. rec: the shape op's. Holds: the op's arrays, groups and matrix-index registers are those the
-+// record was made with.
++// record. rec: the shape op's. Holds: the op's arrays, groups and position matrix default are those
++// the record was made with (texture matrices taken from the registers go with each draw: matA, matB).
 +// DrawGroup appends group gi's runs (offscreen: true for a run to leave out) and returns the vertices
 +// they decode to. Check mode (models_pak = check): each shape's runs, as the cache decoded and the
 +// arena stored them, compared with the record's once.
 +bool modelpakShapeHolds(uint32_t rec, uint32_t pos, uint32_t nrm, uint32_t col, uint32_t ngroups, uint32_t matA,
 +                        uint32_t matB);
-+uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, bool (*offscreen)(const float* box, uint32_t nverts));
++uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, uint32_t matA, uint32_t matB,
++                           bool (*offscreen)(const float* box, uint32_t nverts));
 +bool modelpakCheckWanted(uint32_t rec, uint32_t pos, uint32_t nrm, uint32_t col, uint32_t ngroups, uint32_t matA,
 +                         uint32_t matB);
 +void modelpakCheckRun(uint32_t rec, uint32_t gi, uint32_t ri, uint32_t nruns, PrimClass cls, uint32_t fmt, uint32_t stride,

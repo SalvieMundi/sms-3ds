@@ -281,13 +281,15 @@ void modelpakStageClear(uint32_t served) {
 bool modelpakShapeHolds(uint32_t rec, uint32_t pos, uint32_t nrm, uint32_t col, uint32_t ngroups, uint32_t matA,
                         uint32_t matB) {
 	const RecShape* r = reinterpret_cast<const RecShape*>(uintptr_t(rec));
-	return r && r->pos == pos && r->nrm == nrm && r->col == col && r->shape->ngroups == ngroups && r->shape->matA == matA &&
-	       r->shape->matB == matB;
+	(void)matB;
+	return r && r->pos == pos && r->nrm == nrm && r->col == col && r->shape->ngroups == ngroups &&
+	       (!r->shape->pnDefault || ((r->shape->matA ^ matA) & 63) == 0);
 }
 
 // Draws group gi of the shape from its record: its runs into the batch (offscreen: true for a run to
 // leave out, given its box and vertices). Returns the vertices its runs decode to.
-uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, bool (*offscreen)(const float* box, uint32_t nverts)) {
+uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, uint32_t matA, uint32_t matB,
+                           bool (*offscreen)(const float* box, uint32_t nverts)) {
 	const RecShape* r = reinterpret_cast<const RecShape*>(uintptr_t(rec));
 	const uint8_t* m = r->rec->mem;
 	const modelpak::Record& hd = *reinterpret_cast<const modelpak::Record*>(m);
@@ -295,13 +297,20 @@ uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, bool (*offscreen)(const fl
 	const modelpak::Run* runs = reinterpret_cast<const modelpak::Run*>(m + hd.runsOff) + g.firstRun;
 	const modelpak::Page* pages = reinterpret_cast<const modelpak::Page*>(m + hd.pagesOff);
 	if (gi == 0) s_shapesDrawn++;
+	// The texture matrix of each coordinate that takes it from the registers: this draw's.
+	const uint8_t def = r->shape->texDefault;
+	const uint8_t now[8] = {uint8_t(matA >> 6 & 63),  uint8_t(matA >> 12 & 63), uint8_t(matA >> 18 & 63),
+	                        uint8_t(matA >> 24 & 63), uint8_t(matB & 63),        uint8_t(matB >> 6 & 63),
+	                        uint8_t(matB >> 12 & 63), uint8_t(matB >> 18 & 63)};
 	for (uint32_t i = 0; i < g.nruns; i++) {
 		const modelpak::Run& x = runs[i];
 		if ((x.flags & 2) && offscreen(x.box, x.nverts)) continue;
 		const modelpak::Page& pg = pages[x.page];
+		uint8_t tex[8];
+		for (int c = 0; c < 8; c++) tex[c] = ((def >> c) & 1) ? now[c] : x.tex[c];
 		appendRecordRun(PrimClass(x.cls), x.fmt, x.stride, m + pg.vtxOff, x.base, x.nstored,
 		                reinterpret_cast<const uint16_t*>(m + pg.idxOff) + x.at, x.nstore, x.nidx,
-		                reinterpret_cast<const float*>(m + pg.boxesOff), x.at, x.rb, x.flags & 1, x.pn, x.tex, x.nverts);
+		                reinterpret_cast<const float*>(m + pg.boxesOff), x.at, x.rb, x.flags & 1, x.pn, tex, x.nverts);
 	}
 	return g.verts;
 }

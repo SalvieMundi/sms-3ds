@@ -578,6 +578,16 @@ void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts) {
 	std::sort(fmts.begin(), fmts.end());
 }
 
+uint32_t shapeVcdLo(const uint8_t* buf, size_t n, uint32_t shape) {
+	const uint8_t *vtx = nullptr, *shp = nullptr;
+	j3dVtxShp(buf, n, vtx, shp);
+	if (!vtx || !shp || shape >= be16(shp + 0x08)) return 0;
+	const uint8_t* e = shp + be32(shp + 0x0C) + size_t(shape) * 0x28;
+	gx::VtxDecState st{};
+	buildVcd(shp + be32(shp + 0x18) + be16(e + 4), st);
+	return st.vcdLo;
+}
+
 uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg, const uint32_t* mtxRegs) {
 	const uint8_t *vtx = nullptr, *shp = nullptr;
 	j3dVtxShp(buf, n, vtx, shp);

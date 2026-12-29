@@ -123,6 +123,7 @@ void shapeMaterials(const uint8_t* inf, size_t avail, uint32_t nshapes, std::vec
 // `combiners`. reorderOf(material) says whether a material allows reordering.
 struct DecodedShapes {
 	std::vector<std::vector<std::pair<bool, vertprep::List>>> shapes;  // per shape, per packet
+	std::vector<uint32_t> vcdLo;                                        // per shape: its vertex descriptor's low word
 };
 void collectPacket(void* arg, uint32_t shape, uint32_t packet, const vertprep::List* list) {
 	auto& d = *static_cast<DecodedShapes*>(arg);
@@ -157,6 +158,10 @@ void buildRecord(const DecodedShapes& d, const std::vector<uint16_t>& mats, cons
 		sh.ok = 1;
 		sh.reorder = sh.material < reorderOf.size() ? reorderOf[sh.material] : 0;
 		if (2 * si + 1 < mtxRegs.size()) sh.matA = mtxRegs[2 * si], sh.matB = mtxRegs[2 * si + 1];
+		if (si < d.vcdLo.size()) {
+			sh.texDefault = uint8_t(~(d.vcdLo[si] >> 1) & 0xFF);
+			sh.pnDefault = uint8_t(~d.vcdLo[si] & 1);
+		}
 		for (const auto& pk : d.shapes[si]) {
 			Group g{};
 			g.firstRun = uint32_t(runs.size());
@@ -387,6 +392,7 @@ void bakeModel(const uint8_t* disc, size_t n, Ctx& c) {
 	}
 	DecodedShapes d;
 	vertprep::decodeShapes(disc, size, collectPacket, &d, mtxRegs.data());
+	for (uint32_t si = 0; si < nshapes; si++) d.vcdLo.push_back(vertprep::shapeVcdLo(disc, size, si));
 	std::vector<std::vector<uint8_t>> combiners;
 	for (auto& e : ents) combiners.push_back(std::move(e.second));
 	std::vector<uint8_t> rec;
