@@ -87,4 +87,8 @@ typedef void (*VertprepProgress)(void* arg, uint32_t done, uint32_t total);
 // (a key, offset, length and 16-byte signature each) and the per-file key sets are held.
 const char* run(const char* iso, const char* outDir, VertprepStats* st, VertprepProgress progress, void* progressArg);
 
+// The packed vertex formats (the renderer's r_fmt) a J3D model file's shapes draw with, sorted; empty when
+// the file is not a model with geometry. `buf` is the file as on the disc. (models.pak bakes for these.)
+void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts);
+
 }  // namespace vertprep

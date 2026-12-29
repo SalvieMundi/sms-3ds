@@ -1517,8 +1517,120 @@ static int konstScalar(uint32_t kc) {  // a konst selector's value when it is on
 }
 
 
-static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug, PicaTex* const ptex[kMaxPairs],
-                            bool withScissor = true) {
+// The TEV colour registers (PREV, C0-C2) and konst colours (K0-K3) as the key holds them: only those
+// the stages in use can read. The translation loads all of them as constants, but a value reaches
+// the combiner only through a stage input that selects it (C0-C2, PREV), a konst selection a stage's
+// KONST input reads (K0-K3),
+// or as the output register (PREV, also each stage's destination, whose untouched half carries
+// through). A register nothing selects holds whatever an earlier draw left there (J3D's single-stage
+// TEV block writes no colours), so keying it would key a material by draw history; it is zeroed.
+// The key's texture word: which pairs read as white (no texture), which read a colour format (the
+// truncating fallback picks the register to pass through by it: pairFmt > 3), and the pair count.
+static inline uint32_t tevKeyPairs(const TevSetup& t, const bool pwhite[kMaxPairs], int nPairs) {
+	uint32_t white = 0, colour = 0;
+	for (int p = 0; p < nPairs; p++) {
+		white |= uint32_t(pwhite[p]) << p;
+		colour |= uint32_t(!pwhite[p] && t.pairFmt[p] > 3) << p;
+	}
+	return white | colour << 8 | uint32_t(nPairs) << 16;
+}
+
+// The swap tables (each split over two ksel registers' low bits) the stages in use select (alpha env
+// rswap, tswap), and table 0, which a special case reads directly; the others hold what the material's
+// block variant or an earlier draw left (J3DTevBlock1 writes none). Bit i: table i.
+static inline uint32_t tevSwapUsed(const uint32_t* alphaEnv, uint32_t nStages, uint32_t stride) {
+	uint32_t m = 1u;
+	for (uint32_t s = 0; s < nStages; s++) {
+		const uint32_t ae = alphaEnv[s * stride];
+		m |= 1u << (ae & 3) | 1u << ((ae >> 2) & 3);
+	}
+	return m;
+}
+
+// Whether stage s's colour / alpha half reads its konst selection (an input KONST: colour 14, alpha 6).
+static inline bool tevStageKonstC(uint32_t ce) {
+	for (int i = 0; i < 4; i++)
+		if (((ce >> (4 * i)) & 15) == 14) return true;
+	return false;
+}
+static inline bool tevStageKonstA(uint32_t ae) {
+	for (int i = 0; i < 4; i++)
+		if (((ae >> (4 + 3 * i)) & 7) == 6) return true;
+	return false;
+}
+
+static void tevKeyRegs(uint32_t treg[8], uint32_t kreg[8]) {
+	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
+	uint32_t regs = 1u, ks = 0;  // bit r: TEV register r (0 PREV, 1-3 C0-C2); bit i: konst Ki
+	for (uint32_t s = 0; s < nStages; s++) {
+		const uint32_t ce = rs.bp[BP_TEV_COLOR_ENV + 2 * s], ae = rs.bp[BP_TEV_COLOR_ENV + 2 * s + 1];
+		for (int i = 0; i < 4; i++) {
+			const uint32_t c = (ce >> (4 * i)) & 15, a = (ae >> (4 + 3 * i)) & 7;
+			if (c < 8) regs |= 1u << (c >> 1);  // CPREV/APREV, C0/A0, C1/A1, C2/A2
+			if (a < 4) regs |= 1u << a;         // APREV, A0-A2
+		}
+		regs |= 1u << ((ce >> 22) & 3);
+		regs |= 1u << ((ae >> 22) & 3);
+		const uint32_t ksw = rs.bp[BP_TEV_KSEL + (s >> 1)];
+		const uint32_t sel = (s & 1) ? (ksw >> 14) & 0x3FF : (ksw >> 4) & 0x3FF;
+		const uint32_t kc = sel & 31, ka = (sel >> 5) & 31;
+		if (kc >= 12 && tevStageKonstC(ce)) ks |= 1u << (kc < 16 ? kc - 12 : kc & 3);
+		if (ka >= 16 && tevStageKonstA(ae)) ks |= 1u << (ka & 3);
+	}
+	for (int r = 0; r < 4; r++) {
+		const bool on = (regs >> r) & 1, kon = (ks >> r) & 1;
+		treg[2 * r] = on ? rs.bp[BP_TEV_REG + 2 * r] : 0;
+		treg[2 * r + 1] = on ? rs.bp[BP_TEV_REG + 2 * r + 1] : 0;
+		kreg[2 * r] = kon ? rs.kreg[2 * r] : 0;
+		kreg[2 * r + 1] = kon ? rs.kreg[2 * r + 1] : 0;
+	}
+}
+
+// The key's inputs as one line of text, field by field (name=value, hex), in tevCacheKey's order and
+// with its trimming (modelprep --keytext): to match a game's draws against the bakes of a material,
+// by adding a print of it where the game misses, and name the differing input.
+[[maybe_unused]] static int tevKeyText(char* out, size_t n, const TevSetup& t, const bool pwhite[kMaxPairs], int nPairs) {
+	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1, nHalf = (nStages + 1) / 2;
+	int at = snprintf(out, n, "gen=%lx env=", (unsigned long)rs.bp[BP_GENMODE]);
+	auto put = [&](const char* f, unsigned long v) {
+		if (at >= 0 && size_t(at) < n) at += snprintf(out + at, n - at, f, v);
+	};
+	for (uint32_t i = 0; i < 2 * nStages; i++) put(i ? ",%lx" : "%lx", rs.bp[BP_TEV_COLOR_ENV + i]);
+	if (nStages == 1 && (tevStageKonstC(rs.bp[BP_TEV_COLOR_ENV]) || tevStageKonstA(rs.bp[BP_TEV_COLOR_ENV + 1])))
+		put(" ksel=%lx", rs.bp[BP_TEV_KSEL] & 0x3FF0u);
+	for (uint32_t i = 0; i < nHalf && nStages > 1; i++)
+		put(i ? ",%lx" : " ksel=%lx", ((nStages & 1) && i == nHalf - 1 ? rs.bp[BP_TEV_KSEL + i] & 0x3FFFu : rs.bp[BP_TEV_KSEL + i]) & ~0xFu);
+	{
+		const uint32_t used = tevSwapUsed(&rs.bp[BP_TEV_COLOR_ENV + 1], nStages, 2);
+		for (int i = 0; i < 4; i++)
+			put(i ? ",%lx" : " swap=%lx", (used >> i) & 1 ? (rs.bp[BP_TEV_KSEL + 2 * i] & 15) | (rs.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4 : 0);
+	}
+	for (uint32_t i = 0; i < nHalf; i++)
+		put(i ? ",%lx" : " tref=%lx", (nStages & 1) && i == nHalf - 1 ? rs.bp[BP_TREF + i] & 0xFFFu : rs.bp[BP_TREF + i]);
+	uint32_t treg[8], kreg[8];
+	tevKeyRegs(treg, kreg);
+	for (int i = 0; i < 8; i++) put(i ? ",%lx" : " treg=%lx", treg[i]);
+	for (int i = 0; i < 8; i++) put(i ? ",%lx" : " kreg=%lx", kreg[i]);
+	const uint32_t pairs = tevKeyPairs(t, pwhite, nPairs);
+	const float rows = efbRowScale();
+	uint32_t rowBits;
+	memcpy(&rowBits, &rows, 4);
+	put(" cmode0=%lx", rs.bp[BP_CMODE0] & 0x1FE3u);
+	put(" acmp=%lx", rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF);
+	put(" rows=%lx", rowBits);
+	put(" chan=%lx", rs.xfReg[XFR_COLOR0CTRL]);
+	put(",%lx", rs.xfReg[XFR_COLOR0CTRL + 1]);
+	put(",%lx", rs.xfReg[XFR_ALPHA0CTRL]);
+	put(",%lx", rs.xfReg[XFR_ALPHA0CTRL + 1]);
+	put(" mat=%lx", rs.xfReg[XFR_MAT0]);
+	put(",%lx", rs.xfReg[XFR_MAT0 + 1]);
+	put(" fmt=%lx", r_fmt);
+	put(" pairs=%lx", pairs);
+	return at;
+}
+
+static uint64_t tevCacheKey(const TevSetup& t, const bool pwhite[kMaxPairs], int nPairs, bool debug,
+                            PicaTex* const ptex[kMaxPairs]) {
 	// The TEV registers (BP 0xC0-0xE7: colour and alpha stages, then the TEV registers), konst
 	// selections, orders and konst colours, hashed as blocks with the 32-bit hash; then the few
 	// registers the draw's PICA state is worked out from (currentPicaState, alphaTest), raw, so a hit
@@ -1530,7 +1642,9 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	// differently by draw history (and defeats an offline bake, whose keys must be reproducible).
 	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
 	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 2 * nStages * sizeof rs.bp[0]);
-	h = hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], h);  // the TEV colour registers C0-C2 (and PREV)
+	uint32_t treg[8], kreg[8];
+	tevKeyRegs(treg, kreg);  // the TEV colour registers and konst colours the stages can read
+	h = hashBytes(treg, sizeof treg, h);
 	// Each ksel/order register packs two stages (an even one in the low half, the odd one in the high
 	// half). The ksel registers (konst selections + swap tables) are written by every TEV-block variant
 	// except the single-stage one (J3DTevBlock1), which writes none and leaves them at the previous
@@ -1541,17 +1655,31 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	// odd, drop the unused odd stage's half of the last register -- it is stale and would key the
 	// material by draw history. tevKeyTrim copies the used registers with that half masked off.
 	const uint32_t nHalf = (nStages + 1) / 2;
+	uint32_t swapBits = 0xFu;  // the ksel registers' swap-table bits, keyed apart below
 	auto tevKeyTrim = [&](uint32_t base, uint32_t usedHalfMask) {
 		uint32_t w[8];
-		for (uint32_t i = 0; i < nHalf; i++) w[i] = rs.bp[base + i];
+		for (uint32_t i = 0; i < nHalf; i++) w[i] = rs.bp[base + i] & ~swapBits;
 		if (nStages & 1) w[nHalf - 1] &= usedHalfMask;  // keep only the even (used) stage's half
 		return hashBytes(w, nHalf * sizeof w[0], h);
 	};
-	if (nStages > 1) h = tevKeyTrim(BP_TEV_KSEL, 0x3FFFu);  // swap(0-3) + the used stage's konst sels (4-13)
+	if (nStages > 1) h = tevKeyTrim(BP_TEV_KSEL, 0x3FFFu);  // the used stages' konst sels (4-13, 14-23)
+	else if (tevStageKonstC(rs.bp[BP_TEV_COLOR_ENV]) || tevStageKonstA(rs.bp[BP_TEV_COLOR_ENV + 1])) {
+		// A single stage that reads konst: its selection is read, though the register is the previous
+		// draw's when the material's block wrote none (J3DTevBlock1), so it is keyed (swap bits out).
+		const uint32_t k0 = rs.bp[BP_TEV_KSEL] & 0x3FF0u;
+		h = hashBytes(&k0, sizeof k0, h);
+	}
+	swapBits = 0;
 	h = tevKeyTrim(BP_TREF, 0xFFFu);                        // the used stage's 12-bit order half
-	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
-	uint32_t white = 0;
-	for (int p = 0; p < nPairs; p++) white |= uint32_t(pwhite[p]) << p;
+	{
+		uint32_t sw[4] = {0, 0, 0, 0};
+		const uint32_t used = tevSwapUsed(&rs.bp[BP_TEV_COLOR_ENV + 1], nStages, 2);
+		for (int i = 0; i < 4; i++)
+			if ((used >> i) & 1) sw[i] = (rs.bp[BP_TEV_KSEL + 2 * i] & 15) | (rs.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4;
+		h = hashBytes(sw, sizeof sw, h);
+	}
+	h = hashBytes(kreg, sizeof kreg, h);
+	const uint32_t pairs = tevKeyPairs(t, pwhite, nPairs), white = pairs & 0xFFu;
 	const float rows = efbRowScale();
 	uint32_t rowBits;
 	memcpy(&rowBits, &rows, 4);
@@ -1563,16 +1691,28 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	// combiner by the blend equation/factors, so those must stay, but CMODE0's colour/alpha-update and
 	// dither bits (2,3,4) are left over from the previous draw (the blend write masks them off), which
 	// keyed the same material by draw history and broke an offline bake -- masking them out makes the
-	// key reproducible. PE_CONTROL is kept as its pixel-format bits (0-2 -> whether EFB alpha exists,
-	// which readTev reads); its z-compare-location bit is pipeline state, rebuilt per-draw.
-	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_CMODE0] & 0x1FE3u, rs.bp[BP_PE_CONTROL] & 7u,
-	                      withScissor ? rs.bp[BP_SCISSOR_TL] : 0, withScissor ? rs.bp[BP_SCISSOR_BR] : 0,
-	                      rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
+	// key reproducible. PE_CONTROL (the EFB format) and the scissor are not keyed either: no combiner
+	// translation reads them (they feed the per-draw pipeline state, and the scissor efbRowScale,
+	// whose result is keyed as rowBits).
+	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_CMODE0] & 0x1FE3u, rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
 	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
 	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
-	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24};
+	                      pairs | uint32_t(debug) << 24};
 	h = hashBytes(m, sizeof m, h);
 	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
 		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
 	return h;
+}
+
+// models.pak (modelpak.h) stores TevSetup and the combiner stages as raw bytes: this signature of
+// their layout is written by the tool and checked by the game, so a pack from a build whose structs
+// differ is refused instead of misread. Here, in the core both include, so both compute it alike.
+static uint32_t tevPackLayout() {
+	const uint32_t f[] = {uint32_t(sizeof(TevSetup)),           uint32_t(offsetof(TevSetup, nPairs)),
+	                      uint32_t(offsetof(TevSetup, rasConst)), uint32_t(offsetof(TevSetup, pairConst)),
+	                      uint32_t(offsetof(TevSetup, nUnits)),   uint32_t(offsetof(TevSetup, unitPair)),
+	                      uint32_t(offsetof(TevSetup, symErrOld)), uint32_t(offsetof(TevSetup, movieGate)),
+	                      uint32_t(sizeof(PicaTevStage)),        uint32_t(PICA_MAX_STAGES),
+	                      uint32_t(kMaxPairs),                   uint32_t(PICA_MAX_TEX)};
+	return uint32_t(hashBytes(f, sizeof f, 0x4D444C50u));
 }

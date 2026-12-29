@@ -101,21 +101,6 @@ static size_t pfHeldLocked();
 static uint64_t s_plainTicks;
 static bool s_tevSymOn = true;  // settings.txt tev_compiler (tevSymImprove)
 extern "C" void GX3DS_SetTevCompiler(int on) { s_tevSymOn = on != 0; }
-// matdump (P0 of the material pack): on a TEV cache miss, measure how many distinct materials there
-// are and what drives the key's multiplicity -- the combiner alone, or draw-dynamic bits (scissor).
-// Off by default; a measurement build only (see tevCacheKey's withScissor and the miss path).
-static bool s_matDump;
-extern "C" void GX3DS_SetMatDump(int on) { s_matDump = on != 0; }
-// matdump (P0) accumulation: distinct keys seen on TEV cache misses, by how much of the key they use.
-// full = the real tevKey; noScissor = the key with the scissor words zeroed; struct = the combiner
-// structure alone (stage envs + konst/order selection + the structural PICA bits), with the colour
-// registers, konst colours and scissor all left out. Their sizes decompose the multiplicity:
-//   struct               = distinct combiner programs (what a structure-keyed pack would hold)
-//   noScissor - struct   = colour-animation multiplicity (BRK/konst animation)
-//   full - noScissor     = scissor (draw-position) multiplicity
-static std::unordered_set<uint64_t> s_mdFull, s_mdNoScissor, s_mdStruct;
-static uint64_t s_mdMisses, s_mdScissorOnly;
-static uint32_t s_mdRawDumped;
 static uint64_t s_arenaDrawVerts, s_arenaUploadBytes; // resident vertices drawn, stored (display-list arena)
 // [perf]: the TEV cache's hits, misses and clears, and drawTriangles' TEV time by part: the
 // registers read (readTev), the state, key and lookup, the translation (misses), the rest.
@@ -423,6 +408,7 @@ static uint32_t s_texRecheckCaught;         // #249: texture rechecks that caugh
 static uint32_t s_texEvicts;              // textures evicted for the budget (evictTextures, #101)
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
 extern "C" int GX3DS_MatCompMode;  // compiled materials (#301), defined with the TEV cache
+extern "C" int GX3DS_ModelPakMode;  // models.pak (gx3ds_modelpak.cpp); its map is with the TEV cache
 extern "C" uint32_t GX3DS_MatCompStats[4];
 extern "C" uint32_t GXPC_DirectStats[2];  // #301: direct materials sent, taken into the GX thread's registers
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
@@ -680,16 +666,6 @@ static void perfFrameEnd() {
 		h0 = s_tevHits;
 		m0 = s_tevMisses;
 		c0 = s_tevClears;
-		if (s_matDump) {
-			static uint64_t md0;
-			fprintf(stderr,
-			        "[matdump]   %llu combiner programs, %llu with colour variants, %llu with +scissor variants | "
-			        "%.0f misses/frame | %llu scissor-only misses (per %.0f frames: %llu misses)\n",
-			        (unsigned long long)s_mdStruct.size(), (unsigned long long)s_mdNoScissor.size(),
-			        (unsigned long long)s_mdFull.size(), double(s_mdMisses - md0) / frames,
-			        (unsigned long long)s_mdScissorOnly, frames, (unsigned long long)(s_mdMisses - md0));
-			md0 = s_mdMisses;
-		}
 	}
 	char fb[512];
 	int at = 0;
@@ -4763,6 +4739,44 @@ static inline MatComp& matCompSlot(const void* img, uint32_t fmt, int opaque) {
 	return s_matComp[(h >> 7) & (kMatCompSlots - 1)];
 }
 
+// models.pak (gx3ds_modelpak.cpp, modelpak.h): combiners baked offline per J3D model, queued when the
+// model loads and taken here at the next TEV cache miss. One is used, in place of the general
+// translation (translateTevFallback + tevSymImprove), for a draw whose full key it was made for and
+// whose setup the back end did not change on its own first (a goop mask folded, a movie converted);
+// the special cases above it go on as before. Served entries leave the map (the TEV cache keeps the
+// result, as for a translation); the stage clear empties it. Check mode translates anyway, compares.
+extern "C" void GX3DS_ModelPakLayout(uint32_t layout, uint32_t stageBytes, uint32_t tevBytes);
+bool modelpakTake(std::vector<uint8_t>& out, uint32_t& entryBytes);
+void modelpakStageClear(uint32_t served);
+struct BakedEntry {
+	TevSetup tev;
+	PicaTevStage stage[PICA_MAX_STAGES];
+	uint32_t bufColor;
+	uint8_t translated, nstages, bufRgb, bufAlpha;
+};
+static std::unordered_map<uint64_t, BakedEntry> s_baked;
+static uint32_t s_bakedServed;  // combiners used since the stage clear (its one [modelpak] line)
+static const int s_bakedLayoutSet =
+    (GX3DS_ModelPakLayout(tevPackLayout(), uint32_t(sizeof(PicaTevStage) * PICA_MAX_STAGES), uint32_t(sizeof(TevSetup))),
+     0);
+static void bakedTake() {
+	static std::vector<uint8_t> buf;
+	uint32_t eb = 0;
+	if (!modelpakTake(buf, eb) || !eb) return;
+	const size_t sb = sizeof(PicaTevStage) * PICA_MAX_STAGES;
+	for (size_t at = 0; at + eb <= buf.size(); at += eb) {
+		const uint8_t* q = buf.data() + at;
+		uint64_t key;
+		memcpy(&key, q, 8);
+		BakedEntry& b = s_baked[key];
+		b.translated = q[8], b.nstages = q[9], b.bufRgb = q[10], b.bufAlpha = q[11];
+		memcpy(&b.bufColor, q + 12, 4);
+		memcpy(b.stage, q + 16, sb);
+		memcpy(&b.tev, q + 16 + sb, sizeof b.tev);
+	}
+	buf.clear();
+}
+
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
 // of them grows. (Read on the render thread while the GX thread changes some: figures, not exact.)
@@ -4777,69 +4791,6 @@ static void perfHostMemory() {
 static const size_t kTevCacheMax = 1024;
 
 
-
-// The combiner structure alone: stage envs (the 32 colour/alpha env words, NOT the 8 TEV register
-// colours that follow), konst selection and order, and the structural PICA bits -- no colour
-// registers, no konst colours (rs.kreg), no scissor. Distinct values count true combiner programs.
-static uint64_t tevStructKey() {
-	// Only the stages in use (see tevCacheKey): the higher stage-env/order registers hold stale
-	// prior-draw values the renderer never reads, so hashing them would key by draw history.
-	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
-	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 2 * nStages * sizeof rs.bp[0]);
-	// Same trim as tevCacheKey: hash only the ksel/order registers for the stages in use, and when
-	// nStages is odd mask the unused odd stage's half of the last register (stale prior-draw value).
-	const uint32_t nHalf = (nStages + 1) / 2;
-	auto trim = [&](uint32_t base, uint32_t usedHalfMask) {
-		uint32_t w[8];
-		for (uint32_t i = 0; i < nHalf; i++) w[i] = rs.bp[base + i];
-		if (nStages & 1) w[nHalf - 1] &= usedHalfMask;
-		return hashBytes(w, nHalf * sizeof w[0], h);
-	};
-	if (nStages > 1) h = trim(BP_TEV_KSEL, 0x3FFFu);
-	h = trim(BP_TREF, 0xFFFu);
-	// Mirror tevCacheKey's combiner-relevant set: CMODE0 masked to GDSetBlendMode's written bits
-	// (0x1FE3) for isGroundGlintSetup, PE_CONTROL to its pixel-format bits; ZMODE/CMODE1/stencil are
-	// per-draw pipeline state (rebuilt on read), no longer keyed.
-	const uint32_t sm[] = {rs.bp[BP_GENMODE], rs.bp[BP_CMODE0] & 0x1FE3u, rs.bp[BP_PE_CONTROL] & 7u,
-	                       rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1],
-	                       rs.xfReg[XFR_ALPHA0CTRL], rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0],
-	                       rs.xfReg[XFR_MAT0 + 1], r_fmt};
-	return hashBytes(sm, sizeof sm, h);
-}
-
-// matdump: record one TEV cache miss and, capped, a line of ground truth for matprep to reproduce.
-static void matDumpMiss(uint64_t full, const bool pwhite[kMaxPairs], int nPairs, bool debug,
-                        PicaTex* const ptex[kMaxPairs], const TevSetup& tev, const PicaState& st, bool translated) {
-	s_mdMisses++;
-	const uint64_t noScissor = tevCacheKey(pwhite, nPairs, debug, ptex, /*withScissor=*/false);
-	const uint64_t structKey = tevStructKey();
-	const bool newFull = s_mdFull.insert(full).second;
-	const bool newNoScissor = s_mdNoScissor.insert(noScissor).second;
-	const bool newStruct = s_mdStruct.insert(structKey).second;
-	if (newFull && !newNoScissor) s_mdScissorOnly++;  // same combiner+colours, only the scissor differs
-	if (newStruct && s_mdRawDumped < 400) {  // ground truth for matprep (P1): one line per combiner program
-		s_mdRawDumped++;
-		// The FULL set of words tevStructKey() hashes, so matprep can reconstruct and compare every
-		// field (not just stage 0) and read the canonical render-state constants (PE_CONTROL EFB bits,
-		// stencil) that are render state, not material. env[0..31] are BP 0xC0-0xDF (colour/alpha envs),
-		// ksel[0..7] BP 0xF6-0xFD, tref[0..7] BP 0x28-0x2F, then the structural PICA/XF words.
-		char env[32 * 7 + 1], ksel[8 * 9 + 1], tref[8 * 9 + 1];
-		int p = 0;
-		for (int i = 0; i < 32; i++) p += snprintf(env + p, sizeof env - p, "%06x ", rs.bp[BP_TEV_COLOR_ENV + i] & 0xFFFFFF);
-		p = 0;
-		for (int i = 0; i < 8; i++) p += snprintf(ksel + p, sizeof ksel - p, "%08x ", rs.bp[BP_TEV_KSEL + i]);
-		p = 0;
-		for (int i = 0; i < 8; i++) p += snprintf(tref + p, sizeof tref - p, "%08x ", rs.bp[BP_TREF + i]);
-		fprintf(stderr,
-		        "[matdump] struct %016llx stages %u | env %s| ksel %s| tref %s| gen %08x zmode %08x cmode %08x/%08x "
-		        "pectrl %08x alpha %06x xf %08x/%08x/%08x/%08x/%08x/%08x rfmt %08x stencil %08x\n",
-		        (unsigned long long)structKey, tev.numStages, env, ksel, tref, rs.bp[BP_GENMODE], rs.bp[BP_ZMODE],
-		        rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF,
-		        rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
-		        rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt, rs.bp[BP_3DS_STENCIL]);
-	}
-	(void)st;
-}
 
 // ---- GPU vertex transform ---------------------------------------------------------------------
 // The common case of drawTriangles' CPU loop, done by the vertex shader (shaders/gx_pass.v.pica,
@@ -7294,6 +7245,7 @@ static void drawTriangles() {
 			memcpy(&mcRow, &rows, 4);
 		}
 		bool matHit = false, mcValid = false;
+		bool bakeOk = true;  // models.pak may answer this draw (false: the back end changed its setup first)
 		if (mc && mc->img == s_matImg && mc->fmt == r_fmt && mc->opaque == s_opaque && mc->gen == s_tevFrontGen &&
 		    mc->rowBits == mcRow && mc->scissor[0] == rs.bp[BP_SCISSOR_TL] && mc->scissor[1] == rs.bp[BP_SCISSOR_BR] &&
 		    mc->stencil == rs.bp[BP_3DS_STENCIL]) {
@@ -7370,6 +7322,7 @@ static void drawTriangles() {
 					}
 					const FoldMemo& fm = set[0];
 					if (fm.fold) {
+						bakeOk = false;
 						tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
 						           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
 						memcpy(tev.colorEnv, fm.colorEnv, sizeof fm.colorEnv);
@@ -7387,6 +7340,7 @@ static void drawTriangles() {
 				if (ptex[pu] && ptex[pv] && ptex[py] && !pcopy[pu] && !pcopy[pv] && !pcopy[py])
 					if (PicaTex* rgb = thpRgbTexture(tev)) {
 						thpPrefixToTexture(tev);
+						bakeOk = false;
 						ptex[py] = rgb;
 						pwhite[pu] = pwhite[pv] = true;  // no stage reads them now
 						tevLogOnce("movie converted on the CPU for the stages after it", 4, tev.numStages, tev.colorEnv[0],
@@ -7395,7 +7349,7 @@ static void drawTriangles() {
 			}
 			perfTev0 = perfTick();
 
-			tevKey = tevCacheKey(pwhite, tev.nPairs, debug, ptex);
+			tevKey = tevCacheKey(tev, pwhite, tev.nPairs, debug, ptex);
 			// The last batch's entry when the key repeats (the map's elements stay where they are until it
 			// is cleared), else a lookup.
 			if (s_lastTevEntry && tevKey == s_lastTevKey) {
@@ -7481,8 +7435,30 @@ static void drawTriangles() {
 		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateGroundGlint(tev, st);
 		} else {
-			translated = translateTevFallback(tev, pwhite, st);
-			if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
+			const BakedEntry* be = nullptr;
+			if (GX3DS_ModelPakMode && bakeOk && s_tevSymOn) {
+				bakedTake();
+				auto bi = s_baked.find(tevKey);
+				if (bi != s_baked.end()) be = &bi->second;
+			}
+			if (be) {  // models.pak: the combiner made for this key offline, used once (the cache keeps it)
+				// (The draw's own per-texture notes, pairConst to pairMinA, are kept: the key leaves them out.)
+				const size_t n0 = offsetof(TevSetup, pairConst), n1 = offsetof(TevSetup, nUnits);
+				TevSetup t = be->tev;
+				memcpy(reinterpret_cast<uint8_t*>(&t) + n0, reinterpret_cast<const uint8_t*>(&tev) + n0, n1 - n0);
+				tev = t;
+				st.nstages = be->nstages;
+				st.buf_rgb = be->bufRgb;
+				st.buf_alpha = be->bufAlpha;
+				st.buf_color = be->bufColor;
+				memcpy(st.stage, be->stage, sizeof st.stage);
+				translated = be->translated != 0;
+				s_baked.erase(tevKey);
+				s_bakedServed++;
+			} else {
+				translated = translateTevFallback(tev, pwhite, st);
+				if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
+			}
 		}
 		if (!cached && !debug && !translated) {
 			resetTev(st, tev);
@@ -7522,7 +7498,6 @@ static void drawTriangles() {
 			e.st = st;
 			e.translated = translated;
 			e.dumpId = 0;
-			if (s_matDump) matDumpMiss(tevKey, pwhite, tev.nPairs, debug, ptex, tev, st, translated);
 		}
 		if (mc && !matHit) {  // (compiled materials: kept, or in check mode compared)
 			const TevCacheEntry* now = s_lastTevEntry;
@@ -8983,6 +8958,9 @@ static uint32_t s_rpos;  // the next record to draw (render side; s_tail lags it
 // left between the next stage's (#222). Then the game thread, waiting in GX3DS_StageClear, goes on.
 static std::atomic<uint32_t> s_stageClears{0};
 static void renderStageClear() {
+	std::unordered_map<uint64_t, BakedEntry>().swap(s_baked);  // (models.pak: the stage left behind's combiners)
+	modelpakStageClear(s_bakedServed);
+	s_bakedServed = 0;
 	SlabMap<uint64_t, DensGeo>().swap(s_densGeo);
 	s_densBytes = 0;
 	s_densGen = arenaGeneration();

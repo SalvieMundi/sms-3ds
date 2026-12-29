@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -526,6 +527,56 @@ void tryModel(const uint8_t* buf, size_t n, StreamCtx& c) {
 }
 
 }  // namespace
+
+// The packed vertex formats (gx::DecSetup::fmt, the renderer's r_fmt) a J3D model's draws use: one per
+// shape packet and vertex format its primitives name, from the same layout code the game decodes with.
+// models.pak bakes each material for these (the TEV cache key holds the draw's format). `buf` is the
+// model file as on the disc (big-endian).
+void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts) {
+	fmts.clear();
+	const uint8_t *vtx = nullptr, *shp = nullptr;
+	j3dVtxShp(buf, n, vtx, shp);
+	if (!vtx || !shp) return;
+	Arrays A;
+	readVtx1(vtx, A);
+	if (!A.present[9]) return;
+	const uint16_t numShapes = be16(shp + 0x08);
+	const uint8_t* sEnt = shp + be32(shp + 0x0C);
+	const uint8_t* sDesc = shp + be32(shp + 0x18);
+	const uint8_t* sDl = shp + be32(shp + 0x20);
+	const uint8_t* sPkt = shp + be32(shp + 0x28);
+	for (uint16_t s = 0; s < numShapes; s++) {
+		const uint8_t* e = sEnt + size_t(s) * 0x28;
+		const uint32_t npkt = be16(e + 2), descOff = be16(e + 4), firstPkt = be16(e + 8);
+		gx::VtxDecState st = A.base;
+		buildVcd(sDesc + descOff, st);
+		for (uint32_t p = 0; p < npkt; p++) {
+			const uint8_t* pk = sPkt + size_t(firstPkt + p) * 8;
+			const uint32_t dlLen = be32(pk), dlOff = be32(pk + 4);
+			const uint8_t* q = sDl + dlOff;
+			const uint8_t* const end = q + dlLen;
+			int builtVat = -1;
+			gx::VtxLayout L;
+			gx::DecSetup S;
+			while (q + 3 <= end) {
+				const uint8_t op = *q;
+				if (op < 0x80 || op >= 0xC0) break;  // padding or a packet end
+				const int vat = op & 7;
+				const uint32_t count = be16(q + 1);
+				q += 3;
+				if (builtVat != vat) {
+					gx::buildLayout(st, vat, L);
+					gx::buildSetup(st, S, L);
+					builtVat = vat;
+					if (std::find(fmts.begin(), fmts.end(), S.fmt) == fmts.end()) fmts.push_back(S.fmt);
+				}
+				if (L.size == 0 || size_t(end - q) < size_t(count) * L.size) break;
+				q += size_t(count) * L.size;
+			}
+		}
+	}
+	std::sort(fmts.begin(), fmts.end());
+}
 
 // Makes verts.pak in `outDir`, streaming each list's blob as it is decoded. Returns nullptr on success,
 // else a short error string (and leaves no pack). generate() and run() are thin wrappers; `log` (PC

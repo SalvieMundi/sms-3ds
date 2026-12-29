@@ -1,0 +1,23 @@
+--- a/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
+@@ -10,11 +10,20 @@
+ #include <JSystem/J3D/J3DGraphLoader/J3DMaterialFactory_v21.hpp>
+ #include <JSystem/JUtility/JUTNameTab.hpp>
+ #include <JSystem/JKernel/JKRHeap.hpp>
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0104): every J3D model the game loads, in host byte order, with the
++// flags it was loaded with, offered to the model pack (gx3ds_modelpak.cpp): its baked materials go
++// to the renderer before the model draws. Never changes what loads.
++extern "C" void SMS3DS_ModelLoad(const void* data, unsigned flags);
++#endif
+ 
+ J3DModelData* J3DModelLoaderDataBase::load(const void* i_data, u32 i_flags)
+ {
+ 	if (i_data == nullptr)
+ 		return nullptr;
++#if defined(__3DS__)
++	SMS3DS_ModelLoad(i_data, i_flags);
++#endif
+ 
+ 	const JUTDataFileHeader* fileHeader = (const JUTDataFileHeader*)i_data;
+ 	u32 magic                           = fileHeader->mMagic;
