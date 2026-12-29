@@ -87,4 +87,20 @@ typedef void (*VertprepProgress)(void* arg, uint32_t done, uint32_t total);
 // (a key, offset, length and 16-byte signature each) and the per-file key sets are held.
 const char* run(const char* iso, const char* outDir, VertprepStats* st, VertprepProgress progress, void* progressArg);
 
+// The packed vertex formats (the renderer's r_fmt) a J3D model file's shapes draw with, sorted; empty when
+// the file is not a model with geometry. `buf` is the file as on the disc. (models.pak bakes for these.)
+void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts);
+
+// Every packet of every shape of a J3D model file (`buf` as on the disc), decoded as the game's
+// display-list cache decodes it (the runs and list key verts.pak holds for that list). Calls
+// fn(arg, shape, packet, list) in shape then packet order; list is null for a packet that does not decode.
+// Returns the shape count (0: not a model with geometry). (models.pak's per-shape vertex records.)
+typedef void (*ShapePacketFn)(void* arg, uint32_t shape, uint32_t packet, const List* list);
+// Shape `shape`'s vertex descriptor, low word (GX's VCD_LO: bit 0 the position matrix index, bits 1-8
+// the texture coordinates' matrix indices, given by the lists when set), or 0.
+uint32_t shapeVcdLo(const uint8_t* buf, size_t n, uint32_t shape);
+// mtxRegs: per shape, the matrix-index registers (A, B) to decode its lists with (null: the arrays'
+// defaults).
+uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg, const uint32_t* mtxRegs = nullptr);
+
 }  // namespace vertprep

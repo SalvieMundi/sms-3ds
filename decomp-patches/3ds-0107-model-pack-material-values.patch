@@ -1,0 +1,110 @@
+--- a/include/sms3ds_j3d.h
++++ b/include/sms3ds_j3d.h
+@@ -46,6 +46,14 @@
+ // native draw buffers, when every shape the packet draws comes from its record (returns as
+ // SMS3DS_J3DMat, never 2).
+ int SMS3DS_ModelMat(const void* list, uint32_t size);
++// models.pak (decomp patch 3ds-0107): material index of the model data the last SMS3DS_ModelLoad
++// read, its record entry (null: none) for the flags the model was loaded with.
++void* SMS3DS_ModelMaterial(const void* model, uint32_t index);
++// A material drawn from its record entry: the words of its packet's list (built as the entry was
++// made: same size) that change at run time sent as values, when eligible (a direct buffer, or every
++// shape of the packet drawn from its record). Returns as SMS3DS_ModelMat; in check mode 0 (make the
++// calls: the GX thread only compares the entry's registers with the list's, eligible or not).
++int SMS3DS_ModelMatSend(void* mat, const void* list, uint32_t size, int eligible);
+ }
+ #endif
+ #endif
+--- a/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DMaterial.hpp
++++ b/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DMaterial.hpp
+@@ -143,6 +143,14 @@
+ 	/* 0x34 */ J3DMaterial* mOriginalMaterial;
+ 	/* 0x38 */ J3DMaterialAnm* mMaterialAnm;
+ 	/* 0x3C */ J3DDisplayListObj* unk3C;
++#if defined(__3DS__)
++public:
++	// 3DS port (decomp patch 3ds-0107): this material's models.pak record entry (its list as
++	// constant registers plus the words that change; gx3ds_modelpak.cpp), set as the model is
++	// loaded; null: its list goes to the GX thread as before. Cleared by code that changes the
++	// material's structure (ModelGate's TEV stages), which the entry would no longer describe.
++	void* mSms3dsMat = nullptr;
++#endif
+ };
+ 
+ #endif
+--- a/libs/JSystem/src/J3D/J3DGraphBase/J3DMaterial.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphBase/J3DMaterial.cpp
+@@ -867,7 +867,27 @@
+ 		// draw buffer drawn natively.
+ 		int sms3dsNative = 0;
+ 		J3DMatPacket* pkt = j3dSys.getMatPacket();
+-		if (SMS3DS_J3DNative && pkt->isLocked()) {
++		// 3DS port (decomp patch 3ds-0107): a material with a models.pak entry sends its changing
++		// words, locked packet or not (an unlocked one rebuilds its list every frame: sent before
++		// as a copy, translated again), in the direct buffers and, as 3ds-0106, outside the native
++		// buffers when its shapes draw from their records.
++		bool sms3dsTried = false;
++		if (mSms3dsMat && (SMS3DS_J3DNative == 4 || SMS3DS_J3DNative == 0)) {
++			// (a locked packet in a direct buffer went native before; an unlocked one, or one outside the
++			// native buffers, only when its shapes draw from their records: a shape drawn the old way
++			// between native materials hands over before and after)
++			int eligible = SMS3DS_J3DNative == 4 && pkt->isLocked();
++			if (!eligible && pkt->getShapePacket()) {
++				eligible = 1;
++				for (J3DShapePacket* sp = pkt->getShapePacket(); sp && eligible; sp = (J3DShapePacket*)sp->getNextPacket())
++					eligible = sp->sms3dsFromRecord();
++			}
++			J3DDisplayListObj* dl = pkt->getDisplayListObj();
++			sms3dsNative = SMS3DS_ModelMatSend(mSms3dsMat, dl->getDisplayList(0), dl->getDisplayListSize(), eligible);
++			sms3dsTried = sms3dsNative != 0;
++		}
++		if (sms3dsTried) {
++		} else if (SMS3DS_J3DNative && pkt->isLocked()) {
+ 			J3DDisplayListObj* dl = pkt->getDisplayListObj();
+ 			sms3dsNative = SMS3DS_J3DMat(dl->getDisplayList(0), dl->getDisplayListSize());
+ 		} else if (!SMS3DS_J3DNative && pkt->isLocked() && pkt->getShapePacket()) {
+--- a/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
+@@ -32,6 +32,12 @@
+ 		if (s)
+ 			s->mSms3dsRec = SMS3DS_ModelShape(md, s->getIndex(), pos, nrm, col);
+ 	}
++	// (decomp patch 3ds-0107) each material's entry, by its index in MAT3
++	for (u16 i = 0; i < md->getMaterialNum(); i++) {
++		J3DMaterial* m = md->getMaterialNodePointer(i);
++		if (m)
++			m->mSms3dsMat = SMS3DS_ModelMaterial(md, i);
++	}
+ 	return md;
+ }
+ #endif
+--- a/libs/JSystem/src/JRenderer.cpp
++++ b/libs/JSystem/src/JRenderer.cpp
+@@ -286,6 +286,13 @@
+ 	u32 reg =
+ 		(u32) (OSCachedToPhysical(image) >> 5) |
+ 		(u32) GXTexImage3Ids[map] << 24;
++#elif defined(SMS3DS_MODELPREP)
++	/* 3DS port (decomp patch 3ds-0107): the models.pak tool runs this on a PC, where the image is
++	 * a 64-bit host pointer: shifted, its high bits went into the register byte (every map's write
++	 * read as map 3's). The address is a value the game fills in; only the register matters here. */
++	u32 reg =
++		((u32) ((uintptr_t)image >> 5) & 0xFFFFFF) |
++		(u32) GXTexImage3Ids[map] << 24;
+ #else
+ 	u32 reg =
+ 		(u32) ((u32)OSPhysicalToCached(image) >> 5) |
+--- a/src/MoveBG/ModelGate.cpp
++++ b/src/MoveBG/ModelGate.cpp
+@@ -543,6 +543,11 @@
+ 
+ 		J3DTevBlock* tevBlock
+ 		    = unk78->getModel()->getModelData()->mMaterials[0]->getTevBlock();
++#if defined(__3DS__)
++		// 3DS port (decomp patch 3ds-0107): the TEV stages below change, which the material's
++		// models.pak entry does not follow: its list goes to the GX thread as before.
++		unk78->getModel()->getModelData()->mMaterials[0]->mSms3dsMat = nullptr;
++#endif
+ 		if (unkB8 == 1) {
+ 			unkBA = mSwirlStep;
+ 			mSwirlTimer--;

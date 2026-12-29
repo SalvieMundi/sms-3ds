@@ -28,6 +28,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <memory>
 #include <condition_variable>
@@ -407,6 +408,7 @@ static uint32_t s_texRecheckCaught;         // #249: texture rechecks that caugh
 static uint32_t s_texEvicts;              // textures evicted for the budget (evictTextures, #101)
 extern "C" uint64_t GXPC_J3DTicks[8], GXPC_J3DHashed;
 extern "C" int GX3DS_MatCompMode;  // compiled materials (#301), defined with the TEV cache
+extern "C" int GX3DS_ModelPakMode;  // models.pak (gx3ds_modelpak.cpp); its map is with the TEV cache
 extern "C" uint32_t GX3DS_MatCompStats[4];
 extern "C" uint32_t GXPC_DirectStats[2];  // #301: direct materials sent, taken into the GX thread's registers
 static uint32_t s_j3dSigs, s_j3dSigBad;  // verify mode (renderJ3DSig): native draws checked, differences
@@ -3446,1506 +3448,7 @@ static uint32_t traceTexAvg(int map) {
 // each one's result is kept in PREVIOUS for the next, and a GX stage takes that many PICA
 // stages. A setup that cannot be expressed falls back to the stage-2 rule (first texture x
 // vertex colour) and is logged once.
-enum { CH_RGB = 0, CH_A = 1 };
-enum : uint8_t { SRC_PRIMARY = 0x00, SRC_TEX0 = 0x03, SRC_BUFFER = 0x0D, SRC_CONSTANT = 0x0E, SRC_PREVIOUS = 0x0F };
-enum : uint8_t {
-	FN_REPLACE = 0, FN_MODULATE = 1, FN_ADD = 2, FN_ADD_SIGNED = 3, FN_INTERPOLATE = 4, FN_SUBTRACT = 5,
-	FN_MULTIPLY_ADD = 8
-};
-
-// A combiner input for one channel: a constant (rgb, or v[0] for alpha) or a PICA source with
-// the component it reads (0-3: r, g, b, a replicated; 4: the colour as is, rgb only). mid: the
-// result of the channel's first operation (PREVIOUS in its second).
-struct TevSrc {
-	bool k;
-	int16_t v[3];
-	uint8_t src, comp;
-	bool inv;  // 1 - x
-	bool mid;
-};
-static TevSrc tsConst(int r, int g, int b) {
-	return TevSrc{true, {int16_t(r), int16_t(g), int16_t(b)}, 0, 0, false, false};
-}
-static TevSrc tsConst1(int a) { return tsConst(a, a, a); }
-static TevSrc tsSrc(uint8_t src, uint8_t comp) { return TevSrc{false, {0, 0, 0}, src, comp, false, false}; }
-static bool tsSame(const TevSrc& a, const TevSrc& b, int nc) {
-	if (a.k != b.k || a.inv != b.inv || a.mid != b.mid) return false;
-	if (a.k) {
-		for (int i = 0; i < nc; i++)
-			if (a.v[i] != b.v[i]) return false;
-		return true;
-	}
-	return a.src == b.src && a.comp == b.comp;
-}
-static bool tsAll(const TevSrc& s, int nc, int v) {
-	if (!s.k) return false;
-	for (int i = 0; i < nc; i++)
-		if (s.v[i] != v) return false;
-	return true;
-}
-
-struct TevOp {
-	uint8_t func, n, scale;
-	TevSrc s[3];
-};
-// What one channel of a GX stage becomes: folded to a constant, or one to three PICA operations.
-static const int kMaxOps = 3;
-struct ChanPlan {
-	bool folded;
-	int16_t fv[3];
-	int nops;
-	TevOp op[kMaxOps];
-	const char* fail;
-	bool softScale;    // scale 1/2, drawn at 1
-	bool softCompare;  // compare drawn as a steep ramp
-};
-
-static inline int tevLerp(int a, int b, int c) {
-	int c2 = c + (c >> 7);
-	return (a * (256 - c2) + b * c2 + 128) >> 8;
-}
-
-// GX stage arithmetic on constants (as genFS computes it).
-static int tevFold(int a, int b, int c, int d, uint32_t bias, uint32_t sub, uint32_t scale, uint32_t clampv) {
-	int r = sub ? d - tevLerp(a & 255, b & 255, c & 255) : d + tevLerp(a & 255, b & 255, c & 255);
-	r += bias == 1 ? 128 : bias == 2 ? -128 : 0;
-	if (scale == 1) r *= 2;
-	else if (scale == 2) r *= 4;
-	else if (scale == 3) r >>= 1;
-	if (clampv) return r < 0 ? 0 : r > 255 ? 255 : r;
-	return r < -1024 ? -1024 : r > 1023 ? 1023 : r;
-}
-
-// GX compare stage on constants: d + (a OP b ? c : 0), per genFS. mode: scale << 1 | op. The
-// GR8/GR16/GR24 forms compare the colour inputs' r(, g, b); for the alpha channel those are not
-// known here (nc == 1): -1.
-static int tevCompareFold(const int16_t* a, const int16_t* b, int c, int d, int i, int nc, uint32_t mode,
-                          uint32_t clampv) {
-	bool cond;
-	if (mode >= 6) {
-		cond = mode == 6 ? a[i] > b[i] : a[i] == b[i];
-	} else {
-		if (nc == 1) return -1;
-		int x = a[0] & 255, y = b[0] & 255;
-		if (mode >= 2) x |= (a[1] & 255) << 8, y |= (b[1] & 255) << 8;
-		if (mode >= 4) x |= (a[2] & 255) << 16, y |= (b[2] & 255) << 16;
-		cond = (mode & 1) ? x == y : x > y;
-	}
-	int r = d + (cond ? c : 0);
-	if (clampv) return r < 0 ? 0 : r > 255 ? 255 : r;
-	return r < -1024 ? -1024 : r > 1023 ? 1023 : r;
-}
-
-// Scale 1/2 as an operation of its own (else drawn at 1); off for a retry when the stages run out.
-static bool s_tevHalfExact = true;
-
-static ChanPlan planChannel(TevSrc A, TevSrc B, TevSrc C, TevSrc D, int nc, uint32_t bias, uint32_t sub,
-                            uint32_t scale, uint32_t clampv) {
-	ChanPlan p;
-	memset(&p, 0, sizeof p);
-	for (TevSrc* s : {&A, &B, &C})
-		if (s->k)
-			for (int i = 0; i < 3; i++) s->v[i] &= 255;
-	auto op = [&](uint8_t fn, std::initializer_list<TevSrc> srcs) {
-		TevOp& o = p.op[p.nops++];
-		o.func = fn;
-		o.n = 0;
-		for (const TevSrc& s : srcs) o.s[o.n++] = s;
-	};
-	auto failed = [&](const char* why) {
-		p.fail = why;
-		return p;
-	};
-	if (bias == 3) {  // compare: d + (a OP b ? c : 0), no scale
-		const uint32_t mode = scale << 1 | sub;
-		if (A.k && B.k && C.k && D.k) {
-			p.folded = true;
-			for (int i = 0; i < nc; i++) {
-				const int r = tevCompareFold(A.v, B.v, C.v[i], D.v[i], i, nc, mode, clampv);
-				if (r < 0 && nc == 1) return failed("alpha compare of colour inputs");
-				p.fv[i] = int16_t(r);
-			}
-			return p;
-		}
-		// Never true (0 > x), or adding nothing: d.
-		if ((!sub && tsAll(A, nc, 0)) || tsAll(C, nc, 0)) {
-			if (D.k) {
-				p.folded = true;
-				for (int i = 0; i < nc; i++)
-					p.fv[i] = int16_t(clampv ? (D.v[i] < 0 ? 0 : D.v[i] > 255 ? 255 : D.v[i]) : D.v[i]);
-			} else {
-				op(FN_REPLACE, {D});
-			}
-			return p;
-		}
-		// a > b ? 1 : 0 as a steep ramp, clamp(32 * (a - b)): the GR8-GR24 forms compare red
-		// (the inputs are usually replicated), RGB8/A8 each component.
-		if (!sub) {
-			TevSrc a = A, b = B;
-			for (TevSrc* x : {&a, &b}) {
-				if (mode >= 6) continue;
-				if (nc == 1) return failed("alpha compare of colour inputs");
-				if (x->k) x->v[1] = x->v[2] = x->v[0];
-				else if (x->comp == 4) x->comp = 0;
-			}
-			TevSrc mid = tsSrc(SRC_PREVIOUS, uint8_t(nc == 3 ? 4 : 3));
-			mid.mid = true;
-			op(FN_SUBTRACT, {a, b});
-			p.op[0].scale = 2;
-			op(FN_ADD, {mid, mid});
-			p.op[1].scale = 2;
-			p.softCompare = true;
-			// d + c * ramp
-			const bool c1 = tsAll(C, nc, 255), d0 = tsAll(D, nc, 0);
-			if (c1 && !d0) op(FN_ADD, {mid, D});
-			else if (!c1 && d0) op(FN_MODULATE, {mid, C});
-			else if (!c1) op(FN_MULTIPLY_ADD, {mid, C, D});
-			return p;
-		}
-		return failed("compare stage");
-	}
-	// Inputs the lerp ignores.
-	if (tsAll(C, nc, 0)) B = tsConst1(0);
-	else if (tsAll(C, nc, 255)) A = tsConst1(0);
-	if (A.k && B.k && C.k && D.k) {
-		p.folded = true;
-		for (int i = 0; i < nc; i++) p.fv[i] = int16_t(tevFold(A.v[i], B.v[i], C.v[i], D.v[i], bias, sub, scale, clampv));
-		return p;
-	}
-	const uint8_t outScale = scale == 1 ? 1 : scale == 2 ? 2 : 0;
-	p.softScale = scale == 3;
-
-	// lerp(a, b, c) as: nothing, X, X * Y, or a real interpolation.
-	enum { LZ, LX, LXY, LERP } lf;
-	TevSrc X{}, Y{};
-	if (tsAll(C, nc, 0)) { lf = tsAll(A, nc, 0) ? LZ : LX; X = A; }
-	else if (tsAll(C, nc, 255)) { lf = tsAll(B, nc, 0) ? LZ : LX; X = B; }
-	else if (tsAll(A, nc, 0) && tsAll(B, nc, 0)) lf = LZ;
-	else if (tsAll(A, nc, 0)) { lf = LXY; X = B; Y = C; }
-	else if (tsAll(B, nc, 0)) { lf = LXY; X = A; Y = C; Y.inv = !Y.inv; }
-	else if (tsSame(A, B, nc)) { lf = LX; X = A; }
-	else lf = LERP;
-	auto kval = [](const TevSrc& s, int i) { return s.inv ? 255 - s.v[i] : s.v[i]; };
-
-	// A constant added to d +/- lerp, per component: the bias, and parts of the lerp below.
-	int off[3];
-	for (int i = 0; i < 3; i++) off[i] = i < nc ? (bias == 1 ? 128 : bias == 2 ? -128 : 0) : 0;
-	if (D.k && lf == LERP && A.k && B.k) {
-		// d +/- lerp(a, b, c) with constant a, b, d: lerp(d +/- a, d +/- b, c), when both fit.
-		TevSrc A2 = A, B2 = B;
-		bool fits = true;
-		for (int i = 0; i < nc; i++) {
-			const int dv = D.v[i] + off[i];
-			const int a = sub ? dv - A.v[i] : dv + A.v[i], b = sub ? dv - B.v[i] : dv + B.v[i];
-			fits &= a >= 0 && a <= 255 && b >= 0 && b <= 255;
-			A2.v[i] = int16_t(a);
-			B2.v[i] = int16_t(b);
-		}
-		if (fits) {
-			A = A2;
-			B = B2;
-			D = tsConst1(0);
-			memset(off, 0, sizeof off);
-			sub = 0;
-		}
-	}
-	if (lf == LERP && C.k && (A.k || B.k)) {
-		// A constant c and one constant end: x * y plus a constant.
-		for (int i = 0; i < nc; i++) {
-			const int k = B.k ? tevLerp(0, B.v[i], C.v[i]) : tevLerp(A.v[i], 0, C.v[i]);
-			off[i] += sub ? -k : k;
-		}
-		if (B.k) {
-			X = A;
-			Y = C;
-			Y.inv = true;
-		} else {
-			X = B;
-			Y = C;
-		}
-		lf = LXY;
-	}
-	if (lf == LXY && X.k && Y.k) {  // a constant product
-		TevSrc K = tsConst1(0);
-		for (int i = 0; i < nc; i++) K.v[i] = int16_t(tevLerp(0, kval(X, i), kval(Y, i)));
-		lf = LX;
-		X = K;
-	}
-	if (lf == LXY) {  // a product with 1: the other factor
-		auto one = [&](const TevSrc& s) {
-			if (!s.k) return false;
-			for (int i = 0; i < nc; i++)
-				if (kval(s, i) != 255) return false;
-			return true;
-		};
-		if (one(X)) {
-			lf = LX;
-			X = Y;
-		} else if (one(Y)) {
-			lf = LX;
-		}
-	}
-	if (lf == LX && X.k && !D.k) {  // a constant lerp joins the constant
-		for (int i = 0; i < nc; i++) off[i] += sub ? -X.v[i] : X.v[i];
-		lf = LZ;
-	}
-
-	TevSrc mid = tsSrc(SRC_PREVIOUS, uint8_t(nc == 3 ? 4 : 3));
-	mid.mid = true;
-	// The lerp alone, as one operation (for LXY and LERP).
-	auto lerpOp = [&] {
-		if (lf == LXY) op(FN_MODULATE, {X, Y});
-		else op(FN_INTERPOLATE, {B, A, C});
-	};
-	auto fold0 = [&] {
-		p.folded = true;
-		memset(p.fv, 0, sizeof p.fv);
-	};
-	auto finish = [&]() -> ChanPlan {
-		if (p.nops) p.op[p.nops - 1].scale = outScale;
-		if (p.softScale && s_tevHalfExact && p.nops && p.nops < kMaxOps) {  // scale 1/2: x * 1/2
-			op(FN_MODULATE, {mid, tsConst1(128)});
-			p.softScale = false;
-		}
-		// Constants under 1 - x are folded.
-		for (int k = 0; k < p.nops; k++)
-			for (int j = 0; j < p.op[k].n; j++) {
-				TevSrc& s = p.op[k].s[j];
-				if (s.k && s.inv) {
-					for (int i = 0; i < 3; i++) s.v[i] = int16_t(255 - s.v[i]);
-					s.inv = false;
-				}
-			}
-		return p;
-	};
-
-	if (D.k && !sub && lf != LZ) {  // lerp + k, k of mixed sign within +/-1/2: lerp + (k + 1/2) - 1/2
-		bool neg = false, pos = false, fits = true;
-		TevSrc K = tsConst1(0);
-		for (int i = 0; i < nc; i++) {
-			const int v = D.v[i] + off[i];
-			neg |= v < 0;
-			pos |= v > 0;
-			fits &= v >= -128 && v <= 127;
-			K.v[i] = int16_t(v + 128);
-		}
-		if (neg && pos && fits) {
-			if (lf == LX) op(FN_ADD_SIGNED, {X, K});
-			else {
-				lerpOp();
-				op(FN_ADD_SIGNED, {mid, K});
-			}
-			return finish();
-		}
-		if (neg && pos) {  // past +/-1/2: the positive part added, then the negative part taken off
-			TevSrc KP = tsConst1(0), KN = tsConst1(0);
-			for (int i = 0; i < nc; i++) {
-				const int v = D.v[i] + off[i];
-				KP.v[i] = int16_t(v > 0 ? (v > 255 ? 255 : v) : 0);
-				KN.v[i] = int16_t(v < 0 ? (v < -255 ? 255 : -v) : 0);
-			}
-			if (lf == LX) op(FN_ADD, {X, KP});
-			else {
-				lerpOp();
-				op(FN_ADD, {mid, KP});
-			}
-			op(FN_SUBTRACT, {mid, KN});
-			return finish();
-		}
-	}
-	if (D.k) {  // the constant joins a constant d
-		bool neg = false, pos = false, over = false;
-		for (int i = 0; i < nc; i++) {
-			int v = D.v[i] + off[i];
-			D.v[i] = int16_t(v > 255 ? 255 : v);
-			if (v < 0) neg = true;
-			if (v > 0) pos = true;
-			if (v > 255) over = true;
-			off[i] = 0;
-		}
-		if (over && sub) return failed("constant d over 1 minus x");
-		if (neg) {  // lerp - k
-			if (pos || sub) return failed("constant d of mixed sign");
-			TevSrc K = D;
-			for (int i = 0; i < nc; i++) K.v[i] = int16_t(-K.v[i]);
-			if (lf == LZ) fold0();
-			else if (lf == LX) op(FN_SUBTRACT, {X, K});
-			else {
-				lerpOp();
-				op(FN_SUBTRACT, {mid, K});
-			}
-			return finish();
-		}
-	}
-	if (!sub && lf == LERP && A.k && B.k && !D.k && !D.mid && D.src == SRC_PREVIOUS) {
-		// d + lerp(ka, kb, c) + k with d in PREVIOUS: d + ka * (1 - c), + kb * c, + k; d is read
-		// first (before an operation overwrites it), one constant per operation.
-		bool kp = false, kn = false;
-		for (int i = 0; i < nc; i++) kp |= off[i] > 0, kn |= off[i] < 0;
-		if (!(kp && kn)) {
-			TevSrc ci = C;
-			ci.inv = !ci.inv;
-			op(FN_MULTIPLY_ADD, {ci, A, D});
-			op(FN_MULTIPLY_ADD, {C, B, mid});
-			if (kp || kn) {
-				TevSrc K = tsConst1(0);
-				for (int i = 0; i < nc; i++) K.v[i] = int16_t(off[i] < 0 ? -off[i] : off[i]);
-				op(kp ? FN_ADD : FN_SUBTRACT, {mid, K});
-			}
-			return finish();
-		}
-	}
-	const bool dz = tsAll(D, nc, 0);
-	bool offPos = false, offNeg = false, offHalf = true;
-	for (int i = 0; i < nc; i++) {
-		offPos |= off[i] > 0;
-		offNeg |= off[i] < 0;
-		offHalf &= off[i] == off[0];
-	}
-	if (offPos || offNeg) {  // a varying d and a constant
-		if (lf == LZ && offPos && offNeg) {  // d + k, k of mixed sign: d + (k + 1/2) - 1/2
-			TevSrc K = tsConst1(0);
-			for (int i = 0; i < nc; i++) {
-				const int v = off[i] + 128;
-				if (v < 0 || v > 255) return failed("constant of mixed sign with a varying d");
-				K.v[i] = int16_t(v);
-			}
-			op(FN_ADD_SIGNED, {D, K});
-			return finish();
-		}
-		if (offPos && offNeg) return failed("constant of mixed sign with a varying d");
-		offHalf &= off[0] == 128 || off[0] == -128;
-		TevSrc K = tsConst1(0);
-		for (int i = 0; i < nc; i++) K.v[i] = int16_t(off[i] < 0 ? -off[i] : off[i]);
-		const uint8_t addK = offPos ? FN_ADD : FN_SUBTRACT;
-		if (lf == LZ) {
-			op(addK, {D, K});
-		} else if (offHalf && !sub && offNeg) {  // d + lerp - 1/2
-			if (lf == LX) op(FN_ADD_SIGNED, {X, D});
-			else {
-				lerpOp();
-				op(FN_ADD_SIGNED, {mid, D});
-			}
-		} else if (offHalf && sub && offPos) {  // d - lerp + 1/2 ~ d + (1 - lerp) - 1/2
-			if (lf == LX) {
-				TevSrc nx = X;
-				nx.inv = !nx.inv;
-				op(FN_ADD_SIGNED, {D, nx});
-			} else {
-				lerpOp();
-				TevSrc nm = mid;
-				nm.inv = true;
-				op(FN_ADD_SIGNED, {D, nm});
-			}
-		} else if (!sub && lf == LXY) {  // d + x * y, then the constant
-			op(FN_MULTIPLY_ADD, {X, Y, D});
-			op(addK, {mid, K});
-		} else if (lf == LX) {  // d +/- x, then the constant
-			op(sub ? FN_SUBTRACT : FN_ADD, sub ? std::initializer_list<TevSrc>{D, X} : std::initializer_list<TevSrc>{X, D});
-			op(addK, {mid, K});
-		} else {
-			return failed("bias with a varying d");
-		}
-		return finish();
-	}
-	if (!sub) {
-		switch (lf) {
-		case LZ: if (dz) fold0(); else op(FN_REPLACE, {D}); break;
-		case LX: if (dz) op(FN_REPLACE, {X}); else op(FN_ADD, {X, D}); break;
-		case LXY: if (dz) op(FN_MODULATE, {X, Y}); else op(FN_MULTIPLY_ADD, {X, Y, D}); break;
-		case LERP:
-			op(FN_INTERPOLATE, {B, A, C});
-			if (!dz) op(FN_ADD, {mid, D});
-			break;
-		}
-	} else {
-		switch (lf) {
-		case LZ: if (dz) fold0(); else op(FN_REPLACE, {D}); break;
-		case LX: if (dz) fold0(); else op(FN_SUBTRACT, {D, X}); break;
-		case LXY:
-		case LERP:
-			if (dz) {
-				fold0();
-				break;
-			}
-			lerpOp();
-			op(FN_SUBTRACT, {D, mid});
-			break;
-		}
-	}
-	return finish();
-}
-
-// Logs each distinct unsupported TEV pattern once.
-static void tevLogOnce(const char* why, uint32_t stage, uint32_t nStages, uint32_t ce, uint32_t ae) {
-	if (!s_verbose) return;
-	static std::vector<uint64_t> seen;
-	uint64_t key = (uint64_t(uintptr_t(why)) << 32) ^ (uint64_t(ce) << 8) ^ (uint64_t(ae) << 24) ^ stage;
-	for (uint64_t k : seen)
-		if (k == key) return;
-	if (seen.size() >= 256) return;
-	seen.push_back(key);
-	fprintf(stderr, "[tev] %s: stage %u of %u, colour env %06x, alpha env %06x\n", why, stage, nStages, ce, ae);
-}
-
-// The GX TEV state of the draw, decoded. Textures are (map, coordinate) pairs; PICA texture
-// units are given to the pairs the translation samples (unitPair).
-static const int kMaxPairs = 8;
-struct TevSetup {
-	uint32_t numStages;
-	uint32_t colorEnv[16], alphaEnv[16], order[16], ksel[16], swap[4];
-	int stagePair[16];  // texture pair each stage samples (-1: none)
-	uint8_t srcStage[16];  // the GX stage each came from (its indirect command, BP 0x10 + it): thpPrefixToTexture renumbers them
-	int nPairs;
-	int pairMap[kMaxPairs], pairCoord[kMaxPairs];
-	int rasRgbChan, rasAChan;  // colour channels the vertex colour's rgb and alpha carry (0, 1)
-	bool rgbVarying[2], aVarying[2];  // channel colour / alpha differs per vertex (vertex colour or lighting)
-	int16_t rasConst[2][4];  // otherwise: its colour (material register)
-	bool chanSpec[2];        // channel colour is specular lighting (attenuation function spec)
-	int16_t pairConst[kMaxPairs][4];  // a pair read as a constant (pairWhite): its rgba (white, or its average)
-	uint32_t pairTexels[kMaxPairs];   // texture size of each pair (0: none or an EFB copy)
-	uint8_t pairFmt[kMaxPairs];       // its GX texture format
-	uint8_t pairMinA[kMaxPairs];      // its lowest texel alpha (0: none, or not known)
-	int nUnits;              // set by the translation
-	int unitPair[PICA_MAX_TEX];
-	int16_t symErrOld, symErrNew;  // tevSymImprove's checks (-1: none): the translation's error, the compiled one's
-	bool symUsed;                  // the compiled one drawn
-	bool movieGate;                // thpPrefixToTexture: a movie with stages after it (Delfino Plaza's warp gates)
-};
-
-static void readTev(TevSetup& t) {
-	memset(&t, 0, sizeof t);
-	t.symErrOld = t.symErrNew = -1;
-	t.numStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
-	for (int p = 0; p < kMaxPairs; p++)
-		for (int i = 0; i < 4; i++) t.pairConst[p][i] = 255;
-	for (uint32_t s = 0; s < t.numStages; s++) {
-		t.srcStage[s] = uint8_t(s);
-		t.colorEnv[s] = rs.bp[BP_TEV_COLOR_ENV + 2 * s] & 0xFFFFFF;
-		t.alphaEnv[s] = rs.bp[BP_TEV_COLOR_ENV + 2 * s + 1] & 0xFFFFFF;
-		t.order[s] = (rs.bp[BP_TREF + (s >> 1)] >> ((s & 1) * 12)) & 0x3FF;
-		const uint32_t ks = rs.bp[BP_TEV_KSEL + (s >> 1)];
-		t.ksel[s] = (s & 1) ? ((ks >> 14) & 0x3FF) : ((ks >> 4) & 0x3FF);
-	}
-	for (int i = 0; i < 4; i++)
-		t.swap[i] = (rs.bp[BP_TEV_KSEL + 2 * i] & 15) | (rs.bp[BP_TEV_KSEL + 2 * i + 1] & 15) << 4;
-	// Colour channels: per-vertex, or one material colour for the draw.
-	for (int c = 0; c < 2; c++) {
-		const uint32_t cctrl = rs.xfReg[XFR_COLOR0CTRL + c], actrl = rs.xfReg[XFR_ALPHA0CTRL + c], mat = rs.xfReg[XFR_MAT0 + c];
-		const bool hasClr = (r_fmt & (VF_CLR0 << c)) != 0, hasNrm = (r_fmt & VF_NRM) != 0;
-		t.rgbVarying[c] = ((cctrl & 1) && hasClr) || (((cctrl >> 1) & 1) && hasNrm);
-		t.aVarying[c] = ((actrl & 1) && hasClr) || (((actrl >> 1) & 1) && hasNrm);
-		t.chanSpec[c] = ((cctrl >> 1) & 1) && hasNrm && ((cctrl >> 9) & 3) == 1;
-		t.rasConst[c][0] = int16_t(mat >> 24);
-		t.rasConst[c][1] = int16_t((mat >> 16) & 0xFF);
-		t.rasConst[c][2] = int16_t((mat >> 8) & 0xFF);
-		t.rasConst[c][3] = int16_t(mat & 0xFF);
-	}
-	bool needRgb[2] = {false, false}, needA[2] = {false, false};
-	for (uint32_t s = 0; s < t.numStages; s++) {
-		const uint32_t ord = t.order[s], map = ord & 7, coord = (ord >> 3) & 7, chan = (ord >> 7) & 7;
-		t.stagePair[s] = -1;
-		if ((ord >> 6) & 1) {
-			int p = 0;
-			while (p < t.nPairs && (t.pairMap[p] != int(map) || t.pairCoord[p] != int(coord))) p++;
-			if (p == t.nPairs && p == kMaxPairs) {
-				p = -1;  // more pairs than tracked: the stage reads white
-			} else if (p == t.nPairs) {
-				t.pairMap[p] = int(map);
-				t.pairCoord[p] = int(coord);
-				t.nPairs++;
-			}
-			t.stagePair[s] = p;
-		}
-		// Which parts (rgb, alpha) of which channel the stage reads, through its swap table.
-		if (chan <= 1) {
-			const uint32_t ce = t.colorEnv[s], ae = t.alphaEnv[s], sw = t.swap[ae & 3];
-			auto part = [&](uint32_t comp) { (comp == 3 ? needA : needRgb)[chan] = true; };
-			for (int i = 0; i < 4; i++) {
-				uint32_t c = (ce >> (4 * i)) & 15, a = (ae >> (4 + 3 * i)) & 7;
-				if (c == 10)
-					for (int k = 0; k < 3; k++) part((sw >> (2 * k)) & 3);
-				if (c == 11 || a == 5) part((sw >> 6) & 3);
-			}
-		}
-	}
-	// The vertex colour carries the rgb of a channel whose rgb is read (one that varies per vertex
-	// first), and the alpha of one whose alpha is read.
-	auto pick = [](const bool need[2], const bool varying[2]) {
-		for (int c = 0; c < 2; c++)
-			if (need[c] && varying[c]) return c;
-		return need[1] && !need[0] ? 1 : 0;
-	};
-	t.rasRgbChan = pick(needRgb, t.rgbVarying);
-	t.rasAChan = pick(needA, t.aVarying);
-}
-
-// GX registers PREV, C0-C2 by channel: where the value lives.
-enum : uint8_t { LOC_CONST, LOC_PREV, LOC_BUF, LOC_LOST };
-struct TevLoc {
-	uint8_t kind;
-	int16_t v[3];  // LOC_CONST: rgb, or v[0] for alpha
-};
-
-static inline int sext11(uint32_t v) { return int(v << 21) >> 21; }
-// TEV register r (0 PREV, 1-3 C0-C2) component comp (0-2: r, g, b; 3: a), as signed 11 bits.
-static inline int tevRegComp(int r, int comp) {
-	const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
-	return sext11(comp == 0 ? ra & 0x7FF : comp == 1 ? (bg >> 12) & 0x7FF : comp == 2 ? bg & 0x7FF : (ra >> 12) & 0x7FF);
-}
-
-static inline uint8_t clampByte(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
-
-// The channel (CH_RGB, CH_A) of PREVIOUS / the buffer a source reads.
-static inline int srcChannel(const TevSrc& s) { return s.comp == 3 ? CH_A : CH_RGB; }
-
-// A texture pair as a combiner source until it gets a texture unit.
-enum : uint8_t { SRC_PAIR = 0x10 };
-
-// Translates the TEV setup into st's combiner stages and gives texture units to the pairs it
-// samples (t.nUnits, t.unitPair). pairWhite[p]: pair p has no texture (reads as white).
-// Returns false (and logs) when the setup cannot be expressed.
-static bool translateTev(TevSetup& t, const bool pairWhite[kMaxPairs], PicaState& st) {
-	const uint32_t N = t.numStages;
-	t.nUnits = 0;
-	int unitOfPair[kMaxPairs];
-	for (int i = 0; i < kMaxPairs; i++) unitOfPair[i] = -1;
-	// Copies (a register moved unchanged into another) are propagated: later stages read the
-	// original while it holds, so the copy is often dead (and dropped below).
-	uint32_t CE[16], AE[16];
-	{
-		int al[2][4] = {{0, 1, 2, 3}, {0, 1, 2, 3}};  // per channel: the register each one equals
-		for (uint32_t s = 0; s < N; s++) {
-			uint32_t ce = t.colorEnv[s], ae = t.alphaEnv[s];
-			for (int i = 0; i < 4; i++) {
-				const uint32_t c = (ce >> (4 * i)) & 15, a = (ae >> (4 + 3 * i)) & 7;
-				if (c < 8) ce = (ce & ~(15u << (4 * i))) | uint32_t(al[c & 1][c >> 1] * 2 + (c & 1)) << (4 * i);
-				if (a < 4) ae = (ae & ~(7u << (4 + 3 * i))) | uint32_t(al[CH_A][a]) << (4 + 3 * i);
-			}
-			CE[s] = ce;
-			AE[s] = ae;
-			// A copy: no lerp, no bias or scale, d a register's colour / alpha.
-			const bool cCopy = ((ce >> 4) & 0xFFF) == 0xFFF && (ce & 15) < 8 && !(ce & 1) && ((ce >> 16) & 3) == 0 &&
-			                   ((ce >> 20) & 3) == 0;
-			const bool aCopy = ((ae >> 7) & 0x1FF) == 0x1FF && ((ae >> 4) & 7) < 4 && ((ae >> 16) & 3) == 0 &&
-			                   ((ae >> 20) & 3) == 0;
-			const int dst[2] = {int((ce >> 22) & 3), int((ae >> 22) & 3)};
-			const int from[2] = {cCopy ? int((ce & 15) >> 1) : dst[0], aCopy ? int((ae >> 4) & 7) : dst[1]};
-			for (int ch = 0; ch < 2; ch++) {
-				for (int x = 0; x < 4; x++)
-					if (al[ch][x] == dst[ch]) al[ch][x] = x;
-				al[ch][dst[ch]] = from[ch];
-			}
-		}
-	}
-	// Liveness: bit 2 * reg + channel, live after each stage.
-	uint8_t liveAfter[16];
-	{
-		uint8_t live = uint8_t(1u << (2 * ((CE[N - 1] >> 22) & 3) + CH_RGB) |
-		                       1u << (2 * ((AE[N - 1] >> 22) & 3) + CH_A));
-		for (int s = int(N) - 1; s >= 0; s--) {
-			liveAfter[s] = live;
-			const uint32_t ce = CE[s], ae = AE[s];
-			live &= uint8_t(~(1u << (2 * ((ce >> 22) & 3) + CH_RGB)));
-			live &= uint8_t(~(1u << (2 * ((ae >> 22) & 3) + CH_A)));
-			for (int i = 0; i < 4; i++) {
-				uint32_t c = (ce >> (4 * i)) & 15, a = (ae >> (4 + 3 * i)) & 7;
-				if (c < 8) live |= uint8_t(1u << (2 * (c >> 1) + (c & 1)));
-				if (a < 4) live |= uint8_t(1u << (2 * a + CH_A));
-			}
-		}
-	}
-	// Values read whole later: bit 2 * reg + channel, after each stage, read as some stage's d
-	// before being overwritten. Inputs a, b, c take a value's low 8 bits, as does the output.
-	uint8_t dReadAfter[16];
-	{
-		uint8_t rd = 0;
-		for (int s = int(N) - 1; s >= 0; s--) {
-			dReadAfter[s] = rd;
-			const uint32_t ce = CE[s], ae = AE[s], dc = ce & 15, da = (ae >> 4) & 7;
-			rd &= uint8_t(~(1u << (2 * ((ce >> 22) & 3) + CH_RGB)));
-			rd &= uint8_t(~(1u << (2 * ((ae >> 22) & 3) + CH_A)));
-			if (dc < 8) rd |= uint8_t(1u << (2 * (dc >> 1) + (dc & 1)));
-			if (da < 4) rd |= uint8_t(1u << (2 * da + CH_A));
-		}
-	}
-
-	TevLoc loc[4][2];
-	for (int r = 0; r < 4; r++) {
-		const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
-		loc[r][CH_RGB] = TevLoc{LOC_CONST, {int16_t(sext11(ra & 0x7FF)), int16_t(sext11((bg >> 12) & 0x7FF)),
-		                                    int16_t(sext11(bg & 0x7FF))}};
-		loc[r][CH_A] = TevLoc{LOC_CONST, {int16_t(sext11((ra >> 12) & 0x7FF)), 0, 0}};
-	}
-	int prevOcc[2] = {-1, -1}, bufOcc[2] = {-1, -1};
-	// The buffer's initial colour as a constant: set, its value, and whether a value was saved
-	// over it.
-	bool bufColorSet[2] = {false, false}, bufTouched[2] = {false, false};
-	TevSrc bufColor[2];
-	int n = 0;  // PICA stages emitted
-	int curTex = -1;  // texture pair `tex` holds (-1: white), as genFS keeps it between stages
-	static const int k8[8] = {255, 223, 191, 159, 127, 95, 63, 31};
-	static const int nc[2] = {3, 1};
-
-	for (uint32_t s = 0; s < N; s++) {
-		const uint32_t ce = CE[s], ae = AE[s], ord = t.order[s];
-		const uint32_t chan = (ord >> 7) & 7;
-		const uint32_t rasSwap = t.swap[ae & 3], texSwap = t.swap[(ae >> 2) & 3];
-		if (t.stagePair[s] >= 0) curTex = t.stagePair[s];
-		const char* softFail = nullptr;
-
-		// konst
-		const uint32_t kc = t.ksel[s] & 31, ka = (t.ksel[s] >> 5) & 31;
-		auto kreg = [](uint32_t i, int comp) {  // comp 0-3: r, g, b, a
-			const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
-			return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
-		};
-		TevSrc konstC, konstA;
-		if (kc < 8) konstC = tsConst1(k8[kc]);
-		else if (kc >= 12 && kc < 16) konstC = tsConst(kreg(kc - 12, 0), kreg(kc - 12, 1), kreg(kc - 12, 2));
-		else if (kc >= 16) konstC = tsConst1(kreg(kc & 3, int((kc - 16) >> 2)));
-		else konstC = tsConst1(255);
-		if (ka < 8) konstA = tsConst1(k8[ka]);
-		else if (ka >= 16) konstA = tsConst1(kreg(ka & 3, int((ka - 16) >> 2)));
-		else konstA = tsConst1(255);
-
-		// A texture or vertex colour input through a swap table. comp: 4 colour, 3 alpha.
-		auto swapped = [&](uint8_t src, uint32_t swap, int comp) -> TevSrc {
-			const int sr = swap & 3, sg = (swap >> 2) & 3, sb = (swap >> 4) & 3, sa = (swap >> 6) & 3;
-			if (comp == 3) return tsSrc(src, uint8_t(sa));
-			if (sr == 0 && sg == 1 && sb == 2) return tsSrc(src, 4);
-			if (sr == sg && sg == sb) return tsSrc(src, uint8_t(sr));
-			softFail = "swap table permutes colour";
-			return tsSrc(src, 4);
-		};
-		auto texIn = [&](int comp) -> TevSrc {
-			if (curTex < 0) return tsConst1(255);
-			if (pairWhite[curTex]) {  // read as a constant, through the swap table
-				const int16_t* k = t.pairConst[curTex];
-				if (comp == 3) return tsConst1(k[(texSwap >> 6) & 3]);
-				return tsConst(k[texSwap & 3], k[(texSwap >> 2) & 3], k[(texSwap >> 4) & 3]);
-			}
-			return swapped(uint8_t(SRC_PAIR + curTex), texSwap, comp);
-		};
-		auto rasIn = [&](int comp) -> TevSrc {
-			if (chan > 1) {
-				if (chan != 7) softFail = "bump alpha (indirect) colour";
-				return tsConst1(0);
-			}
-			// The components read; each comes from the vertex colour (when it carries that part of
-			// this channel) or is constant for the draw.
-			const int sr = rasSwap & 3, sg = (rasSwap >> 2) & 3, sb = (rasSwap >> 4) & 3, sa = (rasSwap >> 6) & 3;
-			const int* cs = comp == 3 ? &sa : nullptr;
-			const int rgbc[3] = {sr, sg, sb};
-			bool fromVtx = false, isConst = true;
-			for (int k = 0; k < (comp == 3 ? 1 : 3); k++) {
-				const int c = cs ? *cs : rgbc[k];
-				const bool alphaPart = c == 3;
-				const bool carried = alphaPart ? int(chan) == t.rasAChan : int(chan) == t.rasRgbChan;
-				const bool varying = alphaPart ? t.aVarying[chan] : t.rgbVarying[chan];
-				if (carried) fromVtx = true;
-				if (carried || varying) isConst = false;
-			}
-			if (isConst) {
-				const int16_t* c = t.rasConst[chan];
-				return comp == 3 ? tsConst1(c[sa]) : tsConst(c[sr], c[sg], c[sb]);
-			}
-			// A specular channel the vertex colour does not carry: black, as it is away from
-			// highlights (the other channel's colour would light the model up).
-			if (!fromVtx && comp != 3 && t.chanSpec[chan]) return tsConst1(0);
-			if (!fromVtx) softFail = "stages read both colour channels";
-			return swapped(SRC_PRIMARY, rasSwap, comp);
-		};
-		bool lost = false;
-		// Register reg's channel ch, read as comp (4: colour, 3: alpha replicated).
-		auto regIn = [&](int reg, int ch, int comp) -> TevSrc {
-			const TevLoc& l = loc[reg][ch];
-			switch (l.kind) {
-			case LOC_CONST: return ch == CH_A ? tsConst1(l.v[0]) : tsConst(l.v[0], l.v[1], l.v[2]);
-			case LOC_PREV: return tsSrc(SRC_PREVIOUS, uint8_t(comp));
-			case LOC_BUF: return tsSrc(SRC_BUFFER, uint8_t(comp));
-			default: lost = true; return tsConst1(0);
-			}
-		};
-		auto colorIn = [&](uint32_t c) -> TevSrc {
-			if (c < 8) return regIn(int(c >> 1), (c & 1) ? CH_A : CH_RGB, (c & 1) ? 3 : 4);
-			switch (c) {
-			case 8: return texIn(4);
-			case 9: return texIn(3);
-			case 10: return rasIn(4);
-			case 11: return rasIn(3);
-			case 12: return tsConst1(255);
-			case 13: return tsConst1(128);
-			case 14: return konstC;
-			default: return tsConst1(0);
-			}
-		};
-		auto alphaIn = [&](uint32_t a) -> TevSrc {
-			if (a < 4) return regIn(int(a), CH_A, 3);
-			switch (a) {
-			case 4: return texIn(3);
-			case 5: return rasIn(3);
-			case 6: return konstA;
-			default: return tsConst1(0);
-			}
-		};
-
-		// (255 + lerp) * 2, unclamped, read only through its low 8 bits: on the console 510 + 2 lerp
-		// wraps to 2 lerp - 2, which water surfaces rely on (the file select's sea and Bianco Hills'
-		// river compute their alpha as (1 + a) * 2 for 2a). PICA stages clamp it to 1, which washes
-		// the water out white; drawn as 2 lerp (exact for lerp 1-128). The same at scale 1, 255 +
-		// lerp wrapping to lerp - 1, is how FLUDD's tank gets its half alpha (drawn as lerp, for
-		// lerp 1-255; opaque before). d: the stage's d input.
-		auto rasIs255 = [&](int comp) {  // the vertex colour input is 255 for the whole draw
-			if (chan > 1) return false;
-			const int sw[4] = {int(rasSwap & 3), int((rasSwap >> 2) & 3), int((rasSwap >> 4) & 3), int((rasSwap >> 6) & 3)};
-			for (int k = comp == 3 ? 3 : 0; k < (comp == 3 ? 4 : 3); k++) {
-				const int c = sw[k];
-				if ((c == 3 ? t.aVarying[chan] : t.rgbVarying[chan]) || t.rasConst[chan][c] != 255) return false;
-			}
-			return true;
-		};
-		auto wrapD = [&](uint32_t env, int ch, TevSrc d) {
-			const uint32_t dArg = ch == CH_A ? (env >> 4) & 7 : env & 15;
-			const uint32_t mode = env >> 16 & 0x3F;  // bias, subtract, clamp, scale: only 0 and scale 2
-			if ((mode != 0x10 && mode != 0) || (dReadAfter[s] >> (2 * ((env >> 22) & 3) + ch) & 1)) return d;
-			if (mode == 0) {  // a lerp that is always 0 leaves 255 unwrapped (a plain pass of d)
-				const int n = ch == CH_A ? 1 : 3;
-				const TevSrc a = ch == CH_A ? alphaIn((env >> 13) & 7) : colorIn((env >> 12) & 15);
-				const TevSrc b = ch == CH_A ? alphaIn((env >> 10) & 7) : colorIn((env >> 8) & 15);
-				const TevSrc c = ch == CH_A ? alphaIn((env >> 7) & 7) : colorIn((env >> 4) & 15);
-				if ((tsAll(a, n, 0) && (tsAll(b, n, 0) || tsAll(c, n, 0))) || (tsAll(b, n, 0) && tsAll(c, n, 255)))
-					return d;
-			}
-			const bool is255 = tsAll(d, ch == CH_A ? 1 : 3, 255) ||
-			                   (ch == CH_A ? dArg == 5 && rasIs255(3) : (dArg == 10 && rasIs255(4)) || (dArg == 11 && rasIs255(3)));
-			if (!is255) return d;
-			tevLogOnce(mode ? "(255 + x) * 2 wraps: drawn as 2x" : "255 + x wraps: drawn as x", s, N, ce, ae);
-			return tsConst1(0);
-		};
-
-		// A channel whose result nothing reads is not computed.
-		const bool dead[2] = {!(liveAfter[s] >> (2 * ((ce >> 22) & 3) + CH_RGB) & 1),
-		                      !(liveAfter[s] >> (2 * ((ae >> 22) & 3) + CH_A) & 1)};
-		ChanPlan plan[2];
-		memset(plan, 0, sizeof plan);
-		if (!dead[CH_RGB])
-			plan[CH_RGB] = planChannel(colorIn((ce >> 12) & 15), colorIn((ce >> 8) & 15), colorIn((ce >> 4) & 15),
-		                           wrapD(ce, CH_RGB, colorIn(ce & 15)), 3, (ce >> 16) & 3, (ce >> 18) & 1, (ce >> 20) & 3,
-		                           (ce >> 19) & 1);
-		if (!dead[CH_A] && ((ae >> 16) & 3) == 3 && ((ae >> 20) & 3) < 3) {
-			// An alpha compare in the R8 / GR16 / BGR24 modes compares the colour inputs a and b
-			// (here by their red): as the A8 mode on those.
-			TevSrc ca = colorIn((ce >> 12) & 15), cb = colorIn((ce >> 8) & 15);
-			for (TevSrc* x : {&ca, &cb})
-				if (!x->k && x->comp == 4) x->comp = 0;
-			plan[CH_A] = planChannel(ca, cb, alphaIn((ae >> 7) & 7), alphaIn((ae >> 4) & 7), 1, 3, (ae >> 18) & 1, 3,
-			                         (ae >> 19) & 1);
-		} else if (!dead[CH_A]) {
-			plan[CH_A] = planChannel(alphaIn((ae >> 13) & 7), alphaIn((ae >> 10) & 7), alphaIn((ae >> 7) & 7),
-			                         wrapD(ae, CH_A, alphaIn((ae >> 4) & 7)), 1, (ae >> 16) & 3, (ae >> 18) & 1,
-			                         (ae >> 20) & 3, (ae >> 19) & 1);
-		}
-		if (lost) {
-			tevLogOnce("register value lost (no room in the combiner buffer)", s, N, ce, ae);
-			return false;
-		}
-		for (int ch = 0; ch < 2; ch++) {
-			if (plan[ch].fail) {
-				tevLogOnce(plan[ch].fail, s, N, ce, ae);
-				return false;
-			}
-			if (plan[ch].softScale) tevLogOnce("scale 1/2 (drawn at 1)", s, N, ce, ae);
-			if (plan[ch].softCompare) tevLogOnce("compare drawn as a ramp", s, N, ce, ae);
-		}
-		if (softFail) tevLogOnce(softFail, s, N, ce, ae);
-
-		// An operation with two different constants reads one from the combiner buffer's initial
-		// colour while the buffer holds it (from PICA stage 1, until a value is saved there), or
-		// else loads one into PREVIOUS first: a one-op channel becomes two.
-		bool noSave[2] = {false, false};
-		for (int ch = 0; ch < 2; ch++) {
-			ChanPlan& p = plan[ch];
-			for (int k = 0; k < p.nops; k++) {
-				TevSrc ks[3];
-				int nk = 0;
-				for (int j = 0; j < p.op[k].n; j++) {
-					if (!p.op[k].s[j].k) continue;
-					bool dup = false;
-					for (int i = 0; i < nk; i++) dup |= tsSame(ks[i], p.op[k].s[j], nc[ch]);
-					if (!dup) ks[nk++] = p.op[k].s[j];
-				}
-				if (nk < 2) continue;
-				// Not while this stage needs the buffer to keep the register in PREVIOUS.
-				const int dch = int(ch == CH_RGB ? (ce >> 22) & 3 : (ae >> 22) & 3), po = prevOcc[ch];
-				const bool needSave = po >= 0 && dch != po && (liveAfter[s] >> (2 * po + ch) & 1);
-				if (nk == 2 && n >= 1 && !bufTouched[ch] && !needSave &&
-				    (!bufColorSet[ch] || tsSame(bufColor[ch], ks[0], nc[ch]))) {
-					TevSrc b = tsSrc(SRC_BUFFER, uint8_t(ch == CH_RGB ? 4 : 3));
-					for (int j = 0; j < p.op[k].n; j++)
-						if (p.op[k].s[j].k && tsSame(p.op[k].s[j], ks[0], nc[ch])) p.op[k].s[j] = b;
-					bufColor[ch] = ks[0];
-					bufColorSet[ch] = true;
-					noSave[ch] = true;
-					continue;
-				}
-				if (nk > 2 || k != 0 || p.nops >= kMaxOps) {
-					tevLogOnce("too many constants in one stage", s, N, ce, ae);
-					return false;
-				}
-				TevSrc mid = tsSrc(SRC_PREVIOUS, uint8_t(ch == CH_RGB ? 4 : 3));
-				mid.mid = true;
-				TevOp main = p.op[0];
-				for (int j = 0; j < main.n; j++)
-					if (main.s[j].k && tsSame(main.s[j], ks[0], nc[ch])) main.s[j] = mid;
-				for (int i = p.nops; i > 1; i--) p.op[i] = p.op[i - 1];
-				p.op[0] = TevOp{FN_REPLACE, 1, 0, {ks[0]}};
-				p.op[1] = main;
-				p.nops++;
-				break;
-			}
-		}
-
-		const int dest[2] = {int((ce >> 22) & 3), int((ae >> 22) & 3)};
-		// A register copied onto itself (it is in PREVIOUS already) needs no PICA stage, nor does
-		// a copy of the register in PREVIOUS that is not read afterwards (PREVIOUS is renamed).
-		bool noop[2] = {false, false}, rename[2] = {false, false};
-		for (int ch = 0; ch < 2; ch++) {
-			const ChanPlan& p = plan[ch];
-			const TevSrc& x = p.op[0].s[0];
-			const bool copy = !p.folded && p.nops == 1 && p.op[0].func == FN_REPLACE && p.op[0].scale == 0 && !x.k &&
-			                  !x.mid && !x.inv && x.src == SRC_PREVIOUS && x.comp == (ch == CH_RGB ? 4 : 3) && prevOcc[ch] >= 0;
-			rename[ch] = copy && prevOcc[ch] != dest[ch] && !(liveAfter[s] >> (2 * prevOcc[ch] + ch) & 1);
-			noop[ch] = dead[ch] || (copy && prevOcc[ch] == dest[ch]) || rename[ch];
-			if (noop[ch]) plan[ch].nops = 0;
-		}
-		const bool computes[2] = {!plan[CH_RGB].folded && !noop[CH_RGB], !plan[CH_A].folded && !noop[CH_A]};
-		// The PICA stages this GX stage takes: the channels' operations end together, the
-		// shorter one passing PREVIOUS through first.
-		int nst = 0;
-		for (int ch = 0; ch < 2; ch++)
-			if (computes[ch] && plan[ch].nops > nst) nst = plan[ch].nops;
-		if (nst == 0 && (computes[0] || computes[1])) nst = 1;
-		const int first[2] = {nst - plan[CH_RGB].nops, nst - plan[CH_A].nops};  // stage of each channel's first op
-		// An alpha-only stage (one operation on constants, the vertex colour or textures) goes
-		// into the last PICA stage's alpha when that one passes alpha through and nothing needs
-		// the alpha it passed.
-		bool mergeA = false;
-		if (nst == 1 && !computes[CH_RGB] && computes[CH_A] && plan[CH_A].nops == 1 && n >= 1 &&
-		    !((st.buf_alpha >> (n - 1)) & 1)) {
-			const PicaTevStage& q = st.stage[n - 1];
-			const TevOp& o = plan[CH_A].op[0];
-			bool srcOk = true, usesK = false, rgbK = false;
-			for (int j = 0; j < o.n; j++) {
-				const TevSrc& x = o.s[j];
-				if (x.k) usesK = true;
-				else if (x.mid || x.src == SRC_PREVIOUS || x.src == SRC_BUFFER) srcOk = false;
-			}
-			for (int j = 0; j < 3; j++) rgbK |= ((q.src_rgb >> (4 * j)) & 15) == SRC_CONSTANT;
-			const int po = prevOcc[CH_A];
-			const bool keepNone = po < 0 || po == dest[CH_A] || !((liveAfter[s] >> (2 * po + CH_A)) & 1);
-			mergeA = srcOk && keepNone && !(usesK && rgbK) && q.src_alpha == SRC_PREVIOUS && q.op_alpha == 0 &&
-			         q.func_alpha == FN_REPLACE && q.scale_alpha == 0;
-		}
-		const int stagesNeeded = mergeA ? 0 : nst;
-		if (n + stagesNeeded > PICA_MAX_STAGES) {
-			tevLogOnce("more than 6 combiner stages", s, N, ce, ae);
-			return false;
-		}
-
-		// Values in PREVIOUS that this stage overwrites but later stages read go to the buffer:
-		// the stage that produced them (n - 1) updates it, and it shows from stage n + 1 on.
-		bool saved[2] = {false, false};
-		const int prevBefore[2] = {prevOcc[0], prevOcc[1]};
-		for (int ch = 0; ch < 2; ch++) {
-			if (!computes[ch]) continue;
-			const int r = prevOcc[ch];
-			if (r < 0) continue;
-			if (dest[ch] != r && (liveAfter[s] >> (2 * r + ch) & 1)) {
-				const int b = bufOcc[ch];
-				const bool bufFree = b < 0 || b == dest[ch] || !(liveAfter[s] >> (2 * b + ch) & 1);
-				if (n < 1 || n - 1 > 3 || !bufFree || noSave[ch]) {
-					tevLogOnce("no room to keep a register value", s, N, ce, ae);
-					return false;
-				}
-				if (b >= 0) loc[b][ch].kind = LOC_LOST;
-				if (ch == CH_RGB) st.buf_rgb |= uint8_t(1u << (n - 1));
-				else st.buf_alpha |= uint8_t(1u << (n - 1));
-				loc[r][ch].kind = LOC_BUF;
-				bufOcc[ch] = r;
-				saved[ch] = true;
-				bufTouched[ch] = true;
-			} else {
-				loc[r][ch].kind = LOC_LOST;
-			}
-			prevOcc[ch] = -1;
-		}
-		// With several PICA stages, the later ones' inputs must still be what this GX stage read:
-		// the buffer only of a channel not saved to now. PREVIOUS read there, of a channel an
-		// earlier one overwrites, is read from the buffer instead: saved there by the stage
-		// before (n - 1), it shows from stage n + 1 on.
-		if (nst > 1) {
-			bool bufRead[2] = {false, false};  // the buffer's present value, read by a later operation
-			for (int ch = 0; ch < 2; ch++)
-				for (int k = 0; k < plan[ch].nops; k++) {
-					if (first[ch] + k < 1) continue;
-					const TevOp& o = plan[ch].op[k];
-					for (int j = 0; j < o.n; j++)
-						if (!o.s[j].k && !o.s[j].mid && o.s[j].src == SRC_BUFFER) bufRead[srcChannel(o.s[j])] = true;
-				}
-			for (int ch = 0; ch < 2; ch++)
-				for (int k = 0; k < plan[ch].nops; k++) {
-					const int w = first[ch] + k;
-					if (w < 1) continue;
-					TevOp& o = plan[ch].op[k];
-					for (int j = 0; j < o.n; j++) {
-						TevSrc& x = o.s[j];
-						if (x.k || x.mid) continue;
-						const int xc = srcChannel(x);
-						if (x.src == SRC_BUFFER && saved[xc]) {
-							tevLogOnce("value overwritten between two combiner stages", s, N, ce, ae);
-							return false;
-						}
-						if (x.src != SRC_PREVIOUS || !plan[xc].nops || first[xc] >= w) continue;
-						const int r = prevBefore[xc];
-						if (!saved[xc]) {
-							const int b = bufOcc[xc];
-							const bool bufFree = b < 0 || b == r || b == dest[xc] || !(liveAfter[s] >> (2 * b + xc) & 1);
-							if (r < 0 || n < 1 || n - 1 > 3 || !bufFree || bufRead[xc] || noSave[xc]) {
-								tevLogOnce("value overwritten between two combiner stages", s, N, ce, ae);
-								return false;
-							}
-							if (b >= 0 && b != r) loc[b][xc].kind = LOC_LOST;
-							if (xc == CH_RGB) st.buf_rgb |= uint8_t(1u << (n - 1));
-							else st.buf_alpha |= uint8_t(1u << (n - 1));
-							if (loc[r][xc].kind == LOC_PREV || loc[r][xc].kind == LOC_LOST) loc[r][xc].kind = LOC_BUF;
-							bufOcc[xc] = r;
-							saved[xc] = true;
-							bufTouched[xc] = true;
-						}
-						x.src = SRC_BUFFER;
-					}
-				}
-		}
-
-		auto opRgb = [](const TevSrc& x) -> uint32_t {
-			static const uint8_t k[5] = {0x4, 0x8, 0xC, 0x2, 0x0};
-			return (x.k ? 0u : k[x.comp]) | (x.inv ? 1u : 0u);
-		};
-		auto opA = [](const TevSrc& x) -> uint32_t {
-			static const uint8_t k[4] = {0x2, 0x4, 0x6, 0x0};
-			return (x.k ? 0u : k[x.comp > 3 ? 3 : x.comp]) | (x.inv ? 1u : 0u);
-		};
-		// Emits the PICA stage(s).
-		for (int w = 0; w < nst; w++) {
-			PicaTevStage& ps = mergeA ? st.stage[n - 1] : st.stage[n++];
-			const PicaTevStage kept = ps;
-			if (!mergeA) memset(&ps, 0, sizeof ps);
-			int16_t kv[4] = {0, 0, 0, 0};
-			for (int ch = 0; ch < 2; ch++) {
-				const ChanPlan& p = plan[ch];
-				const TevOp* o = nullptr;
-				if (computes[ch] && w >= first[ch]) o = &p.op[w - first[ch]];
-				uint32_t srcs = SRC_PREVIOUS, ops = 0;
-				uint8_t func = FN_REPLACE, scl = 0;
-				if (o) {
-					srcs = 0;
-					for (int j = 0; j < 3; j++) {
-						const TevSrc& x = j < o->n ? o->s[j] : o->s[0];
-						uint32_t src = x.k ? SRC_CONSTANT : x.src;
-						if (src >= SRC_PAIR) {  // a texture: its unit, given on first use
-							const int pr = int(src - SRC_PAIR);
-							if (unitOfPair[pr] < 0) {
-								if (t.nUnits == PICA_MAX_TEX) {
-									tevLogOnce("more than 3 textures sampled", s, N, ce, ae);
-									return false;
-								}
-								unitOfPair[pr] = t.nUnits;
-								t.unitPair[t.nUnits++] = pr;
-							}
-							src = SRC_TEX0 + uint32_t(unitOfPair[pr]);
-						}
-						srcs |= src << (4 * j);
-						ops |= (ch == CH_RGB ? opRgb(x) : opA(x)) << (4 * j);
-						if (x.k) {
-							if (ch == CH_RGB) memcpy(kv, x.v, sizeof x.v);
-							else kv[3] = x.v[0];
-						}
-					}
-					func = o->func;
-					scl = o->scale;
-				}
-				if (ch == CH_RGB) {
-					ps.src_rgb = uint16_t(srcs);
-					ps.op_rgb = uint16_t(ops);
-					ps.func_rgb = func;
-					ps.scale_rgb = scl;
-				} else {
-					ps.src_alpha = uint16_t(srcs);
-					ps.op_alpha = uint16_t(ops);
-					ps.func_alpha = func;
-					ps.scale_alpha = scl;
-				}
-			}
-			ps.color = uint32_t(clampByte(kv[0])) | uint32_t(clampByte(kv[1])) << 8 |
-			           uint32_t(clampByte(kv[2])) << 16 | uint32_t(clampByte(kv[3])) << 24;
-			if (mergeA) {  // the colour half stays as it was
-				ps.src_rgb = kept.src_rgb;
-				ps.op_rgb = kept.op_rgb;
-				ps.func_rgb = kept.func_rgb;
-				ps.scale_rgb = kept.scale_rgb;
-				ps.color = (kept.color & 0x00FFFFFFu) | (ps.color & 0xFF000000u);
-			}
-		}
-		// Where the stage's results live now.
-		for (int ch = 0; ch < 2; ch++) {
-			const int r = dest[ch];
-			if (rename[ch]) {
-				loc[prevOcc[ch]][ch].kind = LOC_LOST;
-				if (bufOcc[ch] == r) bufOcc[ch] = -1;
-				loc[r][ch].kind = LOC_PREV;
-				prevOcc[ch] = r;
-			}
-			if (noop[ch]) continue;
-			if (bufOcc[ch] == r) bufOcc[ch] = -1;
-			if (computes[ch]) {
-				loc[r][ch].kind = LOC_PREV;
-				prevOcc[ch] = r;
-			} else {
-				if (prevOcc[ch] == r) prevOcc[ch] = -1;
-				loc[r][ch] = TevLoc{LOC_CONST, {plan[ch].fv[0], plan[ch].fv[1], plan[ch].fv[2]}};
-			}
-		}
-	}
-
-	// The output: the last stage's colour and alpha registers, moved into PREVIOUS if needed.
-	const int outReg[2] = {int((CE[N - 1] >> 22) & 3), int((AE[N - 1] >> 22) & 3)};
-	// A constant output goes into the last stage when that stage passes its channel through.
-	if (n > 0) {
-		PicaTevStage& last = st.stage[n - 1];
-		for (int ch = 0; ch < 2; ch++) {
-			const TevLoc& l = loc[outReg[ch]][ch];
-			if (prevOcc[ch] == outReg[ch] || l.kind != LOC_CONST) continue;
-			uint16_t& src = ch == CH_RGB ? last.src_rgb : last.src_alpha;
-			const uint16_t opv = ch == CH_RGB ? last.op_rgb : last.op_alpha;
-			const uint8_t fn = ch == CH_RGB ? last.func_rgb : last.func_alpha, sc = ch == CH_RGB ? last.scale_rgb : last.scale_alpha;
-			// A computed alpha there is not read after the last stage: the constant replaces it,
-			// unless the stage's colour reads its constant's alpha.
-			bool rgbReadsKA = false;
-			for (int j = 0; j < 3; j++)
-				rgbReadsKA |= ((last.src_rgb >> (4 * j)) & 15) == SRC_CONSTANT && ((last.op_rgb >> (4 * j)) & 14) == 2;
-			const bool passes = src == SRC_PREVIOUS && opv == 0 && fn == FN_REPLACE && sc == 0;
-			if (!passes && (ch != CH_A || rgbReadsKA)) continue;
-			if (!passes) {
-				last.op_alpha = 0;
-				last.func_alpha = FN_REPLACE;
-				last.scale_alpha = 0;
-			}
-			src = SRC_CONSTANT;
-			if (ch == CH_RGB)
-				last.color = (last.color & 0xFF000000u) | uint32_t(clampByte(l.v[0])) | uint32_t(clampByte(l.v[1])) << 8 |
-				             uint32_t(clampByte(l.v[2])) << 16;
-			else
-				last.color = (last.color & 0x00FFFFFFu) | uint32_t(clampByte(l.v[0])) << 24;
-			prevOcc[ch] = outReg[ch];
-		}
-	}
-	if (n == 0 || prevOcc[CH_RGB] != outReg[CH_RGB] || prevOcc[CH_A] != outReg[CH_A]) {
-		if (n == PICA_MAX_STAGES) {
-			tevLogOnce("more than 6 combiner stages", N - 1, N, CE[N - 1], AE[N - 1]);
-			return false;
-		}
-		PicaTevStage& ps = st.stage[n++];
-		memset(&ps, 0, sizeof ps);
-		int16_t kv[4] = {0, 0, 0, 0};
-		for (int ch = 0; ch < 2; ch++) {
-			const TevLoc& l = loc[outReg[ch]][ch];
-			uint8_t src = SRC_PREVIOUS;
-			if (l.kind == LOC_LOST) {
-				tevLogOnce("output value lost", N - 1, N, CE[N - 1], AE[N - 1]);
-				return false;
-			}
-			if (l.kind == LOC_BUF) src = SRC_BUFFER;
-			if (l.kind == LOC_CONST) {
-				src = SRC_CONSTANT;
-				if (ch == CH_RGB) memcpy(kv, l.v, sizeof l.v);
-				else kv[3] = l.v[0];
-			}
-			if (ch == CH_RGB) ps.src_rgb = src;
-			else ps.src_alpha = src;
-		}
-		ps.color = uint32_t(clampByte(kv[0])) | uint32_t(clampByte(kv[1])) << 8 | uint32_t(clampByte(kv[2])) << 16 |
-		           uint32_t(clampByte(kv[3])) << 24;
-	}
-	if (bufColorSet[CH_RGB])
-		st.buf_color |= uint32_t(clampByte(bufColor[CH_RGB].v[0])) | uint32_t(clampByte(bufColor[CH_RGB].v[1])) << 8 |
-		                uint32_t(clampByte(bufColor[CH_RGB].v[2])) << 16;
-	if (bufColorSet[CH_A]) st.buf_color |= uint32_t(clampByte(bufColor[CH_A].v[0])) << 24;
-	st.nstages = uint8_t(n);
-	return true;
-}
-
-static void resetTev(PicaState& st, TevSetup& t) {
-	memset(st.stage, 0, sizeof st.stage);
-	st.buf_rgb = st.buf_alpha = 0;
-	st.buf_color = 0;
-	st.nstages = 0;
-	t.nUnits = 0;
-}
-
-static int konstScalar(uint32_t kc);
-
-// foldConstantStep's answer per TEV setup: whether the step folds and translates, the colour stages
-// after it (the only part of the setup it changes) and the textures it leaves unread. Keyed by a
-// hash of the setup as readTev and the texture lookups left it (pairMinA included), the white pairs,
-// and the konst and TEV registers the trial translation reads. Two ways a set, the newer first: the
-// Plaza has about 45 candidate draws a frame, and a 64-slot table lost about 10 of them every frame.
-struct FoldMemo {
-	uint64_t key;  // 0: empty
-	bool fold;
-	uint32_t colorEnv[16];
-	bool unread[kMaxPairs];
-};
-static constexpr uint32_t kFoldMemoSets = 128;
-static FoldMemo s_foldMemo[kFoldMemoSets][2];
-
-// Whether foldConstantStep (below) can fold anything: a mask's compare step whose konst and the
-// mask's lowest alpha make it the same everywhere (foldConstantStep's own first checks). Asked before
-// its memo's key is hashed: while the goop is partly on (most frames in a goop stage) no step is
-// constant, and the key (the whole TevSetup hashed, ~700 bytes, each translation) went unused:
-// 37 of 465 a frame now get that far in Delfino Plaza.
-static bool foldMayApply(const TevSetup& t) {
-	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
-		const uint32_t ce = t.colorEnv[s0];
-		const int pm = t.stagePair[s0];
-		if (((ce >> 16) & 3) != 3 || (ce >> 18) & 1 || pm < 0 || (ce & 0xFFFF) != 0x9ECF) continue;
-		if (t.swap[(t.alphaEnv[s0] >> 2) & 3] != 0xE4) continue;
-		const int k = konstScalar(t.ksel[s0] & 31);
-		if (k >= 255 || (k >= 0 && t.pairMinA[pm] > k)) return true;
-	}
-	return false;
-}
-
-// A mask's step that is the same everywhere, folded: a stage compares a texture's alpha with a
-// konst (REG = TA > K ? 1 : 0), which with K 255 is 0 everywhere and with K below the texture's
-// lowest alpha 1. The stage becomes that constant, and pairs left unread are marked in unread:
-// the mask itself, and a texture every stage weights by the side that is then 0 (lerp(tex, x, REG)
-// with REG 1, lerp(x, tex, REG) with REG 0), its alpha, if read, replaced by the next stage's.
-// Mario's goop and the Piantas' (Bianco Hills): four textures, two of them unread while the goop
-// is all on or all off. False (t unchanged) when there is no such step.
-static bool foldConstantStep(TevSetup& t, bool unread[kMaxPairs]) {
-	for (uint32_t s0 = 0; s0 < t.numStages; s0++) {
-		const uint32_t ce = t.colorEnv[s0];
-		const int pm = t.stagePair[s0];
-		if (((ce >> 16) & 3) != 3 || (ce >> 18) & 1 || pm < 0) continue;  // compare, greater than
-		if ((ce & 0xFFFF) != 0x9ECF) continue;                             // texa > konst ? one : zero
-		if (t.swap[(t.alphaEnv[s0] >> 2) & 3] != 0xE4) continue;          // texa: the texture's own alpha
-		const int k = konstScalar(t.ksel[s0] & 31);
-		if (k < 0) continue;
-		const int v = k >= 255 ? 0 : t.pairMinA[pm] > k ? 1 : -1;
-		if (v < 0) continue;
-		const uint32_t reg = (ce >> 22) & 3, regIn = reg ? 2 * reg : 0;
-		t.colorEnv[s0] = reg << 22 | 0x08FFF0 | (v ? 0xC : 0xF);  // REG = one or zero
-		bool any = false;
-		for (int p = 0; p < t.nPairs; p++) {
-			bool seen = false, ok = true, regLive = false;
-			for (uint32_t s = 0; s < t.numStages && ok; s++) {
-				const uint32_t c = t.colorEnv[s], a = t.alphaEnv[s];
-				if (t.stagePair[s] == p) {
-					seen = true;
-					const uint32_t ia = (c >> 12) & 15, ib = (c >> 8) & 15, ic = (c >> 4) & 15, id = c & 15;
-					const bool texA = ia == 8 || ia == 9, texB = ib == 8 || ib == 9;
-					if (id == 8 || id == 9 || ic == 8 || ic == 9 || ((c >> 16) & 3) == 3) ok = false;
-					else if (texA || texB) ok = regLive && ic == regIn && !(texA && texB) && (texA ? v == 1 : v == 0);
-					const uint32_t aa = (a >> 13) & 7, ab = (a >> 10) & 7, ac = (a >> 7) & 7, ad = (a >> 4) & 7;
-					if (ok && (aa == 4 || ab == 4 || ac == 4 || ad == 4)) {  // its alpha: overwritten next
-						const uint32_t dst = (a >> 22) & 3;
-						if (s + 1 >= t.numStages) {
-							ok = false;
-						} else {
-							const uint32_t c2 = t.colorEnv[s + 1], a2 = t.alphaEnv[s + 1];
-							bool readsDst = ((a2 >> 22) & 3) != dst;
-							for (int i = 0; i < 4; i++) {
-								readsDst |= ((a2 >> (4 + 3 * i)) & 7) == dst;
-								readsDst |= ((c2 >> (4 * i)) & 15) == 2 * dst + 1;
-							}
-							if (readsDst) ok = false;
-						}
-					}
-				}
-				if (((c >> 22) & 3) == reg) regLive = s == s0;  // the step's register, from s0 until written over
-			}
-			unread[p] = seen && ok;
-			any |= unread[p];
-		}
-		if (any) return true;
-		t.colorEnv[s0] = ce;
-	}
-	return false;
-}
-
-// translateTev, and when the setup cannot be expressed, approximations of it, in order: scale
-// 1/2 drawn at 1; past three textures, one of them read as white; the first k stages in full
-// and the rest passing the colour through (keeping their alpha, then not), for the largest k.
-static bool translateTevFallback(TevSetup& tev, const bool pwhite[kMaxPairs], PicaState& st) {
-	if (translateTev(tev, pwhite, st)) return true;
-	const TevSetup full = tev;
-	bool ok = false;
-	s_tevHalfExact = false;
-	resetTev(st, tev);
-	if (translateTev(tev, pwhite, st)) {
-		tevLogOnce("scale 1/2 drawn at 1 (stages)", 0, full.numStages, full.colorEnv[0], full.alphaEnv[0]);
-		ok = true;
-	}
-	bool white[kMaxPairs];
-	memcpy(white, pwhite, sizeof white);
-	int nTex = 0;
-	for (int p = 0; p < full.nPairs; p++) nTex += !pwhite[p];
-	// Past three textures, one read as its average colour (pairConst): small ones first (lighting
-	// ramps, up to 32x32), then trailing stages dropped, then any texture (an EFB copy last).
-	int order[kMaxPairs], nOrder = 0;
-	for (int p = 0; p < full.nPairs; p++)
-		if (!pwhite[p]) order[nOrder++] = p;
-	std::sort(order, order + nOrder, [&](int a, int b) {
-		const uint32_t sa = full.pairTexels[a] ? full.pairTexels[a] : ~0u, sb = full.pairTexels[b] ? full.pairTexels[b] : ~0u;
-		return sa != sb ? sa < sb : a > b;
-	});
-	// Selectors: pairs a compare reads, or a lerp's factor between two inputs. Averaged, they
-	// would pick one side everywhere (often the dark one); they read as white instead.
-	bool selector[kMaxPairs] = {};
-	for (uint32_t s = 0; s < full.numStages; s++) {
-		const int pr = full.stagePair[s];
-		if (pr < 0) continue;
-		const uint32_t ce = full.colorEnv[s], ae = full.alphaEnv[s];
-		const uint32_t ca = (ce >> 12) & 15, cb = (ce >> 8) & 15, cc = (ce >> 4) & 15;
-		const uint32_t aa = (ae >> 13) & 7, ab = (ae >> 10) & 7, ac = (ae >> 7) & 7;
-		if (((ce >> 16) & 3) == 3 && (ca == 8 || ca == 9 || cb == 8 || cb == 9)) selector[pr] = true;
-		if (((ae >> 16) & 3) == 3 && (aa == 4 || ab == 4)) selector[pr] = true;
-		if ((cc == 8 || cc == 9) && ca != 15 && cb != 15 && ca != cb) selector[pr] = true;
-		if (ac == 4 && aa != 7 && ab != 7 && aa != ab) selector[pr] = true;
-	}
-	// small: intensity textures (ramps, detail) up to 32x32, not selectors; else any texture.
-	auto averaged = [&](bool small) {
-		for (int i = 0; i < nOrder && !ok && nTex > PICA_MAX_TEX; i++) {
-			const int p = order[i];
-			const bool intensity = full.pairFmt[p] <= 3;
-			if (small && !(intensity && !selector[p] && full.pairTexels[p] && full.pairTexels[p] <= 1024)) continue;
-			white[p] = true;
-			tev = full;
-			if (selector[p])
-				for (int c = 0; c < 4; c++) tev.pairConst[p][c] = 255;
-			resetTev(st, tev);
-			if ((ok = translateTev(tev, white, st)))
-				tevLogOnce(selector[p] ? "drawn with a texture read as white" : "drawn with a texture read as its average",
-				           uint32_t(p), full.numStages, full.colorEnv[0], full.alphaEnv[0]);
-			else
-				white[p] = false;
-		}
-	};
-	averaged(true);
-	// The first k stages in full, the rest passing a register through. Which register: one
-	// holding colour from a colour texture (not an intensity ramp or mask) as the first k stages
-	// leave it, the material's output register first, then the latest written; else the output
-	// register, else the one the k-th stage writes.
-	const uint32_t outC = (full.colorEnv[full.numStages - 1] >> 22) & 3, outA = (full.alphaEnv[full.numStages - 1] >> 22) & 3;
-	for (int k = int(full.numStages) - 1; k >= 1 && !ok; k--) {
-		bool coloured[4] = {false, false, false, false};
-		int lastWrite[4] = {-1, -1, -1, -1};
-		for (int s = 0; s < k; s++) {
-			const uint32_t ce = full.colorEnv[s];
-			const int pr = full.stagePair[s];
-			bool c = false;
-			for (int in = 0; in < 4; in++) {
-				const uint32_t v = (ce >> (4 * in)) & 15;
-				if (v < 8) c |= coloured[v >> 1];
-				else if (v == 8 && pr >= 0 && !white[pr] && full.pairFmt[pr] > 3) c = true;
-			}
-			const int d = int((ce >> 22) & 3);
-			coloured[d] = c;
-			lastWrite[d] = s;
-		}
-		uint32_t cand[6];
-		int nc = 0;
-		if (coloured[outC]) cand[nc++] = outC;
-		for (int n = 0; n < 4; n++) {  // the other coloured registers, latest written first
-			int best = -1;
-			for (int r = 0; r < 4; r++) {
-				bool used = false;
-				for (int q = 0; q < nc; q++) used |= cand[q] == uint32_t(r);
-				if (!used && coloured[r] && (best < 0 || lastWrite[r] > lastWrite[best])) best = r;
-			}
-			if (best >= 0) cand[nc++] = uint32_t(best);
-		}
-		if (!nc) {
-			cand[nc++] = outC;
-			const uint32_t lc = (full.colorEnv[k - 1] >> 22) & 3;
-			if (lc != outC) cand[nc++] = lc;
-		}
-		for (int ci = 0; ci < nc && !ok; ci++) {
-			for (int keepAlpha = 1; keepAlpha >= 0 && !ok; keepAlpha--) {
-				tev = full;
-				const uint32_t keepC = cand[ci], keepA = keepAlpha ? outA : (full.alphaEnv[k - 1] >> 22) & 3;
-				for (uint32_t s = uint32_t(k); s < full.numStages; s++) {
-					tev.colorEnv[s] = 0x08FFF0 | 2 * keepC;
-					if (!keepAlpha) tev.alphaEnv[s] = 0x08FF80 | keepA << 4;
-				}
-				resetTev(st, tev);
-				if ((ok = translateTev(tev, white, st)))
-					tevLogOnce(keepAlpha ? "drawn with the colour of its first stages" : "drawn with its first stages only",
-					           uint32_t(k), full.numStages, full.colorEnv[0], full.alphaEnv[0]);
-			}
-		}
-	}
-	averaged(false);
-	s_tevHalfExact = true;
-	if (ok) {
-		memcpy(tev.colorEnv, full.colorEnv, sizeof tev.colorEnv);  // as the game set them, for the dump
-		memcpy(tev.alphaEnv, full.alphaEnv, sizeof tev.alphaEnv);
-	}
-	return ok;
-}
-
-// The setup checked against GX's arithmetic (gx3ds_tevsym.cpp, tevSymError) and, when the
-// translation is off by more than kTevSymAccept, compiled through its algebra (tevSymCompile);
-// the more accurate one is drawn. The decision is kept per setup with its constants left out
-// (tevStructKey) but for which registers are past 0-255: later setups that differ only there
-// (colours animated every frame) reuse the translation without a check, or compile with the
-// variant chosen, without the search.
-static const int kTevSymAccept = 24, kTevSymMargin = 8;  // thousandths (as tevSymError)
-static SlabMap<uint64_t, int8_t> s_tevSymChoice;  // structure -> variant (-1: the translation)
-
-static uint64_t tevStructKey(const TevSetup& t, const bool pwhite[kMaxPairs]) {
-	uint64_t h = 1469598103934665603ull;
-	auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; };
-	mix(t.numStages);
-	for (uint32_t s = 0; s < t.numStages; s++) {
-		mix(t.colorEnv[s]);
-		mix(t.alphaEnv[s]);
-		mix(t.order[s]);
-		mix(t.ksel[s]);
-	}
-	for (int i = 0; i < 4; i++) mix(t.swap[i]);
-	uint32_t flags = 0;
-	for (int p = 0; p < t.nPairs; p++) flags |= uint32_t(pwhite[p]) << p;
-	for (int c = 0; c < 2; c++)
-		flags |= uint32_t(t.rgbVarying[c] | t.aVarying[c] << 1 | t.chanSpec[c] << 2) << (8 + 4 * c);
-	// Which TEV registers hold a component outside 0-255 (GX's signed 11 bits): the translation clamps
-	// its operations at 0 and 1 where GX does not, so it can be exact for a structure's in-range
-	// colours and off for over-range ones (#193: a Pianta's skin, C0 = 350 360 340, took the choice
-	// other Piantas' in-range colours made on an earlier stage, and came out neon).
-	uint32_t over = 0;
-	for (int r = 0; r < 4; r++)
-		for (int c = 0; c < 4; c++) {
-			const int v = tevRegComp(r, c);
-			over |= uint32_t(v < 0 || v > 255) << r;
-		}
-	mix(flags | uint32_t(t.nPairs) << 16 | uint32_t(t.rasRgbChan) << 20 | uint32_t(t.rasAChan) << 22 | over << 24);
-	return h;
-}
-
-static void tevSymImprove(TevSetup& tev, const bool pwhite[kMaxPairs], PicaState& st, bool& translated) {
-	tev.symErrOld = tev.symErrNew = -1;
-	tev.symUsed = false;
-	if (tev.numStages < 2 || tev.nPairs > kTevSymPairs) return;
-	TevSymIn in;
-	memset(&in, 0, sizeof in);
-	in.numStages = int(tev.numStages);
-	for (uint32_t s = 0; s < tev.numStages; s++) {
-		in.ce[s] = tev.colorEnv[s];
-		in.ae[s] = tev.alphaEnv[s];
-		in.order[s] = tev.order[s];
-		in.ksel[s] = tev.ksel[s];
-		in.stagePair[s] = tev.stagePair[s];
-	}
-	for (int i = 0; i < 4; i++) in.swap[i] = uint8_t(tev.swap[i]);
-	for (int r = 0; r < 4; r++) {
-		const uint32_t ra = rs.bp[BP_TEV_REG + 2 * r], bg = rs.bp[BP_TEV_REG + 2 * r + 1];
-		in.reg[r][0] = int16_t(sext11(ra & 0x7FF));
-		in.reg[r][1] = int16_t(sext11((bg >> 12) & 0x7FF));
-		in.reg[r][2] = int16_t(sext11(bg & 0x7FF));
-		in.reg[r][3] = int16_t(sext11((ra >> 12) & 0x7FF));
-		const uint32_t ka = rs.kreg[2 * r], kb = rs.kreg[2 * r + 1];
-		in.konst[r][0] = uint8_t(ka & 0xFF);
-		in.konst[r][1] = uint8_t((kb >> 12) & 0xFF);
-		in.konst[r][2] = uint8_t(kb & 0xFF);
-		in.konst[r][3] = uint8_t((ka >> 12) & 0xFF);
-	}
-	in.nPairs = tev.nPairs;
-	for (int p = 0; p < tev.nPairs; p++) {
-		in.pairConst[p] = pwhite[p];
-		for (int c = 0; c < 4; c++) in.pairValue[p][c] = tev.pairConst[p][c];
-	}
-	in.rasRgbChan = tev.rasRgbChan;
-	in.rasAChan = tev.rasAChan;
-	for (int c = 0; c < 2; c++) {
-		in.rgbVarying[c] = tev.rgbVarying[c];
-		in.aVarying[c] = tev.aVarying[c];
-		in.chanSpec[c] = tev.chanSpec[c];
-		for (int k = 0; k < 4; k++) in.rasConst[c][k] = tev.rasConst[c][k];
-	}
-	TevSymOut out;
-	auto adopt = [&] {
-		memcpy(st.stage, out.stage, sizeof st.stage);
-		st.nstages = uint8_t(out.nstages);
-		st.buf_rgb = out.buf_rgb;
-		st.buf_alpha = out.buf_alpha;
-		st.buf_color = out.buf_color;
-		tev.nUnits = out.nUnits;
-		for (int u = 0; u < PICA_MAX_TEX; u++) tev.unitPair[u] = u < out.nUnits ? out.unitPair[u] : 0;
-		translated = true;
-		tev.symUsed = true;
-		s_tevSymUsed++;
-	};
-	// A setup holding a register past 0-255 is never drawn translated on another draw's word: the
-	// translation clamps where GX does not, and a check can pass for one draw's colours and fail for
-	// the next ones' (#238: a Boo almost faded out passed with the clamp, and every Boo of its
-	// structure, the pink ones' 600 270 220 included, was then drawn clamped, washed out).
-	bool over = false;
-	for (int r = 0; r < 4; r++)
-		for (int c = 0; c < 4; c++) over |= in.reg[r][c] < 0 || in.reg[r][c] > 255;
-	const uint64_t key = tevStructKey(tev, pwhite);
-	auto it = s_tevSymChoice.find(key);
-	const int known = it != s_tevSymChoice.end() ? it->second : -2;  // -2: none yet
-	if (known == -1 && !over) return;
-	if (known >= 0 && tevSymCompileChoice(in, known, out)) {
-		adopt();
-		return;
-	}
-	// A translation found good enough for a setup the structure's choice does not settle (registers
-	// past 0-255, or a variant that does not fit these colours) is kept for these exact registers.
-	uint64_t keyExact = key;
-	for (int r = 0; r < 4; r++)
-		for (int c = 0; c < 4; c++)
-			keyExact = (keyExact ^ (uint64_t(uint16_t(in.reg[r][c])) << 8 | in.konst[r][c])) * 1099511628211ull;
-	if ((over || known >= 0) && s_tevSymChoice.find(keyExact) != s_tevSymChoice.end()) return;
-	TevSymOut old;
-	memset(&old, 0, sizeof old);
-	memcpy(old.stage, st.stage, sizeof old.stage);
-	old.nstages = st.nstages;
-	old.buf_rgb = st.buf_rgb;
-	old.buf_alpha = st.buf_alpha;
-	old.buf_color = st.buf_color;
-	old.nUnits = tev.nUnits;
-	for (int u = 0; u < PICA_MAX_TEX; u++) old.unitPair[u] = tev.unitPair[u];
-	const int eOld = translated ? tevSymError(in, old) : 1 << 14;
-	s_tevSymChecks++;
-	tev.symErrOld = int16_t(eOld);
-	int choice = -1;
-	if (eOld > kTevSymAccept) {
-		int eNew;
-		s_tevSymCompiles++;
-		if (tevSymCompile(in, out, &eNew, &choice) && eNew + kTevSymMargin < eOld) {
-			tev.symErrNew = int16_t(eNew);
-			adopt();
-		} else {
-			choice = -1;
-		}
-	}
-	// Kept for the structure: a compile's variant, or the translation for an in-range setup with no
-	// variant chosen yet; any other translation for these exact registers only.
-	if (s_tevSymChoice.size() >= 4096) s_tevSymChoice.clear();
-	s_tevSymChoice[choice < 0 && (over || known >= 0) ? keyExact : key] = int8_t(choice);
-}
+#include "gx3ds_tevcore.inc"  // TEV translation core (readTev/translateTev/tevCacheKey/...)
 
 // THP movies (THPPlayer's THPGXYuv2RgbSetup) convert Y, U, V textures to RGB through signed,
 // unclamped TEV intermediates, which PICA stages (clamped to 0..1) cannot hold. Per component,
@@ -5776,14 +4279,6 @@ static void translateCoinSpec(TevSetup& t, PicaState& st) {
 static int s_fourTexDrop = 2;
 extern "C" void GX3DS_SetFourTexDrop(int which) { s_fourTexDrop = which >= 0 && which <= 3 ? which : 2; }
 
-static int konstScalar(uint32_t kc) {  // a konst selector's value when it is one value for r, g, b (else -1)
-	static const int k8[8] = {255, 223, 191, 159, 127, 95, 63, 31};
-	if (kc < 8) return k8[kc];
-	if (kc < 16) return -1;
-	const uint32_t i = kc & 3, comp = (kc - 16) >> 2;  // r, g, b, a
-	const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
-	return int(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF);
-}
 
 // The material's alpha: 0, channel 1's (its alpha stages all zero but the last, RASA); 1, the
 // ramp's alpha times two konsts (TD.a k3a in stage 3, times k4a in stage 4: a see-through part);
@@ -6244,6 +4739,44 @@ static inline MatComp& matCompSlot(const void* img, uint32_t fmt, int opaque) {
 	return s_matComp[(h >> 7) & (kMatCompSlots - 1)];
 }
 
+// models.pak (gx3ds_modelpak.cpp, modelpak.h): combiners baked offline per J3D model, queued when the
+// model loads and taken here at the next TEV cache miss. One is used, in place of the general
+// translation (translateTevFallback + tevSymImprove), for a draw whose full key it was made for and
+// whose setup the back end did not change on its own first (a goop mask folded, a movie converted);
+// the special cases above it go on as before. Served entries leave the map (the TEV cache keeps the
+// result, as for a translation); the stage clear empties it. Check mode translates anyway, compares.
+extern "C" void GX3DS_ModelPakLayout(uint32_t layout, uint32_t stageBytes, uint32_t tevBytes);
+bool modelpakTake(std::vector<uint8_t>& out, uint32_t& entryBytes);
+void modelpakStageClear(uint32_t served);
+struct BakedEntry {
+	TevSetup tev;
+	PicaTevStage stage[PICA_MAX_STAGES];
+	uint32_t bufColor;
+	uint8_t translated, nstages, bufRgb, bufAlpha;
+};
+static std::unordered_map<uint64_t, BakedEntry> s_baked;
+static uint32_t s_bakedServed;  // combiners used since the stage clear (its one [modelpak] line)
+static const int s_bakedLayoutSet =
+    (GX3DS_ModelPakLayout(tevPackLayout(), uint32_t(sizeof(PicaTevStage) * PICA_MAX_STAGES), uint32_t(sizeof(TevSetup))),
+     0);
+static void bakedTake() {
+	static std::vector<uint8_t> buf;
+	uint32_t eb = 0;
+	if (!modelpakTake(buf, eb) || !eb) return;
+	const size_t sb = sizeof(PicaTevStage) * PICA_MAX_STAGES;
+	for (size_t at = 0; at + eb <= buf.size(); at += eb) {
+		const uint8_t* q = buf.data() + at;
+		uint64_t key;
+		memcpy(&key, q, 8);
+		BakedEntry& b = s_baked[key];
+		b.translated = q[8], b.nstages = q[9], b.bufRgb = q[10], b.bufAlpha = q[11];
+		memcpy(&b.bufColor, q + 12, 4);
+		memcpy(b.stage, q + 16, sb);
+		memcpy(&b.tev, q + 16 + sb, sizeof b.tev);
+	}
+	buf.clear();
+}
+
 // [perf]: the host side's caches on the heap. After two hours of play a console ran out of heap at
 // Noki Bay's Eely-Mouth (85 of 86 MB taken, 71 MB in use, the use some 18 MB up since boot): which
 // of them grows. (Read on the render thread while the GX thread changes some: figures, not exact.)
@@ -6258,32 +4791,6 @@ static void perfHostMemory() {
 static const size_t kTevCacheMax = 1024;
 
 
-static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug, PicaTex* const ptex[kMaxPairs]) {
-	// The TEV registers (BP 0xC0-0xE7: colour and alpha stages, then the TEV registers), konst
-	// selections, orders and konst colours, hashed as blocks with the 32-bit hash; then the few
-	// registers the draw's PICA state is worked out from (currentPicaState, alphaTest), raw, so a hit
-	// takes the entry's state without working it out. (The key once hashed that state bytewise with a
-	// 64-bit FNV step per word, about 115 dependent 64-bit multiplies: ~1 ms a frame on a console.)
-	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 40 * sizeof rs.bp[0]);
-	h = hashBytes(&rs.bp[BP_TEV_KSEL], 8 * sizeof rs.bp[0], h);
-	h = hashBytes(&rs.bp[BP_TREF], 8 * sizeof rs.bp[0], h);
-	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
-	uint32_t white = 0;
-	for (int p = 0; p < nPairs; p++) white |= uint32_t(pwhite[p]) << p;
-	const float rows = efbRowScale();
-	uint32_t rowBits;
-	memcpy(&rowBits, &rows, 4);
-	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
-	                      rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
-	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
-	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
-	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24,
-	                      rs.bp[BP_3DS_STENCIL]};
-	h = hashBytes(m, sizeof m, h);
-	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
-		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
-	return h;
-}
 
 // ---- GPU vertex transform ---------------------------------------------------------------------
 // The common case of drawTriangles' CPU loop, done by the vertex shader (shaders/gx_pass.v.pica,
@@ -8738,6 +7245,7 @@ static void drawTriangles() {
 			memcpy(&mcRow, &rows, 4);
 		}
 		bool matHit = false, mcValid = false;
+		bool bakeOk = true;  // models.pak may answer this draw (false: the back end changed its setup first)
 		if (mc && mc->img == s_matImg && mc->fmt == r_fmt && mc->opaque == s_opaque && mc->gen == s_tevFrontGen &&
 		    mc->rowBits == mcRow && mc->scissor[0] == rs.bp[BP_SCISSOR_TL] && mc->scissor[1] == rs.bp[BP_SCISSOR_BR] &&
 		    mc->stencil == rs.bp[BP_3DS_STENCIL]) {
@@ -8814,6 +7322,7 @@ static void drawTriangles() {
 					}
 					const FoldMemo& fm = set[0];
 					if (fm.fold) {
+						bakeOk = false;
 						tevLogOnce("a mask's step the same everywhere, folded, textures it leaves unread left out", 0,
 						           tev.numStages, tev.colorEnv[0], tev.alphaEnv[0]);
 						memcpy(tev.colorEnv, fm.colorEnv, sizeof fm.colorEnv);
@@ -8831,6 +7340,7 @@ static void drawTriangles() {
 				if (ptex[pu] && ptex[pv] && ptex[py] && !pcopy[pu] && !pcopy[pv] && !pcopy[py])
 					if (PicaTex* rgb = thpRgbTexture(tev)) {
 						thpPrefixToTexture(tev);
+						bakeOk = false;
 						ptex[py] = rgb;
 						pwhite[pu] = pwhite[pv] = true;  // no stage reads them now
 						tevLogOnce("movie converted on the CPU for the stages after it", 4, tev.numStages, tev.colorEnv[0],
@@ -8839,7 +7349,7 @@ static void drawTriangles() {
 			}
 			perfTev0 = perfTick();
 
-			tevKey = tevCacheKey(pwhite, tev.nPairs, debug, ptex);
+			tevKey = tevCacheKey(tev, pwhite, tev.nPairs, debug, ptex);
 			// The last batch's entry when the key repeats (the map's elements stay where they are until it
 			// is cleared), else a lookup.
 			if (s_lastTevEntry && tevKey == s_lastTevKey) {
@@ -8863,7 +7373,6 @@ static void drawTriangles() {
 			const_cast<TevCacheEntry*>(hitEntry)->usedFrame = s_rFrames;
 			// (Its setup is read where it is, s_fp.tp: copying it was ~4 us a hit on a console, its
 			// cache lines missed.)
-			st = hitEntry->st;
 			translated = hitEntry->translated;
 			dumpId = hitEntry->dumpId;
 			s_lastTevKey = tevKey;
@@ -8873,12 +7382,41 @@ static void drawTriangles() {
 		s_tevPartTicks[1] += tevT1 - perfTev0;
 		if (cached) s_tevHits++;
 		else s_tevMisses++;
-		if (!cached) {  // the state the setup is translated with (a hit's is the entry's)
-			memset(&st, 0, sizeof st);  // the PICA side compares states bytewise
-			currentPicaState(st);
-			alphaTest(st);
+		// The PICA pipeline + alpha state (depth/blend/write-mask/scissor/stencil/cull/alpha-test) is
+		// applied per-draw from the registers, cached or not: the cache entry holds only the translated
+		// combiner (stages + buffer colour), overlaid below. It depends solely on the registers
+		// currentPicaState/alphaTest read (the nine below + the EFB row scale), which change far less
+		// often than draws -- most draws repeat the previous draw's pipeline state -- so it is rebuilt
+		// only when one of those registers changed since the last draw, and otherwise reused by a plain
+		// copy. The cached result carries zero combiner/texture fields (currentPicaState/alphaTest never
+		// write them), so copying it also zeroes those for the overlay/translate and per-draw texture
+		// binding below, exactly as the old unconditional memset did. (The combiner is what the TEV
+		// cache keys and what varies per draw.)
+		{
+			float rows = efbRowScale();
+			uint32_t efbBits;
+			memcpy(&efbBits, &rows, 4);
+			const uint32_t pipeRegs[] = {rs.bp[BP_ZMODE],      rs.bp[BP_CMODE0],     rs.bp[BP_CMODE1],
+			                             rs.bp[BP_3DS_STENCIL], rs.bp[BP_GENMODE],    rs.bp[BP_PE_CONTROL],
+			                             rs.bp[BP_SCISSOR_TL],  rs.bp[BP_SCISSOR_BR], rs.bp[BP_ALPHACOMPARE], efbBits};
+			static uint32_t s_pipeRegs[sizeof pipeRegs / sizeof pipeRegs[0]];
+			static PicaState s_pipeState;
+			static bool s_pipeValid = false;
+			if (!s_pipeValid || memcmp(pipeRegs, s_pipeRegs, sizeof pipeRegs) != 0) {
+				memset(&s_pipeState, 0, sizeof s_pipeState);  // the PICA side compares states bytewise
+				currentPicaState(s_pipeState);
+				alphaTest(s_pipeState);
+				memcpy(s_pipeRegs, pipeRegs, sizeof pipeRegs);
+				s_pipeValid = true;
+			}
+			st = s_pipeState;
 		}
-		if (cached) {
+		if (cached) {  // overlay the entry's pre-translated combiner (the only part the cache holds)
+			st.nstages = hitEntry->st.nstages;
+			st.buf_rgb = hitEntry->st.buf_rgb;
+			st.buf_alpha = hitEntry->st.buf_alpha;
+			st.buf_color = hitEntry->st.buf_color;
+			memcpy(st.stage, hitEntry->st.stage, sizeof st.stage);
 		} else if (debug) {
 			tev.nUnits = 0;
 		} else if (isThpSetup(tev) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]] && ptex[tev.stagePair[2]]) {
@@ -8897,8 +7435,30 @@ static void drawTriangles() {
 		} else if (isGroundGlintSetup(tev, st) && ptex[tev.stagePair[0]] && ptex[tev.stagePair[1]]) {
 			translateGroundGlint(tev, st);
 		} else {
-			translated = translateTevFallback(tev, pwhite, st);
-			if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
+			const BakedEntry* be = nullptr;
+			if (GX3DS_ModelPakMode && bakeOk && s_tevSymOn) {
+				bakedTake();
+				auto bi = s_baked.find(tevKey);
+				if (bi != s_baked.end()) be = &bi->second;
+			}
+			if (be) {  // models.pak: the combiner made for this key offline, used once (the cache keeps it)
+				// (The draw's own per-texture notes, pairConst to pairMinA, are kept: the key leaves them out.)
+				const size_t n0 = offsetof(TevSetup, pairConst), n1 = offsetof(TevSetup, nUnits);
+				TevSetup t = be->tev;
+				memcpy(reinterpret_cast<uint8_t*>(&t) + n0, reinterpret_cast<const uint8_t*>(&tev) + n0, n1 - n0);
+				tev = t;
+				st.nstages = be->nstages;
+				st.buf_rgb = be->bufRgb;
+				st.buf_alpha = be->bufAlpha;
+				st.buf_color = be->bufColor;
+				memcpy(st.stage, be->stage, sizeof st.stage);
+				translated = be->translated != 0;
+				s_baked.erase(tevKey);
+				s_bakedServed++;
+			} else {
+				translated = translateTevFallback(tev, pwhite, st);
+				if (s_tevSymOn) tevSymImprove(tev, pwhite, st, translated);
+			}
 		}
 		if (!cached && !debug && !translated) {
 			resetTev(st, tev);
@@ -9510,7 +8070,8 @@ static void drawBatch() {
 // (a resident batch: its indices only), and each EFB copy. The game thread runs at most one frame
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
-enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR };
+enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR,
+                          RC_MODELMAT };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -10106,6 +8667,22 @@ static void emitJ3DMat(const J3DImage* img, uint8_t direct) {
 	rcCommit(size);
 }
 void j3dEmitMaterial(const J3DImage* img) { emitJ3DMat(img, 0); }
+// A models.pak material (gx_fifo.cpp natModelMat): its entry's image and this draw's values, applied
+// by the render thread as a direct material (renderModelMat).
+void j3dEmitModelMat(const ModelMatImg* mm, const uint32_t* vals, uint32_t n) {
+	rcInit();
+	emitState();
+	const uint32_t size = (uint32_t(sizeof(RecHdr)) + 8 + n * 4 + 7) & ~7u;
+	uint8_t* p = rcReserve(size);
+	RecHdr* h = reinterpret_cast<RecHdr*>(p);
+	h->type = RC_MODELMAT;
+	h->size = size;
+	uint32_t* w = reinterpret_cast<uint32_t*>(p + sizeof(RecHdr));
+	w[0] = uint32_t(uintptr_t(mm));
+	w[1] = n;
+	memcpy(w + 2, vals, size_t(n) * 4);
+	rcCommit(size);
+}
 void j3dEmitMaterialDirect(const J3DImage* img) { emitJ3DMat(img, 1); }
 void j3dEmitXF(const uint32_t* pairs, uint32_t n) {
 	rcInit();
@@ -10196,6 +8773,58 @@ static void renderJ3DMat(const uint8_t* body) {
 	for (int m = 0; m < 8; m++)
 		if ((img->texMask >> m) & 1) rs.texImage[m] = img->texImage[m];
 	s_matImg = img;  // (compiled materials: the state is this image's until something else changes it)
+	s_matGen = s_rsGen;
+	s_matXf = 0;
+}
+// RC_MODELMAT: as renderJ3DMat with direct set, each value word taken from the record.
+static void renderModelMat(const uint8_t* body) {
+	RZONE(RZ_J3D);
+	const uint32_t* w = reinterpret_cast<const uint32_t*>(body);
+	const ModelMatImg* mm = reinterpret_cast<const ModelMatImg*>(uintptr_t(w[0]));
+	const uint32_t* v = w + 2;
+	const J3DImage& img = mm->base;
+	// The state's generation moves only when a register really changes: most draws of a material
+	// follow one that left its registers as they were, and a new generation makes the next draw
+	// read the registers and look its combiner up again.
+	bool changed = false;
+	for (size_t i = 0; i < img.bp.size(); i++) {
+		const J3DImage::Bp& b = img.bp[i];
+		const uint32_t val = mm->bpVal[i] != 0xFFFF ? v[mm->bpVal[i]] : b.v;
+		if (b.reg < 256) {
+			if (!(s_dirMark[b.reg >> 5] >> (b.reg & 31) & 1)) {
+				s_dirMark[b.reg >> 5] |= 1u << (b.reg & 31);
+				s_dirSaved[b.reg] = rs.bp[b.reg];
+			}
+			const uint32_t nv = (rs.bp[b.reg] & ~b.mask) | (val & b.mask);
+			changed |= nv != rs.bp[b.reg];
+			rs.bp[b.reg] = nv;
+		} else {
+			changed |= rs.kreg[b.reg - 256] != val;
+			rs.kreg[b.reg - 256] = val;
+		}
+	}
+	s_dirAny = true;
+	for (size_t i = 0; i < img.xf.size(); i++) {
+		const J3DImage::Xf& x = img.xf[i];
+		const uint32_t val = mm->xfVal[i] != 0xFFFF ? v[mm->xfVal[i]] : x.v;
+		if (x.addr < XF_MEM_WORDS) {
+			if (!(s_dirXfMark[x.addr >> 5] >> (x.addr & 31) & 1)) {
+				s_dirXfMark[x.addr >> 5] |= 1u << (x.addr & 31);
+				s_dirXfSaved[x.addr] = rs.xfMem[x.addr];
+			}
+			if (rs.xfMem[x.addr] == val) continue;
+			changed = true;
+		}
+		renderXFWord(x.addr, val);  // (an XF register moves the generation itself when it changes)
+	}
+	for (uint32_t i = 0; i < mm->nvals; i++)
+		if (mm->valMap[i] >= 0) {
+			const uint8_t* t = static_cast<const uint8_t*>(physToPtr(v[i] << 5));
+			changed |= rs.texImage[mm->valMap[i]] != t;
+			rs.texImage[mm->valMap[i]] = t;
+		}
+	if (changed) s_rsGen++;
+	s_matImg = nullptr;  // (its values change from draw to draw: no compiled material keyed by it)
 	s_matGen = s_rsGen;
 	s_matXf = 0;
 }
@@ -10398,6 +9027,9 @@ static uint32_t s_rpos;  // the next record to draw (render side; s_tail lags it
 // left between the next stage's (#222). Then the game thread, waiting in GX3DS_StageClear, goes on.
 static std::atomic<uint32_t> s_stageClears{0};
 static void renderStageClear() {
+	std::unordered_map<uint64_t, BakedEntry>().swap(s_baked);  // (models.pak: the stage left behind's combiners)
+	modelpakStageClear(s_bakedServed);
+	s_bakedServed = 0;
 	SlabMap<uint64_t, DensGeo>().swap(s_densGeo);
 	s_densBytes = 0;
 	s_densGen = arenaGeneration();
@@ -10448,6 +9080,7 @@ static void renderDrain() {
 			}
 			break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
+		case RC_MODELMAT: renderModelMat(body); break;
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
 		default: break;
@@ -10707,19 +9340,6 @@ extern "C" void GX3DS_SetReorder(int on) { s_reorder = on != 0; }
 // triangle_order = tipsify, to compare).
 static bool s_spatialOrder = true;
 extern "C" void GX3DS_SetSpatialOrder(int on) { s_spatialOrder = on != 0; }
-// The current GX state draws a run's triangles the same in any order: depth test and update on with
-// an ordering compare (less or greater, with or without equal), and no blending, logic op or
-// subtraction. (Exactly equal depths still go to the later triangle: coplanar overlaps in one run.)
-static int orderWhy() {  // 0: free, else the first reason it is not (s_reordWhy)
-	const uint32_t z = g.bp[BP_ZMODE], c = g.bp[BP_CMODE0];
-	const uint32_t fn = (z >> 1) & 7;  // never, less, equal, lequal, greater, nequal, gequal, always
-	if ((c & 3) || (c & (1u << 11))) return 1;
-	if (!(z & 1)) return 2;
-	if (!(z & 0x10)) return 3;
-	if (!(fn == 1 || fn == 3 || fn == 4 || fn == 6)) return 4;
-	return 0;
-}
-static bool orderFree() { return orderWhy() == 0; }
 
 // Scratch vectors of the run reordering and reuse counts below, sized by the largest run seen: given
 // back at each stage clear (#228). Sand Bird's lists left them at several MB for the rest of the
@@ -10749,176 +9369,10 @@ static size_t scratchRelease() {
 	return bytes;
 }
 
-// Distinct vertices by content: canon[v] is the first vertex with v's bytes. Returns their count.
-static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stride, std::vector<uint32_t>& canon) {
-	SCRATCH(table, std::vector<uint32_t>);
-	canon.resize(n);
-	uint32_t size = 16;
-	while (size < n * 2) size <<= 1;
-	table.assign(size, ~0u);
-	uint32_t distinct = 0;
-	for (uint32_t v = 0; v < n; v++) {
-		const uint8_t* p = verts + size_t(v) * stride;
-		uint32_t h = 2166136261u;
-		for (uint32_t b = 0; b < stride; b++) h = (h ^ p[b]) * 16777619u;
-		for (uint32_t at = h & (size - 1);; at = (at + 1) & (size - 1)) {
-			if (table[at] == ~0u) {
-				table[at] = v;
-				canon[v] = v;
-				distinct++;
-				break;
-			}
-			if (memcmp(verts + size_t(table[at]) * stride, p, stride) == 0) {
-				canon[v] = table[at];
-				break;
-			}
-		}
-	}
-	return distinct;
-}
-
-// Tipsify (Sander, Nehab and Barczak 2007): the triangles reordered for a FIFO vertex cache of k
-// entries, each keeping its winding. For the [perf] estimate only (runReuse): reordering changes
-// the drawing order, which blended triangles show.
-static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out);
-// Tipsify over a run whose vertices are first numbered in its triangles' spatial order (Morton order of
-// their centres in the run's box). Tipsify goes from a triangle to its neighbours; where it runs out of
-// them it starts again from the lowest-numbered vertex still in use, anywhere in the run as stored,
-// so the chunks off-screen culling tests (chunkCull) spread over the run: renumbered, that vertex is
-// the next one in space. Azahar, per frame, against tipsify alone: Delfino Plaza 94.8K indices left out
-// (70.4K) and 62.7K vertices shaded by a 16-entry cache after culling (74.1K); Bianco Hills 27.0K
-// (25.0K) and 86.7K (87.6K). Cutting the spatial order into groups tipsified apiece culled as well but
-// shaded up to 26% more in Bianco Hills (the cache starting over at each group).
-static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
-                         std::vector<uint32_t>& out) {
-	SCRATCH(key, std::vector<std::pair<uint32_t, uint32_t>>);
-	SCRATCH(gidx, std::vector<uint32_t>);
-	SCRATCH(back, std::vector<uint32_t>);
-	SCRATCH(sub, std::vector<uint32_t>);
-	const uint32_t nt = nidx / 3;
-	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-	auto P = [&](uint32_t v, int k) {
-		float q;
-		memcpy(&q, pos + size_t(v) * stride + 4 * k, 4);
-		return q;
-	};
-	for (uint32_t i = 0; i < nt * 3; i++)
-		for (int k = 0; k < 3; k++) {
-			const float q = P(idx[i], k);
-			if (q < lo[k]) lo[k] = q;
-			if (q > hi[k]) hi[k] = q;
-		}
-	for (int k = 0; k < 3; k++)
-		if (!(lo[k] >= -FLT_MAX && hi[k] <= FLT_MAX)) {  // not finite: the order as it is
-			out.assign(idx, idx + nt * 3);
-			return;
-		}
-	auto spread = [](uint32_t x) {  // 10 bits to every third of 30
-		x &= 1023;
-		x = (x | (x << 16)) & 0x030000FF;
-		x = (x | (x << 8)) & 0x0300F00F;
-		x = (x | (x << 4)) & 0x030C30C3;
-		x = (x | (x << 2)) & 0x09249249;
-		return x;
-	};
-	key.resize(nt);
-	for (uint32_t t = 0; t < nt; t++) {
-		uint32_t m = 0;
-		for (int k = 0; k < 3; k++) {
-			const float c = (P(idx[3 * t], k) + P(idx[3 * t + 1], k) + P(idx[3 * t + 2], k)) / 3.f;
-			const float span = hi[k] - lo[k];
-			const uint32_t q = span > 0 ? uint32_t(std::min(1023.f, (c - lo[k]) / span * 1023.f)) : 0;
-			m |= spread(q) << k;
-		}
-		key[t] = {m, t};
-	}
-	std::stable_sort(key.begin(), key.end());
-	out.clear();
-	{
-		gidx.clear();
-		back.clear();
-		SCRATCH(num, std::vector<uint32_t>);
-		uint32_t nv = 0;
-		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
-		num.assign(nv, ~0u);
-		for (uint32_t i = 0; i < nt; i++)
-			for (int j = 0; j < 3; j++) {
-				const uint32_t v = idx[3 * key[i].second + j];
-				if (num[v] == ~0u) {
-					num[v] = uint32_t(back.size());
-					back.push_back(v);
-				}
-				gidx.push_back(num[v]);
-			}
-		tipsify(gidx.data(), uint32_t(gidx.size()), uint32_t(back.size()), 16, sub);
-		if (sub.size() != gidx.size()) sub = gidx;
-		for (uint32_t l : sub) out.push_back(back[l]);
-	}
-}
-static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
-	SCRATCH(start, std::vector<uint32_t>);
-	SCRATCH(adj, std::vector<uint32_t>);
-	SCRATCH(live, std::vector<uint32_t>);
-	SCRATCH(ctime, std::vector<uint32_t>);
-	SCRATCH(dead, std::vector<uint32_t>);
-	SCRATCH(done, std::vector<uint8_t>);
-	const uint32_t nt = nidx / 3;
-	start.assign(n + 1, 0);
-	for (uint32_t i = 0; i < nt * 3; i++) start[idx[i] + 1]++;
-	for (uint32_t v = 0; v < n; v++) start[v + 1] += start[v];
-	live.assign(n, 0);
-	for (uint32_t v = 0; v < n; v++) live[v] = start[v + 1] - start[v];
-	adj.resize(nt * 3);
-	{
-		SCRATCH(fill, std::vector<uint32_t>);
-		fill.assign(start.begin(), start.end() - 1);
-		for (uint32_t t = 0; t < nt; t++)
-			for (int j = 0; j < 3; j++) adj[fill[idx[t * 3 + j]]++] = t;
-	}
-	ctime.assign(n, 0);
-	done.assign(nt, 0);
-	dead.clear();
-	out.clear();
-	uint32_t s = k + 1, cursor = 0;
-	SCRATCH(cand, std::vector<uint32_t>);
-	int64_t f = 0;
-	while (f >= 0 && live[uint32_t(f)] == 0) f = ++cursor < n ? int64_t(cursor) : -1;
-	while (f >= 0) {
-		cand.clear();
-		for (uint32_t a = start[uint32_t(f)]; a < start[uint32_t(f) + 1]; a++) {
-			const uint32_t t = adj[a];
-			if (done[t]) continue;
-			done[t] = 1;
-			for (int j = 0; j < 3; j++) {
-				const uint32_t v = idx[t * 3 + j];
-				out.push_back(v);
-				dead.push_back(v);
-				cand.push_back(v);
-				live[v]--;
-				if (s - ctime[v] > k) ctime[v] = s++;
-			}
-		}
-		int64_t best = -1, bp = -1;
-		for (uint32_t v : cand) {
-			if (!live[v]) continue;
-			int64_t pr = 0;
-			if (int64_t(s - ctime[v]) + 2 * int64_t(live[v]) <= int64_t(k)) pr = s - ctime[v];
-			if (pr > bp) bp = pr, best = v;
-		}
-		if (best < 0) {
-			while (!dead.empty() && best < 0) {
-				const uint32_t d = dead.back();
-				dead.pop_back();
-				if (live[d]) best = d;
-			}
-			while (best < 0 && cursor < n) {
-				if (live[cursor]) best = cursor;
-				else cursor++;
-			}
-		}
-		f = best;
-	}
-}
+#include "gx3ds_runprep.inc"  // runOrderWhy, distinctVertices, tipsify, runPrepStore/Boxes (shared with modelprep)
+// The current GX state lets a run be reordered (runOrderWhy).
+static int orderWhy() { return runOrderWhy(g.bp[BP_ZMODE], g.bp[BP_CMODE0]); }  // 0: free (s_reordWhy)
+static bool orderFree() { return orderWhy() == 0; }
 
 // A run's vertex reuse, worked out when it is stored: its triangles, those that continue the one
 // before as a strip does (a native strip would draw them with one index each), its distinct
@@ -11079,59 +9533,19 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	}
 	const uint32_t vb = pg.used;
 	uint8_t* dst = pg.base + size_t(vb) * stride;
-	uint32_t nstored = n, flags = 0;
-	if (s_mergeDup) {
-		SCRATCH(canon, std::vector<uint32_t>);
-		SCRATCH(slot, std::vector<uint32_t>);
-		SCRATCH(merged, std::vector<uint32_t>);
-		SCRATCH(order, std::vector<uint32_t>);
-		distinctVertices(verts, n, stride, canon);
-		slot.resize(n);
-		nstored = 0;
-		for (uint32_t v = 0; v < n; v++)
-			if (canon[v] == v) {
-				memcpy(dst + size_t(nstored) * stride, verts + size_t(v) * stride, stride);
-				slot[v] = nstored++;
-			}
-		merged.resize(nidx);
-		for (uint32_t i = 0; i < nidx; i++) merged[i] = slot[canon[idx[i]]];
-		const uint32_t ntri = nidx - nidx % 3;
-		const int why = orderWhy();
-		s_reordWhy[why] += nidx;
-		if (s_reorder && ntri >= 6 && why == 0) {
-			if (s_spatialOrder) spatialTipsify(merged.data(), ntri, dst, stride, order);
-			else tipsify(merged.data(), ntri, nstored, 16, order);
-			if (order.size() == ntri) {
-				memcpy(merged.data(), order.data(), size_t(ntri) * 4);
-				flags |= 1;
-			}
-		}
-		for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(merged[i] + vb);
-	} else {
-		for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(idx[i] + vb);
-		memcpy(dst, verts, size_t(n) * stride);
-	}
+	uint32_t nstored = n;
+	SCRATCH(merged, std::vector<uint32_t>);
+	const int why = orderWhy();
+	if (s_mergeDup) s_reordWhy[why] += nidx;
+	const uint32_t flags =
+	    runPrepStore(verts, n, stride, idx, nidx, s_mergeDup, s_reorder && why == 0, s_spatialOrder, dst, nstored, merged);
+	for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(merged[i] + vb);
 	for (uint32_t i = nidx; i < nstore; i++) ix[i] = ix[nidx - 1];
 	pica_flush(ix, nstore * 2);
 	const IdxBlock& blk = s_ablocks[size_t(pg.iblock)];
 	const uint32_t at = uint32_t(ix - blk.base);
 	float rb[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};  // the run's own box
-	for (uint32_t i = 0; i < nstore; i++) {
-		float* b = blk.box + 6 * ((at + i) / kChunk);
-		float q[3];
-		memcpy(q, pg.base + size_t(ix[i]) * stride, 12);  // the position, three floats at the start
-		for (int k = 0; k < 3; k++) {
-			if (!(q[k] >= -FLT_MAX && q[k] <= FLT_MAX)) {  // not finite: the chunk is never left out
-				b[k] = rb[k] = -INFINITY;
-				b[3 + k] = rb[3 + k] = INFINITY;
-				continue;
-			}
-			if (q[k] < b[k]) b[k] = q[k];
-			if (q[k] > b[3 + k]) b[3 + k] = q[k];
-			if (q[k] < rb[k]) rb[k] = q[k];
-			if (q[k] > rb[3 + k]) rb[3 + k] = q[k];
-		}
-	}
+	runPrepBoxes(ix, nstore, at, kChunk, pg.base, stride, blk.box, rb);
 	pica_flush(dst, nstored * stride);
 	pg.used += nstored;
 	const size_t io = s_aidx.size() + kRunInfo;
@@ -11163,24 +9577,24 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	return true;
 }
 
-void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t n, uint32_t nidx,
-                 const uint8_t* verts) {
+// A stored run into the batch: its page (base: where its vertices are; vb, nstored: its own in the page),
+// its 16-bit indices (ix: nstore of them, nidx drawn; at: where they start in their block, whose chunk
+// boxes are box), its own box rb, bit 0 of flags when its triangles were reordered, its matrices (pn,
+// tex) when its vertices carry matrix indices, n the vertices it decoded to, and its reuse counts (st:
+// kRunStat words, or null). The arena's runs and the model pack's records both draw through here.
+static void appendStored(PrimClass cls, uint32_t fmt, uint32_t stride, const uint8_t* base, uint32_t vb, uint32_t nstored,
+                         const uint16_t* ix, uint32_t ns, uint32_t nidx, const float* box, uint32_t at, const float rb[6],
+                         uint32_t flags, uint8_t pn, const uint8_t tex[8], uint32_t n, const uint32_t* st) {
 	PerfScopeExcl ps(PERF_APPEND);
 	GX3DS_GameVerts += n;
 	if (SMS3DS_ProfOn) SMS3DS_ProfGxVerts(n);
-	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
-	const uint32_t vb = uint32_t(ref.baseVertex) & 0xFFFF;
 	cutCheck();
-	if (batchHasVertices() && (cls != s_bclass || fmt != s_bfmt || s_bArena != pg.base)) flushBatch();
+	if (batchHasVertices() && (cls != s_bclass || fmt != s_bfmt || s_bArena != base)) flushBatch();
 	s_bclass = cls;
 	s_bfmt = fmt;
 	s_bstride = stride;
 	if (!s_ready || n == 0 || nidx == 0) return;
 	if (fmt & VF_MTX) {
-		const uint32_t* info = arenaRunMtx(ref, verts, n, stride, vtxFmtLayout(fmt).mtx);
-		const uint8_t pn = uint8_t(info[0]);
-		uint8_t tex[8];
-		memcpy(tex, &info[1], 8);
 		if (!batchHasVertices()) {
 			s_bPnMax = pn;
 			memcpy(s_bTexMtx, tex, 8);
@@ -11190,35 +9604,73 @@ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& r
 				if (s_bTexMtx[c] != tex[c]) s_bTexMtx[c] = 0xFF;
 		}
 	}
-	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
-	const uint32_t nstored = info[5];
 	if (!batchHasVertices()) {
-		s_bArena = pg.base;
+		s_bArena = const_cast<uint8_t*>(base);
 		s_bmin = vb;
 		s_bmax = vb + nstored;
 	} else {
 		s_bmin = std::min(s_bmin, vb);
 		s_bmax = std::max(s_bmax, vb + nstored);
 	}
-	const uint16_t* ix = reinterpret_cast<const uint16_t*>(uintptr_t(info[3]));
-	const uint32_t ns = info[4];
 	s_reuse[0] += nidx;
 	s_reuse[1] += nstored;
-	for (int j = 0; j < kRunStat; j++) s_reuse[2 + j] += info[7 + j];
-	if (info[6] & 1) {
+	if (st)
+		for (int j = 0; j < kRunStat; j++) s_reuse[2 + j] += st[j];
+	if (flags & 1) {
 		s_reordDraws++;
 		if (!orderFree()) s_reordUnsafe++;
 	}
-	const float* box = reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat]));
-	float rb[6];
-	memcpy(rb, &info[9 + kRunStat], sizeof rb);
 	for (int k = 0; k < 3; k++) s_bBox[k] = std::min(s_bBox[k], rb[k]), s_bBox[3 + k] = std::max(s_bBox[3 + k], rb[3 + k]);
 	if (!s_bSpans.empty() && s_bSpans.back().idx + s_bSpans.back().n == ix && s_bSpans.back().box == box)
 		s_bSpans.back().n += ns;
 	else
-		s_bSpans.push_back(IdxSpan{ix, ns, box, info[8 + kRunStat]});
+		s_bSpans.push_back(IdxSpan{ix, ns, box, at});
 	s_bSpanIdx += ns;
 }
+
+void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t n, uint32_t nidx,
+                 const uint8_t* verts) {
+	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
+	const uint32_t vb = uint32_t(ref.baseVertex) & 0xFFFF;
+	uint8_t pn = 0, tex[8] = {};
+	if ((fmt & VF_MTX) && n && nidx) {
+		const uint32_t* mi = arenaRunMtx(ref, verts, n, stride, vtxFmtLayout(fmt).mtx);
+		pn = uint8_t(mi[0]);
+		memcpy(tex, &mi[1], 8);
+	}
+	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
+	float rb[6];
+	memcpy(rb, &info[9 + kRunStat], sizeof rb);
+	appendStored(cls, fmt, stride, pg.base, vb, info[5], reinterpret_cast<const uint16_t*>(uintptr_t(info[3])), info[4],
+	             nidx, reinterpret_cast<const float*>(uintptr_t(info[7 + kRunStat])), info[8 + kRunStat], rb, info[6], pn,
+	             tex, n, &info[7]);
+}
+
+// models.pak (gx3ds_modelpak.cpp): a run of a model's record, stored offline as appendArena's are.
+void appendRecordRun(PrimClass cls, uint32_t fmt, uint32_t stride, const uint8_t* pageBase, uint32_t base, uint32_t nstored,
+                     const uint16_t* ix, uint32_t nstore, uint32_t nidx, const float* chunkBox, uint32_t at, const float rb[6],
+                     uint32_t flags, uint8_t pn, const uint8_t tex[8], uint32_t nverts) {
+	appendStored(cls, fmt, stride, pageBase, base, nstored, ix, nstore, nidx, chunkBox, at, rb, flags, pn, tex, nverts, nullptr);
+}
+
+// models.pak's check mode: a stored run as the arena keeps it (false when the reference is stale).
+bool arenaRunView(const ArenaRef& ref, uint32_t stride, const uint8_t** verts, uint32_t* nstored, const uint16_t** ix,
+                  uint32_t* nstore, uint32_t* vb, uint32_t* flags) {
+	if (ref.gen != s_agen || !ref.gen) return false;
+	const ArenaPage& pg = s_apages[size_t(uint32_t(ref.baseVertex) >> 16)];
+	const uint32_t* info = &s_aidx[ref.iOff - kRunInfo];
+	*vb = uint32_t(ref.baseVertex) & 0xFFFF;
+	*verts = pg.base + size_t(*vb) * stride;
+	*nstored = info[5];
+	*ix = reinterpret_cast<const uint16_t*>(uintptr_t(info[3]));
+	*nstore = info[4];
+	*flags = info[6];
+	return true;
+}
+// How the arena stores runs now (modelpak::kMerged | kReordered | kSpatial) and its indices per culling
+// box: a pack stored otherwise is not drawn.
+uint32_t arenaStoreFlags() { return (s_mergeDup ? 1u : 0u) | (s_reorder ? 2u : 0u) | (s_spatialOrder ? 4u : 0u); }
+uint32_t arenaChunk() { return kChunk; }
 
 // The batch reads its indices from s_aidx's copy, never from the front half's runs.
 bool batchUsesArena() { return false; }
@@ -11457,6 +9909,26 @@ static void streamNoteRewrite(const void* p, uint32_t n) {
 		for (uint32_t b = pg << kDlPageShift; b < e; b++) s_dlMark[b] = s_dlPageMark[pg];
 	}
 	memset(s_dlRw + b0, rwStamp(s_sFramesSent), b1 - b0 + 1);
+}
+// Game thread, at each frame's end: clears stamps older than kDlCopyFrames, a slice of the
+// written pages a frame, all of them every 32 frames. A stamp is the frame modulo 255, so one
+// left alone would read as recent again 255 frames later: lists written once at load (a shape's
+// vertex format) went as copies 5 frames in every 255, and their shapes' records went unused.
+static void streamExpireRw() {
+	static uint32_t cursor;
+	if (!s_dlRw) return;
+	const uint32_t pages = (s_dlBlocks + (1u << kDlPageShift) - 1) >> kDlPageShift;
+	const int now = rwStamp(s_sFramesSent);
+	for (uint32_t k = 0, slice = pages / 32 + 1; k < slice; k++, cursor = cursor + 1 < pages ? cursor + 1 : 0) {
+		if (!s_dlPageRw[cursor]) continue;
+		const uint32_t e = std::min(s_dlBlocks, (cursor + 1) << kDlPageShift);
+		for (uint32_t b = cursor << kDlPageShift; b < e; b++) {
+			if (!s_dlRw[b]) continue;
+			int age = now - int(s_dlRw[b]);
+			if (age < 0) age += 255;
+			if (uint32_t(age) > kDlCopyFrames) s_dlRw[b] = 0;
+		}
+	}
 }
 // Game thread, GXCallDisplayList: true when the call should carry the list's bytes.
 static bool streamCopyList(const void* list, uint32_t n) {
@@ -12466,6 +10938,7 @@ int GXPC_InitAuto(int) {
 void GXPC_StreamFrameEnd(void) {
 	gx::GXPC_StreamFlush();
 	const uint32_t sent = ++gx::s_sFramesSent;
+	gx::streamExpireRw();
 	gx::SMS3DS_TimelineEvent(5, 0);
 	gx::streamWait(gx::s_sWait[1], [sent] { return int32_t(sent - gx::s_sFramesDone.load(std::memory_order_acquire)) <= 0; });
 	gx::SMS3DS_TimelineEvent(6, 0);

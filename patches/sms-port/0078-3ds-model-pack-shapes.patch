@@ -1,0 +1,267 @@
+diff -ruN pcport-orig/platform/gx/src/gx_api.cpp pcport-3ds/platform/gx/src/gx_api.cpp
+--- a/platform/gx/src/gx_api.cpp	2026-12-29 12:59:14.694996601 -0500
++++ b/platform/gx/src/gx_api.cpp	2026-12-29 15:25:36.146227728 -0500
+@@ -1339,9 +1339,16 @@
+     return SMS3DS_J3DNative == 2 ? 2 : 1;
+ }
+ int SMS3DS_J3DShape(const SMS3DSJ3DShapeOp* op) {
+-    if (!SMS3DS_J3DNative || !j3dCanSend() || op->ngroups > 8) return 0;
++    // 3DS port: outside the native buffers, a shape whose models.pak record fits the draw (op->rec;
++    // J3DShape::draw checked) sends its op too, drawn from the record.
++    if ((!SMS3DS_J3DNative && !op->rec) || !j3dCanSend() || op->ngroups > 8) return 0;
+     const void* vcd = reinterpret_cast<const void*>(uintptr_t(op->vcdvat));
+-    if (GXPC_StreamCopyDL(vcd, 0xC0)) return 0;
++    // A shape drawn from its record skips the copy rule for its vertex-format list: J3D writes the
++    // list once, as the model is made, and the copies of the frames after (the rule is there to
++    // spare lists the game rewrites every frame a wait) sent those draws the old way, which kept
++    // the shapes' lists in the display-list cache. The op notes its read below, so a rewrite of the
++    // list still waits for the GX thread to read it.
++    if (!op->rec && GXPC_StreamCopyDL(vcd, 0xC0)) return 0;
+     for (uint32_t i = 0; i < op->ngroups; i++)
+         if (op->group[i].list && GXPC_StreamCopyDL(reinterpret_cast<const void*>(uintptr_t(op->group[i].list)), op->group[i].size))
+             return 0;
+@@ -1349,7 +1356,7 @@
+     // the op byte, then (kJ3DShapeHead counts it) the check flag, the groups, the matrices sent,
+     // the fields, the groups, then each matrix the groups load (kJ3DShapeMtxBytes each, in order)
+     static uint8_t a[kJ3DShapeHead - 1 + sizeof(op->group) + 8 * 10 * kJ3DShapeMtxBytes];
+-    a[0] = SMS3DS_J3DNative == 2;
++    a[0] = SMS3DS_J3DNative == 2 ? 1 : !SMS3DS_J3DNative ? 2 : 0;  // check; 2: from outside the native buffers
+     a[1] = uint8_t(op->ngroups);
+     memcpy(a + 3, op, kJ3DShapeHead - 4);
+     memcpy(a + kJ3DShapeHead - 1, op->group, op->ngroups * sizeof(op->group[0]));
+diff -ruN pcport-orig/platform/gx/src/gx_fifo.cpp pcport-3ds/platform/gx/src/gx_fifo.cpp
+--- a/platform/gx/src/gx_fifo.cpp	2026-12-29 12:59:14.695890554 -0500
++++ b/platform/gx/src/gx_fifo.cpp	2026-12-29 15:25:40.417139728 -0500
+@@ -1137,6 +1137,9 @@
+ struct NatPending {
+     uint32_t bpVal[264], bpKnown[264], bpDirty[9];  // BP registers, then konst colours (256 + i)
+     uint32_t xfMem[XF_MEM_WORDS], xfMemDirty[(XF_MEM_WORDS + 31) / 32];
++    // 3DS port: the matrix memory words a shape's op sent the render thread itself (RC_J3DXF), which
++    // the hand-over takes into g without marking them to be sent again.
++    uint32_t xfMemSent[(XF_MEM_WORDS + 31) / 32];
+     uint32_t xfReg[XF_REG_COUNT], xfRegDirty[(XF_REG_COUNT + 31) / 32];
+     uint32_t cp[256], cpDirty[8];
+     const uint8_t* tex[8];
+@@ -1161,6 +1164,7 @@
+     if (addr < XF_MEM_WORDS) {
+         s_np.xfMem[addr] = v;
+         setBit(s_np.xfMemDirty, addr);
++        s_np.xfMemSent[addr >> 5] &= ~(1u << (addr & 31));
+     } else if (addr >= XF_REG_BASE && addr < XF_REG_BASE + XF_REG_COUNT) {
+         s_np.xfReg[addr - XF_REG_BASE] = v;
+         setBit(s_np.xfRegDirty, addr - XF_REG_BASE);
+@@ -1193,6 +1197,7 @@
+ void npClear() {
+     memset(s_np.bpDirty, 0, sizeof s_np.bpDirty);
+     memset(s_np.xfMemDirty, 0, sizeof s_np.xfMemDirty);
++    memset(s_np.xfMemSent, 0, sizeof s_np.xfMemSent);
+     memset(s_np.xfRegDirty, 0, sizeof s_np.xfRegDirty);
+     memset(s_np.cpDirty, 0, sizeof s_np.cpDirty);
+     s_np.texDirty = 0;
+@@ -2981,11 +2986,21 @@
+             if (g.texImage[m] != s_np.tex[m]) onStateChange();
+             g.texImage[m] = s_np.tex[m];
+         }
+-    for (uint32_t k = 0; k < (XF_MEM_WORDS + 31) / 32; k++)
+-        for (uint32_t m = s_np.xfMemDirty[k]; m; m &= m - 1) {
++    // 3DS port: words a shape's op sent the render thread (xfMemSent) go into g as they are: the
++    // render thread holds them already, and marking them sent each shape's matrices a second time
++    // with the GX path's next record (a matrix-memory block for each 16 words). Shapes drawn from
++    // their models.pak records outside the native buffers hand over after each draw.
++    for (uint32_t k = 0; k < (XF_MEM_WORDS + 31) / 32; k++) {
++        const uint32_t sent = s_np.xfMemDirty[k] & s_np.xfMemSent[k];
++        for (uint32_t m = sent; m; m &= m - 1) {
++            const uint32_t a = k * 32 + uint32_t(__builtin_ctz(m));
++            g.xfMem[a] = s_np.xfMem[a];
++        }
++        for (uint32_t m = s_np.xfMemDirty[k] & ~sent; m; m &= m - 1) {
+             const uint32_t a = k * 32 + uint32_t(__builtin_ctz(m));
+             writeXF(uint16_t(a), 1, &s_np.xfMem[a]);
+         }
++    }
+     for (uint32_t k = 0; k < (XF_REG_COUNT + 31) / 32; k++)
+         for (uint32_t m = s_np.xfRegDirty[k]; m; m &= m - 1) {
+             const uint32_t r = k * 32 + uint32_t(__builtin_ctz(m));
+@@ -3415,7 +3430,11 @@
+     flushBatch();
+     j3dEmitXF(pairs, n);
+     GXPC_J3DStats[NJ_XF_SENT]++;
+-    for (uint32_t i = 0; i < n; i++) npXF(pairs[2 * i], pairs[2 * i + 1]);
++    for (uint32_t i = 0; i < n; i++) {
++        const uint32_t a = pairs[2 * i];
++        npXF(a, pairs[2 * i + 1]);
++        if (a < XF_MEM_WORDS) setBit(s_np.xfMemSent, a);
++    }
+ }
+ 
+ // The konst colours and texture images as the native ops and g leave them: a native draw's
+@@ -3772,11 +3791,22 @@
+     for (uint32_t i = 0; i < k->ncp; i++) npCP(k->cp[i].first, k->cp[i].second);
+     natShapeCP(op);
+     njAdd(3, t);
++#if defined(__3DS__)
++    const bool recCheck = op.rec && modelpakCheckWanted(op.rec, op.pos, op.nrm, op.col, op.ngroups, op.matA, op.matB);
++#endif
+     for (uint32_t gi = 0; gi < op.ngroups; gi++) {
+         natGroupXF(k->xf, k->nxf, op, gi);
+         if (GXPC_J3DVerify) natVerifySig();
+         njAdd(5, t);
+         GX_ZONE(GZ_J3D_RUNS);
++#if defined(__3DS__)
++        if (recCheck)
++            for (uint32_t r = k->run0[gi]; r < k->run0[gi + 1]; r++) {
++                const NatPkgRun& x = k->runs[r];
++                modelpakCheckRun(op.rec, gi, r - k->run0[gi], uint32_t(k->run0[gi + 1] - k->run0[gi]), x.cls, x.fmt, x.stride,
++                                 x.nverts, x.nidx, x.arena, x.box, x.hasBox);
++            }
++#endif
+         for (uint32_t r = k->run0[gi]; r < k->run0[gi + 1]; r++) {
+             const NatPkgRun& x = k->runs[r];
+             if (natBoxOffscreen(x.hasBox, x.box, x.nverts)) continue;
+@@ -3785,11 +3815,74 @@
+         s_vertsLoaded += k->verts[gi];
+         njAdd(6, t);
+     }
++#if defined(__3DS__)
++    if (recCheck) modelpakCheckDone(op.rec);
++#endif
++    return true;
++}
++
++#if defined(__3DS__)
++// 3DS port: models.pak (gx3ds_modelpak.cpp). A shape whose model has a record draws its runs from it,
++// stored offline as the arena would store them: no display list decoded, recorded or checked. It
++// takes the record only while what the record was decoded with holds: the op's arrays are the model's
++// own (a shape skinned or deformed in software sends others), its position matrix default is the one
++// it was decoded with (texture matrices from the registers go with the draw), its vertex-format list sets the vertex
++// descriptor and format 0 itself (no register left by earlier commands decides how its lists decode),
++// and nothing masks BP writes. Its vertex-format list's CP and XF writes and its matrices go out as
++// natShape's do.
++extern "C" int GX3DS_ModelPakMode;
++static bool natRecOffscreen(const float* box, uint32_t nverts) { return natBoxOffscreen(true, box, nverts); }
++static bool natRecDetermined(const NatShape& s) {
++    uint32_t set[8] = {};
++    for (const auto& c : s.cp) set[c.first >> 5] |= 1u << (c.first & 31);
++    auto has = [&](uint32_t r) { return ((set[r >> 5] >> (r & 31)) & 1) != 0; };
++    return has(CP_VCD_LO) && has(CP_VCD_HI) && has(CP_VAT_A) && has(CP_VAT_B) && has(CP_VAT_C);
++}
++static bool natRecDraw(const SMS3DSJ3DShapeOp& op, uint64_t& t) {
++    if (GX3DS_ModelPakMode != 1 || !op.rec || !op.ngroups || g.bpMask != 0xFFFFFF || !arenaEnabled() || traceFile() ||
++        !modelpakShapeHolds(op.rec, op.pos, op.nrm, op.col, op.ngroups, op.matA, op.matB))
++        return false;
++    NatShape& s = s_natShapes[op.shape];
++    const uint8_t* vcd = reinterpret_cast<const uint8_t*>(uintptr_t(op.vcdvat));
++    if (s.key != op.shape || s.vcdvat != op.vcdvat || !natListSame(vcd, 0xC0, s.check)) {
++        s.key = op.shape;
++        s.vcdvat = op.vcdvat;
++        natCompileVcd(s, vcd, 0xC0);
++        natListTake(vcd, 0xC0, s.check);
++    }
++    if (!s.ok || !natRecDetermined(s)) return false;
++    njAdd(2, t);
++    GXPC_J3DStats[NJ_SHAPE]++;
++    j3dBatchNative(true);
++    j3dStateOut();
++    for (const auto& c : s.cp) npCP(c.first, c.second);
++    natShapeCP(op);
++    njAdd(3, t);
++    for (uint32_t gi = 0; gi < op.ngroups; gi++) {
++        natGroupXF(s.xf.data(), uint32_t(s.xf.size()), op, gi);
++        if (GXPC_J3DVerify) natVerifySig();
++        njAdd(5, t);
++        GX_ZONE(GZ_J3D_RUNS);
++        s_vertsLoaded += modelpakDrawGroup(op.rec, gi, op.matA, op.matB, natRecOffscreen);
++        njAdd(6, t);
++    }
+     return true;
+ }
++#endif
+ 
+-static void natShape(const SMS3DSJ3DShapeOp& op, bool check) {
++// recordOnly: an op from outside the native buffers (a shape whose models.pak record fit the draw, as
++// the game thread saw it): drawn from the record, or else (the record refused here after all) its calls
++// are replayed, as such a shape drew before.
++static void natShape(const SMS3DSJ3DShapeOp& op, bool check, bool recordOnly = false) {
+     uint64_t t = njNow();
++#if defined(__3DS__)
++    if (!check && natRecDraw(op, t)) return;
++    if (recordOnly) {
++        natHandOver();
++        natReplayShape(op);
++        return;
++    }
++#endif
+     if (!check && GXPC_J3DPackages && natPkgDraw(op, t)) return;
+     const uint32_t clock = writeClock();  // (before the checks: a write during them is seen next time)
+     NatShape& s = s_natShapes[op.shape];
+@@ -3853,6 +3946,9 @@
+         return;
+     }
+     GXPC_J3DStats[NJ_SHAPE]++;
++#if defined(__3DS__)
++    const bool recCheck = op.rec && modelpakCheckWanted(op.rec, op.pos, op.nrm, op.col, op.ngroups, op.matA, op.matB);
++#endif
+     j3dBatchNative(true);
+     j3dStateOut();
+     for (const auto& c : s.cp) npCP(c.first, c.second);
+@@ -3864,6 +3960,14 @@
+         njAdd(5, t);
+         DlEntry* e = ent[gi];
+         if (!e) continue;
++#if defined(__3DS__)
++        if (recCheck) {
++            uint32_t ri = 0;
++            for (DlRun& r : e->runs)
++                modelpakCheckRun(op.rec, gi, ri++, uint32_t(e->runs.size()), r.cls, r.fmt, r.stride, r.nverts,
++                                 uint32_t(r.idx.size()), r.arena, r.box, r.hasBox);
++        }
++#endif
+         for (DlRun& r : e->runs) {
+             if (natRunOffscreen(r)) continue;
+             appendArena(r.cls, r.fmt, r.stride, r.arena, r.nverts, uint32_t(r.idx.size()), r.verts.data());
+@@ -3872,6 +3976,9 @@
+         e->misses = 0;
+         njAdd(6, t);
+     }
++#if defined(__3DS__)
++    if (recCheck) modelpakCheckDone(op.rec);
++#endif
+     if (GXPC_J3DPackages) natPkgMake(s, op, ent, clock);
+ }
+ 
+@@ -3954,7 +4061,7 @@
+             s_natMtx0[gi] = uint8_t(m);
+             for (uint32_t k = 0; k < op.group[gi].nslots; k++) m += op.group[gi].idx[k] != 0xFFFF;
+         }
+-        natShape(op, p[1] != 0);
++        natShape(op, p[1] == 1, p[1] == 2);
+     } else {
+         natCheckEnd();
+     }
+diff -ruN pcport-orig/platform/gx/src/gx_internal.h pcport-3ds/platform/gx/src/gx_internal.h
+--- a/platform/gx/src/gx_internal.h	2026-12-29 12:59:14.677002316 -0500
++++ b/platform/gx/src/gx_internal.h	2026-12-29 13:55:31.780438623 -0500
+@@ -223,6 +223,23 @@
+ void appendArena(PrimClass cls, uint32_t fmt, uint32_t stride, const ArenaRef& ref, uint32_t count, uint32_t nidx,
+                  const uint8_t* verts);
+ bool batchUsesArena();
++#if defined(__3DS__)
++// models.pak (3DS port: gx3ds_modelpak.cpp, decomp patch 3ds-0105): a J3D shape drawn from its model's
++// record. rec: the shape op's. Holds: the op's arrays, groups and position matrix default are those
++// the record was made with (texture matrices taken from the registers go with each draw: matA, matB).
++// DrawGroup appends group gi's runs (offscreen: true for a run to leave out) and returns the vertices
++// they decode to. Check mode (models_pak = check): each shape's runs, as the cache decoded and the
++// arena stored them, compared with the record's once.
++bool modelpakShapeHolds(uint32_t rec, uint32_t pos, uint32_t nrm, uint32_t col, uint32_t ngroups, uint32_t matA,
++                        uint32_t matB);
++uint32_t modelpakDrawGroup(uint32_t rec, uint32_t gi, uint32_t matA, uint32_t matB,
++                           bool (*offscreen)(const float* box, uint32_t nverts));
++bool modelpakCheckWanted(uint32_t rec, uint32_t pos, uint32_t nrm, uint32_t col, uint32_t ngroups, uint32_t matA,
++                         uint32_t matB);
++void modelpakCheckRun(uint32_t rec, uint32_t gi, uint32_t ri, uint32_t nruns, PrimClass cls, uint32_t fmt, uint32_t stride,
++                      uint32_t nverts, uint32_t nidx, const ArenaRef& ar, const float* box, bool hasBox);
++void modelpakCheckDone(uint32_t rec);
++#endif
+ void onStateChange();  // called before any register write that changes state
+ void executeCopy(uint32_t execReg);
+ void markXfMemDirty();

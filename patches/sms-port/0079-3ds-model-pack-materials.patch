@@ -1,0 +1,24 @@
+diff -ruN pcport-78/platform/gx/src/gx_api.cpp pcport-3ds/platform/gx/src/gx_api.cpp
+--- a/platform/gx/src/gx_api.cpp	2026-12-29 15:53:36.924417106 -0500
++++ b/platform/gx/src/gx_api.cpp	2026-12-29 15:47:03.964995020 -0500
+@@ -1338,6 +1338,20 @@
+     GXPC_StreamNoteDL(list, size);
+     return SMS3DS_J3DNative == 2 ? 2 : 1;
+ }
++// 3DS port (decomp patch 3ds-0106): outside the native buffers, the material of a packet whose
++// shapes all draw from their models.pak records, sent as the direct buffers send theirs (#301): the
++// render thread applies its image, and the GX path's next command gets it at the hand-over.
++int SMS3DS_ModelMat(const void* list, uint32_t size) {
++    if (SMS3DS_J3DNative || !j3dCanSend() || !list || !size || GXPC_StreamCopyDL(list, size)) return 0;
++    apiForget(7);
++    uint8_t a[9];
++    streamU32(a, uint32_t(reinterpret_cast<uintptr_t>(list)));
++    streamU32(a + 4, size);
++    a[8] = 4;  // direct
++    GXPC_StreamOp(kStreamOpJ3DMat, a, 9);
++    GXPC_StreamNoteDL(list, size);
++    return 1;
++}
+ int SMS3DS_J3DShape(const SMS3DSJ3DShapeOp* op) {
+     // 3DS port: outside the native buffers, a shape whose models.pak record fits the draw (op->rec;
+     // J3DShape::draw checked) sends its op too, drawn from the record.

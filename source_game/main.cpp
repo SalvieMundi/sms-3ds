@@ -144,6 +144,7 @@ static float s_cullOffAt = -1.0f;  // autorun.txt cull_off_at = <seconds>: off-s
 extern "C" void GXPC_SetNativeJ3DMode(int mode);  // gx_api.cpp: native J3D's mode, its buffers kept
 extern "C" void GXPC_SetVertPak(int on);          // gx3ds_vertpak.cpp: serve recorded lists from verts.pak
 extern "C" void GXPC_SetVertPakCheck(int on);     // gx3ds_vertpak.cpp: check recorded lists vs verts.pak
+extern "C" void GX3DS_SetModelPak(int mode);      // gx3ds_modelpak.cpp: models.pak combiners (0 off, 1 on, 2 check)
 static float s_traceAt = -1.0f;  // autorun.txt trace_at = <seconds>: that frame's GX commands traced (sdmc:/sms/trace-N.txt)
 // autorun.txt teleport = <seconds>:<x>,<y>,<z>[,<degrees>];...: Mario put at that point (and turned to
 // face that way, in degrees as the bottom screen shows them) in the first frame of play from that many
@@ -1618,7 +1619,7 @@ static const char* const k3dsSettings[] = {
 	"movie_upload", "name_cache", "native_j3d", "native_j3d_buffers", "native_j3d_packages", "material_compiled", "direct_j3d_buffers",
 	"perf_timers", "profile_low_touch", "r_press", "render_queue_kb", "render_size",
 	"reset_textures_once", "screen_bits", "screen_copy", "screen_dither", "screen_vram", "sea_precomputed", "shine_shadow_one_pass", "shine_shadow_shells", "stage_warmup", "stereo",
-	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped",
+	"stick_deadzone", "cstick_deadzone", "stick_sensitivity", "cstick_sensitivity", "invert_camera", "invert_aim", "tev_compiler", "texture_16bit", "texture_rgb5a3", "pack_textures", "etc1_direct", "arena_strip", "texture_4bit", "texture_reduce", "ticker_clipped", "models_pak",
 	"tiny_draws", "tiny_skinned", "touch_fludd", "touch_screen", "vertex_vram", "write_check", "zr_press"
 };
 extern "C" int port_platform_setting(const char* name) {
@@ -3479,6 +3480,13 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "vertpak_check", v, sizeof v) && !strcmp(v, "on")) {
 			GXPC_SetVertPakCheck(1);
 			fprintf(stderr, "[3ds] recorded display lists checked against verts.pak (vertpak_check)\n");
+		}
+		// models_pak = on: J3D models' shapes drawn from their records in models.pak, and their baked TEV
+		// combiners used in place of translating them; check: shapes drawn the old way, each compared
+		// once with its record.
+		if (setting_value(SMS_DIR "/autorun.txt", "models_pak", v, sizeof v) && (!strcmp(v, "on") || !strcmp(v, "check"))) {
+			GX3DS_SetModelPak(!strcmp(v, "on") ? 1 : 2);
+			fprintf(stderr, "[3ds] J3D models from models.pak (models_pak = %s)\n", v);
 		}
 	}
 	// Holding ZR at launch (or autorun.txt vram_check = on) checks VRAM texture copies against their

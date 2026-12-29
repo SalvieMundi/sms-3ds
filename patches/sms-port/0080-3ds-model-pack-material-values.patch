@@ -1,0 +1,190 @@
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -1399,6 +1399,21 @@
+     return SMS3DS_J3DNative == 2 ? 2 : 1;
+ }
+ void SMS3DS_J3DEnd(void) { GXPC_StreamOp(kStreamOpJ3DEnd, nullptr, 0); }
++// 3DS port (decomp patch 3ds-0107; gx3ds_modelpak.cpp reads the values from the list): a material
++// drawn from its models.pak entry, as kStreamOpModelMat. In check mode the list's bytes go with it
++// (the GX thread compares; the game makes the calls). 0: not sent.
++int GXPC_ModelMatOp(uint32_t entry, const void* list, uint32_t size, const uint32_t* vals, uint32_t n, int check) {
++    if (!j3dCanSend() || n > 256 || size > 0xFFFF || (!check && SMS3DS_J3DNative != 4 && SMS3DS_J3DNative != 0)) return 0;
++    static uint8_t a[10 + 256 * 4 + 0x10000];
++    if (!check) apiForget(7);
++    streamU32(a, entry);
++    a[4] = uint8_t(size >> 8), a[5] = uint8_t(size), a[6] = check ? 1 : 0, a[7] = uint8_t(n >> 8), a[8] = uint8_t(n), a[9] = 0;
++    memcpy(a + 10, vals, size_t(n) * 4);
++    uint32_t len = 10 + n * 4;
++    if (check) memcpy(a + len, list, size), len += size;
++    GXPC_StreamOp(kStreamOpModelMat, a, len);
++    return 1;
++}
+ }
+ #endif
+ void GXCallDisplayList(void* list, u32 nbytes) {
+--- a/platform/gx/src/gx_fifo.cpp
++++ b/platform/gx/src/gx_fifo.cpp
+@@ -951,6 +951,8 @@
+     case kStreamOpOrigin: return 2;
+     case kStreamOpScreen: return 2;
+     case kStreamOpJ3DMat: return 10;
++    case kStreamOpModelMat:
++        return avail < 11 ? 11 : 11 + 4 * (uint32_t(p[8]) << 8 | p[9]) + (p[7] == 1 ? (uint32_t(p[5]) << 8 | p[6]) : 0);
+     case kStreamOpJ3DShape:
+         return avail < 4 ? 4 : kJ3DShapeHead + uint32_t(p[2] <= 8 ? p[2] : 8) * sizeof(SMS3DSJ3DShapeOp::Group) + p[3] * uint32_t(kJ3DShapeMtxBytes);
+     case kStreamOpBlockDef: return avail < 5 ? 5 : 5 + 3 * (uint32_t(p[3]) << 8 | p[4]);
+@@ -1255,8 +1257,12 @@
+         break;
+     case kStreamOpOrigin: setOrigin(p[1] & 7); break;
+     case kStreamOpScreen: screenSwitch(p[1]); break;
+-    case kStreamOpStageClear: stageClear(); break;
++    case kStreamOpStageClear:
++        natHandOver();  // (a direct material's image goes into g now: the stage clear frees models.pak's)
++        stageClear();
++        break;
+     case kStreamOpJ3DMat:
++    case kStreamOpModelMat:
+     case kStreamOpJ3DShape:
+     case kStreamOpJ3DEnd: natOp(p); break;
+     default: logmsg("unknown stream command 0x%02X", p[0]); break;
+@@ -1413,7 +1419,8 @@
+         if (s_dlRec && !(op >= 0x80 && op < 0xC0)) s_dlRecFail = true;
+ #if defined(__3DS__)
+         // native J3D: its registers into g before any command but its own ops
+-        if (s_np.any && streamTop && (op < kStreamOpOrigin || op > kStreamOpJ3DEnd) && op != kStreamOpProfObj)
++        if (s_np.any && streamTop && (op < kStreamOpOrigin || op > kStreamOpJ3DEnd) && op != kStreamOpProfObj &&
++            op != kStreamOpModelMat)
+             natHandOver();
+         if (s_j3dExit && streamTop && op != kStreamOpOrigin && op != kStreamOpProfObj) {
+             GXPC_J3DExits++;
+@@ -3221,6 +3228,80 @@
+     njAdd(1, t);
+ }
+ 
++// A material drawn from its models.pak entry (kStreamOpModelMat; decomp patch 3ds-0107): the entry's
++// registers, made once, with the words that change sent as values, so the list is never read (an
++// unlocked packet's, rebuilt every frame, went before as a copy and was compiled again). Applied as a
++// direct material: the render thread takes the entry's image with the values.
++extern "C" uint32_t GXPC_ModelMatStats[4];  // ops, applied, same as the last, check differences
++uint32_t GXPC_ModelMatStats[4];
++static void natModelMat(const uint8_t* p) {
++    uint64_t t = njNow();
++    const uint32_t entry = be32(p + 1), listBytes = uint32_t(p[5]) << 8 | p[6], n = uint32_t(p[8]) << 8 | p[9];
++    const bool check = p[7] == 1;
++    const uint32_t* vals = reinterpret_cast<const uint32_t*>(p + 11);  // (host order; unaligned reads are fine here)
++    GXPC_ModelMatStats[0]++;
++    ModelMatImg* mm = modelpakMatImg(entry);
++    if (!mm || mm->nvals != n || n > 256 || mm->listBytes != listBytes) return;  // (the game sends only matching ones)
++    uint32_t v[256];
++    memcpy(v, vals, size_t(n) * 4);
++    const bool same = mm->last.size() == n && memcmp(mm->last.data(), v, size_t(n) * 4) == 0;
++    if (!same) {
++        mm->last.assign(v, v + n);
++        for (size_t i = 0; i < mm->base.bp.size(); i++)
++            if (mm->bpVal[i] != 0xFFFF) mm->cur.bp[i].v = v[mm->bpVal[i]];
++        for (size_t i = 0; i < mm->base.xf.size(); i++)
++            if (mm->xfVal[i] != 0xFFFF) mm->cur.xf[i].v = v[mm->xfVal[i]];
++        for (uint32_t i = 0; i < n; i++)
++            if (mm->valMap[i] >= 0) mm->cur.texImage[mm->valMap[i]] = static_cast<const uint8_t*>(physToPtr(v[i] << 5));
++    }
++    if (check) {  // compare only: the game makes the calls
++        const uint8_t* list = p + 11 + n * 4;
++        J3DImage* img = natCompileMaterial(list, listBytes);
++        if (!modelpakMatCheck(*mm, img)) GXPC_ModelMatStats[3]++;
++        delete img;
++        mm->last.clear();  // (the calls left g as the list does: cur is not what the render thread has)
++        njAdd(0, t);
++        return;
++    }
++    if (g.bpMask != 0xFFFFFF) {
++        // A mask pending from before: the list's first write would take it. Its registers as writes.
++        GXPC_J3DStats[NJ_MAT_REPLAY]++;
++        natHandOver();
++        for (const J3DImage::Bp& b : mm->cur.bp) {
++            if (b.reg >= 256) {
++                writeBP(uint32_t(BP_TEV_REG + b.reg - 256) << 24 | b.v);
++                continue;
++            }
++            if (b.mask != 0xFFFFFF) writeBP(uint32_t(BP_MASK) << 24 | b.mask);
++            writeBP(uint32_t(b.reg) << 24 | b.v);
++        }
++        for (const J3DImage::Xf& x : mm->cur.xf) writeXF(x.addr, 1, &x.v);
++        mm->last.clear();
++        return;
++    }
++    GXPC_J3DStats[NJ_MAT]++;
++    if (same && s_dirCur == &mm->cur) {
++        GXPC_J3DStats[NJ_MAT_SAME]++;
++        GXPC_ModelMatStats[2]++;
++        njAdd(1, t);
++        return;
++    }
++    flushBatch();
++    j3dEmitModelMat(mm, v, n);
++    s_dirCur = &mm->cur;
++    GXPC_DirectStats[0]++;
++    GXPC_ModelMatStats[1]++;
++    for (const J3DImage::Bp& b : mm->cur.bp)
++        if (b.reg >= 256) npBP(b.reg, b.v, b.mask);
++    for (int m = 0; m < 8; m++)
++        if ((mm->cur.texMask >> m) & 1) {
++            s_np.tex[m] = mm->cur.texImage[m];
++            s_np.texDirty |= uint8_t(1u << m);
++            s_np.any = true;
++        }
++    njAdd(1, t);
++}
++
+ // A shape's vertex-format list: its CP and XF writes, or not expressible.
+ struct NatShape {
+     uint32_t key = 0, vcdvat = 0;
+@@ -4048,8 +4129,10 @@
+             s_njSample = false;
+         }
+     } done{t0};
+-    GX_ZONE(p[0] == kStreamOpJ3DMat ? GZ_J3D_MAT : GZ_J3D_SHAPE);
+-    if (p[0] == kStreamOpJ3DMat) {
++    GX_ZONE(p[0] == kStreamOpJ3DMat || p[0] == kStreamOpModelMat ? GZ_J3D_MAT : GZ_J3D_SHAPE);
++    if (p[0] == kStreamOpModelMat) {
++        natModelMat(p);
++    } else if (p[0] == kStreamOpJ3DMat) {
+         natMaterial(reinterpret_cast<const uint8_t*>(uintptr_t(be32(p + 1))), be32(p + 5), p[9] == 1, p[9] == 4);
+     } else if (p[0] == kStreamOpJ3DShape) {
+         SMS3DSJ3DShapeOp op;
+--- a/platform/gx/src/gx_internal.h
++++ b/platform/gx/src/gx_internal.h
+@@ -388,6 +388,10 @@
+                                  // written with them, as its separate writes would have been
+     kStreamOpScreen = 0xD2,      // u8: the draws that follow on the bottom screen (1: the HUD there,
+                                  // 3DS settings.txt hud_screen) or the top (0); GXPC_StreamScreen
++    kStreamOpModelMat = 0xD4,    // 3DS port (models.pak, decomp patch 3ds-0107): u32 entry (a MatEntry,
++                                 // host pointer), u16 list bytes, u8 check, u16 n, then n host-order u32
++                                 // values (the entry's value words, as the list holds them now), then in
++                                 // check mode the list's bytes
+     kStreamOpStageClear = 0xD3,  // 3DS port: the stage left behind's caches emptied here, in order,
+                                  // before the next stage loads (stageClear; #222)
+ };
+@@ -426,6 +430,23 @@
+     static void operator delete(void* p, size_t n) { slab::release(p, n); }
+ #endif
+ };
++#if defined(__3DS__)
++// A models.pak material entry's registers (gx3ds_modelpak.cpp; kStreamOpModelMat), made once per entry
++// on the GX thread. base: the list's registers as natCompileMaterial would take them, value words
++// holding the bake's values (the render thread reads it with each op's values; never changes); cur:
++// the GX thread's, with the last op's values (what the pending state takes at a hand-over).
++struct ModelMatImg {
++    J3DImage base, cur;
++    GxSmallVec<uint16_t> bpVal, xfVal;  // each base word's value index; 0xFFFF: constant
++    GxSmallVec<int8_t> valMap;          // each value: the map whose image it sets (TX_SETIMAGE3), else -1
++    uint32_t nvals = 0, listBytes = 0;
++    GxSmallVec<uint32_t> last;          // the values cur holds
++};
++ModelMatImg* modelpakMatImg(uint32_t entry);                         // GX thread: the entry's, made once
++bool modelpakMatCheck(const ModelMatImg& mm, const J3DImage* listImg);  // check mode: cur against the list's
++void j3dEmitModelMat(const ModelMatImg* mm, const uint32_t* vals, uint32_t n);  // the render thread applies
++                                                                     // base with vals, as a direct material
++#endif
+ void j3dEmitMaterial(const J3DImage* img);         // the render thread applies it to its registers
+ void j3dEmitMaterialDirect(const J3DImage* img);   // #301: and keeps the values it replaces for the GX path's next record
+ void j3dEmitXF(const uint32_t* pairs, uint32_t n);  // (XF address, word) pairs for it to apply

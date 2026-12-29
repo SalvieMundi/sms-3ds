@@ -1,0 +1,136 @@
+--- a/include/sms3ds_j3d.h
++++ b/include/sms3ds_j3d.h
+@@ -17,6 +17,7 @@
+ 	uint32_t drawMtx;        // GX_POS_MTX_ARRAY's base (host pointer; stride sizeof(Mtx))
+ 	uint32_t nrmMtx;         // GX_NRM_MTX_ARRAY's base (host pointer; stride sizeof(Mtx33))
+ 	uint32_t matA, matB;     // JRNLoadCurrentMtx's matrix-index registers (CP and XF)
++	uint32_t rec;            // its models.pak record (decomp patch 3ds-0105, gx3ds_modelpak.cpp), 0: none
+ 	uint32_t ngroups;
+ 	struct Group {
+ 		uint32_t list, size;  // the group's draw list (host pointer; 0: none)
+@@ -36,6 +37,11 @@
+ int SMS3DS_J3DMat(const void* list, uint32_t size);
+ int SMS3DS_J3DShape(const SMS3DSJ3DShapeOp* op);
+ void SMS3DS_J3DEnd(void);
++// models.pak (decomp patch 3ds-0105, gx3ds_modelpak.cpp): the record the last SMS3DS_ModelLoad read
++// for shape index of the model data just made from that file (null: none), given the arrays the
++// shape's vertices come from while they are the model's own (the record is drawn only then).
++void* SMS3DS_ModelShape(const void* model, uint32_t index, uint32_t pos, uint32_t nrm, uint32_t col);
++int SMS3DS_ModelShapeFits(const void* rec, uint32_t pos, uint32_t nrm, uint32_t col);
+ }
+ #endif
+ #endif
+--- a/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DShape.hpp
++++ b/libs/JSystem/include/JSystem/J3D/J3DGraphBase/J3DShape.hpp
+@@ -234,6 +234,11 @@
+ 	/* 0x54 */ Mtx33** mNormMatrices;
+ 	/* 0x58 */ u32* mCurrentViewNo;
+ 	/* 0x5C */ u32 mBumpMtxOffset;
++#if defined(__3DS__)
++public:
++	// 3DS port (decomp patch 3ds-0105): the shape's models.pak record, set when its model loads.
++	void* mSms3dsRec;
++#endif
+ };
+ 
+ #endif
+--- a/libs/JSystem/src/J3D/J3DGraphBase/J3DShape.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphBase/J3DShape.cpp
+@@ -118,6 +118,9 @@
+ 	mDrawMatrices   = nullptr;
+ 	mNormMatrices   = nullptr;
+ 	mCurrentViewNo  = &j3dDefaultViewNo;
++#if defined(__3DS__)
++	mSms3dsRec      = nullptr;
++#endif
+ 	mHasNBT         = false;
+ }
+ 
+@@ -241,11 +244,15 @@
+ void J3DShape::draw() const
+ {
+ #if defined(__3DS__)
+-	// 3DS port: in a draw buffer drawn natively (SMS3DS_J3DNative), one op with the values the
+-	// calls below would send, when every matrix is loaded by index (pipeline 0) and no normal is
+-	// bump-mapped (NBT). The game-side state the calls set is set as they would.
++	// 3DS port: in a draw buffer drawn natively (SMS3DS_J3DNative), or in any other for a shape whose
++	// models.pak record fits this draw (decomp patch 3ds-0105: drawn from the record), one op with the
++	// values the calls below would send, when every matrix is loaded by index (pipeline 0) and no
++	// normal is bump-mapped (NBT). The game-side state the calls set is set as they would.
+ 	int sms3dsNative = 0;
+-	if (SMS3DS_J3DNative && (mFlags >> 2 & 3) == 0 && !mHasNBT && mMtxGroupNum <= 8) {
++	if ((SMS3DS_J3DNative ||
++	     (mSms3dsRec && SMS3DS_ModelShapeFits(mSms3dsRec, OSCachedToPhysical(j3dSys.getVtxPos()),
++	                                          OSCachedToPhysical(j3dSys.getVtxNrm()), OSCachedToPhysical(j3dSys.getVtxCol())))) &&
++	    (mFlags >> 2 & 3) == 0 && !mHasNBT && mMtxGroupNum <= 8) {
+ 		SMS3DSJ3DShapeOp op;
+ 		bool ok = true;
+ 		op.shape   = (uint32_t)(uintptr_t)this;
+@@ -257,6 +264,7 @@
+ 		op.nrmMtx  = (uint32_t)(uintptr_t)mNormMatrices[*mCurrentViewNo];
+ 		op.matA    = CP_MTX_REG_A(GX_PNMTX0, mCurrentTexMtx[0], mCurrentTexMtx[1], mCurrentTexMtx[2], mCurrentTexMtx[3]);
+ 		op.matB    = CP_MTX_REG_B(mCurrentTexMtx[4], mCurrentTexMtx[5], mCurrentTexMtx[6], mCurrentTexMtx[7]);
++		op.rec     = (uint32_t)(uintptr_t)mSms3dsRec;
+ 		op.ngroups = mMtxGroupNum;
+ 		for (u16 i = 0; ok && i < mMtxGroupNum; ++i) {
+ 			SMS3DSJ3DShapeOp::Group& gr = op.group[i];
+--- a/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
++++ b/libs/JSystem/src/J3D/J3DGraphLoader/J3DModelLoader.cpp
+@@ -15,6 +15,25 @@
+ // flags it was loaded with, offered to the model pack (gx3ds_modelpak.cpp): its baked materials go
+ // to the renderer before the model draws. Never changes what loads.
+ extern "C" void SMS3DS_ModelLoad(const void* data, unsigned flags);
++#include "sms3ds_j3d.h"  // SMS3DS_ModelShape (decomp patch 3ds-0105)
++#include <dolphin/os.h>
++// 3DS port (decomp patch 3ds-0105): each shape of the model data just made is given its models.pak
++// record, with the arrays its vertices come from while they are the model's own.
++static J3DModelData* sms3dsAttach(J3DModelData* md)
++{
++	if (!md)
++		return md;
++	const J3DVertexData& vd = md->getVertexData();
++	const uint32_t pos = OSCachedToPhysical(vd.getVtxPosArray());
++	const uint32_t nrm = OSCachedToPhysical(vd.getVtxNormArray());
++	const uint32_t col = OSCachedToPhysical(vd.getVtxColorArray(0));
++	for (u16 i = 0; i < md->getShapeNum(); i++) {
++		J3DShape* s = md->getShapeNodePointer(i);
++		if (s)
++			s->mSms3dsRec = SMS3DS_ModelShape(md, s->getIndex(), pos, nrm, col);
++	}
++	return md;
++}
+ #endif
+ 
+ J3DModelData* J3DModelLoaderDataBase::load(const void* i_data, u32 i_flags)
+@@ -39,7 +58,11 @@
+ 
+ 	if (magic == 'J3D2' && fileHeader->mType == 'bmd3') {
+ 		J3DModelLoader_v26 loader;
++#if defined(__3DS__)
++		return sms3dsAttach(loader.load(i_data, i_flags));
++#else
+ 		return loader.load(i_data, i_flags);
++#endif
+ 	}
+ 
+ 	return nullptr;
+--- a/src/System/Application.cpp
++++ b/src/System/Application.cpp
+@@ -54,6 +54,7 @@
+ // the Nintendo logo; stage -1 in the normal build. Defined in source_game/main.cpp.
+ extern "C" int SMS3DS_DemoStage, SMS3DS_DemoScenario;
+ extern "C" void SMS3DS_StageClear(int stage, int scenario);  // main.cpp (#222)
++extern "C" void SMS3DS_StageHeap(const void* start, const void* end);  // gx3ds_modelpak.cpp (3ds-0105)
+ #endif
+ #include <System/MarNameRefGen.hpp>
+ #include <System/StageUtil.hpp>
+@@ -846,6 +847,9 @@
+ 
+ 		default:
+ 			mHeap->freeAll();
++			// 3DS port (3ds-0105): what the freed heap held, so the model pack lets go of the
++			// records of the models that were in it (at the stage clear, below).
++			SMS3DS_StageHeap(mHeap->getStartAddr(), mHeap->getEndAddr());
+ 			// 3DS port (#222): the renderer's caches of the stage left behind emptied now, before
+ 			// the next stage loads (main.cpp, SMS3DS_StageClear).
+ 			SMS3DS_StageClear(mNextArea.getStage(), mNextArea.getScenario());
