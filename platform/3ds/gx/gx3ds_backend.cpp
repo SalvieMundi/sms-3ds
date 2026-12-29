@@ -4782,13 +4782,28 @@ static const size_t kTevCacheMax = 1024;
 // colours that follow), konst selection and order, and the structural PICA bits -- no colour
 // registers, no konst colours (rs.kreg), no scissor. Distinct values count true combiner programs.
 static uint64_t tevStructKey() {
-	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 32 * sizeof rs.bp[0]);
-	h = hashBytes(&rs.bp[BP_TEV_KSEL], 8 * sizeof rs.bp[0], h);
-	h = hashBytes(&rs.bp[BP_TREF], 8 * sizeof rs.bp[0], h);
-	const uint32_t sm[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
+	// Only the stages in use (see tevCacheKey): the higher stage-env/order registers hold stale
+	// prior-draw values the renderer never reads, so hashing them would key by draw history.
+	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
+	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 2 * nStages * sizeof rs.bp[0]);
+	// Same trim as tevCacheKey: hash only the ksel/order registers for the stages in use, and when
+	// nStages is odd mask the unused odd stage's half of the last register (stale prior-draw value).
+	const uint32_t nHalf = (nStages + 1) / 2;
+	auto trim = [&](uint32_t base, uint32_t usedHalfMask) {
+		uint32_t w[8];
+		for (uint32_t i = 0; i < nHalf; i++) w[i] = rs.bp[base + i];
+		if (nStages & 1) w[nHalf - 1] &= usedHalfMask;
+		return hashBytes(w, nHalf * sizeof w[0], h);
+	};
+	if (nStages > 1) h = trim(BP_TEV_KSEL, 0x3FFFu);
+	h = trim(BP_TREF, 0xFFFu);
+	// Mirror tevCacheKey's combiner-relevant set: CMODE0 masked to GDSetBlendMode's written bits
+	// (0x1FE3) for isGroundGlintSetup, PE_CONTROL to its pixel-format bits; ZMODE/CMODE1/stencil are
+	// per-draw pipeline state (rebuilt on read), no longer keyed.
+	const uint32_t sm[] = {rs.bp[BP_GENMODE], rs.bp[BP_CMODE0] & 0x1FE3u, rs.bp[BP_PE_CONTROL] & 7u,
 	                       rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1],
 	                       rs.xfReg[XFR_ALPHA0CTRL], rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0],
-	                       rs.xfReg[XFR_MAT0 + 1], r_fmt, rs.bp[BP_3DS_STENCIL]};
+	                       rs.xfReg[XFR_MAT0 + 1], r_fmt};
 	return hashBytes(sm, sizeof sm, h);
 }
 
@@ -4804,13 +4819,24 @@ static void matDumpMiss(uint64_t full, const bool pwhite[kMaxPairs], int nPairs,
 	if (newFull && !newNoScissor) s_mdScissorOnly++;  // same combiner+colours, only the scissor differs
 	if (newStruct && s_mdRawDumped < 400) {  // ground truth for matprep (P1): one line per combiner program
 		s_mdRawDumped++;
+		// The FULL set of words tevStructKey() hashes, so matprep can reconstruct and compare every
+		// field (not just stage 0) and read the canonical render-state constants (PE_CONTROL EFB bits,
+		// stencil) that are render state, not material. env[0..31] are BP 0xC0-0xDF (colour/alpha envs),
+		// ksel[0..7] BP 0xF6-0xFD, tref[0..7] BP 0x28-0x2F, then the structural PICA/XF words.
+		char env[32 * 7 + 1], ksel[8 * 9 + 1], tref[8 * 9 + 1];
+		int p = 0;
+		for (int i = 0; i < 32; i++) p += snprintf(env + p, sizeof env - p, "%06x ", rs.bp[BP_TEV_COLOR_ENV + i] & 0xFFFFFF);
+		p = 0;
+		for (int i = 0; i < 8; i++) p += snprintf(ksel + p, sizeof ksel - p, "%08x ", rs.bp[BP_TEV_KSEL + i]);
+		p = 0;
+		for (int i = 0; i < 8; i++) p += snprintf(tref + p, sizeof tref - p, "%08x ", rs.bp[BP_TREF + i]);
 		fprintf(stderr,
-		        "[matdump] struct %016llx full %016llx nostiss %016llx | stages %u pairs %d units %d xlat %d | "
-		        "env0 %06x/%06x ksel0 %08x tref0 %08x scis %08x/%08x gen %08x alpha %06x\n",
-		        (unsigned long long)structKey, (unsigned long long)full, (unsigned long long)noScissor, tev.numStages,
-		        nPairs, tev.nUnits, translated ? 1 : 0, tev.colorEnv[0], tev.alphaEnv[0],
-		        rs.bp[BP_TEV_KSEL], rs.bp[BP_TREF], rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], rs.bp[BP_GENMODE],
-		        rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF);
+		        "[matdump] struct %016llx stages %u | env %s| ksel %s| tref %s| gen %08x zmode %08x cmode %08x/%08x "
+		        "pectrl %08x alpha %06x xf %08x/%08x/%08x/%08x/%08x/%08x rfmt %08x stencil %08x\n",
+		        (unsigned long long)structKey, tev.numStages, env, ksel, tref, rs.bp[BP_GENMODE], rs.bp[BP_ZMODE],
+		        rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL], rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF,
+		        rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
+		        rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt, rs.bp[BP_3DS_STENCIL]);
 	}
 	(void)st;
 }

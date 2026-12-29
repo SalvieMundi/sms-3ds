@@ -1524,22 +1524,53 @@ static uint64_t tevCacheKey(const bool pwhite[kMaxPairs], int nPairs, bool debug
 	// registers the draw's PICA state is worked out from (currentPicaState, alphaTest), raw, so a hit
 	// takes the entry's state without working it out. (The key once hashed that state bytewise with a
 	// 64-bit FNV step per word, about 115 dependent 64-bit multiplies: ~1 ms a frame on a console.)
-	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 40 * sizeof rs.bp[0]);
-	h = hashBytes(&rs.bp[BP_TEV_KSEL], 8 * sizeof rs.bp[0], h);
-	h = hashBytes(&rs.bp[BP_TREF], 8 * sizeof rs.bp[0], h);
+	// Only the stages in use are hashed: a material writes the stage-env (0xC0+2s) and order (0x28)
+	// registers for its numStages stages, leaving the higher ones at whatever the previous draw left;
+	// the renderer reads only numStages, so hashing the stale tail would key the same material
+	// differently by draw history (and defeats an offline bake, whose keys must be reproducible).
+	const uint32_t nStages = ((rs.bp[BP_GENMODE] >> 10) & 15) + 1;
+	uint64_t h = hashBytes(&rs.bp[BP_TEV_COLOR_ENV], 2 * nStages * sizeof rs.bp[0]);
+	h = hashBytes(&rs.bp[BP_TEV_REG], 8 * sizeof rs.bp[0], h);  // the TEV colour registers C0-C2 (and PREV)
+	// Each ksel/order register packs two stages (an even one in the low half, the odd one in the high
+	// half). The ksel registers (konst selections + swap tables) are written by every TEV-block variant
+	// except the single-stage one (J3DTevBlock1), which writes none and leaves them at the previous
+	// draw's values; the registers beyond the stages in use are also unreliable (the block variant is
+	// sized by max(stageNum, texGenNum), so the high registers hold per-stage or repeated sels or stale
+	// values depending on the variant). The renderer reads ksel/order only for the stages in use, so
+	// hash just those registers (ceil(nStages/2), none of ksel for a single stage) AND, when nStages is
+	// odd, drop the unused odd stage's half of the last register -- it is stale and would key the
+	// material by draw history. tevKeyTrim copies the used registers with that half masked off.
+	const uint32_t nHalf = (nStages + 1) / 2;
+	auto tevKeyTrim = [&](uint32_t base, uint32_t usedHalfMask) {
+		uint32_t w[8];
+		for (uint32_t i = 0; i < nHalf; i++) w[i] = rs.bp[base + i];
+		if (nStages & 1) w[nHalf - 1] &= usedHalfMask;  // keep only the even (used) stage's half
+		return hashBytes(w, nHalf * sizeof w[0], h);
+	};
+	if (nStages > 1) h = tevKeyTrim(BP_TEV_KSEL, 0x3FFFu);  // swap(0-3) + the used stage's konst sels (4-13)
+	h = tevKeyTrim(BP_TREF, 0xFFFu);                        // the used stage's 12-bit order half
 	h = hashBytes(rs.kreg, sizeof rs.kreg, h);
 	uint32_t white = 0;
 	for (int p = 0; p < nPairs; p++) white |= uint32_t(pwhite[p]) << p;
 	const float rows = efbRowScale();
 	uint32_t rowBits;
 	memcpy(&rowBits, &rows, 4);
-	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_ZMODE], rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], rs.bp[BP_PE_CONTROL],
+	// Only the registers that choose the combiner program are keyed. The PICA pipeline state the entry
+	// used to carry (ZMODE depth, CMODE1 dst-alpha, PE_CONTROL z-compare-location, the 3DS stencil) is
+	// now rebuilt per-draw from rs.bp when the cache is read (currentPicaState), so it must NOT be keyed
+	// -- the combiner translation never reads it. CMODE0 is kept masked to the bits GDSetBlendMode
+	// actually writes (0x1FE3: blend enable/factors/logic/subtract): isGroundGlintSetup selects its
+	// combiner by the blend equation/factors, so those must stay, but CMODE0's colour/alpha-update and
+	// dither bits (2,3,4) are left over from the previous draw (the blend write masks them off), which
+	// keyed the same material by draw history and broke an offline bake -- masking them out makes the
+	// key reproducible. PE_CONTROL is kept as its pixel-format bits (0-2 -> whether EFB alpha exists,
+	// which readTev reads); its z-compare-location bit is pipeline state, rebuilt per-draw.
+	const uint32_t m[] = {rs.bp[BP_GENMODE], rs.bp[BP_CMODE0] & 0x1FE3u, rs.bp[BP_PE_CONTROL] & 7u,
 	                      withScissor ? rs.bp[BP_SCISSOR_TL] : 0, withScissor ? rs.bp[BP_SCISSOR_BR] : 0,
 	                      rs.bp[BP_ALPHACOMPARE] & 0xFFFFFF, rowBits,
 	                      rs.xfReg[XFR_COLOR0CTRL], rs.xfReg[XFR_COLOR0CTRL + 1], rs.xfReg[XFR_ALPHA0CTRL],
 	                      rs.xfReg[XFR_ALPHA0CTRL + 1], rs.xfReg[XFR_MAT0], rs.xfReg[XFR_MAT0 + 1], r_fmt,
-	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24,
-	                      rs.bp[BP_3DS_STENCIL]};
+	                      white | uint32_t(nPairs) << 16 | uint32_t(debug) << 24};
 	h = hashBytes(m, sizeof m, h);
 	if (nPairs - __builtin_popcount(white) > PICA_MAX_TEX)  // one may be read as its average: per texture
 		h = hashBytes(ptex, size_t(nPairs) * sizeof ptex[0], h);
