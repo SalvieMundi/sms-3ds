@@ -91,4 +91,11 @@ const char* run(const char* iso, const char* outDir, VertprepStats* st, Vertprep
 // the file is not a model with geometry. `buf` is the file as on the disc. (models.pak bakes for these.)
 void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts);
 
+// Every packet of every shape of a J3D model file (`buf` as on the disc), decoded as the game's
+// display-list cache decodes it (the runs and list key verts.pak holds for that list). Calls
+// fn(arg, shape, packet, list) in shape then packet order; list is null for a packet that does not decode.
+// Returns the shape count (0: not a model with geometry). (models.pak's per-shape vertex records.)
+typedef void (*ShapePacketFn)(void* arg, uint32_t shape, uint32_t packet, const List* list);
+uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg);
+
 }  // namespace vertprep

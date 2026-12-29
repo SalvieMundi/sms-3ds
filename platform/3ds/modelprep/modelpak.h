@@ -1,14 +1,21 @@
-// models.pak: per J3D model file, what the renderer would otherwise work out at run time. Version 1
-// holds each model's baked TEV combiners (docs: memory model-pack-design, phase M1). The game finds a
-// model's record when J3D loads it (decomp patch 3ds-0104, gx3ds_modelpak.cpp) by modelKey (the
-// model's sections but TEX1, in host order, as the loader receives them), and hands its combiners to
-// the render thread. A combiner is used only for a draw whose full TEV cache key it was made for, so a baked
-// entry is exact by construction; anything else is translated as before.
+// models.pak: per J3D model file, what the renderer would otherwise work out at run time (memory
+// model-pack-design, direct-model-draw-plan). The game finds a model's record when J3D loads it (decomp
+// patch 3ds-0104, gx3ds_modelpak.cpp) by modelKey (the model's sections but TEX1, in host order, as the
+// loader receives them) and reads it, whole, into GPU-readable memory, where it is used in place.
+//
+// A record holds:
+//  - its shapes' vertices as the renderer's arena stores them (gx3ds_runprep.inc: duplicates merged,
+//    triangles reordered where the shape's material allows, boxes per chunk of indices for culling), in
+//    pages of one vertex size each with their 16-bit indices, so a shape draws from the record without
+//    decoding its display lists or checking them;
+//  - its baked TEV combiners (version 1's entries): a combiner is used only for a draw whose full TEV
+//    cache key it was made for, so it is exact by construction.
 //
 // Layout (little-endian, as both the console and the PC tool read and write it):
 //   Header
 //   Index[models]            sorted by (key, size)
-//   records: per model, Entry[count], each EntryHead + stage bytes + TevSetup bytes (8-aligned)
+//   records, 16-aligned: Record, then its tables (CPU part), then its pages' vertices and indices (GPU
+//   part, 16-aligned). Offsets in a record count from the record's start.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -16,7 +23,7 @@
 namespace modelpak {
 
 inline const char* kMagic = "MDLP";
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 inline const char* kFileName = "models.pak";
 
 struct Header {
@@ -28,17 +35,83 @@ struct Header {
 	uint32_t stageBytes;   // sizeof(PicaTevStage) * PICA_MAX_STAGES
 	uint32_t tevBytes;     // sizeof(TevSetup)
 	uint32_t entryBytes;   // one Entry, padded to 8
+	uint32_t chunk;        // indices per culling box (the renderer's kChunk): the game refuses another
+	uint32_t flags;        // kMerged | kReordered | kSpatial: how the runs were stored (the game's settings must match)
+	uint32_t pad[2];
 };
-static_assert(sizeof(Header) == 32, "models.pak header");
+static_assert(sizeof(Header) == 48, "models.pak header");
+enum : uint32_t { kMerged = 1, kReordered = 2, kSpatial = 4 };
 
 struct Index {
 	uint64_t key;    // modelKey of the model file
 	uint32_t size;   // the bytes it hashed (a second check on the key)
-	uint32_t off;    // its Entry array
-	uint32_t count;  // entries
+	uint32_t off;    // its Record
+	uint32_t bytes;  // the record's size
 	uint32_t pad;
 };
 static_assert(sizeof(Index) == 24, "models.pak index");
+
+// The start of a model's record.
+struct Record {
+	uint32_t bytes;           // the whole record
+	uint16_t nshapes, pad0;   // SHP1's shapes, in its order (J3DShape::getIndex)
+	uint32_t ngroups, nruns, npages, ncombiners;
+	uint32_t shapesOff, groupsOff, runsOff, pagesOff, boxesOff, combinersOff;
+	uint32_t gpuOff, gpuBytes;  // the pages' vertices and indices
+	uint32_t pad1[2];
+};
+static_assert(sizeof(Record) == 64, "models.pak record");
+
+// A shape: its packets (matrix groups) in SHP1's order.
+struct Shape {
+	uint32_t firstGroup;
+	uint16_t ngroups;
+	uint16_t material;  // its material (INF1: the last one its joint was given), 0xFFFF: none
+	uint8_t ok;         // every packet decoded (else the game draws the shape the old way)
+	uint8_t reorder;    // its material lets its triangles be reordered (runOrderWhy)
+	uint16_t pad;
+};
+static_assert(sizeof(Shape) == 12, "models.pak shape");
+
+// A packet: the runs its display list decodes to, in order.
+struct Group {
+	uint64_t listKey;  // the key the display-list cache gives that list (gx::hashDLKey; verts.pak's)
+	uint32_t firstRun;
+	uint16_t nruns, pad;
+	uint32_t verts;    // vertices its runs decode to (before merging)
+	uint32_t pad1;
+};
+static_assert(sizeof(Group) == 24, "models.pak group");
+
+// A page: vertices of one size, at most 65535, with the 16-bit indices of its runs (relative to its
+// first vertex) and a box per `chunk` of those indices.
+struct Page {
+	uint32_t vtxOff, nverts, stride;
+	uint32_t idxOff, nidx;
+	uint32_t boxesOff, nchunks;
+	uint32_t pad;
+};
+static_assert(sizeof(Page) == 32, "models.pak page");
+
+// A run as the arena keeps it (gx3ds_backend.cpp arenaUpload's run information).
+struct Run {
+	uint8_t cls;      // 0 triangles, 1 lines, 2 points
+	uint8_t flags;    // bit 0: triangles reordered; bit 1: box valid
+	uint8_t pn;       // with per-vertex matrices: the highest position matrix index
+	uint8_t page8;    // (unused)
+	uint8_t tex[8];   // with per-vertex matrices: each coordinate's texture matrix index, 0xFF where it varies
+	uint32_t page;
+	uint32_t fmt, stride;
+	uint32_t nverts;  // as decoded
+	uint32_t nstored; // after merging
+	uint32_t nidx;    // indices
+	uint32_t nstore;  // with padding (whole triangles, even)
+	uint32_t base;    // its first vertex in the page
+	uint32_t at;      // its first index in the page's indices
+	float rb[6];      // the box of its stored vertices (the arena's)
+	float box[6];     // the decoded run's box, for culling it whole (valid with flags bit 1)
+};
+static_assert(sizeof(Run) == 96, "models.pak run");
 
 // The fixed part of an entry; the combiner stages and the translated TevSetup follow it.
 struct EntryHead {

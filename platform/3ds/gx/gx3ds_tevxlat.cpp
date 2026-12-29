@@ -154,6 +154,16 @@ extern "C" int gxbake_apply_dl(const uint8_t* p, uint32_t n) {
 }
 extern "C" uint32_t gxbake_kreg(uint32_t i) { return gx::rs.kreg[i & 7]; }
 extern "C" uint32_t gxbake_xfreg(uint32_t i) { return gx::rs.xfReg[i % gx::XF_REG_COUNT]; }
+// The depth and blend modes the applied material left (BP ZMODE, CMODE0): whether its shapes' triangles
+// may be reordered (runOrderWhy), as the arena decides when it stores them after that material's list.
+extern "C" void gxbake_pe(uint32_t* zmode, uint32_t* cmode0) {
+	*zmode = gx::rs.bp[gx::BP_ZMODE];
+	*cmode0 = gx::rs.bp[gx::BP_CMODE0];
+}
+// Where a packed format's per-vertex matrix indices sit (gx::vtxFmtLayout), or ~0 when it has none.
+extern "C" uint32_t gxbake_mtx_offset(uint32_t fmt) {
+	return (fmt & gx::VF_MTX) ? gx::vtxFmtLayout(fmt).mtx : ~0u;
+}
 
 // ---- models.pak bake (modelprep.cpp) ------------------------------------------------------------
 // The same steps the back end takes for a TEV cache miss on a J3D draw with all its textures bound

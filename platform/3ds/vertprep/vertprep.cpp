@@ -578,6 +578,43 @@ void shapeFormats(const uint8_t* buf, size_t n, std::vector<uint32_t>& fmts) {
 	std::sort(fmts.begin(), fmts.end());
 }
 
+uint32_t decodeShapes(const uint8_t* buf, size_t n, ShapePacketFn fn, void* arg) {
+	const uint8_t *vtx = nullptr, *shp = nullptr;
+	j3dVtxShp(buf, n, vtx, shp);
+	if (!vtx || !shp) return 0;
+	Arrays A;
+	readVtx1(vtx, A);
+	if (!A.present[9]) return 0;
+	const uint16_t numShapes = be16(shp + 0x08);
+	const uint8_t* sEnt = shp + be32(shp + 0x0C);
+	const uint8_t* sDesc = shp + be32(shp + 0x18);
+	const uint8_t* sDl = shp + be32(shp + 0x20);
+	const uint8_t* sPkt = shp + be32(shp + 0x28);
+	for (uint16_t s = 0; s < numShapes; s++) {
+		const uint8_t* e = sEnt + size_t(s) * 0x28;
+		const uint32_t npkt = be16(e + 2), descOff = be16(e + 4), firstPkt = be16(e + 8);
+		gx::VtxDecState st = A.base;
+		buildVcd(sDesc + descOff, st);
+		for (uint32_t p = 0; p < npkt; p++) {
+			const uint8_t* pk = sPkt + size_t(firstPkt + p) * 8;
+			const uint32_t dlLen = be32(pk), dlOff = be32(pk + 4);
+			List L;
+			bool ok = false;
+#ifdef __3DS__
+			ok = dlLen && decodeList(st, sDl + dlOff, dlLen, L, A.swapW, false);
+#else
+			try {
+				ok = dlLen && decodeList(st, sDl + dlOff, dlLen, L, A.swapW, false);
+			} catch (const std::exception&) {
+				ok = false;
+			}
+#endif
+			fn(arg, s, p, ok ? &L : nullptr);
+		}
+	}
+	return numShapes;
+}
+
 // Makes verts.pak in `outDir`, streaming each list's blob as it is decoded. Returns nullptr on success,
 // else a short error string (and leaves no pack). generate() and run() are thin wrappers; `log` (PC
 // tools) receives verbose per-shape notes, `st`/`progress` (console first-run) the tallies and the

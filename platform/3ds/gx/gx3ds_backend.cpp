@@ -9270,19 +9270,6 @@ extern "C" void GX3DS_SetReorder(int on) { s_reorder = on != 0; }
 // triangle_order = tipsify, to compare).
 static bool s_spatialOrder = true;
 extern "C" void GX3DS_SetSpatialOrder(int on) { s_spatialOrder = on != 0; }
-// The current GX state draws a run's triangles the same in any order: depth test and update on with
-// an ordering compare (less or greater, with or without equal), and no blending, logic op or
-// subtraction. (Exactly equal depths still go to the later triangle: coplanar overlaps in one run.)
-static int orderWhy() {  // 0: free, else the first reason it is not (s_reordWhy)
-	const uint32_t z = g.bp[BP_ZMODE], c = g.bp[BP_CMODE0];
-	const uint32_t fn = (z >> 1) & 7;  // never, less, equal, lequal, greater, nequal, gequal, always
-	if ((c & 3) || (c & (1u << 11))) return 1;
-	if (!(z & 1)) return 2;
-	if (!(z & 0x10)) return 3;
-	if (!(fn == 1 || fn == 3 || fn == 4 || fn == 6)) return 4;
-	return 0;
-}
-static bool orderFree() { return orderWhy() == 0; }
 
 // Scratch vectors of the run reordering and reuse counts below, sized by the largest run seen: given
 // back at each stage clear (#228). Sand Bird's lists left them at several MB for the rest of the
@@ -9312,176 +9299,10 @@ static size_t scratchRelease() {
 	return bytes;
 }
 
-// Distinct vertices by content: canon[v] is the first vertex with v's bytes. Returns their count.
-static uint32_t distinctVertices(const uint8_t* verts, uint32_t n, uint32_t stride, std::vector<uint32_t>& canon) {
-	SCRATCH(table, std::vector<uint32_t>);
-	canon.resize(n);
-	uint32_t size = 16;
-	while (size < n * 2) size <<= 1;
-	table.assign(size, ~0u);
-	uint32_t distinct = 0;
-	for (uint32_t v = 0; v < n; v++) {
-		const uint8_t* p = verts + size_t(v) * stride;
-		uint32_t h = 2166136261u;
-		for (uint32_t b = 0; b < stride; b++) h = (h ^ p[b]) * 16777619u;
-		for (uint32_t at = h & (size - 1);; at = (at + 1) & (size - 1)) {
-			if (table[at] == ~0u) {
-				table[at] = v;
-				canon[v] = v;
-				distinct++;
-				break;
-			}
-			if (memcmp(verts + size_t(table[at]) * stride, p, stride) == 0) {
-				canon[v] = table[at];
-				break;
-			}
-		}
-	}
-	return distinct;
-}
-
-// Tipsify (Sander, Nehab and Barczak 2007): the triangles reordered for a FIFO vertex cache of k
-// entries, each keeping its winding. For the [perf] estimate only (runReuse): reordering changes
-// the drawing order, which blended triangles show.
-static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out);
-// Tipsify over a run whose vertices are first numbered in its triangles' spatial order (Morton order of
-// their centres in the run's box). Tipsify goes from a triangle to its neighbours; where it runs out of
-// them it starts again from the lowest-numbered vertex still in use, anywhere in the run as stored,
-// so the chunks off-screen culling tests (chunkCull) spread over the run: renumbered, that vertex is
-// the next one in space. Azahar, per frame, against tipsify alone: Delfino Plaza 94.8K indices left out
-// (70.4K) and 62.7K vertices shaded by a 16-entry cache after culling (74.1K); Bianco Hills 27.0K
-// (25.0K) and 86.7K (87.6K). Cutting the spatial order into groups tipsified apiece culled as well but
-// shaded up to 26% more in Bianco Hills (the cache starting over at each group).
-static void spatialTipsify(const uint32_t* idx, uint32_t nidx, const uint8_t* pos, uint32_t stride,
-                         std::vector<uint32_t>& out) {
-	SCRATCH(key, std::vector<std::pair<uint32_t, uint32_t>>);
-	SCRATCH(gidx, std::vector<uint32_t>);
-	SCRATCH(back, std::vector<uint32_t>);
-	SCRATCH(sub, std::vector<uint32_t>);
-	const uint32_t nt = nidx / 3;
-	float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-	auto P = [&](uint32_t v, int k) {
-		float q;
-		memcpy(&q, pos + size_t(v) * stride + 4 * k, 4);
-		return q;
-	};
-	for (uint32_t i = 0; i < nt * 3; i++)
-		for (int k = 0; k < 3; k++) {
-			const float q = P(idx[i], k);
-			if (q < lo[k]) lo[k] = q;
-			if (q > hi[k]) hi[k] = q;
-		}
-	for (int k = 0; k < 3; k++)
-		if (!(lo[k] >= -FLT_MAX && hi[k] <= FLT_MAX)) {  // not finite: the order as it is
-			out.assign(idx, idx + nt * 3);
-			return;
-		}
-	auto spread = [](uint32_t x) {  // 10 bits to every third of 30
-		x &= 1023;
-		x = (x | (x << 16)) & 0x030000FF;
-		x = (x | (x << 8)) & 0x0300F00F;
-		x = (x | (x << 4)) & 0x030C30C3;
-		x = (x | (x << 2)) & 0x09249249;
-		return x;
-	};
-	key.resize(nt);
-	for (uint32_t t = 0; t < nt; t++) {
-		uint32_t m = 0;
-		for (int k = 0; k < 3; k++) {
-			const float c = (P(idx[3 * t], k) + P(idx[3 * t + 1], k) + P(idx[3 * t + 2], k)) / 3.f;
-			const float span = hi[k] - lo[k];
-			const uint32_t q = span > 0 ? uint32_t(std::min(1023.f, (c - lo[k]) / span * 1023.f)) : 0;
-			m |= spread(q) << k;
-		}
-		key[t] = {m, t};
-	}
-	std::stable_sort(key.begin(), key.end());
-	out.clear();
-	{
-		gidx.clear();
-		back.clear();
-		SCRATCH(num, std::vector<uint32_t>);
-		uint32_t nv = 0;
-		for (uint32_t i = 0; i < nt * 3; i++) nv = std::max(nv, idx[i] + 1);
-		num.assign(nv, ~0u);
-		for (uint32_t i = 0; i < nt; i++)
-			for (int j = 0; j < 3; j++) {
-				const uint32_t v = idx[3 * key[i].second + j];
-				if (num[v] == ~0u) {
-					num[v] = uint32_t(back.size());
-					back.push_back(v);
-				}
-				gidx.push_back(num[v]);
-			}
-		tipsify(gidx.data(), uint32_t(gidx.size()), uint32_t(back.size()), 16, sub);
-		if (sub.size() != gidx.size()) sub = gidx;
-		for (uint32_t l : sub) out.push_back(back[l]);
-	}
-}
-static void tipsify(const uint32_t* idx, uint32_t nidx, uint32_t n, uint32_t k, std::vector<uint32_t>& out) {
-	SCRATCH(start, std::vector<uint32_t>);
-	SCRATCH(adj, std::vector<uint32_t>);
-	SCRATCH(live, std::vector<uint32_t>);
-	SCRATCH(ctime, std::vector<uint32_t>);
-	SCRATCH(dead, std::vector<uint32_t>);
-	SCRATCH(done, std::vector<uint8_t>);
-	const uint32_t nt = nidx / 3;
-	start.assign(n + 1, 0);
-	for (uint32_t i = 0; i < nt * 3; i++) start[idx[i] + 1]++;
-	for (uint32_t v = 0; v < n; v++) start[v + 1] += start[v];
-	live.assign(n, 0);
-	for (uint32_t v = 0; v < n; v++) live[v] = start[v + 1] - start[v];
-	adj.resize(nt * 3);
-	{
-		SCRATCH(fill, std::vector<uint32_t>);
-		fill.assign(start.begin(), start.end() - 1);
-		for (uint32_t t = 0; t < nt; t++)
-			for (int j = 0; j < 3; j++) adj[fill[idx[t * 3 + j]]++] = t;
-	}
-	ctime.assign(n, 0);
-	done.assign(nt, 0);
-	dead.clear();
-	out.clear();
-	uint32_t s = k + 1, cursor = 0;
-	SCRATCH(cand, std::vector<uint32_t>);
-	int64_t f = 0;
-	while (f >= 0 && live[uint32_t(f)] == 0) f = ++cursor < n ? int64_t(cursor) : -1;
-	while (f >= 0) {
-		cand.clear();
-		for (uint32_t a = start[uint32_t(f)]; a < start[uint32_t(f) + 1]; a++) {
-			const uint32_t t = adj[a];
-			if (done[t]) continue;
-			done[t] = 1;
-			for (int j = 0; j < 3; j++) {
-				const uint32_t v = idx[t * 3 + j];
-				out.push_back(v);
-				dead.push_back(v);
-				cand.push_back(v);
-				live[v]--;
-				if (s - ctime[v] > k) ctime[v] = s++;
-			}
-		}
-		int64_t best = -1, bp = -1;
-		for (uint32_t v : cand) {
-			if (!live[v]) continue;
-			int64_t pr = 0;
-			if (int64_t(s - ctime[v]) + 2 * int64_t(live[v]) <= int64_t(k)) pr = s - ctime[v];
-			if (pr > bp) bp = pr, best = v;
-		}
-		if (best < 0) {
-			while (!dead.empty() && best < 0) {
-				const uint32_t d = dead.back();
-				dead.pop_back();
-				if (live[d]) best = d;
-			}
-			while (best < 0 && cursor < n) {
-				if (live[cursor]) best = cursor;
-				else cursor++;
-			}
-		}
-		f = best;
-	}
-}
+#include "gx3ds_runprep.inc"  // runOrderWhy, distinctVertices, tipsify, runPrepStore/Boxes (shared with modelprep)
+// The current GX state lets a run be reordered (runOrderWhy).
+static int orderWhy() { return runOrderWhy(g.bp[BP_ZMODE], g.bp[BP_CMODE0]); }  // 0: free (s_reordWhy)
+static bool orderFree() { return orderWhy() == 0; }
 
 // A run's vertex reuse, worked out when it is stored: its triangles, those that continue the one
 // before as a strip does (a native strip would draw them with one index each), its distinct
@@ -9642,59 +9463,19 @@ bool arenaUpload(const uint8_t* verts, uint32_t n, uint32_t stride, const uint32
 	}
 	const uint32_t vb = pg.used;
 	uint8_t* dst = pg.base + size_t(vb) * stride;
-	uint32_t nstored = n, flags = 0;
-	if (s_mergeDup) {
-		SCRATCH(canon, std::vector<uint32_t>);
-		SCRATCH(slot, std::vector<uint32_t>);
-		SCRATCH(merged, std::vector<uint32_t>);
-		SCRATCH(order, std::vector<uint32_t>);
-		distinctVertices(verts, n, stride, canon);
-		slot.resize(n);
-		nstored = 0;
-		for (uint32_t v = 0; v < n; v++)
-			if (canon[v] == v) {
-				memcpy(dst + size_t(nstored) * stride, verts + size_t(v) * stride, stride);
-				slot[v] = nstored++;
-			}
-		merged.resize(nidx);
-		for (uint32_t i = 0; i < nidx; i++) merged[i] = slot[canon[idx[i]]];
-		const uint32_t ntri = nidx - nidx % 3;
-		const int why = orderWhy();
-		s_reordWhy[why] += nidx;
-		if (s_reorder && ntri >= 6 && why == 0) {
-			if (s_spatialOrder) spatialTipsify(merged.data(), ntri, dst, stride, order);
-			else tipsify(merged.data(), ntri, nstored, 16, order);
-			if (order.size() == ntri) {
-				memcpy(merged.data(), order.data(), size_t(ntri) * 4);
-				flags |= 1;
-			}
-		}
-		for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(merged[i] + vb);
-	} else {
-		for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(idx[i] + vb);
-		memcpy(dst, verts, size_t(n) * stride);
-	}
+	uint32_t nstored = n;
+	SCRATCH(merged, std::vector<uint32_t>);
+	const int why = orderWhy();
+	if (s_mergeDup) s_reordWhy[why] += nidx;
+	const uint32_t flags =
+	    runPrepStore(verts, n, stride, idx, nidx, s_mergeDup, s_reorder && why == 0, s_spatialOrder, dst, nstored, merged);
+	for (uint32_t i = 0; i < nidx; i++) ix[i] = uint16_t(merged[i] + vb);
 	for (uint32_t i = nidx; i < nstore; i++) ix[i] = ix[nidx - 1];
 	pica_flush(ix, nstore * 2);
 	const IdxBlock& blk = s_ablocks[size_t(pg.iblock)];
 	const uint32_t at = uint32_t(ix - blk.base);
 	float rb[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};  // the run's own box
-	for (uint32_t i = 0; i < nstore; i++) {
-		float* b = blk.box + 6 * ((at + i) / kChunk);
-		float q[3];
-		memcpy(q, pg.base + size_t(ix[i]) * stride, 12);  // the position, three floats at the start
-		for (int k = 0; k < 3; k++) {
-			if (!(q[k] >= -FLT_MAX && q[k] <= FLT_MAX)) {  // not finite: the chunk is never left out
-				b[k] = rb[k] = -INFINITY;
-				b[3 + k] = rb[3 + k] = INFINITY;
-				continue;
-			}
-			if (q[k] < b[k]) b[k] = q[k];
-			if (q[k] > b[3 + k]) b[3 + k] = q[k];
-			if (q[k] < rb[k]) rb[k] = q[k];
-			if (q[k] > rb[3 + k]) rb[3 + k] = q[k];
-		}
-	}
+	runPrepBoxes(ix, nstore, at, kChunk, pg.base, stride, blk.box, rb);
 	pica_flush(dst, nstored * stride);
 	pg.used += nstored;
 	const size_t io = s_aidx.size() + kRunInfo;

@@ -3,6 +3,7 @@
 //   modelprep <disc image> <output dir> [--flags F,F,...] [--scissor TL,BR] [--pe N]
 //   --flags    the J3D load flags to bake each material for (hex), default the set the game uses
 //   --keytext  write each bake's key inputs to FILE (to match a game's misses against)
+//   --sizes    write each record's disc file, model key and size to FILE (per-stage memory)
 //   --scissor  the frame's scissor registers (hex), --pe its EFB format: what the TEV key holds of the frame
 // Build: tools/modelprep/build.sh (from the repository's root, after scripts/prepare_pcport.sh and
 // scripts/apply_patches.sh; it compiles the decomp's J3D material code for the PC).
@@ -34,7 +35,7 @@ void hexList(const char* s, std::vector<uint32_t>& out) {
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		fprintf(stderr, "usage: %s <disc image> <output dir> [--flags F,F,...] [--scissor TL,BR] [--pe N] [--keytext FILE]\n", argv[0]);
+		fprintf(stderr, "usage: %s <disc image> <output dir> [--flags F,F,...] [--scissor TL,BR] [--pe N] [--keytext FILE] [--sizes FILE]\n", argv[0]);
 		return 2;
 	}
 	modelprep::Options opt;
@@ -48,6 +49,7 @@ int main(int argc, char** argv) {
 			if (v.size() == 2) opt.scissorTL = v[0], opt.scissorBR = v[1];
 		} else if (!strcmp(argv[i], "--pe")) opt.peControl = uint32_t(strtoul(argv[i + 1], nullptr, 16));
 		else if (!strcmp(argv[i], "--keytext")) opt.keyText = fopen(argv[i + 1], "w");
+		else if (!strcmp(argv[i], "--sizes")) opt.sizes = fopen(argv[i + 1], "w");
 	}
 	modelprep::ModelprepStats st;
 	const char* err = modelprep::run(argv[1], argv[2], opt, &st, nullptr, nullptr);
@@ -60,5 +62,9 @@ int main(int argc, char** argv) {
 	        "%u with more than 3 textures, %u goop-mask folds; %u lists with an unknown command, %u key conflicts\n",
 	        (unsigned long long)st.models, st.distinctModels, st.materials, st.entries, st.bytesWritten >> 10,
 	        st.skippedTextures, st.skippedFold, st.badLists, st.conflicts);
+	fprintf(stderr, "modelprep: %llu shapes (%u drawn the old way), %llu runs in %llu pages, %llu vertices stored\n",
+	        (unsigned long long)st.shapes, st.shapesSkipped, (unsigned long long)st.runs, (unsigned long long)st.pages,
+	        (unsigned long long)st.storedVerts);
+	if (opt.sizes) fclose(opt.sizes);
 	return 0;
 }

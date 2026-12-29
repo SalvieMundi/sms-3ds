@@ -111,10 +111,13 @@ extern "C" void SMS3DS_ModelLoad(const void* data, unsigned flags) {
 	uint32_t keyBytes = 0;
 	const uint64_t key = modelpak::modelKey(p, size, gx::hashBytes, keyBytes);
 	const modelpak::Index* ix = key ? findModel(key, keyBytes) : nullptr;
-	if (!ix || !ix->count) return;
-	const size_t bytes = size_t(ix->count) * s_pak.hd.entryBytes;
+	if (!ix || ix->bytes < sizeof(modelpak::Record)) return;
+	modelpak::Record hd;
+	if (fseek(s_pak.f, long(ix->off), SEEK_SET) != 0 || fread(&hd, sizeof hd, 1, s_pak.f) != 1) return;
+	const size_t bytes = size_t(hd.ncombiners) * s_pak.hd.entryBytes;
+	if (!bytes || hd.combinersOff + bytes > ix->bytes) return;
 	std::vector<uint8_t> rec(bytes);
-	if (fseek(s_pak.f, long(ix->off), SEEK_SET) != 0 || fread(rec.data(), 1, bytes, s_pak.f) != bytes) return;
+	if (fseek(s_pak.f, long(ix->off + hd.combinersOff), SEEK_SET) != 0 || fread(rec.data(), 1, bytes, s_pak.f) != bytes) return;
 	s_found++;
 	std::lock_guard<std::mutex> lk(s_mu);
 	s_pending.insert(s_pending.end(), rec.begin(), rec.end());

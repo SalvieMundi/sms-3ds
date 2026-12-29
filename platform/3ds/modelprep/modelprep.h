@@ -1,6 +1,7 @@
-// modelprep: models.pak from the disc (modelpak.h; memory model-pack-design). Each J3D model's
-// materials, built by J3D's own factory and baked through the renderer's own TEV translation (the
-// shared core, gx3ds_tevcore.inc), keyed per model by the hash of the model's bytes. The PC tool
+// modelprep: models.pak from the disc (modelpak.h; memory model-pack-design). Each J3D model's record:
+// its shapes decoded by the renderer's own vertex decode (gx_vertdec) and stored as its arena stores them
+// (gx3ds_runprep.inc), and its materials, built by J3D's own factory and baked through the renderer's own
+// TEV translation (the shared core, gx3ds_tevcore.inc); keyed per model by the hash of the model's bytes. The PC tool
 // (tools/modelprep) makes it today; the console's first run will run the same code (phase M4).
 #pragma once
 #include <stdint.h>
@@ -18,6 +19,7 @@ struct Options {
 	std::vector<uint32_t> loadFlags;
 	uint32_t scissorTL = 0, scissorBR = 0, peControl = 0;
 	FILE* keyText = nullptr;  // if set: each bake's key inputs, one line each (tevKeyText)
+	FILE* sizes = nullptr;    // if set: one line per record: disc file, model key, record bytes
 };
 
 struct ModelprepStats {
@@ -29,6 +31,10 @@ struct ModelprepStats {
 	uint32_t skippedTextures = 0;  // bakes left out: more than three textures
 	uint32_t skippedFold = 0;      // bakes left out: a goop mask's step the texture decides
 	uint32_t conflicts = 0;        // same key, a different result (the first is kept)
+	uint64_t shapes = 0;           // shapes in the records
+	uint32_t shapesSkipped = 0;    // shapes the game draws the old way (a packet that does not decode, a run too large)
+	uint64_t runs = 0, pages = 0;  // runs stored, pages they fill
+	uint64_t storedVerts = 0;      // vertices stored (after merging)
 	uint32_t bytesWritten = 0;
 };
 typedef void (*ModelprepProgress)(void* arg, uint32_t done, uint32_t total);
