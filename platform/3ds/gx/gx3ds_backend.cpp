@@ -3493,20 +3493,14 @@ static bool isThpSetup(const TevSetup& t) {
 	       t.stagePair[1] != t.stagePair[2] && t.stagePair[0] != t.stagePair[2];
 }
 
-static void translateThp(TevSetup& t, PicaState& st) {
-	// Units 0-2: U, V, Y (the textures of stages 0-2).
-	t.nUnits = 3;
-	for (int u = 0; u < 3; u++) t.unitPair[u] = t.stagePair[u];
-	auto kc = [](uint32_t i, int comp) {  // konst i, comp 0-3: r, g, b, a (0..1)
-		const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
-		return float(comp == 0 ? ra & 0xFF : comp == 1 ? (bg >> 12) & 0xFF : comp == 2 ? bg & 0xFF : (ra >> 12) & 0xFF) /
-		       255.f;
-	};
-	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0
-	const float c0r = sext11(ra & 0x7FF) / 255.f, c0b = sext11(bg & 0x7FF) / 255.f, a0 = sext11((ra >> 12) & 0x7FF) / 255.f;
-	const float off[3] = {2 * c0r, a0, 2 * c0b};
-	const float cu[3] = {2 * kc(0, 0), -kc(0, 3), 2 * kc(0, 2)};
-	const float cv[3] = {2 * kc(1, 0), -kc(1, 3), 2 * kc(1, 2)};
+// The conversion's six stages, units 0-2 U, V, Y, from the setup's C0 (red, blue, alpha; -1024..1023)
+// and konst 0-1 (bytes r, g, b, a): the translated setup's (translateThp) and the native movie's
+// (renderN2D, SMS3DS_N2D_MOVIE).
+static void thpStages(const int c0[3], const uint8_t k0[4], const uint8_t k1[4], PicaState& st) {
+	auto f = [](int x) { return float(x) / 255.f; };
+	const float off[3] = {2 * f(c0[0]), f(c0[2]), 2 * f(c0[1])};
+	const float cu[3] = {2 * f(k0[0]), -f(k0[3]), 2 * f(k0[2])};
+	const float cv[3] = {2 * f(k1[0]), -f(k1[3]), 2 * f(k1[2])};
 	uint8_t duLo[3], duHi[3], evLo[3], evHi[3];
 	auto byte = [](float x) { return clampByte(int(x * 255.f + 0.5f)); };
 	for (int i = 0; i < 3; i++) {
@@ -3541,6 +3535,20 @@ static void translateThp(TevSetup& t, PicaState& st) {
 	st.buf_rgb = uint8_t(1u << 1 | 1u << 3);
 	st.buf_alpha = 0;
 	st.buf_color = rgb(duLo);
+}
+
+static void translateThp(TevSetup& t, PicaState& st) {
+	// Units 0-2: U, V, Y (the textures of stages 0-2).
+	t.nUnits = 3;
+	for (int u = 0; u < 3; u++) t.unitPair[u] = t.stagePair[u];
+	uint8_t k[2][4];  // konst 0-1: r, g, b, a
+	for (int i = 0; i < 2; i++) {
+		const uint32_t ra = rs.kreg[2 * i], bg = rs.kreg[2 * i + 1];
+		k[i][0] = uint8_t(ra), k[i][1] = uint8_t(bg >> 12), k[i][2] = uint8_t(bg), k[i][3] = uint8_t(ra >> 12);
+	}
+	const uint32_t ra = rs.bp[BP_TEV_REG + 2], bg = rs.bp[BP_TEV_REG + 3];  // C0
+	const int c0[3] = {sext11(ra & 0x7FF), sext11(bg & 0x7FF), sext11((ra >> 12) & 0x7FF)};
+	thpStages(c0, k[0], k[1], st);
 }
 
 // A movie on a surface: THP's four conversion stages (as isThpSetup) followed by the material's
@@ -8860,9 +8868,13 @@ static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
 	}
 	if (h.flags & SMS3DS_N2DF_BLACKWHITE) {
 		st.buf_rgb |= uint8_t(1u << (n - 1)), st.buf_alpha |= uint8_t(1u << (n - 1));
-		stage(src(PREV, KONST, 0), src(PREV, KONST, 0), 0, 0, MODULATE, MODULATE, abgr(h.white));
-		stage(src(BUF, KONST, PREV), src(BUF, KONST, PREV), src(C_INV, C_SRC, C_SRC), src(A_INV, A_SRC, A_SRC), MADD, MADD,
-		      abgr(h.black));
+		// LERPA (the wipes' logo, GX's lerp(C0, C1, TEXA)): the colour mapped by the texture's alpha too.
+		enum { C_ALPHA = 2, C_INVALPHA = 3 };
+		const bool la = h.flags & SMS3DS_N2DF_LERPA;
+		stage(src(PREV, KONST, 0), src(PREV, KONST, 0), la ? src(C_ALPHA, C_SRC, C_SRC) : 0, 0, MODULATE, MODULATE,
+		      abgr(h.white));
+		stage(src(BUF, KONST, PREV), src(BUF, KONST, PREV), src(la ? C_INVALPHA : C_INV, C_SRC, C_SRC),
+		      src(A_INV, A_SRC, A_SRC), MADD, MADD, abgr(h.black));
 	}
 	if (h.flags & SMS3DS_N2DF_COLOR) stage(src(PREV, PRIM, 0), src(PREV, PRIM, 0), 0, 0, MODULATE, MODULATE, 0);
 	if ((h.flags & SMS3DS_N2DF_MASK1) && h.ntex > 1) stage(src(PREV, 0, 0), src(PREV, TEX0 + 1, 0), 0, 0, REPLACE, MODULATE, 0);
@@ -8876,7 +8888,10 @@ static void renderN2D(const uint8_t* body) {
 	SMS3DSN2DHead h;
 	memcpy(&h, body, sizeof h);
 	const uint8_t* vb = body + sizeof h;
-	if (h.kind != SMS3DS_N2D_PICTURE || !h.nquads || h.ntex > PICA_MAX_TEX) return;
+	const bool movie = h.kind == SMS3DS_N2D_MOVIE, pass = h.kind == SMS3DS_N2D_FILLPASS;
+	if ((h.kind != SMS3DS_N2D_PICTURE && !movie && !pass) || !h.nquads || h.ntex > PICA_MAX_TEX || (movie && h.ntex != 3) ||
+	    (pass && h.ntex))
+		return;
 	directRestore();  // (the colour and alpha updates and the EFB format read below are the pass's)
 	PicaState st;
 	memset(&st, 0, sizeof st);
@@ -8886,10 +8901,17 @@ static void renderN2D(const uint8_t* body) {
 		if (bottom > PICA_EFB_HEIGHT + 2.f) rows = bottom / float(PICA_EFB_HEIGHT);
 	}
 	picaScissor(st, h.scTL, h.scBR, rows);
-	const uint32_t dst = (h.flags & SMS3DS_N2DF_ADD) ? 1u : 5u;  // ONE or INVSRCALPHA
-	picaBlend(st, (rs.bp[BP_CMODE0] & 0x18) | 1 | 4u << 8 | dst << 5 /* BLEND, SRCALPHA, dst */, rs.bp[BP_CMODE1],
-	          (rs.bp[BP_PE_CONTROL] & 7) == 1);
-	st.alpha_test = 1, st.alpha_func = 6 /* GPU_GREATER */, st.alpha_ref = 0;
+	if (pass) {  // the depth test, blending and stencil GX holds (its alpha is 1: the alpha compare passes it)
+		currentPicaState(st);
+		st.cull = 0;  // (it faces the screen)
+	} else if (movie) {  // THPGXYuv2RgbSetup's: unblended, the colour alone written, no alpha compare (its alpha is 0)
+		picaBlend(st, 0x08, rs.bp[BP_CMODE1], (rs.bp[BP_PE_CONTROL] & 7) == 1);
+	} else {
+		const uint32_t dst = (h.flags & SMS3DS_N2DF_ADD) ? 1u : 5u;  // ONE or INVSRCALPHA
+		picaBlend(st, (rs.bp[BP_CMODE0] & 0x18) | 1 | 4u << 8 | dst << 5 /* BLEND, SRCALPHA, dst */, rs.bp[BP_CMODE1],
+		          (rs.bp[BP_PE_CONTROL] & 7) == 1);
+		st.alpha_test = 1, st.alpha_func = 6 /* GPU_GREATER */, st.alpha_ref = 0;
+	}
 	static const uint8_t kWrap[4] = {0, 2, 3, 2};  // clamp, repeat, mirror -> GPU_TEXTURE_WRAP_PARAM
 	PicaTex* tex[PICA_MAX_TEX] = {};
 	const EfbCopy* cp[PICA_MAX_TEX] = {};
@@ -8908,11 +8930,20 @@ static void renderN2D(const uint8_t* body) {
 		st.wrap_t[u] = kWrap[(t.mode0 >> 2) & 3];
 		const uint32_t minf = (t.mode0 >> 5) & 7;  // (as drawTriangles reads GX's filters)
 		st.linear[u] = uint8_t(((t.mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+		// movie_decode = half: the planes linear, as drawTriangles has them
+		if (movie && s_movieHalf && moviePlane(reinterpret_cast<const void*>(uintptr_t(t.image)))) st.linear[u] = 1 | 2;
 		st.lod_bias[u] = int16_t(int8_t((t.mode0 >> 9) & 0xFF) * 8);
 		if (cp[u]) copyMap(cp[u], cm[u][0], cm[u][1], cm[u][2], cm[u][3]);
 		if (!pica_tex_uv_scale(tex[u], &uvs[u][0], &uvs[u][1])) uvs[u][0] = uvs[u][1] = 1.f;
 	}
-	n2dPictureStages(h, st);
+	if (movie) {
+		const uint8_t k0[4] = {uint8_t(h.konstC >> 24), uint8_t(h.konstC >> 16), uint8_t(h.konstC >> 8), uint8_t(h.konstC)};
+		const uint8_t k1[4] = {uint8_t(h.konstA >> 24), uint8_t(h.konstA >> 16), uint8_t(h.konstA >> 8), uint8_t(h.konstA)};
+		const int c0[3] = {int16_t(h.black >> 16), int16_t(h.black), int16_t(h.white)};
+		thpStages(c0, k0, k1, st);
+	} else {
+		n2dPictureStages(h, st);
+	}
 	const uint32_t n = 4u * h.nquads, nidx = 6u * h.nquads;
 	PicaVtx* out;
 	uint16_t* idx;

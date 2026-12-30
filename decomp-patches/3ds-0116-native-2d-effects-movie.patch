@@ -1,0 +1,337 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -11,6 +11,14 @@
+ // Kinds of draw, each a closed family of combiners the renderer builds itself.
+ enum {
+ 	SMS3DS_N2D_PICTURE = 1,  // J2DPicture's: up to 3 textures blended (none: the vertex colours alone), black/white, corner colours
++	// THP's frame (decomp patch 3ds-0116): textures U, V, Y (I8) converted to RGB by THPGXYuv2RgbSetup's
++	// constants: konstC its konst 0, konstA its konst 1 (0xRRGGBBAA), black its C0's red (high half)
++	// and blue (low half), white its alpha (signed 16-bit each); drawn unblended, the colour alone written.
++	SMS3DS_N2D_MOVIE = 2,
++	// Untextured, the vertex colours alone, drawn with the depth test, blending and stencil that GX's
++	// registers hold at its place in the stream (decomp patch 3ds-0116: the episode select's gradient,
++	// which sets none of them and is drawn behind the shines by the depth test they left).
++	SMS3DS_N2D_FILLPASS = 3,
+ };
+ // SMS3DS_N2D_PICTURE's flags.
+ enum {
+--- a/src/GC2D/SelectMenu.cpp
++++ b/src/GC2D/SelectMenu.cpp
+@@ -19,6 +19,7 @@
+ #include <JSystem/JParticle/JPAEmitter.hpp>
+ #include <JSystem/JParticle/JPAEmitterManager.hpp>
+ #include <JSystem/JUtility/JUTColor.hpp>
++#include <sms3ds_n2d.h>  // 3DS port: decomp patch 3ds-0116 (the gradient drawn natively)
+ #include <JSystem/JUtility/JUTPoint.hpp>
+ #include <JSystem/JUtility/JUTRect.hpp>
+ #include <JSystem/JUtility/JUTTexture.hpp>
+@@ -216,6 +217,28 @@
+ static inline void SelectGradDraw(TSelectGrad* grad)
+ {
+ 	GXSetDither(GX_TRUE);
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0116): drawn natively, its depth (-100) in the matrix's translation;
++	// the depth test, blending and stencil are the ones GX holds, as the GX draw's are (FILLPASS).
++	if (SMS3DS_N2DReady(0)) {
++		const u32 tl  = (u32)grad->mTopLeftCol.r << 24 | (u32)grad->mTopLeftCol.g << 16
++		             | (u32)grad->mTopLeftCol.b << 8 | 0xFF;
++		const u32 br  = (u32)grad->mBottomRightCol.r << 24 | (u32)grad->mBottomRightCol.g << 16
++		             | (u32)grad->mBottomRightCol.b << 8 | 0xFF;
++		const u32 mid = (u32)(u8)((grad->mBottomRightCol.r + grad->mTopLeftCol.r) >> 1) << 24
++		              | (u32)(u8)((grad->mBottomRightCol.g + grad->mTopLeftCol.g) >> 1) << 16
++		              | (u32)(u8)((grad->mBottomRightCol.b + grad->mTopLeftCol.b) >> 1) << 8 | 0xFF;
++		const f32 m[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, -100.0f } };
++		const SMS3DSN2DVert v[4] = { { 0.0f, 16.0f, 0.0f, 0.0f, tl }, { 600.0f, 16.0f, 0.0f, 0.0f, mid },
++		                             { 600.0f, 464.0f, 0.0f, 0.0f, br }, { 0.0f, 464.0f, 0.0f, 0.0f, mid } };
++		SMS3DSN2DDraw d;
++		d.kind = SMS3DS_N2D_FILLPASS, d.ntex = 0, d.flags = 0, d.nquads = 1;
++		d.konstC = d.konstA = d.black = 0, d.white = 0xFFFFFFFF;
++		d.tex[0] = d.tex[1] = d.tex[2] = nullptr;
++		if (SMS3DS_N2DDraw(&d, m, v))
++			return;
++	}
++#endif
+ 
+ 	Mtx mtx;
+ 	PSMTXIdentity(mtx);
+--- a/src/MarioUtil/ScreenUtil.cpp
++++ b/src/MarioUtil/ScreenUtil.cpp
+@@ -105,6 +105,7 @@
+ #include "port_framerate.h"
+ 
+ #if defined(__3DS__)
++#include <sms3ds_n2d.h>                 // (decomp patch 3ds-0116)
+ #include <JSystem/JKernel/JKRHeap.hpp>  // (operator new with an alignment: new (0x20) below)
+ extern "C" void GX3DS_MarkCopyDest(void* pixels);  // #290 (gx3ds_backend.cpp)
+ #endif
+@@ -163,6 +164,54 @@
+ 	unk44 += unk48 * (unk34 - unk44);
+ #endif
+ 
++#if defined(__3DS__)
++	// 3DS port (decomp patch 3ds-0116): drawn every frame (the screen copy under the gates' blur),
++	// as a native 2D draw: the copy times the vertex colours, the fan as three quads (it faces the
++	// screen, so GX's back-face culling never removed it), its depth (the near plane) folded into
++	// the view matrix's translation.
++	if (SMS3DS_N2DReady(0)) {
++		f32 fVar4  = unk40 * -0.5f + 0.5f + unk38;
++		f32 fVar5  = unk40 * 0.5f + 0.5f + unk38;
++		f32 fVar6  = unk44 * -0.5f + 0.5f + unk3C;
++		f32 fVar7  = unk44 * 0.5f + 0.5f + unk3C;
++		f32 fVar3  = (fVar4 + fVar5) * 0.5f;
++		f32 fVar10 = (fVar6 + fVar7) * 0.5f;
++		const f32 z = (s16)(u16)(-graphics->getNearPlane());
++		const f32(*vm)[4] = graphics->getViewMtx();
++		f32 m[3][4];
++		for (int r = 0; r < 3; r++) {
++			m[r][0] = vm[r][0], m[r][1] = vm[r][1], m[r][2] = 0.0f;
++			m[r][3] = vm[r][3] + vm[r][2] * z;
++		}
++		const u32 rgb = (u32)unk16 << 24 | (u32)unk17 << 16 | (u32)unk18 << 8;
++		const u32 outer = rgb | (u8)unk24, mid = rgb | (u8)(checkFlag(4) ? unk24 : unk20);
++		const f32 cx = (rect.x1 + rect.x2) / 2, cy = (rect.y1 + rect.y2) / 2;
++		// the fan's centre, then its rim from the top right round to it again
++		const f32 fx[8] = {cx, (f32)rect.x2, (f32)rect.x2, (f32)((rect.x1 + rect.x2) / 2), (f32)rect.x1, (f32)rect.x1,
++		                   (f32)((rect.x1 + rect.x2) / 2), (f32)rect.x2};
++		const f32 fy[8] = {cy, (f32)rect.y1, (f32)rect.y2, (f32)rect.y2, (f32)rect.y2, (f32)rect.y1, (f32)rect.y1,
++		                   (f32)rect.y1};
++		const f32 fs[8] = {fVar3, fVar5, fVar5, fVar3, fVar4, fVar4, fVar3, fVar5};
++		const f32 ft[8] = {fVar10, fVar6, fVar7, fVar7, fVar7, fVar6, fVar6, fVar6};
++		const u32 fc[8] = {mid, outer, outer, mid, outer, outer, mid, outer};
++		SMS3DSN2DDraw d;
++		d.kind = SMS3DS_N2D_PICTURE, d.ntex = 1, d.flags = SMS3DS_N2DF_COLOR, d.nquads = 3;
++		d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++		d.tex[0] = &unk10->mTexObj, d.tex[1] = d.tex[2] = nullptr;
++		SMS3DSN2DVert v[12];
++		for (int q = 0; q < 3; q++) {
++			const int k[4] = {0, 1 + 2 * q, 2 + 2 * q, 3 + 2 * q};
++			for (int i = 0; i < 4; i++) {
++				SMS3DSN2DVert& o = v[4 * q + i];
++				o.x = fx[k[i]], o.y = fy[k[i]], o.s = fs[k[i]], o.t = ft[k[i]], o.rgba = fc[k[i]];
++			}
++		}
++		if (SMS3DS_N2DDraw(&d, m, v)) {
++			unk14 &= ~4;
++			return;
++		}
++	}
++#endif
+ 	GXClearVtxDesc();
+ 	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+ 	GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+--- a/src/System/GCLogoDir.cpp
++++ b/src/System/GCLogoDir.cpp
+@@ -25,6 +25,7 @@
+ #include <System/DummyStrings.hpp>
+ 
+ #ifdef __3DS__
++#include <sms3ds_n2d.h>  // (decomp patch 3ds-0116: the logo and the veil drawn natively)
+ #include <JSystem/J2D/J2DOrthoGraph.hpp>
+ #include <JSystem/J2D/J2DPrint.hpp>
+ #include <JSystem/JUtility/JUTResFont.hpp>
+@@ -43,6 +44,8 @@
+ 
+ static void drawCreditsVeil(u8 alpha)
+ {
++	if (SMS3DS_N2DFill(0, 0, 640, 448, alpha, alpha, alpha, alpha, nullptr))
++		return;
+ 	GXClearVtxDesc();
+ 	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+ 	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+@@ -111,6 +114,30 @@
+ {
+ 
+ 	if (cue & CUE_DRAW) {
++#ifdef __3DS__
++		// (decomp patch 3ds-0116) the logo times its colour, as a native 2D draw
++		if (SMS3DS_N2DReady(0)) {
++			static const f32 kIdentity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
++			const u32 c = (u32)unk24.r << 24 | (u32)unk24.g << 16 | (u32)unk24.b << 8 | unk24.a;
++			SMS3DSN2DDraw d;
++			d.kind = SMS3DS_N2D_PICTURE, d.ntex = 1, d.nquads = 1;
++			d.flags = (u8)(SMS3DS_N2DF_COLOR | (unk10->getTransparency() ? SMS3DS_N2DF_TEXALPHA : 0));
++			d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++			d.tex[0] = &unk10->mTexObj, d.tex[1] = d.tex[2] = nullptr;
++			const f32 xs[4] = {(f32)unk14.x1, (f32)unk14.x2, (f32)unk14.x2, (f32)unk14.x1};
++			const f32 ys[4] = {(f32)unk14.y1, (f32)unk14.y1, (f32)unk14.y2, (f32)unk14.y2};
++			SMS3DSN2DVert v[4];
++			for (int i = 0; i < 4; i++) {
++				v[i].x = xs[i], v[i].y = ys[i], v[i].s = (i == 1 || i == 2) ? 1.0f : 0.0f;
++				v[i].t = i >= 2 ? 1.0f : 0.0f, v[i].rgba = c;
++			}
++			if (SMS3DS_N2DDraw(&d, kIdentity, v)) {
++				if (SMS3DS_HudAlways())
++					drawPortCredits();
++				return;
++			}
++		}
++#endif
+ 		GXSetCullMode(GX_CULL_BACK);
+ 		Mtx afStack_3c;
+ 		MTXTrans(afStack_3c, 0.0, 0.0, 0.0);
+--- a/src/System/MovieDirector.cpp
++++ b/src/System/MovieDirector.cpp
+@@ -1,6 +1,7 @@
+ #include <math.h>
+ #include <System/MovieDirector.hpp>
+ #include "sms3ds_names.h"  // 3DS port: decomp patch 3ds-0029 (the name tree's changes counted)
++#include <sms3ds_n2d.h>  // 3DS port: decomp patch 3ds-0116 (the skip button drawn natively)
+ #include <THPPlayer/THPPlayer.h>
+ #include <JSystem/JKernel/JKRMemArchive.hpp>
+ #include <JSystem/JDrama/JDRDStage.hpp>
+@@ -334,6 +335,8 @@
+ // straight away, and the button would be drawn over what that screen left there.
+ static void fillBlack()
+ {
++	if (SMS3DS_N2DFill(0, 0, 640, 448, 0xff, 0xff, 0xff, 0xff, nullptr))  // (decomp patch 3ds-0116)
++		return;
+ 	GXClearVtxDesc();
+ 	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+ 	GXSetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+@@ -361,6 +364,29 @@
+ 	GXTexObj tex;
+ 	GXInitTexObj(&tex, s_boxTex, kBoxTex, kBoxTex, GX_TF_RGB5A3, GX_CLAMP, GX_CLAMP, GX_FALSE);
+ 	GXInitTexObjLOD(&tex, GX_NEAR, GX_NEAR, 0.0f, 0.0f, 0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
++	const f32 sx = 2.0f, sy = 448.0f / 240.0f;
++	const f32 xs[4] = {px0 * sx, (px0 + kCornerPx) * sx, (px1 - kCornerPx) * sx, px1 * sx};
++	const f32 ys[4] = {py0 * sy, (py0 + kCornerPx) * sy, (py1 - kCornerPx) * sy, py1 * sy};
++	const f32 uv[4] = {0.0f, 0.5f, 0.5f, 1.0f};
++	// (decomp patch 3ds-0116) the box's nine quads as one native 2D draw: the texture's colour
++	// times the fade, its own alpha
++	{
++		SMS3DSN2DDraw d;
++		d.kind = SMS3DS_N2D_PICTURE, d.ntex = 1, d.nquads = 9;
++		d.flags = SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_COLOR;
++		d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++		d.tex[0] = &tex, d.tex[1] = d.tex[2] = nullptr;
++		const u32 c = (u32)shown << 24 | (u32)shown << 16 | (u32)shown << 8 | 0xff;
++		SMS3DSN2DVert v[36];
++		for (int j = 0, n = 0; j < 3; j++)
++			for (int i = 0; i < 3; i++)
++				for (int k = 0; k < 4; k++, n++) {
++					const int a = i + (k == 1 || k == 2), b = j + (k >= 2);
++					v[n].x = xs[a], v[n].y = ys[b], v[n].s = uv[a], v[n].t = uv[b], v[n].rgba = c;
++				}
++		if (SMS3DS_N2DDraw(&d, nullptr, v))
++			return;
++	}
+ 	GXLoadTexObj(&tex, GX_TEXMAP0);
+ 	GXClearVtxDesc();
+ 	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+@@ -381,10 +407,6 @@
+ 	GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+ 	GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+ 	GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+-	const f32 sx = 2.0f, sy = 448.0f / 240.0f;
+-	const f32 xs[4] = {px0 * sx, (px0 + kCornerPx) * sx, (px1 - kCornerPx) * sx, px1 * sx};
+-	const f32 ys[4] = {py0 * sy, (py0 + kCornerPx) * sy, (py1 - kCornerPx) * sy, py1 * sy};
+-	const f32 uv[4] = {0.0f, 0.5f, 0.5f, 1.0f};
+ 	GXBegin(GX_QUADS, GX_VTXFMT1, 36);
+ 	for (int j = 0; j < 3; j++)
+ 		for (int i = 0; i < 3; i++) {
+--- a/libs/THPPlayer/include/THPPlayer/THPDraw.h
++++ b/libs/THPPlayer/include/THPPlayer/THPDraw.h
+@@ -12,6 +12,13 @@
+ void THPGXYuv2RgbDraw(u8* yTexture, u8* uTexture, u8* vTexture, s16 x, s16 y,
+                       s16 textureWidth, s16 textureHeight, s16 polygonWidth,
+                       s16 polygonHeight);
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0116): as THPGXYuv2RgbSetup(0) with THPGXYuv2RgbDraw and THPGXRestore,
++// drawn natively; FALSE when it drew nothing (make the GX calls instead).
++BOOL THPGXYuv2RgbDrawNative(u8* yTexture, u8* uTexture, u8* vTexture, s16 x, s16 y,
++                            s16 textureWidth, s16 textureHeight, s16 polygonWidth,
++                            s16 polygonHeight);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+--- a/libs/THPPlayer/src/THPDraw.c
++++ b/libs/THPPlayer/src/THPDraw.c
+@@ -5,6 +5,9 @@
+ 
+ #include <dolphin/gx.h>
+ #include <dolphin/mtx.h>
++#if defined(__3DS__)
++#include <sms3ds_n2d.h>  // 3DS port: decomp patch 3ds-0116 (the movie drawn natively)
++#endif
+ 
+ void THPGXRestore()
+ {
+@@ -165,3 +168,49 @@
+ 	GXTexCoord2u16(0, 1);
+ 	GXEnd();
+ }
++
++#if defined(__3DS__)
++// 3DS port (decomp patch 3ds-0116): the frame as one native 2D draw (SMS3DS_N2D_MOVIE): the planes'
++// texture objects, the quad, and the conversion's constants as THPGXYuv2RgbSetup sets them (C0 and
++// konst 0-1); the renderer builds the conversion's stages itself (gx3ds_backend.cpp, thpStages), so
++// none of the setup's GX state (or THPGXRestore's) is set. With the current matrix and projection,
++// as the setup leaves them when given no render mode (TTHPRender's call).
++BOOL THPGXYuv2RgbDrawNative(u8* y_data, u8* u_data, u8* v_data, s16 x, s16 y,
++                            s16 textureWidth, s16 textureHeight, s16 polygonWidth,
++                            s16 polygonHeight)
++{
++	GXTexObj tobj[3];
++	SMS3DSN2DDraw d;
++	SMS3DSN2DVert v[4];
++	int i;
++
++	if (!SMS3DS_N2DReady(1))
++		return FALSE;
++	GXInitTexObj(&tobj[0], u_data, (textureWidth >> 1), (textureHeight >> 1),
++	             GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
++	GXInitTexObj(&tobj[1], v_data, (textureWidth >> 1), (textureHeight >> 1),
++	             GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
++	GXInitTexObj(&tobj[2], y_data, textureWidth, textureHeight, GX_TF_I8,
++	             GX_CLAMP, GX_CLAMP, GX_FALSE);
++	for (i = 0; i < 3; i++) {
++		GXInitTexObjLOD(&tobj[i], GX_NEAR, GX_NEAR, 0, 0, 0, 0, 0, GX_ANISO_1);
++		d.tex[i] = &tobj[i];
++	}
++	d.kind   = SMS3DS_N2D_MOVIE;
++	d.ntex   = 3;
++	d.flags  = 0;
++	d.nquads = 1;
++	d.konstC = 0x0000E258;  // konst 0: 0, 0, 226, 88
++	d.konstA = 0xB30000B6;  // konst 1: 179, 0, 0, 182
++	d.black  = (u32)(u16)(s16)-90 << 16 | (u16)(s16)-114;  // C0: -90, (0), -114
++	d.white  = (u16)(s16)135;                              // C0's alpha
++	for (i = 0; i < 4; i++) {
++		v[i].x    = (i == 1 || i == 2) ? (f32)(x + polygonWidth) : (f32)x;
++		v[i].y    = (i >= 2) ? (f32)(y + polygonHeight) : (f32)y;
++		v[i].s    = (i == 1 || i == 2) ? 1.0f : 0.0f;
++		v[i].t    = (i >= 2) ? 1.0f : 0.0f;
++		v[i].rgba = 0xFFFFFFFF;
++	}
++	return SMS3DS_N2DDraw(&d, NULL, v) ? TRUE : FALSE;
++}
++#endif
+--- a/libs/THPPlayer/src/THPPlayer.c
++++ b/libs/THPPlayer/src/THPPlayer.c
+@@ -737,6 +737,15 @@
+ 	s32 frame;
+ 	if (ActivePlayer.open && ActivePlayer.state != 0
+ 	    && ActivePlayer.dispTextureSet != NULL) {
++#if defined(__3DS__)
++		// 3DS port (decomp patch 3ds-0116): the frame drawn natively (THPDraw.c).
++		if (rmode
++		    || !THPGXYuv2RgbDrawNative(ActivePlayer.dispTextureSet->ytexture,
++		                               ActivePlayer.dispTextureSet->utexture,
++		                               ActivePlayer.dispTextureSet->vtexture, x, y,
++		                               ActivePlayer.videoInfo.xSize,
++		                               ActivePlayer.videoInfo.ySize, polygonW, polygonH)) {
++#endif
+ 		THPGXYuv2RgbSetup(rmode);
+ 		THPGXYuv2RgbDraw(ActivePlayer.dispTextureSet->ytexture,
+ 		                 ActivePlayer.dispTextureSet->utexture,
+@@ -744,6 +753,9 @@
+ 		                 ActivePlayer.videoInfo.xSize,
+ 		                 ActivePlayer.videoInfo.ySize, polygonW, polygonH);
+ 		THPGXRestore();
++#if defined(__3DS__)
++		}
++#endif
+ 		frame = (ActivePlayer.dispTextureSet->frameNumber
+ 		         + ActivePlayer.initReadFrame)
+ 		        % ActivePlayer.header.numFrames;

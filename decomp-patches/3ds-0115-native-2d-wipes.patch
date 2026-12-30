@@ -1,0 +1,654 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -19,6 +19,7 @@
+ 	SMS3DS_N2DF_COLOR = 0x10,       // times the vertex colours (corner colours, the picture's alpha)
+ 	SMS3DS_N2DF_MASK1 = 0x20,       // texture 1 not blended in: its alpha times the result's (decomp patch 3ds-0113)
+ 	SMS3DS_N2DF_ADD = 0x40,         // blended additively (source alpha, one) instead of by source alpha (3ds-0114)
++	SMS3DS_N2DF_LERPA = 0x80,       // with BLACKWHITE: the colour too mapped by the texture's alpha (3ds-0115: GX's lerp(C0, C1, TEXA))
+ };
+ 
+ // A vertex in the space of the draw's matrix (z = 0); rgba 0xRRGGBBAA, as GXColor1u32.
+@@ -32,10 +33,14 @@
+ 	uint32_t black, white;    // 0xRRGGBBAA
+ 	const void* tex[3];       // GXTexObj*
+ };
++// (C units include this too: decomp patch 3ds-0115, the wipes.)
++typedef struct SMS3DSN2DVert SMS3DSN2DVert;
++typedef struct SMS3DSN2DDraw SMS3DSN2DDraw;
+ 
+ // What goes down the stream (kStreamOpN2D): the draw as the renderer needs it, nothing left to look
+ // up. Positions in view space (the matrix applied); the projection and viewport as GX's XF words,
+ // the scissor as its BP words, so the renderer maps them to the screen as it maps any draw.
++#ifdef __cplusplus
+ struct SMS3DSN2DTex {
+ 	uint32_t mode0, mode1, image0, image;  // GX's texture words; image: host pointer
+ };
+@@ -52,7 +57,10 @@
+ 	float toff[3][2];  // added to the vertices' s and t for texture i (a texture matrix's translation)
+ };
+ 
++#endif
++#ifdef __cplusplus
+ extern "C" {
++#endif
+ // 1 unless autorun.txt says native_2d = off (draws made through GX, to compare).
+ extern int SMS3DS_Native2D;
+ // Draws d's quads (4 * nquads vertices, each quad's corners in order around it) with matrix mtx (3x4),
+@@ -69,6 +77,7 @@
+ // A run of text begins (1) or ends (0) (decomp patch 3ds-0109, JUTResFont.cpp): its glyphs go as
+ // one draw a page instead of one each. Nothing but the font's own glyph draws may come in between.
+ void SMS3DS_FontBatch(int on);
++#ifdef __cplusplus
+ }
+ // An untextured quad of corner colours (decomp patch 3ds-0111: J2D's fills), corners in GX's order
+ // around it, with matrix mtx (null: the current one). An alpha of 0 at every corner draws nothing
+@@ -115,3 +124,4 @@
+ }
+ #endif
+ #endif
++#endif
+--- a/src/GC2D/hx_wiper.c
++++ b/src/GC2D/hx_wiper.c
+@@ -179,6 +179,150 @@
+ #define HX_PC_KEEP(v) hx_pc_keep(&(v), sizeof(v))
+ #endif
+ static u8 hx_buffer[0x3300] __attribute__((aligned(32)));
++#if defined(__3DS__)
++/* 3DS port (decomp patch 3ds-0115): the wipes are native 2D draws (sms3ds_n2d.h), each shape drawn
++ * as what it is: the iris and the corner circles as rings of quads around their centres instead of
++ * one GX line a frame row (about a thousand a frame), the sweeps as strips of quads joining every
++ * fourth row, the spiral and the black boxes as their quads, the copied pictures as textured quads
++ * (the door's strips from one copy of the whole column). Quads go in batches, closed before a frame
++ * copy and when the wipe's frame is done. With native 2D off (autorun native_2d = off) every draw
++ * goes through GX as before, to compare. */
++#include <sms3ds_n2d.h>
++static u8 hx_pc_cell_buffer[640 * 528 * 2];
++static f32 hx_n2d_view[3][4]; /* Hx_CameraInit's view matrix, the batch's */
++static SMS3DSN2DDraw hx_n2d;
++static SMS3DSN2DVert hx_n2d_v[4 * 255];
++static GXTexObj hx_n2d_tex; /* (the batch's own copy: the callers' are on their stacks) */
++static int hx_n2d_open;
++
++static void hxN2DFlush(void)
++{
++	if (hx_n2d.nquads != 0)
++		SMS3DS_N2DDraw(&hx_n2d, (const float (*)[4])hx_n2d_view, hx_n2d_v);
++	hx_n2d.nquads = 0;
++}
++
++static void hxN2DClose(void)
++{
++	if (hx_n2d_open)
++		hxN2DFlush();
++	hx_n2d_open = 0;
++}
++
++/* Opens a batch of quads (after Hx_CameraInit: its projection, viewport and view): 0 when it would
++ * not draw natively (make the GX calls). A texture with a palette never does. */
++static int hxN2DBegin(int ntex, u8 flags, const GXTexObj* tex, int ci, u32 black, u32 white)
++{
++	hxN2DClose();
++	if (ci || !SMS3DS_N2DReady(0))
++		return 0;
++	hx_n2d.kind   = SMS3DS_N2D_PICTURE;
++	hx_n2d.ntex   = (u8)ntex;
++	hx_n2d.flags  = flags;
++	hx_n2d.nquads = 0;
++	hx_n2d.konstC = 0;
++	hx_n2d.konstA = 0;
++	hx_n2d.black  = black;
++	hx_n2d.white  = white;
++	if (tex)
++		hx_n2d_tex = *tex;
++	hx_n2d.tex[0] = tex ? &hx_n2d_tex : 0;
++	hx_n2d.tex[1] = 0;
++	hx_n2d.tex[2] = 0;
++	hx_n2d_open   = 1;
++	return 1;
++}
++
++/* xy: the corners in order around the quad; st: their texture coordinates, or null. */
++static void hxN2DQuad(const f32* xy, const f32* st, u32 rgba)
++{
++	SMS3DSN2DVert* v = hx_n2d_v + 4 * hx_n2d.nquads;
++	int i;
++	for (i = 0; i < 4; i++) {
++		v[i].x    = xy[2 * i];
++		v[i].y    = xy[2 * i + 1];
++		v[i].s    = st ? st[2 * i] : 0.0f;
++		v[i].t    = st ? st[2 * i + 1] : 0.0f;
++		v[i].rgba = rgba;
++	}
++	if (++hx_n2d.nquads == 255)
++		hxN2DFlush();
++}
++
++static void hxN2DBox(f32 x1, f32 y1, f32 x2, f32 y2, const f32* st, u32 rgba)
++{
++	f32 xy[8];
++	xy[0] = x1, xy[1] = y1, xy[2] = x2, xy[3] = y1;
++	xy[4] = x2, xy[5] = y2, xy[6] = x1, xy[7] = y2;
++	hxN2DQuad(xy, st, rgba);
++}
++
++/* The ring between radii ri and ro around (cx, cy), from angle a0 to a1 in n quads, mirrored by
++ * sx and sy (-1); each quad a triangle when ri is 0. */
++static void hxN2DRing(f32 cx, f32 cy, f32 sx, f32 sy, f32 ri, f32 ro, f32 a0, f32 a1, int n, u32 rgba)
++{
++	f32 c0 = cosf(a0), s0 = sinf(a0);
++	int i;
++	for (i = 1; i <= n; i++) {
++		f32 a = a0 + (a1 - a0) * (f32)i / (f32)n, c1 = cosf(a), s1 = sinf(a);
++		f32 xy[8];
++		xy[0] = cx + sx * ri * c0, xy[1] = cy + sy * ri * s0;
++		xy[2] = cx + sx * ro * c0, xy[3] = cy + sy * ro * s0;
++		xy[4] = cx + sx * ro * c1, xy[5] = cy + sy * ro * s1;
++		xy[6] = cx + sx * ri * c1, xy[7] = cy + sy * ri * s1;
++		hxN2DQuad(xy, 0, rgba);
++		c0 = c1, s0 = s1;
++	}
++}
++
++/* Spans of a shape a row apart (a sweep's rows): a quad joins every fourth row, and a strip ends at
++ * any other step; each row covers to the next, as a GX line covers its own. */
++static struct {
++	f32 y, a, b, py, pa, pb, dir;
++	int n, on;
++	u32 rgba;
++} hx_sp;
++
++static void hxN2DSpanQuad(f32 y0, f32 a0, f32 b0, f32 y1, f32 a1, f32 b1)
++{
++	f32 xy[8];
++	xy[0] = a0, xy[1] = y0, xy[2] = b0, xy[3] = y0;
++	xy[4] = b1, xy[5] = y1, xy[6] = a1, xy[7] = y1;
++	hxN2DQuad(xy, 0, hx_sp.rgba);
++}
++
++static void hxN2DSpanEnd(void)
++{
++	if (hx_sp.on) {
++		if (hx_sp.n != 0)
++			hxN2DSpanQuad(hx_sp.y, hx_sp.a, hx_sp.b, hx_sp.py, hx_sp.pa, hx_sp.pb);
++		hxN2DSpanQuad(hx_sp.py, hx_sp.pa, hx_sp.pb, hx_sp.py + hx_sp.dir, hx_sp.pa, hx_sp.pb);
++	}
++	hx_sp.on = 0;
++}
++
++static void hxN2DSpan(f32 y, f32 a, f32 b, u32 rgba)
++{
++	if (hx_sp.on && y != hx_sp.py + 1.0f && y != hx_sp.py - 1.0f)
++		hxN2DSpanEnd();
++	if (!hx_sp.on) {
++		hx_sp.on = 1, hx_sp.rgba = rgba, hx_sp.n = 0, hx_sp.dir = 1.0f;
++		hx_sp.y = y, hx_sp.a = a, hx_sp.b = b;
++	} else {
++		hx_sp.dir = y > hx_sp.py ? 1.0f : -1.0f;
++		if (++hx_sp.n == 4) {
++			hxN2DSpanQuad(hx_sp.y, hx_sp.a, hx_sp.b, y, a, b);
++			hx_sp.y = y, hx_sp.a = a, hx_sp.b = b, hx_sp.n = 0;
++		}
++	}
++	hx_sp.py = y, hx_sp.pa = a, hx_sp.pb = b;
++}
++
++static int hxTimgCI(const ResTIMG* timg)
++{
++	return timg->format >= GX_TF_C4 && timg->format <= GX_TF_C14X2;
++}
++#endif
+ 
+ static void* fbuf        = hx_buffer;
+ static u8 vtable_org[7]  = { 0x10, 0x10, 0x00, 0x00, 0x00, 0x10, 0x10 };
+@@ -213,6 +357,10 @@
+ 	GXSetProjection(proj, GX_ORTHOGRAPHIC);
+ 	GXSetViewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
+ 	C_MTXLookAt(view, (Vec*)camLoc, (Vec*)up, (Vec*)objPt);
++#if defined(__3DS__)
++	hxN2DClose();
++	MTXCopy(view, hx_n2d_view);
++#endif
+ 	GXSetCullMode(GX_CULL_NONE);
+ 	GXSetCoPlanar(GX_FALSE);
+ 	GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+@@ -325,6 +473,9 @@
+ {
+ 	GXColor black = { 0, 0, 0, 0 };
+ 
++#if defined(__3DS__)
++	hxN2DClose(); /* (the batch's quads are in the frame being copied) */
++#endif
+ 	GXSetTexCopySrc(left, top, wd, ht);
+ 	GXSetTexCopyDst(wd, ht, GX_TF_RGB565, GX_FALSE);
+ 	GXGetTexBufferSize(wd, ht, GX_TF_RGB565, GX_FALSE, 0);
+@@ -394,6 +545,13 @@
+ 	                GX_TRUE, GX_ANISO_1);
+ 	GXLoadTexObj(&obj, GX_TEXMAP0);
+ 
++#if defined(__3DS__)
++	if (hxN2DBegin(1, 0, &obj, 0, 0, 0)) {
++		static const f32 st[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
++		hxN2DBox(x, y, x + 0x30, y + 0x30, st, 0);
++		return;
++	}
++#endif
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition3f32(x, y, 0.0f);
+ 	GXColor1u32(0);
+@@ -567,6 +725,12 @@
+ 		if (hx.dir != 1) {
+ 			Hx_CameraInit();
+ 			Hx_GxInit(0, 0);
++#if defined(__3DS__)
++			if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++				hxN2DBox(0.0f, 0.0f, hx.width, hx.height, 0, 0xFF);
++				break;
++			}
++#endif
+ 			Frb2_InitBlackBox();
+ 			Frb2_RendBox(0xFF, 0.0f, 0.0f, hx.width, hx.height);
+ 		}
+@@ -621,6 +785,9 @@
+ 		break;
+ 	}
+ 
++#if defined(__3DS__)
++	hxN2DClose();
++#endif
+ 	return hx.state;
+ }
+ 
+@@ -788,6 +955,13 @@
+ 
+ 	Hx_CameraInit();
+ 	Hx_GxInit(0, 1);
++#if defined(__3DS__)
++	if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++		hxN2DRing(hx.centerX, hx.centerY, 1.0f, 1.0f, r < 0.0f ? 0.0f : r, r + 1000.0f, 0.0f,
++		          6.2831855f, 64, 0xFF);
++		return;
++	}
++#endif
+ 	rr = r * r;
+ 
+ 	for (y = 0; y <= hx.centerY; y++) {
+@@ -851,6 +1025,13 @@
+ 
+ 	Hx_CameraInit();
+ 	Hx_GxInit(0, 1);
++#if defined(__3DS__)
++	if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++		if (alpha != 0)
++			hxN2DRing(hx.centerX, hx.centerY, 1.0f, 1.0f, r_in, r_out, 0.0f, 6.2831855f, 64, alpha);
++		return;
++	}
++#endif
+ 
+ 	ri2 = r_in * r_in;
+ 	color = alpha;
+@@ -909,6 +1090,26 @@
+ 
+ 	Frb2_InitGx(&obj);
+ 
++#if defined(__3DS__)
++	/* the strips are one picture: the column's 16-row copies, each squeezed into its own rows */
++	if (SMS3DS_N2DReady(0)) {
++		static const f32 st[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
++		if (x < (f32)(hx.width >> 2)) {
++			Hx_GetFrBuffer(hx_pc_cell_buffer, 0, 0, 0xA0, hx.height);
++			GXInvalidateTexAll();
++			GXInitTexObj(&obj, hx_pc_cell_buffer, 0xA0, hx.height, GX_TF_RGB565, GX_CLAMP, GX_CLAMP,
++			             GX_FALSE);
++			GXInitTexObjLOD(&obj, GX_LINEAR, GX_LINEAR, 0.0f, 10.0f, 0.0f, GX_FALSE, GX_TRUE,
++			                GX_ANISO_1);
++			if (hxN2DBegin(1, 0, &obj, 0, 0, 0))
++				hxN2DBox(x, 0.0f, hx.width >> 2, hx.height, st, 0);
++		}
++		if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++			hxN2DBox(0.0f, 0.0f, x, hx.height, 0, 0xFF);
++			return;
++		}
++	}
++#endif
+ 	if (x < (f32)(hx.width >> 2)) {
+ 		for (y = 0.0f; y < hx.height; y += 16.0f) {
+ 			Hx_GetFrBuffer(fbuf2, 0, port_cvt_fp2unsigned(y), 0xA0, 0x10);
+@@ -956,6 +1157,26 @@
+ 	Frb2_InitGx(&obj);
+ 	right = hx.width - x;
+ 
++#if defined(__3DS__)
++	if (SMS3DS_N2DReady(0)) {
++		static const f32 st[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
++		if (x < (f32)(hx.width >> 2)) {
++			Hx_GetFrBuffer(hx_pc_cell_buffer, left, 0, 0xA0, hx.height);
++			GXInvalidateTexAll();
++			GXInitTexObj(&obj, hx_pc_cell_buffer, 0xA0, hx.height, GX_TF_RGB565, GX_CLAMP, GX_CLAMP,
++			             GX_FALSE);
++			GXInitTexObjLOD(&obj, GX_LINEAR, GX_LINEAR, 0.0f, 10.0f, 0.0f, GX_FALSE, GX_TRUE,
++			                GX_ANISO_1);
++			if (hxN2DBegin(1, 0, &obj, 0, 0, 0))
++				hxN2DBox(left, 0.0f, right, hx.height, st, 0);
++		}
++		if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++			hxN2DBox(right, 0.0f, hx.width, hx.height, 0, 0xFF);
++			return;
++		}
++	}
++#endif
++
+ 	if (x < (f32)(hx.width >> 2)) {
+ 		for (y = 0.0f; y < hx.height; y += 16.0f) {
+ 			Hx_GetFrBuffer(fbuf2, left, port_cvt_fp2unsigned(y), 0xA0, 0x10);
+@@ -1126,6 +1347,19 @@
+ 	st[3].x = (u * (-axis.y * r)) + 0.5f;
+ 	st[3].y = (axis.x * r) + 0.5f;
+ 
++#if defined(__3DS__)
++	/* black, its alpha the texture's times fade_alpha (GX's two stages) */
++	if (hxN2DBegin(1, SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_COLOR, &obj,
++	               hxTimgCI((const ResTIMG*)gmover_tex_buffer), 0, 0)) {
++		f32 tc[8];
++		tc[0] = st[0].x, tc[1] = st[0].y, tc[2] = st[1].x, tc[3] = st[1].y;
++		tc[4] = st[2].x, tc[5] = st[2].y, tc[6] = st[3].x, tc[7] = st[3].y;
++		hxN2DBox(0.0f, 0.0f, hx.width, hx.height, tc, fade_alpha);
++		GXSetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_CLEAR);
++		return;
++	}
++#endif
++
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition3f32(0.0f, 0.0f, 0.0f);
+ 	GXColor1u32(0);
+@@ -1235,6 +1469,12 @@
+ 		color = alpha | 0xFF000000;
+ 		y2 = hx.height - 100;
+ 		x2 = hx.width - 100;
++#if defined(__3DS__)
++		if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++			hxN2DBox(100.0f, 100.0f, x2, y2, 0, color);
++			break;
++		}
++#endif
+ 
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition3f32(100.0f, 100.0f, 0.0f);
+@@ -1257,6 +1497,12 @@
+ 		y2 = hx.height - 100;
+ 		x2 = hx.width - 100;
+ 
++#if defined(__3DS__)
++		if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++			hxN2DBox(100.0f, 100.0f, x2, y2, 0, 0xFF0000FF);
++			goto panel_done;
++		}
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition3f32(100.0f, 100.0f, 0.0f);
+ 		GXColor1u32(0xFF0000FF);
+@@ -1266,6 +1512,9 @@
+ 		GXColor1u32(0xFF0000FF);
+ 		GXPosition3f32(100.0f, y2, 0.0f);
+ 		GXColor1u32(0xFF0000FF);
++#if defined(__3DS__)
++	panel_done:
++#endif
+ 
+ 		if (Hx_TimerCountDown() == 0) {
+ 			hx.step++;
+@@ -1323,6 +1572,15 @@
+ 		color.a       = alpha_in;
+ 		GXSetTevColor(GX_TEVREG0, color);
+ 	}
++#if defined(__3DS__)
++	/* white, its alpha the texture's times alpha_in */
++	if (hxN2DBegin(1, SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_BLACKWHITE, &obj, hxTimgCI(timg), 0xFFFFFF00,
++	               0xFFFFFF00 | alpha_in)) {
++		static const f32 st[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
++		hxN2DBox(160.0f, 205.0f, 480.0f, 237.0f, st, 0);
++		return;
++	}
++#endif
+ 	GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C0, GX_CC_ZERO, GX_CC_ZERO,
+ 	                GX_CC_ZERO);
+ 	GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA,
+@@ -1373,6 +1631,14 @@
+ 		else
+ 			color.a = 0xFF;
+ 		GXSetTevColor(GX_TEVREG1, color);
++#if defined(__3DS__)
++		/* GX's colour lerp(0, C0, TEXA), alpha lerp(A1, A0, TEXA): the pen's and the zoom's quads
++		 * go into this batch */
++		if (hxN2DBegin(1, SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_BLACKWHITE | SMS3DS_N2DF_LERPA, &obj,
++		               hxTimgCI(timg), color.a,
++		               ((u32)alpha_in << 24) | (fade_in > 0xC0 ? 0xFF : (u8)(1.328 * (f64)fade_in))))
++			return;
++#endif
+ 	}
+ 
+ 	GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_C0, GX_CC_TEXA,
+@@ -1452,6 +1718,17 @@
+ 		px = (sx * px) + ox;
+ 		py = (sy * py) + oy;
+ 
++#if defined(__3DS__)
++		if (hx_n2d_open) {
++			f32 xy[8], st[8];
++			xy[0] = px, xy[1] = py, st[0] = x1 + d.x, st[1] = y1 + d.y;
++			xy[2] = (sx * (x2 + dx)) + ox, xy[3] = (sy * (y2 + dy)) + oy, st[2] = x2 + d.x, st[3] = y2 + d.y;
++			xy[4] = (sx * (x2 - dx)) + ox, xy[5] = (sy * (y2 - dy)) + oy, st[4] = x2 - d.x, st[5] = y2 - d.y;
++			xy[6] = (sx * (x1 - dx)) + ox, xy[7] = (sy * (y1 - dy)) + oy, st[6] = x1 - d.x, st[7] = y1 - d.y;
++			hxN2DQuad(xy, st, 0);
++			return;
++		}
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		Hx_TexVtx(px, py, x1 + d.x, y1 + d.y);
+ 		Hx_TexVtx((sx * (x2 + dx)) + ox, (sy * (y2 + dy)) + oy, x2 + d.x, y2 + d.y);
+@@ -1493,6 +1770,13 @@
+ 	// and the picture under the mask showed through it; the GameCube drops the rows past 448.
+ 	{
+ 		const f32 y2 = (f32)hx.height, v2 = v1 + (1.0f - 2.0f * v1) * (y2 + 32.0f) / (f32)hx.height;
++		if (hx_n2d_open) { /* (decomp patch 3ds-0115) */
++			f32 st[8];
++			st[0] = u1, st[1] = v1, st[2] = 1.0f - u1, st[3] = v1;
++			st[4] = 1.0f - u1, st[5] = v2, st[6] = u1, st[7] = v2;
++			hxN2DBox(0.0f, -32.0f, hx.width, y2, st, 0);
++			return;
++		}
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition3f32(0.0f, -32.0f, 0.0f);
+ 		GXColor1u32(0);
+@@ -1790,6 +2074,14 @@
+ 	Hx_CameraInit();
+ 	Hx_GxInit(0, 1);
+ 	GXSetLineWidth(7, GX_TO_ZERO);
++#if defined(__3DS__)
++	if (hxN2DBegin(0, 0, 0, 0, 0, 0)) {
++		if (r > 0.0f)
++			hxN2DRing(cx, cy, cx < hx.centerX ? 1.0f : -1.0f, cy < hx.centerY ? 1.0f : -1.0f, 0.0f, r,
++			          0.0f, 1.5707964f, 24, 0xFF);
++		return;
++	}
++#endif
+ 	rr = r * r;
+ 	GXBegin(GX_LINES, GX_VTXFMT0, (port_cvt_fp2unsigned(r) * 2) + 2);
+ 
+@@ -1964,6 +2256,9 @@
+ 
+ static void Hxs1_Test2(u32 num, u32 dir, f32 cx, f32 cy, f32 r_out, f32 r_in)
+ {
++#if defined(__3DS__)
++	int native;
++#endif
+ 	s32 i;
+ 	s32 start;
+ 	s32 end;
+@@ -1974,6 +2269,9 @@
+ 
+ 	Hx_CameraInit();
+ 	Hx_GxInit(0, 1);
++#if defined(__3DS__)
++	native = hxN2DBegin(0, 0, 0, 0, 0, 0);
++#endif
+ 
+ 	ro2 = r_out * r_out;
+ 	ri2 = r_in * r_in;
+@@ -2018,12 +2316,26 @@
+ 		p[0].z = 1.0f;
+ 		p[1].y = y;
+ 		p[1].z = 1.0f;
++#if defined(__3DS__)
++		if (native) {
++			/* (past the inner circle's top and bottom sqrtf has no answer, and GX drew nothing) */
++			if (ri2 < (f32)(i * i))
++				hxN2DSpanEnd();
++			else
++				hxN2DSpan(y, p[0].x, p[1].x, 0xFF);
++			continue;
++		}
++#endif
+ 		GXBegin(GX_LINES, GX_VTXFMT0, 2);
+ 		GXPosition3f32(p[0].x, p[0].y, p[0].z);
+ 		GXColor1u32(0xFF);
+ 		GXPosition3f32(p[1].x, p[1].y, p[1].z);
+ 		GXColor1u32(0xFF);
+ 	}
++#if defined(__3DS__)
++	if (native)
++		hxN2DSpanEnd();
++#endif
+ }
+ 
+ /* ------------------------------------------------------------------------- */
+@@ -2057,6 +2369,9 @@
+ 	f32 ro;
+ 	f32 ri;
+ 	u32 i;
++#if defined(__3DS__)
++	int native;
++#endif
+ 
+ 	switch (hx.step) {
+ 	case 0:
+@@ -2094,6 +2409,9 @@
+ 		a = 0.0f;
+ 		Hx_CameraInit();
+ 		Hx_GxInit(0, 1);
++#if defined(__3DS__)
++		native = hxN2DBegin(0, 0, 0, 0, 0, 0);
++#endif
+ 
+ 		for (i = 0; i < rstep; i++) {
+ 			r -= 2.4f;
+@@ -2109,6 +2427,16 @@
+ 			nx2 = (ri * sinf(a)) + hx.centerX;
+ 			ny2 = (ri * cosf(a)) + hx.centerY;
+ 
++#if defined(__3DS__)
++			if (native) {
++				f32 xy[8];
++				xy[0] = x1, xy[1] = y1, xy[2] = nx1, xy[3] = ny1;
++				xy[4] = nx2, xy[5] = ny2, xy[6] = x2, xy[7] = y2;
++				hxN2DQuad(xy, 0, 0xFF);
++				x1 = nx1, y1 = ny1, x2 = nx2, y2 = ny2;
++				continue;
++			}
++#endif
+ 			GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 			GXPosition3f32(x1, y1, 0.0f);
+ 			GXColor1u32(0xFF);
+@@ -2162,8 +2490,53 @@
+ #define HX_PC_CELL_TEXCOORD(u, v) GXTexCoord2f32(u, v)
+ #endif
+ 
++#if defined(__3DS__)
++/* One rim point of Hx_Test5's fan (as its GX loop computes them), in the cell's space. */
++static void hxFanPoint(u32 i, f32 mag_use, f32 twist, f32* ox, f32* oy, f32* ou, f32* ov)
++{
++	f32 a = 3.1415927f * (2.0f * (f32)i) / 16.0f;
++	f32 u = (0.5f * sinf(a)) + 0.5f;
++	f32 v = (0.5f * cosf(a)) + 0.5f;
++	f32 px = mag_use * sinf(a + twist);
++	f32 py = mag_use * cosf(a + twist);
++
++	if (mag_use >= 1.0f) {
++		u = (mag_use * sinf(a) / 2.0f) + 0.5f;
++		v = (mag_use * cosf(a) / 2.0f) + 0.5f;
++	}
++	if (px < -1.0f) {
++		u  = 0.0f;
++		py = -py / px;
++		px = -1.0f;
++		v  = (0.5f * py) + 0.5f;
++	}
++	if (px > 1.0f) {
++		py /= px;
++		px = 1.0f;
++		u  = 1.0f;
++		v  = (0.5f * py) + 0.5f;
++	}
++	if (py < -1.0f) {
++		v  = 0.0f;
++		px = -px / py;
++		py = -1.0f;
++		u  = (0.5f * px) + 0.5f;
++	}
++	if (py > 1.0f) {
++		px /= py;
++		py = 1.0f;
++		v  = 1.0f;
++		u  = (0.5f * px) + 0.5f;
++	}
++	*ox = px * 32.0f, *oy = py * 32.0f, *ou = u, *ov = v;
++}
++#endif
++
+ static void Hx_Test5(void)
+ {
++#if defined(__3DS__)
++	int native = 0;
++#endif
+ 	u32 timer;
+ 	f32 rate;
+ 	GXTexObj obj;
+@@ -2231,6 +2604,9 @@
+ 				GXInitTexObjLOD(&obj, GX_LINEAR, GX_LINEAR, 0.0f, 10.0f, 0.0f,
+ 				                GX_FALSE, GX_TRUE, GX_ANISO_1);
+ 				GXLoadTexObj(&obj, GX_TEXMAP0);
++#if defined(__3DS__)
++				native = hxN2DBegin(1, 0, &obj, 0, 0, 0);
++#endif
+ 			}
+ 		}
+ #endif
+@@ -2271,6 +2647,29 @@
+ 				cx = 32.0f + cx;
+ 				cy = 32.0f + cy;
+ 
++#if defined(__3DS__)
++				/* the fan as 8 quads, each two of its triangles */
++				if (native) {
++					f32 fx[17], fy[17], fu[17], fv[17], xy[8], st[8];
++					const f32 su = 64.0f / hx_pc_cell_w, sv = 64.0f / hx_pc_cell_h;
++					for (i = 0; i < 16; i++)
++						hxFanPoint(i, mag_use, twist, &fx[i], &fy[i], &fu[i], &fv[i]);
++					fx[16] = fx[0], fy[16] = fy[0], fu[16] = fu[0], fv[16] = fv[0];
++					for (i = 0; i < 16; i += 2) {
++						u32 k;
++						xy[0] = cx, xy[1] = cy;
++						st[0] = hx_pc_cell_u + 0.5f * su, st[1] = hx_pc_cell_v + 0.5f * sv;
++						for (k = 1; k < 4; k++) {
++							xy[2 * k]     = fx[i + k - 1] + cx;
++							xy[2 * k + 1] = fy[i + k - 1] + cy;
++							st[2 * k]     = hx_pc_cell_u + fu[i + k - 1] * su;
++							st[2 * k + 1] = hx_pc_cell_v + fv[i + k - 1] * sv;
++						}
++						hxN2DQuad(xy, st, 0);
++					}
++					continue;
++				}
++#endif
+ 				GXBegin(GX_TRIANGLEFAN, GX_VTXFMT0, 18);
+ 				GXPosition3f32(cx, cy, 0.0f);
+ 				GXColor1u32(0);
