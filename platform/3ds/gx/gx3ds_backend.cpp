@@ -8860,9 +8860,13 @@ static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
 	}
 	if (h.flags & SMS3DS_N2DF_BLACKWHITE) {
 		st.buf_rgb |= uint8_t(1u << (n - 1)), st.buf_alpha |= uint8_t(1u << (n - 1));
-		stage(src(PREV, KONST, 0), src(PREV, KONST, 0), 0, 0, MODULATE, MODULATE, abgr(h.white));
-		stage(src(BUF, KONST, PREV), src(BUF, KONST, PREV), src(C_INV, C_SRC, C_SRC), src(A_INV, A_SRC, A_SRC), MADD, MADD,
-		      abgr(h.black));
+		// LERPA (the wipes' logo, GX's lerp(C0, C1, TEXA)): the colour mapped by the texture's alpha too.
+		enum { C_ALPHA = 2, C_INVALPHA = 3 };
+		const bool la = h.flags & SMS3DS_N2DF_LERPA;
+		stage(src(PREV, KONST, 0), src(PREV, KONST, 0), la ? src(C_ALPHA, C_SRC, C_SRC) : 0, 0, MODULATE, MODULATE,
+		      abgr(h.white));
+		stage(src(BUF, KONST, PREV), src(BUF, KONST, PREV), src(la ? C_INVALPHA : C_INV, C_SRC, C_SRC),
+		      src(A_INV, A_SRC, A_SRC), MADD, MADD, abgr(h.black));
 	}
 	if (h.flags & SMS3DS_N2DF_COLOR) stage(src(PREV, PRIM, 0), src(PREV, PRIM, 0), 0, 0, MODULATE, MODULATE, 0);
 	if ((h.flags & SMS3DS_N2DF_MASK1) && h.ntex > 1) stage(src(PREV, 0, 0), src(PREV, TEX0 + 1, 0), 0, 0, REPLACE, MODULATE, 0);
