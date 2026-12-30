@@ -39,6 +39,7 @@ which script to run again after a change to which folder. Two rules:
 | `buttons = 28:ZR+SUP:4` | Hold buttons at a time, for a while (A B X Y L R ZL ZR START SELECT, D-pad UP DOWN LEFT RIGHT, Circle Pad SUP SDOWN SLEFT SRIGHT, C-stick CUP CDOWN CLEFT CRIGHT) |
 | `shots = 29,31.5` | Save the frame at those times (`sdmc:/sms/shot-<tenths>.ppm`) |
 | `teleport = 27:1200,900,-3400,90;40:0,500,0` | Put Mario at x,y,z (and facing that many degrees) at the first moment of play from that many seconds on, in order, with no spaces. The bottom screen shows where Mario is and which way he faces, and so do the log's `[mar]` lines |
+| `wipes = 34:2,36:1` | Ask the game for that screen wipe at that many seconds, in order (`hx_wiper.c`: 1 iris open, 2 iris close, 3/4 corner circles, 5/6 mosaic, 7/8 spiral, 9/10 sweep, 11 door, 13 game over), to see every wipe without reaching it in play |
 | `debug_input = on` | The debug controls (also in `settings.txt`) |
 | `texprep_force = on` | Make the ETC1 pack (`sdmc:/sms/etc1/etc1.pak`) again at start, as on a first start, even if it is there: to time or check the first-start pass |
 | `pack_textures = check` (settings.txt) | Every texture the pack holds is also converted as the game runs and compared byte for byte; the `[perf]` lines count the same and different ones (#169) |

@@ -134,6 +134,15 @@ static int s_playShotStage;     // stages before this one in the run: shot-<stag
 static int s_nShot, s_shotNext;
 static float s_newStageAt[16];  // autorun.txt new_stage_at = <seconds>,...: the renderer told a new stage loads (testing)
 static int s_nNewStage, s_newStageNext;
+// autorun.txt wipes = <seconds>:<wipe>,...: the game's fader asked for that screen wipe then (testing
+// the wipes, hx_wiper.c: 1 iris open, 2 iris close, 3/4 corner circles, 5/6 mosaic, 7/8 spiral,
+// 9/10 sweep, 11 door, 13 game over). TApplication's mFader is at 0x34 on the ARM build too.
+static float s_wipeAt[16];
+static int s_wipeNo[16], s_nWipe, s_wipeNext;
+class TSMSFader {
+public:
+	void startWipe(unsigned long wipe, float rate, float delay);
+};
 static float s_memTestAt = -1.0f;  // autorun.txt mem_test = <seconds>: the heap run out then (the reserve's path, testing)
 static float s_cpuPathAt = -1.0f;  // autorun.txt cpu_path_at = <seconds>: the CPU vertex path from then on (comparing the paths)
 static float s_j3dOffAt = -1.0f;  // autorun.txt native_j3d_off_at = <seconds>: native J3D off from then on (comparing the paths)
@@ -2391,6 +2400,9 @@ static void* game_thread(void*)
 				if (sscanf(list, "%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3]) == 4) GX3DS_SetTraceRect(r[0], r[1], r[2], r[3]);
 			}
 			if (setting_value(kAutoPath, "mem_test", list, sizeof list)) s_memTestAt = float(atof(list));
+			if (setting_value(kAutoPath, "wipes", list, sizeof list))
+				for (char* p = strtok(list, ","); p && s_nWipe < 16; p = strtok(nullptr, ","))
+					if (sscanf(p, " %f : %d", &s_wipeAt[s_nWipe], &s_wipeNo[s_nWipe]) == 2) s_nWipe++;
 			if (setting_value(kAutoPath, "new_stage_at", list, sizeof list))
 				for (char* p = strtok(list, ","); p && s_nNewStage < 16; p = strtok(nullptr, ","))
 					s_newStageAt[s_nNewStage++] = float(atof(p));
@@ -3676,7 +3688,7 @@ int main()
 		// needs START+SELECT.
 		hidScanInput();
 		if (s_nPress || s_nShot || s_nPlayShot || s_census || s_traceAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
-		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
+		    s_tpNext < s_nTp || s_wipeNext < s_nWipe || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
 			// A teleport once it is time and a stage is in play (the stage's director playing).
 			if (s_tpNext < s_nTp && t >= s_tp[s_tpNext].at && s_tpPending < 0 && g_phase == 2) {
@@ -3684,6 +3696,16 @@ int main()
 				if (sc.state == 5 && sc.mar_state == 4) s_tpPending = s_tpNext++;
 			}
 			while (s_newStageNext < s_nNewStage && t >= s_newStageAt[s_newStageNext]) s_newStageNext++, GX3DS_NewStage();
+			// (a request the fader takes at its next frame: three stores, harmless from this thread)
+			if (s_wipeNext < s_nWipe && t >= s_wipeAt[s_wipeNext] && g_phase == 2) {
+				TSMSFader* f;
+				memcpy(&f, gpApplication + 0x34, sizeof f);
+				if (f) {
+					f->startWipe((unsigned long)s_wipeNo[s_wipeNext], 1.0f, 0.0f);
+					fprintf(stderr, "[3ds] autorun: wipe %d\n", s_wipeNo[s_wipeNext]);
+				}
+				s_wipeNext++;
+			}
 			if (s_cpuPathAt >= 0.0f && t >= s_cpuPathAt) {
 				GX3DS_SetGpuTransform(0);
 				s_cpuPathAt = -1.0f;
