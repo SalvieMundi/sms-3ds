@@ -1,0 +1,66 @@
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -73,8 +73,13 @@
+     default: break;
+     }
+ }
++// Which position-matrix words GA.xfMem holds as XF holds them (native 2D draws, SMS3DS_N2DDraw with
++// no matrix of their own, take the current one from there): a word kept by an API write is known
++// until a display list, an indexed load or a raw command may have changed it (s_pmGen moves).
++static uint32_t s_pmGen = 1, s_pmKnown[256];
+ static void apiKeepXF(uint16_t addr, uint32_t n, const uint32_t* w) {
+     for (uint32_t i = 0; i < n; i++, addr++) {
++        if (addr < 256) s_pmKnown[addr] = s_pmGen;
+         if (addr < XF_MEM_WORDS) GA.xfMem[addr] = w[i];
+         else if (addr >= XF_REG_BASE && addr < XF_REG_BASE + XF_REG_COUNT) GA.xfReg[addr - XF_REG_BASE] = w[i];
+     }
+@@ -140,13 +145,15 @@
+ void apiForget(int kinds) {
+     if (kinds & 1) s_genBP++;
+     if (kinds & 2) s_genCP++;
+-    if (kinds & 4) s_genXF++;
++    if (kinds & 4) s_genXF++, s_pmGen++;
+ }
+ }  // namespace gx
+ extern "C" void GXPC_FilterForget(int kinds) { gx::apiForget(kinds); }
+ static void apiForgetXF(uint32_t addr, uint32_t n) {
+-    for (uint32_t i = 0; i < n; i++, addr++)
++    for (uint32_t i = 0; i < n; i++, addr++) {
+         if (addr < kFltXF) s_genOfXF[addr] = 0;
++        if (addr < 256) s_pmKnown[addr] = 0;
++    }
+ }
+ static inline bool fltActive() { return s_fltOn && g_gxStream && !s_recording; }
+ // True when the write may be dropped; otherwise remembers it as sent.
+@@ -218,7 +225,7 @@
+ extern "C" void GXPC_RawCmdByte(uint8_t op) {
+     if (op == 0x61) s_genBP++;
+     else if (op == 0x08) s_genCP++;
+-    else if (op == 0x10 || (op >= 0x20 && op <= 0x38 && (op & 7) == 0)) s_genXF++;
++    else if (op == 0x10 || (op >= 0x20 && op <= 0x38 && (op & 7) == 0)) s_genXF++, s_pmGen++;
+ }
+ #else
+ static inline bool fltBP(uint32_t, uint32_t) { return false; }
+@@ -1418,9 +1425,22 @@
+ // calls around it. The projection, viewport and scissor are the API's own copies (GA), turned into the
+ // words their setters send, so the renderer maps the vertices to the screen as it maps any draw's.
+ int SMS3DS_Native2D = 1;
++// The current position matrix, when GA.xfMem holds it as XF does (s_pmKnown).
++static const float (*currentPosMtx())[4] {
++    const uint32_t a = (GA.xfReg[XFR_MATIDX_A] & 0x3F) * 4;
++    if (a + 12 > 256) return nullptr;
++    for (uint32_t i = 0; i < 12; i++)
++        if (s_pmKnown[a + i] != s_pmGen) return nullptr;
++    return reinterpret_cast<const float (*)[4]>(&GA.xfMem[a]);
++}
++int SMS3DS_N2DReady(int needMtx) {
++    return SMS3DS_Native2D && j3dCanSend() && !s_sbVirtual && GA.projection[0] == float(GX_ORTHOGRAPHIC) &&
++           (!needMtx || currentPosMtx());
++}
+ int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*m)[4], const SMS3DSN2DVert* v) {
+     if (!SMS3DS_Native2D || !j3dCanSend() || s_sbVirtual || !d->nquads || d->ntex > 3) return 0;
+     if (GA.projection[0] != float(GX_ORTHOGRAPHIC)) return 0;
++    if (!m && !(m = currentPosMtx())) return 0;
+     static uint8_t a[1 + sizeof(SMS3DSN2DHead) + 255 * 4 * sizeof(SMS3DSN2DVtx)];
+     SMS3DSN2DHead h;
+     memset(&h, 0, sizeof h);
