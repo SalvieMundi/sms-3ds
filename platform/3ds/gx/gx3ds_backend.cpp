@@ -8886,7 +8886,8 @@ static void renderN2D(const uint8_t* body) {
 		if (bottom > PICA_EFB_HEIGHT + 2.f) rows = bottom / float(PICA_EFB_HEIGHT);
 	}
 	picaScissor(st, h.scTL, h.scBR, rows);
-	picaBlend(st, (rs.bp[BP_CMODE0] & 0x18) | 1 | 4u << 8 | 5u << 5 /* BLEND, SRCALPHA, INVSRCALPHA */, rs.bp[BP_CMODE1],
+	const uint32_t dst = (h.flags & SMS3DS_N2DF_ADD) ? 1u : 5u;  // ONE or INVSRCALPHA
+	picaBlend(st, (rs.bp[BP_CMODE0] & 0x18) | 1 | 4u << 8 | dst << 5 /* BLEND, SRCALPHA, dst */, rs.bp[BP_CMODE1],
 	          (rs.bp[BP_PE_CONTROL] & 7) == 1);
 	st.alpha_test = 1, st.alpha_func = 6 /* GPU_GREATER */, st.alpha_ref = 0;
 	static const uint8_t kWrap[4] = {0, 2, 3, 2};  // clamp, repeat, mirror -> GPU_TEXTURE_WRAP_PARAM
