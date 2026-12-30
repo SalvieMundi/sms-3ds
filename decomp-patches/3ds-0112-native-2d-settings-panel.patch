@@ -1,0 +1,104 @@
+--- a/src/GC2D/CardLoad.cpp
++++ b/src/GC2D/CardLoad.cpp
+@@ -345,6 +345,37 @@
+ 			if (++s_cycle[i] >= 6) s_cycle[i] = 0;
+ }
+ 
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"
++// The panel drawn natively (sms3ds_n2d.h, decomp patch 3ds-0112): its colour quads untextured, its
++// pictures as J2DPicture's kind (the texture with its alpha, times the vertex colour), with the
++// identity matrix the GX calls load, which is loaded all the same (the text after reads it).
++static const float kN2DIdentity[3][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };
++static void n2dIdentity()
++{
++	Mtx m;
++	PSMTXIdentity(m);
++	GXLoadPosMtxImm(m, GX_PNMTX0);
++	GXSetCurrentMtx(GX_PNMTX0);
++}
++static SMS3DSN2DVert s_n2dVert[4 * 32];
++static int n2dColour(int quads)
++{
++	SMS3DSN2DDraw d;
++	d.kind = SMS3DS_N2D_PICTURE, d.ntex = 0, d.flags = SMS3DS_N2DF_COLOR, d.nquads = (u8)quads;
++	d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++	d.tex[0] = d.tex[1] = d.tex[2] = nullptr;
++	if (!SMS3DS_N2DDraw(&d, kN2DIdentity, s_n2dVert))
++		return 0;
++	n2dIdentity();
++	return 1;
++}
++static void n2dVertex(int i, int px, int py, u32 rgba)
++{
++	s_n2dVert[i].x = fx(px), s_n2dVert[i].y = fy(py), s_n2dVert[i].s = s_n2dVert[i].t = 0.0f;
++	s_n2dVert[i].rgba = rgba;
++}
++#endif
+ static void colourQuadsBegin(int quads)
+ {
+ 	Mtx m;
+@@ -372,6 +403,11 @@
+ }
+ static void colourRect(int x0, int y0, int x1, int y1, u32 rgba)
+ {
++#if defined(__3DS__)
++	n2dVertex(0, x0, y0, rgba), n2dVertex(1, x1, y0, rgba), n2dVertex(2, x1, y1, rgba), n2dVertex(3, x0, y1, rgba);
++	if (n2dColour(1))
++		return;
++#endif
+ 	colourQuadsBegin(1);
+ 	colourVertex(x0, y0, rgba);
+ 	colourVertex(x1, y0, rgba);
+@@ -397,6 +433,17 @@
+ static void drawBackdrop(int py0, int py1)
+ {
+ 	const int b0 = py0 / 8, b1 = (py1 + 7) / 8;
++#if defined(__3DS__)
++	if (b1 - b0 <= 32) {
++		for (int b = b0; b < b1; b++) {
++			const int y0 = b * 8, y1 = b * 8 + 8, i = 4 * (b - b0);
++			n2dVertex(i, 0, y0, gradAt(0, y0)), n2dVertex(i + 1, 320, y0, gradAt(320, y0));
++			n2dVertex(i + 2, 320, y1, gradAt(320, y1)), n2dVertex(i + 3, 0, y1, gradAt(0, y1));
++		}
++		if (n2dColour(b1 - b0))
++			return;
++	}
++#endif
+ 	colourQuadsBegin(b1 - b0);
+ 	for (int b = b0; b < b1; b++) {
+ 		const int y0 = b * 8, y1 = b * 8 + 8;
+@@ -414,6 +461,33 @@
+                         u8 grey = 255)
+ {
+ 	if (!p) return;
++#if defined(__3DS__)
++	{
++		const u32 c = (u32)grey << 24 | (u32)grey << 16 | (u32)grey << 8 | alpha;
++		f32 s[4] = {0, 1, 1, 0}, t[4] = {0, 0, 1, 1};
++		if (turn) {
++			const f32 ts[4] = {0, 0, 1, 1}, tt[4] = {1, 0, 0, 1};
++			for (int i = 0; i < 4; i++) s[i] = ts[i], t[i] = tt[i];
++		}
++		const f32 x0 = fx(px), x1 = fx(px + pw), y0 = fy(py), y1 = fy(py + ph);
++		const f32 xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
++		int order[4] = {0, 1, 2, 3};
++		if (flip) order[0] = 1, order[1] = 0, order[2] = 3, order[3] = 2;
++		SMS3DSN2DDraw d;
++		d.kind = SMS3DS_N2D_PICTURE, d.ntex = 1, d.flags = SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_COLOR, d.nquads = 1;
++		d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++		d.tex[0] = &p->mTexObj, d.tex[1] = d.tex[2] = nullptr;
++		SMS3DSN2DVert v[4];
++		for (int i = 0; i < 4; i++) {
++			v[i].x = xs[i], v[i].y = ys[i], v[i].s = s[order[i]], v[i].t = t[order[i]];
++			v[i].rgba = c;
++		}
++		if (SMS3DS_N2DDraw(&d, kN2DIdentity, v)) {
++			n2dIdentity();
++			return;
++		}
++	}
++#endif
+ 	p->load(GX_TEXMAP0);
+ 	Mtx m;
+ 	PSMTXIdentity(m);

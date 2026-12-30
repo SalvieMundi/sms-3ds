@@ -1,0 +1,135 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -10,7 +10,7 @@
+ 
+ // Kinds of draw, each a closed family of combiners the renderer builds itself.
+ enum {
+-	SMS3DS_N2D_PICTURE = 1,  // J2DPicture's: up to 3 textures blended, black/white, corner colours
++	SMS3DS_N2D_PICTURE = 1,  // J2DPicture's: up to 3 textures blended (none: the vertex colours alone), black/white, corner colours
+ };
+ // SMS3DS_N2D_PICTURE's flags.
+ enum {
+--- a/libs/JSystem/src/J2D/J2DWindow.cpp
++++ b/libs/JSystem/src/J2D/J2DWindow.cpp
+@@ -5,6 +5,61 @@
+ #include <JSystem/JUtility/JUTResource.hpp>
+ #include <JSystem/JUtility/JUTTexture.hpp>
+ #include <dolphin/gx.h>
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"
++// 3DS port (decomp patch 3ds-0110): the window's pieces drawn natively (sms3ds_n2d.h), with the
++// matrix draw_private loads (GX's current one). A frame piece as setTevMode sets it up: the
++// texture (its alpha read when it has any), mapped between black and white when they are not the
++// plain ones, its alpha times the opacity (the channel's material colour, white with the opacity
++// as alpha); the contents as their four corner colours, untextured. 0: not drawn (the GX calls
++// draw it: a texture with a palette, a draw being recorded, native 2D off).
++static int sms3dsWindowTex(JUTTexture* t, int x, int y, int x2, int y2, const f32* st, u8 opacity,
++                           JUtility::TColor black, JUtility::TColor white)
++{
++	SMS3DSN2DDraw d;
++	d.kind   = SMS3DS_N2D_PICTURE;
++	d.ntex   = 1;
++	d.nquads = 1;
++	d.flags  = t->getTransparency() ? SMS3DS_N2DF_TEXALPHA : 0;
++	d.konstC = d.konstA = 0;
++	d.black  = black;
++	d.white  = white;
++	if (d.black != 0 || d.white != 0xffffffff)
++		d.flags |= SMS3DS_N2DF_BLACKWHITE;
++	if (opacity != 0xff)
++		d.flags |= SMS3DS_N2DF_COLOR;
++	d.tex[0] = &t->mTexObj;
++	d.tex[1] = d.tex[2] = nullptr;
++	const f32 xy[8] = { (f32)x, (f32)y, (f32)x2, (f32)y, (f32)x2, (f32)y2, (f32)x, (f32)y2 };
++	SMS3DSN2DVert v[4];
++	for (int i = 0; i < 4; i++) {
++		v[i].x = xy[2 * i], v[i].y = xy[2 * i + 1];
++		v[i].s = st[2 * i], v[i].t = st[2 * i + 1];
++		v[i].rgba = 0xffffff00u | opacity;
++	}
++	return SMS3DS_N2DDraw(&d, nullptr, v);
++}
++static int sms3dsWindowFill(const JUTRect& r, u32 c1, u32 c2, u32 c3, u32 c4)
++{
++	SMS3DSN2DDraw d;
++	d.kind   = SMS3DS_N2D_PICTURE;
++	d.ntex   = 0;
++	d.nquads = 1;
++	d.flags  = SMS3DS_N2DF_COLOR;
++	d.konstC = d.konstA = d.black = 0;
++	d.white  = 0xffffffff;
++	d.tex[0] = d.tex[1] = d.tex[2] = nullptr;
++	const f32 xy[8] = { (f32)r.x1, (f32)r.y1, (f32)r.x2, (f32)r.y1, (f32)r.x2, (f32)r.y2, (f32)r.x1, (f32)r.y2 };
++	const u32 c[4] = { c1, c3, c4, c2 };  // (in drawContents' order)
++	SMS3DSN2DVert v[4];
++	for (int i = 0; i < 4; i++) {
++		v[i].x = xy[2 * i], v[i].y = xy[2 * i + 1];
++		v[i].s = v[i].t = 0.0f;
++		v[i].rgba = c[i];
++	}
++	return SMS3DS_N2DDraw(&d, nullptr, v);
++}
++#endif
+ 
+ // NOTE: for .sdata ordering
+ static void dummy(float* f) { *f = 1.0f; }
+@@ -305,6 +360,9 @@
+ 			col3.a = (u8)((col3.a * mColorAlpha) / 0xff);
+ 			col4.a = (u8)((col4.a * mColorAlpha) / 0xff);
+ 		}
++#if defined(__3DS__)
++		if (!sms3dsWindowFill(rect, col1, col2, col3, col4)) {
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition3s16(rect.x1, rect.y1, 0);
+ 		GXColor1u32(col1);
+@@ -315,6 +373,9 @@
+ 		GXPosition3s16(rect.x1, rect.y2, 0);
+ 		GXColor1u32(col2);
+ 		GXEnd();
++#if defined(__3DS__)
++		}
++#endif
+ 		if (unk110) {
+ 			GXClearVtxDesc();
+ 			GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+@@ -335,6 +396,14 @@
+ 	int x2 = x + width;
+ 	int y2 = y + height;
+ 
++#if defined(__3DS__)
++	{
++		const f32 st[8] = { param_7 / 32768.0f, param_8 / 32768.0f, param_5 / 32768.0f, param_8 / 32768.0f,
++			                param_5 / 32768.0f, param_6 / 32768.0f, param_7 / 32768.0f, param_6 / 32768.0f };
++		if (sms3dsWindowTex(this, x, y, x2, y2, st, param_9, param_10, param_11))
++			return;
++	}
++#endif
+ 	load(GX_TEXMAP0);
+ 	setTevMode(param_9, param_10, param_11);
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+@@ -368,7 +437,9 @@
+ 	int x2 = x + width;
+ 	int y2 = y + height;
+ 
++#if !defined(__3DS__)
+ 	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_CLR_RGBA, GX_F32, 0);
++#endif
+ 
+ 	f32 w  = (f32)getWidth();
+ 	f32 h  = (f32)getHeight();
+@@ -376,6 +447,14 @@
+ 	f32 v1 = -((f32)height / h - 1.0f) / 2.0f;
+ 	f32 u2 = u1 + (f32)width / w;
+ 	f32 v2 = v1 + (f32)height / h;
++#if defined(__3DS__)
++	{
++		const f32 st[8] = { u1, v1, u2, v1, u2, v2, u1, v2 };
++		if (sms3dsWindowTex(this, x, y, x2, y2, st, param_5, 0, 0xffffffff))
++			return;
++	}
++	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_CLR_RGBA, GX_F32, 0);
++#endif
+ 
+ 	load(GX_TEXMAP0);
+ 	setTevMode(param_5, 0, 0xffffffff);

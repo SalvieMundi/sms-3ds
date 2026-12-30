@@ -1,0 +1,113 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -65,5 +65,26 @@
+ // one draw a page instead of one each. Nothing but the font's own glyph draws may come in between.
+ void SMS3DS_FontBatch(int on);
+ }
++// An untextured quad of corner colours (decomp patch 3ds-0111: J2D's fills), corners in GX's order
++// around it, with matrix mtx (null: the current one). An alpha of 0 at every corner draws nothing
++// (J2D's alpha compare passes above 0 only), so nothing is sent. 0: not drawn (make the GX calls).
++static inline int SMS3DS_N2DFill(float x1, float y1, float x2, float y2, uint32_t c0, uint32_t c1, uint32_t c2,
++                                 uint32_t c3, const float (*mtx)[4])
++{
++	if (!((c0 | c1 | c2 | c3) & 0xff))
++		return SMS3DS_N2DReady(!mtx);
++	SMS3DSN2DDraw d;
++	d.kind = SMS3DS_N2D_PICTURE, d.ntex = 0, d.flags = SMS3DS_N2DF_COLOR, d.nquads = 1;
++	d.konstC = d.konstA = d.black = 0, d.white = 0xffffffff;
++	d.tex[0] = d.tex[1] = d.tex[2] = 0;
++	const float xy[8] = {x1, y1, x2, y1, x2, y2, x1, y2};
++	const uint32_t c[4] = {c0, c1, c2, c3};
++	SMS3DSN2DVert v[4];
++	for (int i = 0; i < 4; i++) {
++		v[i].x = xy[2 * i], v[i].y = xy[2 * i + 1], v[i].s = v[i].t = 0.0f;
++		v[i].rgba = c[i];
++	}
++	return SMS3DS_N2DDraw(&d, mtx, v);
++}
+ #endif
+ #endif
+--- a/libs/JSystem/src/J2D/J2DGrafContext.cpp
++++ b/libs/JSystem/src/J2D/J2DGrafContext.cpp
+@@ -1,6 +1,9 @@
+ #include <JSystem/J2D/J2DGrafContext.hpp>
+ #include "sms3ds_zone.h"  // 3DS port: decomp patch 3ds-0023 (profile-run timers)
+ #include <dolphin/gx.h>
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"  // 3DS port: decomp patch 3ds-0111 (fillBox drawn natively)
++#endif
+ 
+ J2DGrafContext::J2DGrafContext(const JUTRect& rect)
+     : mBounds(rect)
+@@ -141,6 +144,10 @@
+ 	GXSetBlendMode(mBoxPart.mType, mBoxPart.mSrcFactor, mBoxPart.mDstFactor,
+ 	               GX_LO_SET);
+ 	GXLoadPosMtxImm(mPosMtx, GX_PNMTX0);
++#if defined(__3DS__)
++	if (SMS3DS_N2DFill(box.x1, box.y1, box.x2, box.y2, mColorTL, mColorTR, mColorBL, mColorBR, mPosMtx))
++		return;
++#endif
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition3s16(box.x1, box.y1, 0);
+ 	GXColor1u32(mColorTL);
+--- a/libs/JSystem/src/J2D/J2DScreen.cpp
++++ b/libs/JSystem/src/J2D/J2DScreen.cpp
+@@ -7,6 +7,9 @@
+ #include <JSystem/JSupport/JSUMemoryInputStream.hpp>
+ #include <dolphin/gx.h>
+ #include <dolphin/os.h>
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"  // 3DS port: decomp patch 3ds-0111 (the screen's colour drawn natively)
++#endif
+ 
+ J2DScreen::~J2DScreen() { }
+ 
+@@ -207,6 +210,10 @@
+ 
+ 	GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_SET);
+ 
++#if defined(__3DS__)
++	if (SMS3DS_N2DFill(0, 0, (u32)getWidth(), (u32)getHeight(), mColor, mColor, mColor, mColor, nullptr))
++		return;
++#endif
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition3s16(0, 0, 0);
+ 	GXColor1u32(mColor);
+--- a/libs/JSystem/src/J2D/J2DWindow.cpp
++++ b/libs/JSystem/src/J2D/J2DWindow.cpp
+@@ -39,26 +39,6 @@
+ 	}
+ 	return SMS3DS_N2DDraw(&d, nullptr, v);
+ }
+-static int sms3dsWindowFill(const JUTRect& r, u32 c1, u32 c2, u32 c3, u32 c4)
+-{
+-	SMS3DSN2DDraw d;
+-	d.kind   = SMS3DS_N2D_PICTURE;
+-	d.ntex   = 0;
+-	d.nquads = 1;
+-	d.flags  = SMS3DS_N2DF_COLOR;
+-	d.konstC = d.konstA = d.black = 0;
+-	d.white  = 0xffffffff;
+-	d.tex[0] = d.tex[1] = d.tex[2] = nullptr;
+-	const f32 xy[8] = { (f32)r.x1, (f32)r.y1, (f32)r.x2, (f32)r.y1, (f32)r.x2, (f32)r.y2, (f32)r.x1, (f32)r.y2 };
+-	const u32 c[4] = { c1, c3, c4, c2 };  // (in drawContents' order)
+-	SMS3DSN2DVert v[4];
+-	for (int i = 0; i < 4; i++) {
+-		v[i].x = xy[2 * i], v[i].y = xy[2 * i + 1];
+-		v[i].s = v[i].t = 0.0f;
+-		v[i].rgba = c[i];
+-	}
+-	return SMS3DS_N2DDraw(&d, nullptr, v);
+-}
+ #endif
+ 
+ // NOTE: for .sdata ordering
+@@ -361,7 +341,7 @@
+ 			col4.a = (u8)((col4.a * mColorAlpha) / 0xff);
+ 		}
+ #if defined(__3DS__)
+-		if (!sms3dsWindowFill(rect, col1, col2, col3, col4)) {
++		if (!SMS3DS_N2DFill(rect.x1, rect.y1, rect.x2, rect.y2, col1, col3, col4, col2, nullptr)) {
+ #endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition3s16(rect.x1, rect.y1, 0);

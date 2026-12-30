@@ -309,6 +309,8 @@ static size_t skinGeoCount();  // (below)
 extern "C" void pica_render_scale(float* kx, float* ky);
 extern "C" void GX3DS_SetTinyDraws(float px) { s_tinyPx = px; }
 static double s_tinyN[3], s_tinyIdx[3];  // a perf window's draws left out: [0] all, [1] in a viewport under 64 pixels wide, [2] ortho
+static uint32_t s_n2dDraws, s_n2dQuads;  // native 2D draws (renderN2D) and their quads, this perf window
+static uint32_t s_n2dGxDraws;            // orthographic draws still translated (drawTriangles), this perf window
 static uint64_t s_ccIdx[2], s_ccBatches[2];
 static uint64_t s_ccWhole;  // batches chunkCull kept whole by their runs' box
 // Off (circle pad up at launch): every resident batch's indices are copied into the ring rebased to
@@ -853,6 +855,11 @@ static void perfFrameEnd() {
 				memset(s_tinyN, 0, sizeof s_tinyN), memset(s_tinyIdx, 0, sizeof s_tinyIdx);
 			}
 		}
+		if (s_n2dDraws || s_n2dGxDraws) {
+			fprintf(stderr, "[perf]   2D: %.1f draws native (%.1f quads), %.1f orthographic draws through GX a frame\n",
+			        s_n2dDraws / frames, s_n2dQuads / frames, s_n2dGxDraws / frames);
+			s_n2dDraws = s_n2dQuads = s_n2dGxDraws = 0;
+		}
 		static const char* const kFail[7] = {"not-valid", "size", "vcd", "vat", "mtx", "array", "changed"};
 		char fl[160];
 		int fat = 0;
@@ -1136,19 +1143,28 @@ static const uint8_t kBlendDst[8] = {0, 1, 2, 3, 6, 7, 8, 9};  // ZERO ONE SRCCL
 // BP 0x6F, a register GX leaves unused: the 3DS's stencil use for the draws after it
 // (PICA_STENCIL_*; GXPC_StencilMode, sms-port patch 0074).
 static const uint32_t BP_3DS_STENCIL = 0x6F;
-static void currentPicaState(PicaState& st) {
+// The scissor (BP 0x20/0x21 words: coordinates + 342) in EFB pixels, rows divided by `rows` (efbRowScale),
+// off when it covers the EFB.
+static void picaScissor(PicaState& st, uint32_t tl, uint32_t br, float rows) {
+	int top = int(float(int(tl & 0x7FF) - 342) / rows), left = int((tl >> 12) & 0x7FF) - 342;
+	int bottom = int(ceilf(float(int(br & 0x7FF) - 342 + 1) / rows)), right = int((br >> 12) & 0x7FF) - 342 + 1;
+	auto clampi = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
+	left = clampi(left, PICA_EFB_WIDTH), right = clampi(right, PICA_EFB_WIDTH);
+	top = clampi(top, PICA_EFB_HEIGHT), bottom = clampi(bottom, PICA_EFB_HEIGHT);
+	if (right < left) right = left;
+	if (bottom < top) bottom = top;
+	st.scissor = !(left == 0 && top == 0 && right == PICA_EFB_WIDTH && bottom >= PICA_EFB_HEIGHT);
+	if (st.scissor) {
+		st.sc_x0 = uint16_t(left);
+		st.sc_y0 = uint16_t(top);
+		st.sc_x1 = uint16_t(right);
+		st.sc_y1 = uint16_t(bottom);
+	}
+}
+// Write masks and blending from BP 0x41 (c) and 0x42 (c1, its constant destination alpha), for an EFB
+// with or without alpha.
+static void picaBlend(PicaState& st, uint32_t c, uint32_t c1, bool hasAlpha) {
 	enum { EQ_ADD = 0, EQ_REVSUB = 2, F_ZERO = 0, F_ONE = 1, F_DSTA = 8, F_INVDSTA = 9, F_CONSTA = 12 };
-	const uint32_t z = rs.bp[BP_ZMODE], c = rs.bp[BP_CMODE0], c1 = rs.bp[BP_CMODE1];
-	st.stencil = uint8_t(rs.bp[BP_3DS_STENCIL] & 3);
-	st.depth_test = z & 1;
-	st.depth_func = kTestFunc[(z >> 1) & 7];
-	st.depth_write = (z & 1) && ((z >> 4) & 1);
-	// Culling (BP 0x00 bits 14-15, hardware encoding: 1 back, 2 front, 3 all). GX front faces are
-	// clockwise on screen: clockwise in the PICA's y-up clip space, where its front is
-	// counter-clockwise.
-	const uint32_t cull = (rs.bp[BP_GENMODE] >> 14) & 3;
-	st.cull = cull == 1 ? 1 /* GPU_CULL_FRONT_CCW */ : cull == 2 ? 2 /* GPU_CULL_BACK_CCW */ : 0;
-	const bool hasAlpha = (rs.bp[BP_PE_CONTROL] & 7) == 1;  // GX_PF_RGBA6_Z24
 	const bool colorUpd = (c >> 3) & 1, alphaUpd = ((c >> 4) & 1) && hasAlpha;
 	const bool dstAlpha = (c1 >> 8) & 1;  // the EFB alpha written is a constant
 	st.write_mask = uint8_t((colorUpd ? 7 : 0) | (alphaUpd || (dstAlpha && hasAlpha) ? 8 : 0));
@@ -1157,25 +1173,6 @@ static void currentPicaState(PicaState& st) {
 		if (hasAlpha) return f;
 		return f == F_DSTA ? F_ONE : f == F_INVDSTA ? F_ZERO : f;
 	};
-	// Scissor (BP 0x20/0x21: coordinates + 342), off when it covers the EFB.
-	{
-		const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
-		const float rows = efbRowScale();
-		int top = int(float(int(tl & 0x7FF) - 342) / rows), left = int((tl >> 12) & 0x7FF) - 342;
-		int bottom = int(ceilf(float(int(br & 0x7FF) - 342 + 1) / rows)), right = int((br >> 12) & 0x7FF) - 342 + 1;
-		auto clampi = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
-		left = clampi(left, PICA_EFB_WIDTH), right = clampi(right, PICA_EFB_WIDTH);
-		top = clampi(top, PICA_EFB_HEIGHT), bottom = clampi(bottom, PICA_EFB_HEIGHT);
-		if (right < left) right = left;
-		if (bottom < top) bottom = top;
-		st.scissor = !(left == 0 && top == 0 && right == PICA_EFB_WIDTH && bottom >= PICA_EFB_HEIGHT);
-		if (st.scissor) {
-			st.sc_x0 = uint16_t(left);
-			st.sc_y0 = uint16_t(top);
-			st.sc_x1 = uint16_t(right);
-			st.sc_y1 = uint16_t(bottom);
-		}
-	}
 	const uint8_t aSrc = dstAlpha ? F_CONSTA : F_ONE, aDst = F_ZERO;
 	st.blend_color = uint32_t(c1 & 0xFF) << 24;
 	st.blend = 0;
@@ -1202,6 +1199,20 @@ static void currentPicaState(PicaState& st) {
 		st.blend_asrc = aSrc;
 		st.blend_adst = aDst;
 	}
+}
+static void currentPicaState(PicaState& st) {
+	const uint32_t z = rs.bp[BP_ZMODE];
+	st.stencil = uint8_t(rs.bp[BP_3DS_STENCIL] & 3);
+	st.depth_test = z & 1;
+	st.depth_func = kTestFunc[(z >> 1) & 7];
+	st.depth_write = (z & 1) && ((z >> 4) & 1);
+	// Culling (BP 0x00 bits 14-15, hardware encoding: 1 back, 2 front, 3 all). GX front faces are
+	// clockwise on screen: clockwise in the PICA's y-up clip space, where its front is
+	// counter-clockwise.
+	const uint32_t cull = (rs.bp[BP_GENMODE] >> 14) & 3;
+	st.cull = cull == 1 ? 1 /* GPU_CULL_FRONT_CCW */ : cull == 2 ? 2 /* GPU_CULL_BACK_CCW */ : 0;
+	picaScissor(st, rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR], efbRowScale());
+	picaBlend(st, rs.bp[BP_CMODE0], rs.bp[BP_CMODE1], (rs.bp[BP_PE_CONTROL] & 7) == 1 /* GX_PF_RGBA6_Z24 */);
 }
 
 static inline uint8_t clamp255(float v) { return v <= 0.f ? 0 : v >= 255.f ? 255 : uint8_t(v + 0.5f); }
@@ -2770,14 +2781,24 @@ static void plainCheck(const PlainWant& plain, const TexEntry& e, uint32_t w, ui
 			free(blob);
 		}
 }
-// The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
-// when the map is an EFB copy.
-static PicaTex* textureForMap(int map, const EfbCopy** copy) {
+// A texture as a draw names it: its GX image and mode words (BP_TX_IMAGE0, MODE0, MODE1), its
+// pixels, its palette (CI formats) and whether the draw is orthographic (2D pictures are made smaller,
+// hud_textures); tlutReg: BP_TX_TLUT's word. From the registers (textureForMap) or a native draw's
+// own words (renderN2D).
+struct TexIn {
+	uint32_t img0, mode0, mode1, tlutReg;
+	const uint8_t* ptr;
+	const uint8_t* tlut;
+	bool ortho;
+};
+// The PICA texture for `in`, served as map `map` (s_mapEntry), or null (no data, out of memory).
+// *copy is set when it is an EFB copy.
+static PicaTex* textureFor(const TexIn& in, int map, const EfbCopy** copy) {
 	s_mapEntry[map & 7] = nullptr;
-	const uint32_t img0 = rs.bp[bpTexReg(BP_TX_IMAGE0, map)], tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
+	const uint32_t img0 = in.img0, tlutReg = in.tlutReg;
 	uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1;
 	const uint32_t fmt = (img0 >> 20) & 15;
-	const uint8_t* ptr = rs.texImage[map];
+	const uint8_t* ptr = in.ptr;
 	if (!ptr) return nullptr;
 	*copy = nullptr;
 	// #291: a stripped texture with a slot, other than I8, is neither a goop map nor a copy's
@@ -2846,7 +2867,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// format that holds them, all of them cost Delfino Plaza, Bianco Hills, Noki Bay and
 	// Gelato Beach at most 4 KB of linear memory and no frame time in Azahar. Level 0 blank (the sea's
 	// distant waves in sea.bmd, seen only through the smaller levels): always with its levels.
-	const uint32_t mode0 = rs.bp[bpTexReg(BP_TX_MODE0, map)], mode1 = rs.bp[bpTexReg(BP_TX_MODE1, map)];
+	const uint32_t mode0 = in.mode0, mode1 = in.mode1;
 	int mipLevels = 1;
 	if (((mode0 >> 5) & 3) != 0 && fmt != 1 && fmt <= 6 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
 		const int maxLod = int(((mode1 >> 8) & 0xFF) >> 4);
@@ -2854,7 +2875,7 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	const bool ci = fmt == 8 || fmt == 9 || fmt == 10;
 	const TexKey key = texKeyAt(ptr, fmt, w, h, ci ? (tlutReg & 0x3FF) : 0, ci ? ((tlutReg >> 10) & 3) : 0);
-	const uint8_t* tlut = ci ? rs.tlutMem + ((tlutReg & 0x3FF) << 9) : nullptr;
+	const uint8_t* tlut = ci ? in.tlut : nullptr;
 	uint32_t tlutBytes = fmt == 8 ? 32 : fmt == 9 ? 512 : 0x8000;
 	if (tlut && ((tlutReg & 0x3FF) << 9) + tlutBytes > TMEM_TLUT_SIZE) tlutBytes = TMEM_TLUT_SIZE - ((tlutReg & 0x3FF) << 9);
 
@@ -2957,11 +2978,11 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	// pass (2D too, without levels): halved, each 2x2 of its texels came back from the copy as their
 	// average, and the goop's edges went blocky and ragged (Noki Bay: 3716 of the 256x128 map's
 	// texels changed at its first readback, a few hundred more at each one after).
-	const bool picture2d = (rs.xfReg[XFR_PROJ + 6] & 1) && mipLevels == 1 && w <= 256 && h <= 256 &&
+	const bool picture2d = in.ortho && mipLevels == 1 && w <= 256 && h <= 256 &&
 	                       !(e.tex && s_rFrames - e.uploadFrame < 60) && !fontSheet(ptr);
 	// I8: decoded straight into an I8 texture (I, alpha read from red); a 2D picture to halve is
 	// decoded as the rest, for the box filter.
-	const bool persp3d = !(rs.xfReg[XFR_PROJ + 6] & 1);
+	const bool persp3d = !in.ortho;
 	const bool recentUpload = !stub && e.tex && s_rFrames - e.uploadFrame < 60;  // (rewritten often: a streamed texture's frames)
 	const bool bigFlat = persp3d && mipLevels == 1 && w >= 64 && h >= 64 && !fontSheet(ptr);
 	// Halvings of a large one without levels: as many as wanted while it stays 8 texels a side or more.
@@ -3346,6 +3367,15 @@ static PicaTex* textureForMap(int map, const EfbCopy** copy) {
 	}
 	evictTextures();
 	return e.tex;
+}
+
+// The PICA texture for GX texture map `map`, or null (no data, out of memory). *copy is set
+// when the map is an EFB copy.
+static PicaTex* textureForMap(int map, const EfbCopy** copy) {
+	const uint32_t tlutReg = rs.bp[bpTexReg(BP_TX_TLUT, map)];
+	const TexIn in{rs.bp[bpTexReg(BP_TX_IMAGE0, map)], rs.bp[bpTexReg(BP_TX_MODE0, map)], rs.bp[bpTexReg(BP_TX_MODE1, map)], tlutReg,
+	               rs.texImage[map], rs.tlutMem + ((tlutReg & 0x3FF) << 9), (rs.xfReg[XFR_PROJ + 6] & 1) != 0};
+	return textureFor(in, map, copy);
 }
 
 // For the draw trace: whether map's texture still holds what the game's data makes of it (its
@@ -7166,6 +7196,7 @@ static void drawTriangles() {
 	if (s_afterTexCopy) s_drawsAfterCopy++;
 	else s_drawsBeforeCopy++;
 	s_drawsCounted++;
+	if (rs.xfReg[XFR_PROJ + 6] & 1) s_n2dGxDraws++;  // (an orthographic draw still made through GX)
 
 	if (s_rsGen == s_rsGenLastDraw) s_drawsSameState++;
 	s_rsGenLastDraw = s_rsGen;
@@ -8071,7 +8102,7 @@ static void drawBatch() {
 // ahead of the render thread. GX3DS_SetRenderThread(0) (D-pad left at launch) draws each record
 // as it is queued, on the game thread.
 enum RecType : uint32_t { RC_WRAP = 1, RC_STATE, RC_DRAW, RC_COPY, RC_J3DMAT, RC_J3DXF, RC_J3DSIG, RC_PEEK, RC_SCREEN, RC_STAGECLEAR,
-                          RC_MODELMAT };
+                          RC_MODELMAT, RC_N2D };
 struct RecHdr {
 	uint32_t type, size;  // size: the whole record, a multiple of 8
 };
@@ -8684,6 +8715,20 @@ void j3dEmitModelMat(const ModelMatImg* mm, const uint32_t* vals, uint32_t n) {
 	rcCommit(size);
 }
 void j3dEmitMaterialDirect(const J3DImage* img) { emitJ3DMat(img, 1); }
+// A native 2D draw (gx_fifo.cpp, kStreamOpN2D; sms3ds_n2d.h): its head and vertices, for renderN2D. The
+// registers changed before it go first (emitState): its blending reads the pass's colour and alpha
+// updates and EFB format from them.
+void n2dEmit(const uint8_t* body, uint32_t bytes) {
+	rcInit();
+	emitState();
+	const uint32_t size = (uint32_t(sizeof(RecHdr)) + bytes + 7) & ~7u;
+	uint8_t* p = rcReserve(size);
+	RecHdr* h = reinterpret_cast<RecHdr*>(p);
+	h->type = RC_N2D;
+	h->size = size;
+	memcpy(p + sizeof(RecHdr), body, bytes);
+	rcCommit(size);
+}
 void j3dEmitXF(const uint32_t* pairs, uint32_t n) {
 	rcInit();
 	const uint32_t size = (uint32_t(sizeof(RecHdr)) + 8 + n * 8 + 7) & ~7u;
@@ -8775,6 +8820,135 @@ static void renderJ3DMat(const uint8_t* body) {
 	s_matImg = img;  // (compiled materials: the state is this image's until something else changes it)
 	s_matGen = s_rsGen;
 	s_matXf = 0;
+}
+// SMS3DS_N2D_PICTURE's combiners (J2DPicture::setTevMode), on the PICA's stages: texture 0, then each
+// further texture blended over by its weight (konst byte i - 1), then black/white, then the vertex
+// colours. GX's lerp(a, b, c) = a (1 - c) + b c is the PICA's INTERPOLATE(b, a, c); where GX reads an
+// opaque texture's alpha as 1 (TEVREG2's, white), the stage makes p (1 - k) + k of its constant.
+// Black/white, C0 (1 - p) + C1 p, takes two stages: p kept in the combiner buffer, p C1, then
+// (1 - buffer) C0 + that.
+static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
+	enum { PRIM = 0, TEX0 = 3, BUF = 0x0D, KONST = 0x0E, PREV = 0x0F };
+	enum { REPLACE = 0, MODULATE = 1, INTERP = 4, MADD = 8 };
+	enum { C_SRC = 0, C_INV = 1, A_SRC = 0, A_INV = 1 };
+	auto abgr = [](uint32_t rgba) {  // 0xRRGGBBAA -> 0xAABBGGRR
+		return (rgba >> 24) | ((rgba >> 8) & 0xFF00) | ((rgba << 8) & 0xFF0000) | (rgba << 24);
+	};
+	auto src = [](int a, int b, int c) { return uint16_t(a | b << 4 | c << 8); };
+	int n = 0;
+	auto stage = [&](uint16_t srgb, uint16_t sa, uint16_t orgb, uint16_t oa, uint8_t frgb, uint8_t fa, uint32_t color) {
+		PicaTevStage& t = st.stage[n++];
+		t.src_rgb = srgb, t.src_alpha = sa, t.op_rgb = orgb, t.op_alpha = oa;
+		t.func_rgb = frgb, t.func_alpha = fa, t.scale_rgb = t.scale_alpha = 0;
+		t.color = color;
+	};
+	if (h.ntex == 0) {  // untextured: the vertex colours alone
+		stage(src(PRIM, 0, 0), src(PRIM, 0, 0), 0, 0, REPLACE, REPLACE, 0);
+		st.nstages = uint8_t(n);
+		return;
+	}
+	const bool a0 = h.flags & SMS3DS_N2DF_TEXALPHA;
+	stage(src(TEX0, 0, 0), a0 ? src(TEX0, 0, 0) : src(KONST, 0, 0), 0, 0, REPLACE, REPLACE, 0xFF000000u);
+	for (int i = 1; i < h.ntex; i++) {
+		if (i == 1 && (h.flags & SMS3DS_N2DF_MASK1)) continue;
+		const uint32_t kc = (h.konstC >> (8 * (i - 1))) & 0xFF, ka = (h.konstA >> (8 * (i - 1))) & 0xFF;
+		const uint32_t k = kc | kc << 8 | kc << 16 | ka << 24;
+		if (h.flags & (SMS3DS_N2DF_TEXALPHA << i))
+			stage(src(TEX0 + i, PREV, KONST), src(TEX0 + i, PREV, KONST), 0, 0, INTERP, INTERP, k);
+		else
+			stage(src(TEX0 + i, PREV, KONST), src(PREV, KONST, KONST), 0, src(A_SRC, A_INV, A_SRC), INTERP, MADD, k);
+	}
+	if (h.flags & SMS3DS_N2DF_BLACKWHITE) {
+		st.buf_rgb |= uint8_t(1u << (n - 1)), st.buf_alpha |= uint8_t(1u << (n - 1));
+		stage(src(PREV, KONST, 0), src(PREV, KONST, 0), 0, 0, MODULATE, MODULATE, abgr(h.white));
+		stage(src(BUF, KONST, PREV), src(BUF, KONST, PREV), src(C_INV, C_SRC, C_SRC), src(A_INV, A_SRC, A_SRC), MADD, MADD,
+		      abgr(h.black));
+	}
+	if (h.flags & SMS3DS_N2DF_COLOR) stage(src(PREV, PRIM, 0), src(PREV, PRIM, 0), 0, 0, MODULATE, MODULATE, 0);
+	if ((h.flags & SMS3DS_N2DF_MASK1) && h.ntex > 1) stage(src(PREV, 0, 0), src(PREV, TEX0 + 1, 0), 0, 0, REPLACE, MODULATE, 0);
+	st.nstages = uint8_t(n);
+}
+// RC_N2D: a native 2D draw from its record alone: positions mapped to the screen as the CPU path maps
+// an orthographic draw's (the projection, viewport and scissor its own), textures by their GX words,
+// J2D's state (J2DGrafContext::setup2D: no depth, no culling, alpha above 0 drawn, blended by source
+// alpha) and the kind's combiners.
+static void renderN2D(const uint8_t* body) {
+	SMS3DSN2DHead h;
+	memcpy(&h, body, sizeof h);
+	const uint8_t* vb = body + sizeof h;
+	if (h.kind != SMS3DS_N2D_PICTURE || !h.nquads || h.ntex > PICA_MAX_TEX) return;
+	directRestore();  // (the colour and alpha updates and the EFB format read below are the pass's)
+	PicaState st;
+	memset(&st, 0, sizeof st);
+	float rows = 1.f;  // as efbRowScale, from the draw's own scissor and viewport
+	if (int(h.scBR & 0x7FF) - 342 + 1 > PICA_EFB_HEIGHT + 2) {
+		const float bottom = h.vp[4] - 342.f + fabsf(h.vp[1]);
+		if (bottom > PICA_EFB_HEIGHT + 2.f) rows = bottom / float(PICA_EFB_HEIGHT);
+	}
+	picaScissor(st, h.scTL, h.scBR, rows);
+	const uint32_t dst = (h.flags & SMS3DS_N2DF_ADD) ? 1u : 5u;  // ONE or INVSRCALPHA
+	picaBlend(st, (rs.bp[BP_CMODE0] & 0x18) | 1 | 4u << 8 | dst << 5 /* BLEND, SRCALPHA, dst */, rs.bp[BP_CMODE1],
+	          (rs.bp[BP_PE_CONTROL] & 7) == 1);
+	st.alpha_test = 1, st.alpha_func = 6 /* GPU_GREATER */, st.alpha_ref = 0;
+	static const uint8_t kWrap[4] = {0, 2, 3, 2};  // clamp, repeat, mirror -> GPU_TEXTURE_WRAP_PARAM
+	PicaTex* tex[PICA_MAX_TEX] = {};
+	const EfbCopy* cp[PICA_MAX_TEX] = {};
+	float cm[PICA_MAX_TEX][4] = {}, uvs[PICA_MAX_TEX][2];
+	for (int u = 0; u < h.ntex; u++) {
+		const SMS3DSN2DTex& t = h.tex[u];
+		const TexIn in{t.image0, t.mode0, t.mode1, 0, reinterpret_cast<const uint8_t*>(uintptr_t(t.image)), nullptr, true};
+		{
+			PerfScope ps(PERF_TEX);
+			RZONE(RZ_TEX);
+			tex[u] = textureFor(in, u, &cp[u]);
+		}
+		if (!tex[u]) return;  // (no data or no memory: nothing to draw it with)
+		st.tex[u] = tex[u];
+		st.wrap_s[u] = kWrap[t.mode0 & 3];
+		st.wrap_t[u] = kWrap[(t.mode0 >> 2) & 3];
+		const uint32_t minf = (t.mode0 >> 5) & 7;  // (as drawTriangles reads GX's filters)
+		st.linear[u] = uint8_t(((t.mode0 >> 4) & 1) | (minf & 4 ? 2 : 0) | ((minf & 3) == 2 ? 4 : 0));
+		st.lod_bias[u] = int16_t(int8_t((t.mode0 >> 9) & 0xFF) * 8);
+		if (cp[u]) copyMap(cp[u], cm[u][0], cm[u][1], cm[u][2], cm[u][3]);
+		if (!pica_tex_uv_scale(tex[u], &uvs[u][0], &uvs[u][1])) uvs[u][0] = uvs[u][1] = 1.f;
+	}
+	n2dPictureStages(h, st);
+	const uint32_t n = 4u * h.nquads, nidx = 6u * h.nquads;
+	PicaVtx* out;
+	uint16_t* idx;
+	if (!pica_alloc(n, nidx, &out, &idx)) return;
+	const float p0 = h.proj[0], p1 = h.proj[1], p2 = h.proj[2], p3 = h.proj[3], p4 = h.proj[4], p5 = h.proj[5];
+	const float vsx = h.vp[0], vsy = h.vp[1] / rows, vsz = h.vp[2], vcx = h.vp[3] - 342.f, vcy = (h.vp[4] - 342.f) / rows,
+	            vcz = h.vp[5];
+	const bool noClip = rs.xfReg[0x05] != 0;
+	for (uint32_t i = 0; i < n; i++) {
+		SMS3DSN2DVtx w;
+		memcpy(&w, vb + size_t(i) * sizeof w, sizeof w);
+		PicaVtx& o = out[i];
+		o.x = vcx + vsx * (p0 * w.x + p1);
+		o.y = vcy + vsy * (p2 * w.y + p3);
+		o.z = float((double(vcz) + double(vsz) * (p4 * w.z + p5)) / 16777215.0 - 1.0);
+		if (noClip) o.z = o.z < -1.f ? -1.f : o.z > 0.f ? 0.f : o.z;
+		o.w = 1.f;
+		for (int u = 0; u < PICA_MAX_TEX; u++) {
+			float s = 0.f, t = 0.f;
+			if (u < h.ntex) {
+				s = w.s + h.toff[u][0], t = w.t + h.toff[u][1];
+				if (cp[u]) s = s * cm[u][0] + cm[u][1], t = t * cm[u][2] + cm[u][3];
+				s *= uvs[u][0], t *= uvs[u][1];
+			}
+			o.tc[u][0] = s, o.tc[u][1] = t;
+		}
+		o.rgba[0] = uint8_t(w.rgba >> 24), o.rgba[1] = uint8_t(w.rgba >> 16), o.rgba[2] = uint8_t(w.rgba >> 8), o.rgba[3] = uint8_t(w.rgba);
+	}
+	for (uint32_t q = 0; q < h.nquads; q++) {
+		const uint16_t b = uint16_t(4 * q);
+		uint16_t* x = idx + 6 * q;
+		x[0] = b, x[1] = uint16_t(b + 1), x[2] = uint16_t(b + 2), x[3] = b, x[4] = uint16_t(b + 2), x[5] = uint16_t(b + 3);
+	}
+	RZONE(RZ_SUBMIT);
+	pica_draw_triangles(out, idx, nidx, &st);
+	s_n2dDraws++, s_n2dQuads += h.nquads;
 }
 // RC_MODELMAT: as renderJ3DMat with direct set, each value word taken from the record.
 static void renderModelMat(const uint8_t* body) {
@@ -8911,7 +9085,7 @@ static inline void segReset() {
 	s_segX0 = s_segY0 = 1 << 20, s_segX1 = s_segY1 = -(1 << 20);
 }
 // The left eye, a draw: the pass it is in stays shared while its draws do not shift.
-static inline void segDraw() {
+static inline void segDrawAt(uint32_t tl, uint32_t br) {  // (its scissor's BP words)
 	if (s_onBottom) return;  // (the right eye leaves bottom screen passes out anyway)
 	s_segDrawn = true;
 	if (!s_segFlat) return;
@@ -8919,10 +9093,10 @@ static inline void segDraw() {
 		s_segFlat = false;
 		return;
 	}
-	const uint32_t tl = rs.bp[BP_SCISSOR_TL], br = rs.bp[BP_SCISSOR_BR];
 	s_segY0 = std::min(s_segY0, int(tl & 0x7FF) - 342), s_segX0 = std::min(s_segX0, int((tl >> 12) & 0x7FF) - 342);
 	s_segY1 = std::max(s_segY1, int(br & 0x7FF) - 342 + 1), s_segX1 = std::max(s_segX1, int((br >> 12) & 0x7FF) - 342 + 1);
 }
+static inline void segDraw() { segDrawAt(rs.bp[BP_SCISSOR_TL], rs.bp[BP_SCISSOR_BR]); }
 // A texture copy, before it is made: the left eye notes whether its pass is shared; the right eye
 // says whether to leave the copy out (its pass's draws were) and which pass comes next.
 static bool segCopy(bool clear) {
@@ -9081,6 +9255,15 @@ static void renderDrain() {
 			break;
 		case RC_J3DMAT: renderJ3DMat(body); break;
 		case RC_MODELMAT: renderModelMat(body); break;
+		case RC_N2D: {
+			SMS3DSN2DHead nh;
+			memcpy(&nh, body, sizeof nh);
+			if (!(right && (s_eyeSkipBot || s_eyeSkipSeg))) {
+				if (s_eye == 0) segDrawAt(nh.scTL, nh.scBR);
+				renderN2D(body);
+			}
+			break;
+		}
 		case RC_J3DXF: renderJ3DXF(body); break;
 		case RC_J3DSIG: renderJ3DSig(body); break;
 		default: break;

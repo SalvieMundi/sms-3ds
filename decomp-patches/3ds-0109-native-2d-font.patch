@@ -1,0 +1,279 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -52,10 +52,18 @@
+ extern "C" {
+ // 1 unless autorun.txt says native_2d = off (draws made through GX, to compare).
+ extern int SMS3DS_Native2D;
+-// Draws d's quads (4 * nquads vertices, each quad's corners in order around it) with matrix mtx (3x4).
+-// Returns 0 when it drew nothing (make the GX calls instead): a texture with a palette, a
+-// perspective projection, a display list being recorded, or native 2D off.
++// Draws d's quads (4 * nquads vertices, each quad's corners in order around it) with matrix mtx (3x4),
++// or with GX's current position matrix when mtx is null (decomp patch 3ds-0109: text, whose caller
++// loads it). Returns 0 when it drew nothing (make the GX calls instead): a texture with a palette, a
++// perspective projection, a display list being recorded, the current matrix not known (loaded by a
++// display list or by index), or native 2D off.
+ int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*mtx)[4], const SMS3DSN2DVert* v);
++// 1 when a draw made now would go native (needMtx: with the current position matrix), so a caller
++// can leave out the GX state it would only set for its GX draw.
++int SMS3DS_N2DReady(int needMtx);
++// A run of text begins (1) or ends (0) (decomp patch 3ds-0109, JUTResFont.cpp): its glyphs go as
++// one draw a page instead of one each. Nothing but the font's own glyph draws may come in between.
++void SMS3DS_FontBatch(int on);
+ }
+ #endif
+ #endif
+--- a/libs/JSystem/src/JUtility/JUTResFont.cpp
++++ b/libs/JSystem/src/JUtility/JUTResFont.cpp
+@@ -21,6 +21,54 @@
+ }
+ #endif
+ 
++#if defined(__3DS__)
++#include <sms3ds_n2d.h>
++// 3DS port (decomp patch 3ds-0109): glyphs drawn native (sms3ds_n2d.h), as J2DPicture's kind: the
++// page's texture (its alpha read) times the vertex colours, or with setGX(col1, col2)'s two colours
++// the page's intensity mapped between them first. A run of text (J2DPrint::parse,
++// JUTFont::drawString_size_scale, between SMS3DS_FontBatch(1) and (0)) goes as one draw a page; a
++// glyph drawn alone goes at once. GX's texture load and vertex format, which only the GX draw
++// needs, are left out; the run's end sets them as its last glyph would have left them.
++namespace {
++struct FontBatch {
++	SMS3DSN2DDraw d;
++	SMS3DSN2DVert v[4 * 255];
++};
++FontBatch sBatch;
++int sBatchDepth;
++bool sSkipLoad;              // loadImage: the texture object only (the batch reads it), no load
++bool sLeave;                 // a native glyph since GX's texture and vertex format were last set
++const GXTexObj* sLastTex;    // what the last glyph's GX draw would have left in GX_TEXMAP0
++bool sN2DTwo;                // setGX(col1, col2)'s two-colour combiners set, not setGX()'s
++u32 sN2DCol1, sN2DCol2;
++GXTexObj sPromptObj;         // a button prompt's image (the batch reads it until drawn)
++void fontFlush()
++{
++	if (sBatch.d.nquads) {
++		SMS3DS_N2DDraw(&sBatch.d, nullptr, sBatch.v);
++		sBatch.d.nquads = 0;
++	}
++}
++void fontLeave()
++{
++	fontFlush();
++	if (sLeave) {
++		sLeave = false;
++		GXLoadTexObj(const_cast<GXTexObj*>(sLastTex), GX_TEXMAP0);
++		GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_S16, 0);
++	}
++}
++}  // namespace
++extern "C" void SMS3DS_FontBatch(int on)
++{
++	if (on) {
++		sBatchDepth++;
++	} else if (sBatchDepth > 0 && --sBatchDepth == 0) {
++		fontLeave();
++	}
++}
++#endif
++
+ IsLeadByte_func const JUTResFont::saoAboutEncoding_[3] = {
+ 	isLeadByte_1Byte,
+ 	isLeadByte_2Byte,
+@@ -171,6 +219,10 @@
+ 
+ void JUTResFont::setGX()
+ {
++#if defined(__3DS__)
++	fontFlush();  // (the glyphs before were drawn with the combiners before)
++	sN2DTwo = false;
++#endif
+ 	GXSetNumChans(1);
+ 	GXSetNumTevStages(1);
+ 	GXSetNumTexGens(1);
+@@ -196,6 +248,10 @@
+ 	if (col1 == 0 && col2 == -1) {
+ 		setGX();
+ 	} else {
++#if defined(__3DS__)
++		fontFlush();
++		sN2DTwo = true, sN2DCol1 = col1, sN2DCol2 = col2;
++#endif
+ 		GXSetNumChans(1);
+ 		GXSetNumTevStages(3);
+ 		GXSetNumTexGens(1);
+@@ -251,7 +307,19 @@
+ 	f32 scaledHeight;
+ 	f32 x2;
+ 
++#if defined(__3DS__)
++	const bool nat = SMS3DS_N2DReady(1);
++	if (!nat) {
++		fontFlush();  // drawn before this glyph's GX draw, in order
++		sLeave = false;  // (the GX draw sets the texture and vertex format itself)
++	}
++	sSkipLoad = nat;
++#endif
+ 	loadFont(chr, GX_TEXMAP0, &width);
++#if defined(__3DS__)
++	sSkipLoad = false;
++	const GXTexObj* natTex = &mTexObj;
++#endif
+ 
+ 	if (mFixed || !flag) {
+ 		x1 = posX;
+@@ -288,11 +356,22 @@
+ 		// the whole prompt image in its own colours (the text's alpha still
+ 		// fades it); a dark colour is the text's drop shadow, kept as it is
+ 		GXTexObj obj;
+-		GXInitTexObj(&obj, (void*)prompt, 64, 64, GX_TF_RGBA8, GX_CLAMP,
++#if defined(__3DS__)
++		GXTexObj& o = nat ? sPromptObj : obj;
++		if (nat)
++			fontFlush();  // (the batch may read the last prompt's object)
++#else
++		GXTexObj& o = obj;
++#endif
++		GXInitTexObj(&o, (void*)prompt, 64, 64, GX_TF_RGBA8, GX_CLAMP,
+ 		             GX_CLAMP, 0);
+-		GXInitTexObjLOD(&obj, GX_LINEAR, GX_LINEAR, 0.0f, 0.0f, 0.0f, 0U, 0U,
++		GXInitTexObjLOD(&o, GX_LINEAR, GX_LINEAR, 0.0f, 0.0f, 0.0f, 0U, 0U,
+ 		                GX_ANISO_1);
+-		GXLoadTexObj(&obj, GX_TEXMAP0);
++#if defined(__3DS__)
++		natTex = &sPromptObj;
++		if (!nat)
++#endif
++		GXLoadTexObj(&o, GX_TEXMAP0);
+ 		mTexPageIdx = -1; // the next glyph reloads the font page
+ 		u1 = v1 = 0;
+ 		u2 = v2 = 0x8000;
+@@ -300,12 +379,46 @@
+ 		c2 = portPromptColour(c2);
+ 		c3 = portPromptColour(c3);
+ 		c4 = portPromptColour(c4);
+-		if (sPortTwoColour) {
++		if (sPortTwoColour
++#if defined(__3DS__)
++		    && !nat
++#endif
++		) {
+ 			GXSetNumTevStages(1);
+ 			GXSetTevOp(GX_TEVSTAGE0, GX_MODULATE);
+ 		}
+ 	}
+ #endif
++#if defined(__3DS__)
++	if (nat) {
++		const u8 flags = SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_COLOR
++		                 | (sN2DTwo && natTex != &sPromptObj ? SMS3DS_N2DF_BLACKWHITE : 0);
++		SMS3DSN2DDraw& d = sBatch.d;
++		if (d.nquads
++		    && (d.tex[0] != natTex || d.flags != flags || d.nquads == 255
++		        || (flags & SMS3DS_N2DF_BLACKWHITE
++		            && (d.black != sN2DCol1 || d.white != sN2DCol2))))
++			fontFlush();
++		if (!d.nquads) {
++			d.kind = SMS3DS_N2D_PICTURE, d.ntex = 1, d.flags = flags;
++			d.konstC = d.konstA = 0;
++			d.black = flags & SMS3DS_N2DF_BLACKWHITE ? sN2DCol1 : 0;
++			d.white = flags & SMS3DS_N2DF_BLACKWHITE ? sN2DCol2 : 0xffffffff;
++			d.tex[0] = natTex, d.tex[1] = d.tex[2] = nullptr;
++		}
++		const f32 s1 = u1 / 32768.0f, t1 = v1 / 32768.0f;
++		const f32 s2 = u2 / 32768.0f, t2 = v2 / 32768.0f;
++		SMS3DSN2DVert* v = sBatch.v + 4 * d.nquads++;
++		v[0].x = x1, v[0].y = y1, v[0].s = s1, v[0].t = t1, v[0].rgba = c1;
++		v[1].x = x2, v[1].y = y1, v[1].s = s2, v[1].t = t1, v[1].rgba = c2;
++		v[2].x = x2, v[2].y = y2, v[2].s = s2, v[2].t = t2, v[2].rgba = c4;
++		v[3].x = x1, v[3].y = y2, v[3].s = s1, v[3].t = t2, v[3].rgba = c3;
++		sLeave = true, sLastTex = natTex;
++		if (!sBatchDepth)
++			fontLeave();
++		return retval;
++	}
++#endif
+ 
+ 	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_CLR_RGBA, GX_F32, 0);
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+@@ -472,6 +585,10 @@
+ 	mHeight = (cellRow)*mpGlyphBlocks[i]->cellHeight;
+ 
+ 	if (pageIdx != mTexPageIdx || i != field_0x62) {
++#if defined(__3DS__)
++		if (sSkipLoad)
++			fontFlush();  // (the batch reads the page's object until drawn)
++#endif
+ 		GXInitTexObj(
+ 		    &mTexObj,
+ 		    &mpGlyphBlocks[i]->data[pageIdx * mpGlyphBlocks[i]->textureSize],
+@@ -484,6 +601,10 @@
+ 		field_0x62  = i;
+ 	}
+ 
++#if defined(__3DS__)
++	if (sSkipLoad)
++		return;
++#endif
+ 	GXLoadTexObj(&mTexObj, id);
+ }
+ 
+--- a/libs/JSystem/src/JUtility/JUTFont.cpp
++++ b/libs/JSystem/src/JUtility/JUTFont.cpp
+@@ -1,4 +1,7 @@
+ #include <JSystem/JUtility/JUTFont.hpp>
++#if defined(__3DS__)
++#include <sms3ds_n2d.h>
++#endif
+ 
+ JUTFont::JUTFont()
+     : mColor1()
+@@ -34,6 +37,9 @@
+ {
+ 	f32 temp = a1;
+ 
++#if defined(__3DS__)
++	SMS3DS_FontBatch(1);  // (3ds-0109: the string is one run of text)
++#endif
+ 	for (; usz > 0; usz--, str++) {
+ 		u32 b = *(u8*)str;
+ 		if (isLeadByte(b)) {
+@@ -46,6 +52,9 @@
+ 		a1 += drawChar_scale(a1, a2, a3, a4, b, a7);
+ 		a7 = 1;
+ 	}
++#if defined(__3DS__)
++	SMS3DS_FontBatch(0);
++#endif
+ 
+ 	return a1 - temp;
+ }
+--- a/libs/JSystem/src/J2D/J2DPrint.cpp
++++ b/libs/JSystem/src/J2D/J2DPrint.cpp
+@@ -8,6 +8,9 @@
+ #include <stdlib.h>
+ 
+ #if defined(__3DS__)
++#include <sms3ds_n2d.h>  // (3ds-0109: a drawn parse is one run of text, SMS3DS_FontBatch)
++#endif
++#if defined(__3DS__)
+ // 3DS port (decomp patch 3ds-0026, platform/3ds/prof_3ds.cpp): a caller whose scissor leaves no
+ // pixel outside a band of x gives the band in the print's own x (SMS3DS_PrintClip set,
+ // SMS3DS_PrintClipX0/X1, a margin included; for a JUTResFont); parse then leaves out each glyph
+@@ -334,6 +337,8 @@
+ 	bool r17;
+ #if defined(__3DS__)
+ 	PrintLeftOut leftOut;
++	if (param_7)
++		SMS3DS_FontBatch(1);
+ #endif
+ 	do {
+ 		r18 = false;
+@@ -499,6 +504,8 @@
+ 		                      leftOut.chr, leftOut.flag);
+ 		SMS3DS_PrintGlyphs[1]--, SMS3DS_PrintGlyphs[0]++;
+ 	}
++	if (param_7)
++		SMS3DS_FontBatch(0);
+ #endif
+ 	if (param_4 != nullptr) {
+ 		param_4[r21] = 0xffff;
