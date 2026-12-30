@@ -1,0 +1,77 @@
+--- a/source/base.c
++++ b/source/base.c
+@@ -6,6 +6,21 @@
+ 
+ C3D_Context __C3D_Context;
+ 
++/* (sms-3ds) The GPU applies a register write as it reads it, also to a draw it is still working
++ * on: a texture, combiner or blend change reached the last triangle of a draw still being shaded,
++ * and a matrix, colour or vertex-buffer change reached the last vertices of one still being fetched
++ * (seen on the console as a label's last glyph or a slider's last triangle wrong for a frame, the
++ * next picture sometimes lost, when few commands separated two draws; Azahar draws at once and
++ * never shows it). Almost every draw changes one of these, so before each draw that follows another
++ * the framebuffer flush makes the GPU finish the draws before it. */
++bool C3Di_DrawnSinceWait;
++static void C3Di_WaitForDraws(void)
++{
++	if (!C3Di_DrawnSinceWait) return;
++	C3Di_DrawnSinceWait = false;
++	GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
++}
++
+ /* (sms-3ds) C3Di_SentEpoch: a new number whenever the command list part being written is not the
+  * one of the last call, or was started again. */
+ static u32* s_epochBuf;
+@@ -181,6 +196,7 @@
+ {
+ 	int i;
+ 	C3D_Context* ctx = C3Di_GetContext();
++	C3Di_WaitForDraws();
+ 
+ 	if (ctx->flags & C3DiF_FrameBuf)
+ 	{
+--- a/source/drawArrays.c
++++ b/source/drawArrays.c
+@@ -28,4 +28,5 @@
+ 	GPUCMD_AddWrite(GPUREG_VTX_FUNC, 1);
+ 
+ 	C3Di_GetContext()->flags |= C3DiF_DrawUsed;
++	C3Di_DrawnSinceWait = true;
+ }
+--- a/source/drawElements.c
++++ b/source/drawElements.c
+@@ -40,6 +40,7 @@
+ #undef W
+ 		gpuCmdBufOffset = out - gpuCmdBuf;
+ 		C3Di_GetContext()->flags |= C3DiF_DrawUsed;
++		C3Di_DrawnSinceWait = true;
+ 		return;
+ 	}
+ 
+@@ -77,4 +78,5 @@
+ 	GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
+ 
+ 	C3Di_GetContext()->flags |= C3DiF_DrawUsed;
++	C3Di_DrawnSinceWait = true;
+ }
+--- a/source/immediate.c
++++ b/source/immediate.c
+@@ -64,4 +64,5 @@
+ 	GPUCMD_AddWrite(GPUREG_VTX_FUNC, 1);
+ 
+ 	C3Di_GetContext()->flags |= C3DiF_DrawUsed;
++	C3Di_DrawnSinceWait = true;
+ }
+--- a/source/internal.h
++++ b/source/internal.h
+@@ -108,6 +108,10 @@
+ 	C3DiG_RenderStage = BIT(3),
+ };
+ 
++/* (sms-3ds) A draw went into the command list since the GPU was last made to finish its draws
++ * (C3Di_WaitForDraws). */
++extern bool C3Di_DrawnSinceWait;
++
+ static inline C3D_Context* C3Di_GetContext(void)
+ {
+ 	extern C3D_Context __C3D_Context;
