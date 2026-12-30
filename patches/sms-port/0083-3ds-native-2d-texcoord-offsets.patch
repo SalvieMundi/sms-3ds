@@ -1,0 +1,20 @@
+--- a/platform/gx/src/gx_api.cpp
++++ b/platform/gx/src/gx_api.cpp
+@@ -1438,6 +1438,9 @@
+            (!needMtx || currentPosMtx());
+ }
+ int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*m)[4], const SMS3DSN2DVert* v) {
++    return SMS3DS_N2DDrawEx(d, m, v, nullptr);
++}
++int SMS3DS_N2DDrawEx(const SMS3DSN2DDraw* d, const float (*m)[4], const SMS3DSN2DVert* v, const float (*toff)[2]) {
+     if (!SMS3DS_Native2D || !j3dCanSend() || s_sbVirtual || !d->nquads || d->ntex > 3) return 0;
+     if (GA.projection[0] != float(GX_ORTHOGRAPHIC)) return 0;
+     if (!m && !(m = currentPosMtx())) return 0;
+@@ -1463,6 +1466,7 @@
+     h.scTL = ((sc[1] + 342) & 0x7FF) | ((sc[0] + 342) & 0x7FF) << 12;
+     h.scBR = ((sc[1] + sc[3] + 341) & 0x7FF) | ((sc[0] + sc[2] + 341) & 0x7FF) << 12;
+     h.konstC = d->konstC, h.konstA = d->konstA, h.black = d->black, h.white = d->white;
++    if (toff) memcpy(h.toff, toff, sizeof h.toff);
+     a[0] = d->nquads;
+     memcpy(a + 1, &h, sizeof h);
+     SMS3DSN2DVtx* o = reinterpret_cast<SMS3DSN2DVtx*>(a + 1 + sizeof h);

@@ -1,0 +1,219 @@
+--- a/include/sms3ds_n2d.h
++++ b/include/sms3ds_n2d.h
+@@ -17,6 +17,7 @@
+ 	SMS3DS_N2DF_TEXALPHA = 0x01,    // << i: texture i's alpha is read (JUTTexture::getTransparency)
+ 	SMS3DS_N2DF_BLACKWHITE = 0x08,  // the colour mapped between black and white (J2DPicture::setBlackWhite)
+ 	SMS3DS_N2DF_COLOR = 0x10,       // times the vertex colours (corner colours, the picture's alpha)
++	SMS3DS_N2DF_MASK1 = 0x20,       // texture 1 not blended in: its alpha times the result's (decomp patch 3ds-0113)
+ };
+ 
+ // A vertex in the space of the draw's matrix (z = 0); rgba 0xRRGGBBAA, as GXColor1u32.
+@@ -47,6 +48,7 @@
+ 	uint32_t scTL, scBR;
+ 	uint32_t konstC, konstA, black, white;
+ 	SMS3DSN2DTex tex[3];
++	float toff[3][2];  // added to the vertices' s and t for texture i (a texture matrix's translation)
+ };
+ 
+ extern "C" {
+@@ -58,6 +60,8 @@
+ // perspective projection, a display list being recorded, the current matrix not known (loaded by a
+ // display list or by index), or native 2D off.
+ int SMS3DS_N2DDraw(const SMS3DSN2DDraw* d, const float (*mtx)[4], const SMS3DSN2DVert* v);
++// As SMS3DS_N2DDraw, texture i's coordinates moved by toff[i] (s, t).
++int SMS3DS_N2DDrawEx(const SMS3DSN2DDraw* d, const float (*mtx)[4], const SMS3DSN2DVert* v, const float (*toff)[2]);
+ // 1 when a draw made now would go native (needMtx: with the current position matrix), so a caller
+ // can leave out the GX state it would only set for its GX draw.
+ int SMS3DS_N2DReady(int needMtx);
+--- a/src/GC2D/GCConsole2.cpp
++++ b/src/GC2D/GCConsole2.cpp
+@@ -28,6 +28,42 @@
+ #include <JSystem/JSupport/JSUMemoryOutputStream.hpp>
+ #include <JSystem/J2D/J2DTextBox.hpp>
+ #include <JSystem/J2D/J2DPicture.hpp>
++#if defined(__3DS__)
++#include "sms3ds_n2d.h"
++// 3DS port (decomp patch 3ds-0113): the HUD's water drawn natively (sms3ds_n2d.h). Its combiner:
++// colour lerp(C0, C1, texture 0's colour), alpha lerp(A1, A0, texture 0's alpha) -- the picture
++// kind's black/white, with C0's colour and C1's alpha as black and the other way round as white --
++// its alpha times texture 1's alpha when there is a mask; texture 0's coordinates moved as its
++// texture matrix moves them (dt0); the identity position matrix the GX calls load. 0: not drawn
++// (the GX calls draw it).
++static const float kN2DIdentity[3][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };
++static int n2dHudLerp(JUTTexture* t0, JUTTexture* mask, f32 x1, f32 y1, f32 x2, f32 y2, f32 s1, f32 t1, f32 s2,
++                      f32 t2, f32 dt0, u32 c0, u32 c1)
++{
++	if (!t0)
++		return 0;
++	SMS3DSN2DDraw d;
++	d.kind   = SMS3DS_N2D_PICTURE;
++	d.ntex   = mask ? 2 : 1;
++	d.nquads = 1;
++	d.flags  = SMS3DS_N2DF_TEXALPHA | SMS3DS_N2DF_BLACKWHITE | (mask ? SMS3DS_N2DF_MASK1 : 0);
++	d.konstC = d.konstA = 0;
++	d.black  = (c0 & 0xffffff00) | (c1 & 0xff);
++	d.white  = (c1 & 0xffffff00) | (c0 & 0xff);
++	d.tex[0] = &t0->mTexObj;
++	d.tex[1] = mask ? &mask->mTexObj : nullptr;
++	d.tex[2] = nullptr;
++	const f32 xy[8] = { x1, y1, x2, y1, x2, y2, x1, y2 }, st[8] = { s1, t1, s2, t1, s2, t2, s1, t2 };
++	SMS3DSN2DVert v[4];
++	for (int i = 0; i < 4; i++) {
++		v[i].x = xy[2 * i], v[i].y = xy[2 * i + 1], v[i].s = st[2 * i], v[i].t = st[2 * i + 1];
++		v[i].rgba = 0xffffffff;
++	}
++	const f32 toff[3][2] = { { 0.0f, dt0 }, { 0.0f, 0.0f }, { 0.0f, 0.0f } };
++	return SMS3DS_N2DDrawEx(&d, kN2DIdentity, v, toff);
++}
++static JUTTexture* n2dPictureTexture(J2DPicture* p) { return p && p->mTextureNum > 0 ? p->mTextures[0] : nullptr; }
++#endif
+ #include <JSystem/J2D/J2DPrint.hpp>
+ #include <JSystem/J2D/J2DOrthoGraph.hpp>
+ #include <JSystem/J2D/J2DScreen.hpp>
+@@ -2068,6 +2104,9 @@
+ 	                GX_TRUE, GX_TEVPREV);
+ 
+ 	((J2DPicture*)unk26C->getPane())->getTexture(0)->load(GX_TEXMAP0);
++#if defined(__3DS__)
++	JUTTexture* n2dTex = ((J2DPicture*)unk26C->getPane())->getTexture(0);
++#endif
+ 	GXLoadTexMtxImm(mtx, GX_TEXMTX0, GX_MTX2x4);
+ 	GXSetTexCoordGen2(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX0,
+ 	                  GX_FALSE, GX_PTIDENTITY);
+@@ -2080,10 +2119,10 @@
+ 	// 0x801494C0 and the `subi r0, r30, ...` making each colour at 0x801494C4
+ 	// and 0x801494E0.
+ 	u32 sms_mod_r30_ = sms_mod_dform_(SMS_MOD_WORD(0x801494C0, 0x3FC00001), 0);
+-	GXSetTevColor(GX_TEVREG0, JUtility::TColor(sms_mod_dform_(
+-	                              SMS_MOD_WORD(0x801494C4, 0x381EFF78), sms_mod_r30_)));
+-	GXSetTevColor(GX_TEVREG1, JUtility::TColor(sms_mod_dform_(
+-	                              SMS_MOD_WORD(0x801494E0, 0x381EFF00), sms_mod_r30_)));
++	u32 n2dC0 = sms_mod_dform_(SMS_MOD_WORD(0x801494C4, 0x381EFF78), sms_mod_r30_);
++	u32 n2dC1 = sms_mod_dform_(SMS_MOD_WORD(0x801494E0, 0x381EFF00), sms_mod_r30_);
++	GXSetTevColor(GX_TEVREG0, JUtility::TColor(n2dC0));
++	GXSetTevColor(GX_TEVREG1, JUtility::TColor(n2dC1));
+ #else
+ 	GXSetTevColor(GX_TEVREG0, JUtility::TColor(0x0000ff78));
+ 	GXSetTevColor(GX_TEVREG1, JUtility::TColor(0x0000ff00));
+@@ -2095,6 +2134,10 @@
+ 		f32 hiddenRatio = 1.0f - pressure / pressureMax;
+ 		int fillTop     = bounds.y1 + (int)(hiddenRatio * bounds.getHeight());
+ 
++#if defined(__3DS__)
++		if (!n2dHudLerp(n2dTex, nullptr, bounds.x1, bounds.y1, bounds.x2, fillTop, 0.0f, 0.0f, 1.0f,
++		                hiddenRatio, 0.0f, n2dC0, n2dC1)) {
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition2f32(bounds.x1, bounds.y1);
+ 		GXTexCoord2f32(0.0f, 0.0f);
+@@ -2104,6 +2147,9 @@
+ 		GXTexCoord2f32(1.0f, hiddenRatio);
+ 		GXPosition2f32(bounds.x1, fillTop);
+ 		GXTexCoord2f32(0.0f, hiddenRatio);
++#if defined(__3DS__)
++		}
++#endif
+ 
+ 		if (!unk50 && pressure != 0.0f && !unk48) {
+ 			unk14 = 1;
+@@ -2132,14 +2178,24 @@
+ 
+ 			GXSetTevColor(GX_TEVREG0, JUtility::TColor(color + 0xc8));
+ 			GXSetTevColor(GX_TEVREG1, JUtility::TColor(color));
++#if defined(__3DS__)
++			n2dC0 = color + 0xc8, n2dC1 = color;
++#endif
+ 			++unk30C;
+ 		} else {
+ 			if (unk30C != 0)
+ 				unk30C = 0;
+ 			GXSetTevColor(GX_TEVREG0, JUtility::TColor(0xff3f3fc8));
+ 			GXSetTevColor(GX_TEVREG1, JUtility::TColor(0xff3f3f00));
++#if defined(__3DS__)
++			n2dC0 = 0xff3f3fc8, n2dC1 = 0xff3f3f00;
++#endif
+ 		}
+ 
++#if defined(__3DS__)
++		if (!n2dHudLerp(n2dTex, nullptr, bounds.x1, fillTop, bounds.x2, bounds.y2, 0.0f, hiddenRatio, 1.0f, 1.0f,
++		                0.0f, n2dC0, n2dC1)) {
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition2f32(bounds.x1, fillTop);
+ 		GXTexCoord2f32(0.0f, hiddenRatio);
+@@ -2149,6 +2205,9 @@
+ 		GXTexCoord2f32(1.0f, 1.0f);
+ 		GXPosition2f32(bounds.x1, bounds.y2);
+ 		GXTexCoord2f32(0.0f, 1.0f);
++#if defined(__3DS__)
++		}
++#endif
+ 	} else {
+ 		if (unk48 && unk30C != 0) {
+ 			unk274->setPanePosition(90, JUTPoint(0, 0), JUTPoint(0, -100),
+@@ -2157,6 +2216,10 @@
+ 			unk49  = 1;
+ 		}
+ 
++#if defined(__3DS__)
++		if (!n2dHudLerp(n2dTex, nullptr, bounds.x1, bounds.y1, bounds.x2, bounds.y2, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f,
++		                n2dC0, n2dC1)) {
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition2f32(bounds.x1, bounds.y1);
+ 		GXTexCoord2f32(0.0f, 0.0f);
+@@ -2166,6 +2229,9 @@
+ 		GXTexCoord2f32(1.0f, 1.0f);
+ 		GXPosition2f32(bounds.x1, bounds.y2);
+ 		GXTexCoord2f32(0.0f, 1.0f);
++#if defined(__3DS__)
++		}
++#endif
+ 	}
+ 
+ 	if (unk330 < 22 && unk334[unk330]->isVisible())
+@@ -3631,6 +3697,11 @@
+ 	GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR_NULL);
+ 
+ 	JUTRect bounds = unk328->getBounds();
++#if defined(__3DS__)
++	if (!n2dPictureTexture(unk328)
++	    || !n2dHudLerp(n2dPictureTexture(unk32C), n2dPictureTexture(unk328), bounds.x1, bounds.y1, bounds.x2,
++	                   bounds.y2, 0.0f, 0.0f, 1.0f, 1.0f, translateY, color & 0xFFFFFF00, color)) {
++#endif
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	GXPosition2f32((f32)bounds.x1, (f32)bounds.y1);
+ 	GXTexCoord2s8(0, 0);
+@@ -3641,6 +3712,9 @@
+ 	GXPosition2f32((f32)bounds.x1, (f32)bounds.y2);
+ 	GXTexCoord2s8(0, 1);
+ 	GXEnd();
++#if defined(__3DS__)
++	}
++#endif
+ 
+ 	graph.setup2D();
+ 
+@@ -3727,6 +3801,12 @@
+ 
+ 		f32 top = unk29C->getPane()->getGlobalBounds().y1 + topDiff[layer - 1];
+ 		f32 bottom = top + unk2A0[layer]->getHeight();
++#if defined(__3DS__)
++		if (!n2dPictureTexture(unk2A0[layer])
++		    || !n2dHudLerp(n2dPictureTexture(unk2AC[layer]), n2dPictureTexture(unk2A0[layer]), unk2BC[layer].x1, top,
++		                   unk2BC[layer].x2, bottom, 0.0f, 0.0f, 1.0f, 1.0f,
++		                   unk2B8 * (1.0f - height[layer - 1]), unk2EC[layer], (u32)unk2EC[layer] + alpha[layer])) {
++#endif
+ 		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 		GXPosition2f32(unk2BC[layer].x1, top);
+ 		GXTexCoord2s8(0, 0);
+@@ -3737,6 +3817,9 @@
+ 		GXPosition2f32(unk2BC[layer].x1, bottom);
+ 		GXTexCoord2s8(0, 1);
+ 		GXEnd();
++#if defined(__3DS__)
++		}
++#endif
+ 	}
+ 
+ 	graph.setup2D();

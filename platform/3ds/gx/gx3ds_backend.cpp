@@ -8850,6 +8850,7 @@ static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
 	const bool a0 = h.flags & SMS3DS_N2DF_TEXALPHA;
 	stage(src(TEX0, 0, 0), a0 ? src(TEX0, 0, 0) : src(KONST, 0, 0), 0, 0, REPLACE, REPLACE, 0xFF000000u);
 	for (int i = 1; i < h.ntex; i++) {
+		if (i == 1 && (h.flags & SMS3DS_N2DF_MASK1)) continue;
 		const uint32_t kc = (h.konstC >> (8 * (i - 1))) & 0xFF, ka = (h.konstA >> (8 * (i - 1))) & 0xFF;
 		const uint32_t k = kc | kc << 8 | kc << 16 | ka << 24;
 		if (h.flags & (SMS3DS_N2DF_TEXALPHA << i))
@@ -8864,6 +8865,7 @@ static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
 		      abgr(h.black));
 	}
 	if (h.flags & SMS3DS_N2DF_COLOR) stage(src(PREV, PRIM, 0), src(PREV, PRIM, 0), 0, 0, MODULATE, MODULATE, 0);
+	if ((h.flags & SMS3DS_N2DF_MASK1) && h.ntex > 1) stage(src(PREV, 0, 0), src(PREV, TEX0 + 1, 0), 0, 0, REPLACE, MODULATE, 0);
 	st.nstages = uint8_t(n);
 }
 // RC_N2D: a native 2D draw from its record alone: positions mapped to the screen as the CPU path maps
@@ -8930,7 +8932,7 @@ static void renderN2D(const uint8_t* body) {
 		for (int u = 0; u < PICA_MAX_TEX; u++) {
 			float s = 0.f, t = 0.f;
 			if (u < h.ntex) {
-				s = w.s, t = w.t;
+				s = w.s + h.toff[u][0], t = w.t + h.toff[u][1];
 				if (cp[u]) s = s * cm[u][0] + cm[u][1], t = t * cm[u][2] + cm[u][3];
 				s *= uvs[u][0], t *= uvs[u][1];
 			}
