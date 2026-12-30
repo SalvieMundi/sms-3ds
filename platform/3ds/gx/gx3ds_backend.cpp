@@ -8842,6 +8842,11 @@ static void n2dPictureStages(const SMS3DSN2DHead& h, PicaState& st) {
 		t.func_rgb = frgb, t.func_alpha = fa, t.scale_rgb = t.scale_alpha = 0;
 		t.color = color;
 	};
+	if (h.ntex == 0) {  // untextured: the vertex colours alone
+		stage(src(PRIM, 0, 0), src(PRIM, 0, 0), 0, 0, REPLACE, REPLACE, 0);
+		st.nstages = uint8_t(n);
+		return;
+	}
 	const bool a0 = h.flags & SMS3DS_N2DF_TEXALPHA;
 	stage(src(TEX0, 0, 0), a0 ? src(TEX0, 0, 0) : src(KONST, 0, 0), 0, 0, REPLACE, REPLACE, 0xFF000000u);
 	for (int i = 1; i < h.ntex; i++) {
@@ -8869,7 +8874,7 @@ static void renderN2D(const uint8_t* body) {
 	SMS3DSN2DHead h;
 	memcpy(&h, body, sizeof h);
 	const uint8_t* vb = body + sizeof h;
-	if (h.kind != SMS3DS_N2D_PICTURE || !h.nquads || h.ntex < 1 || h.ntex > PICA_MAX_TEX) return;
+	if (h.kind != SMS3DS_N2D_PICTURE || !h.nquads || h.ntex > PICA_MAX_TEX) return;
 	directRestore();  // (the colour and alpha updates and the EFB format read below are the pass's)
 	PicaState st;
 	memset(&st, 0, sizeof st);
